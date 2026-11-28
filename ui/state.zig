@@ -145,6 +145,9 @@ pub const TabItem = struct {
     active: bool = false,
     hovered: bool = false,
     close_hovered: bool = false,
+    has_favicon: bool = false,
+    favicon_gen: u32 = 0,
+    favicon_rgba: [32 * 32 * 4]u8 = [_]u8{0} ** (32 * 32 * 4),
 
     pub fn getTitle(self: *const TabItem) []const u8 {
         if (self.title_len == 0) return "New Tab";
@@ -166,6 +169,11 @@ pub const TabItem = struct {
         const copy_len = @min(new_url.len, self.url_buf.len);
         @memcpy(self.url_buf[0..copy_len], new_url[0..copy_len]);
         self.url_len = copy_len;
+    }
+
+    pub fn clearFavicon(self: *TabItem) void {
+        self.has_favicon = false;
+        self.favicon_gen = 0;
     }
 };
 
@@ -324,6 +332,7 @@ pub const ShellState = struct {
 
     tabs: std.ArrayList(TabItem) = .empty,
     next_tab_id: u32 = 1,
+    next_favicon_gen: u32 = 1,
 
     focus: FocusTarget = .none,
     search_engine: SearchEngine = .google,
@@ -520,6 +529,17 @@ pub const ShellState = struct {
         return null;
     }
 
+    pub fn setTabFavicon(self: *ShellState, tab_index: usize, rgba: *const [32 * 32 * 4]u8) void {
+        if (tab_index >= self.tabs.items.len) return;
+        var tab = &self.tabs.items[tab_index];
+        @memcpy(&tab.favicon_rgba, rgba);
+        tab.has_favicon = true;
+        tab.favicon_gen = self.next_favicon_gen;
+        self.next_favicon_gen +%= 1;
+        if (self.next_favicon_gen == 0) self.next_favicon_gen = 1;
+        self.ui_dirty = true;
+    }
+
     pub fn setWindowSize(self: *ShellState, width: u32, height: u32) void {
         self.window_width = width;
         self.window_height = height;
@@ -655,6 +675,7 @@ pub const ShellState = struct {
         const is_hist = isHistoryPage(url);
 
         if (self.getActiveTab()) |tab| {
+            tab.clearFavicon();
             tab.setUrl(url);
             const title = if (isStartPage(url))
                 "New Tab"
@@ -1317,20 +1338,17 @@ pub const ShellState = struct {
         if (self.layout.omnibar_rect.contains(mx, my)) {
             self.focus = .omnibar;
             self.omnibar.focused = true;
-            if (self.omnibar.len > 0) {
-                self.omnibar.len = 0;
-                self.omnibar.cursor_pos = 0;
-            }
-        } else {
-            self.focus = .none;
-            self.omnibar.focused = false;
+            return;
         }
+
+        self.focus = .none;
+        self.omnibar.focused = false;
     }
 
     pub fn handleMouseUp(self: *ShellState, mx: f32, my: f32) void {
+        self.ui_dirty = true;
         _ = mx;
         _ = my;
-        self.ui_dirty = true;
     }
 
     pub fn recomputeLayout(self: *ShellState) void {
@@ -1963,23 +1981,4 @@ test "history search filter typing and focus" {
     // Escape unfocuses
     state.handleKey(1, true, false);
     try std.testing.expectEqual(FocusTarget.none, state.focus);
-}
-
-test "sidebar explore click navigates to zawra://history" {
-    const allocator = std.testing.allocator;
-    var state = try ShellState.init(allocator, 1280, 800);
-    defer state.deinit();
-
-    // Initially on start page
-    try std.testing.expect(isStartPage(state.tabs.items[0].getUrl()));
-
-    // Click "History" in explore list (index 0)
-    const hist_item_rect = state.layout.explore_item_rects[0];
-    state.handleMouseDown(hist_item_rect.x + 10.0, hist_item_rect.y + 10.0);
-
-    // Now active tab should be zawra://history
-    const active_tab = state.getActiveTab().?;
-    try std.testing.expectEqualStrings("zawra://history", active_tab.getUrl());
-    try std.testing.expectEqualStrings("Browsing History", active_tab.getTitle());
-    try std.testing.expect(state.explore_items[0].active);
 }

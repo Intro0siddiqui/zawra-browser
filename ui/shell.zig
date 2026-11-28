@@ -252,6 +252,28 @@ fn onKeyboardEvent(key: u32, state: u32, modifiers: u32) callconv(.c) void {
     }
 }
 
+fn onFaviconReceived(page_uri: []const u8, rgba: *const [32 * 32 * 4]u8) void {
+    if (global_shell_state) |shell| {
+        if (page_uri.len > 0) {
+            for (shell.tabs.items, 0..) |*tab, i| {
+                if (std.mem.eql(u8, tab.getUrl(), page_uri)) {
+                    shell.setTabFavicon(i, rgba);
+                    return;
+                }
+            }
+        }
+        for (shell.tabs.items, 0..) |*tab, i| {
+            if (tab.active) {
+                shell.setTabFavicon(i, rgba);
+                return;
+            }
+        }
+        if (shell.tabs.items.len > 0) {
+            shell.setTabFavicon(0, rgba);
+        }
+    }
+}
+
 fn onPageMetadataChanged(maybe_uri: ?[]const u8, maybe_title: ?[]const u8) void {
     if (global_shell_state) |shell| {
         shell.syncNavState();
@@ -309,7 +331,9 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     zgraphics.ZG_SetScrollCallback(&onScrollEvent);
     zgraphics.ZG_SetKeyboardCallback(&onKeyboardEvent);
     wpe.setMetadataCallback(&onPageMetadataChanged);
+    wpe.setFaviconCallback(&onFaviconReceived);
     defer {
+        wpe.setFaviconCallback(null);
         wpe.setMetadataCallback(null);
         zgraphics.ZG_SetPointerCallback(null);
         zgraphics.ZG_SetScrollCallback(null);

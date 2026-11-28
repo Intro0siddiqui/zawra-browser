@@ -19,7 +19,7 @@
 
 #pragma once
 
-// Zawra: SQLite removed from IconDatabase (N/A in Zawra).
+// Zawra: In-memory IconDatabase (SQLite removed; N/A in Zawra).
 
 #include <WebCore/NativeImage.h>
 #include <wtf/CompletionHandler.h>
@@ -27,7 +27,9 @@
 #include <wtf/ListHashSet.h>
 #include <wtf/Lock.h>
 #include <wtf/ThreadSafeRefCounted.h>
+#include <wtf/Vector.h>
 #include <wtf/WorkQueue.h>
+#include <wtf/text/WTFString.h>
 
 namespace WebKit {
 
@@ -53,8 +55,12 @@ public:
 private:
     IconDatabase(const String&, AllowDatabaseWrite);
 
-    Ref<WorkQueue> m_workQueue;
+    const Ref<WorkQueue> m_workQueue;
     AllowDatabaseWrite m_allowDatabaseWrite { AllowDatabaseWrite::Yes };
+    Lock m_lock;
+    bool m_invalidated WTF_GUARDED_BY_LOCK(m_lock) { false };
+    HashMap<String, ListHashSet<String>> m_pageURLToIconURLMap WTF_GUARDED_BY_LOCK(m_lock);
+    HashMap<String, Vector<uint8_t>> m_iconDataMap WTF_GUARDED_BY_LOCK(m_lock);
 };
 
 } // namespace WebKit

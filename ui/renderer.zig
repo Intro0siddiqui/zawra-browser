@@ -28,10 +28,13 @@ pub const UIRenderer = struct {
     vert_module: zgraphics.ZawraGraphicsShaderModule,
     frag_module: zgraphics.ZawraGraphicsShaderModule,
     font_texture: zgraphics.ZawraGraphicsTexture,
+    favicon_texture: zgraphics.ZawraGraphicsTexture,
     vertex_buffer: zgraphics.ZawraGraphicsBuffer,
     wpe_texture: ?zgraphics.ZawraGraphicsTexture = null,
+    uploaded_favicon_gen: [16]u32 = [_]u32{0} ** 16,
 
     vertices: std.ArrayList(font.UIVertex) = .empty,
+    favicon_vertices: std.ArrayList(font.UIVertex) = .empty,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator, surface: zgraphics.ZawraGraphicsHandle) !UIRenderer {
@@ -109,6 +112,20 @@ pub const UIRenderer = struct {
         _ = zgraphics.ZG_UploadTexture(surface, font_texture, atlas_pixels.ptr, atlas_pixels.len);
         _ = zgraphics.ZG_SetTextureParams(surface, font_texture, 0, 0, 0, 0); // Linear/Repeat
 
+        // 4b. Create 128x128 (4x4 slots of 32x32) favicon atlas texture
+        const fav_tex_desc = zgraphics.ZawraGraphicsTextureDesc{
+            .format = .R8G8B8A8_Unorm,
+            .width = 128,
+            .height = 128,
+            .external_handle = null,
+        };
+        const favicon_texture = zgraphics.ZG_CreateTexture(surface, &fav_tex_desc) orelse return error.TextureCreationFailed;
+        errdefer zgraphics.ZG_DestroyTexture(surface, favicon_texture);
+
+        var zero_fav_atlas = [_]u8{0} ** (128 * 128 * 4);
+        _ = zgraphics.ZG_UploadTexture(surface, favicon_texture, &zero_fav_atlas, zero_fav_atlas.len);
+        _ = zgraphics.ZG_SetTextureParams(surface, favicon_texture, 1, 1, 1, 1); // LINEAR, CLAMP_TO_EDGE
+
         // 5. Create vertex buffer (supports up to 16384 vertices = ~2730 quads)
         const vb_size: usize = 16384 * @sizeOf(font.UIVertex);
         const vertex_buffer = zgraphics.ZG_CreateBuffer(surface, vb_size, .Vertex) orelse return error.BufferCreationFailed;
@@ -122,8 +139,10 @@ pub const UIRenderer = struct {
             .vert_module = vert_module,
             .frag_module = frag_module,
             .font_texture = font_texture,
+            .favicon_texture = favicon_texture,
             .vertex_buffer = vertex_buffer,
             .vertices = .empty,
+            .favicon_vertices = .empty,
             .allocator = allocator,
         };
     }
@@ -133,8 +152,10 @@ pub const UIRenderer = struct {
         if (global_ui_renderer == self) {
             global_ui_renderer = null;
         }
+        self.favicon_vertices.deinit(self.allocator);
         self.vertices.deinit(self.allocator);
         zgraphics.ZG_DestroyBuffer(self.surface, self.vertex_buffer);
+        zgraphics.ZG_DestroyTexture(self.surface, self.favicon_texture);
         zgraphics.ZG_DestroyTexture(self.surface, self.font_texture);
         zgraphics.ZG_DestroyPipeline(self.surface, self.pipeline);
         zgraphics.ZG_DestroyShaderModule(self.surface, self.vert_module);
@@ -396,6 +417,55 @@ pub const UIRenderer = struct {
         font.appendTextQuads(self.allocator, &self.vertices, text, x, y, color, scale) catch return;
     }
 
+    fn drawFaviconQuad(self: *UIRenderer, rect: state_mod.Rect, slot_idx: usize, radius: f32) void {
+        if (slot_idx >= 16) return;
+        const col: f32 = @floatFromInt(slot_idx % 4);
+        const row: f32 = @floatFromInt(slot_idx / 4);
+        const u0 = col * 0.25;
+        const v0 = row * 0.25;
+        const u1 = u0 + 0.25;
+        const v1 = v0 + 0.25;
+
+        const half_w = rect.w * 0.5;
+        const half_h = rect.h * 0.5;
+        const x0 = rect.x;
+        const y0 = rect.y;
+        const x1 = rect.x + rect.w;
+        const y1 = rect.y + rect.h;
+        const params = [4]f32{ radius, 0.0, 2.0, 0.0 };
+        const tint = [4]f32{ 1.0, 1.0, 1.0, 1.0 };
+        const bcol = [4]f32{ 0, 0, 0, 0 };
+
+        const verts = [_]font.UIVertex{
+            .{ .position = .{ x0, y0 }, .tex_coord = .{ u0, v0 }, .local_pos = .{ -half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+            .{ .position = .{ x1, y0 }, .tex_coord = .{ u1, v0 }, .local_pos = .{ half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+            .{ .position = .{ x1, y1 }, .tex_coord = .{ u1, v1 }, .local_pos = .{ half_w, half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+            .{ .position = .{ x0, y0 }, .tex_coord = .{ u0, v0 }, .local_pos = .{ -half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+            .{ .position = .{ x1, y1 }, .tex_coord = .{ u1, v1 }, .local_pos = .{ half_w, half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+            .{ .position = .{ x0, y1 }, .tex_coord = .{ u0, v1 }, .local_pos = .{ -half_w, half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+        };
+        self.favicon_vertices.appendSlice(self.allocator, &verts) catch |err| {
+            _ = err;
+            return;
+        };
+    }
+
+    fn drawTabLetterBadge(self: *UIRenderer, rect: state_mod.Rect, tab: *const state_mod.TabItem) void {
+        const bg_col = if (tab.active) state_mod.Color.active_bg else state_mod.Color.pill_bg;
+        const border_col = if (tab.active) state_mod.Color.accent_amber else state_mod.Color.border_subtle;
+        self.drawRoundedRect(rect, 4.0, bg_col, 1.0, border_col);
+
+        const title = tab.getTitle();
+        const ch: u8 = if (title.len > 0 and title[0] >= 32 and title[0] < 127) std.ascii.toUpper(title[0]) else 'Z';
+        const badge_text = [1]u8{ch};
+        const scale: f32 = if (rect.w >= 20.0) 0.72 else 0.62;
+        const tw = font.getTextWidth(&badge_text, scale);
+        const tx = rect.x + (rect.w - tw) * 0.5;
+        const ty = rect.y + (rect.h - 16.0 * scale) * 0.5;
+        const text_col = if (tab.active) state_mod.Color.text_gold else state_mod.Color.text_muted;
+        self.drawText(&badge_text, tx, ty, text_col, scale);
+    }
+
     pub fn drawZawraLogo(self: *UIRenderer, rect: state_mod.Rect) void {
         const logo_col: [4]f32 = .{ 0.796, 0.835, 0.882, 1.0 };
         const thick: f32 = 2.0;
@@ -524,6 +594,31 @@ pub const UIRenderer = struct {
 
     pub fn render(self: *UIRenderer, state: *const state_mod.ShellState) void {
         self.vertices.clearRetainingCapacity();
+        self.favicon_vertices.clearRetainingCapacity();
+
+        // Sync dirty per-tab favicons to the 128x128 (4x4) GPU atlas
+        for (state.tabs.items, 0..) |tab, i| {
+            if (i >= 16) break;
+            if (tab.has_favicon and tab.favicon_gen != 0 and self.uploaded_favicon_gen[i] != tab.favicon_gen) {
+                const slot_x: i32 = @intCast((i % 4) * 32);
+                const slot_y: u32 = @intCast((i / 4) * 32);
+                if (zgraphics.ZG_UploadTextureRegion(
+                    self.surface,
+                    self.favicon_texture,
+                    slot_x,
+                    slot_y,
+                    32,
+                    32,
+                    &tab.favicon_rgba,
+                    tab.favicon_rgba.len,
+                    32 * 4,
+                    0,
+                    0,
+                )) {
+                    self.uploaded_favicon_gen[i] = tab.favicon_gen;
+                }
+            }
+        }
 
         const active_tab = state.getActiveTabConst();
         const active_url = if (active_tab) |tab| tab.getUrl() else "";
@@ -766,6 +861,22 @@ pub const UIRenderer = struct {
         );
 
         if (state.sidebar_collapsed) {
+            for (state.tabs.items, 0..) |*tab, i| {
+                if (i >= state.layout.tab_count) break;
+                const rail_y = 12.0 + @as(f32, @floatFromInt(i)) * 32.0;
+                const rail_rect = state_mod.Rect{ .x = 6.0, .y = rail_y, .w = 24.0, .h = 24.0 };
+                if (tab.active) {
+                    self.drawRoundedRect(rail_rect, 6.0, state_mod.Color.active_bg, 1.0, state_mod.Color.accent_amber);
+                } else if (tab.hovered) {
+                    self.drawRoundedRect(rail_rect, 6.0, state_mod.Color.hover_bg, 1.0, state_mod.Color.border_pill);
+                }
+                const icon_rect = state_mod.Rect{ .x = rail_rect.x + 2.0, .y = rail_rect.y + 2.0, .w = 20.0, .h = 20.0 };
+                if (tab.has_favicon) {
+                    self.drawFaviconQuad(icon_rect, i, 3.0);
+                } else {
+                    self.drawTabLetterBadge(icon_rect, tab);
+                }
+            }
             const crect = state.layout.collapse_btn_rect;
             const c_bg = if (state.collapse_btn_hovered) state_mod.Color.hover_bg else state_mod.Color.bg_dark;
             const c_border = if (state.collapse_btn_hovered) state_mod.Color.border_pill else state_mod.Color.border_subtle;
@@ -889,12 +1000,26 @@ pub const UIRenderer = struct {
                     self.drawRoundedRect(trect, 6.0, bg_col, 1.0, border_col);
                 }
 
+                // Tab Favicon (16x16) or letter badge fallback
+                const fav_rect = state_mod.Rect{
+                    .x = trect.x + 8.0,
+                    .y = trect.y + (trect.h - 16.0) * 0.5,
+                    .w = 16.0,
+                    .h = 16.0,
+                };
+                if (tab.has_favicon) {
+                    self.drawFaviconQuad(fav_rect, i, 3.0);
+                } else {
+                    self.drawTabLetterBadge(fav_rect, &tab);
+                }
+
                 // Tab Title (pixel-measured and truncated to fit before close button)
                 const col = if (tab.active) state_mod.Color.text_white else (if (tab.hovered) state_mod.Color.text_white else state_mod.Color.text_muted);
                 const title = tab.getTitle();
-                const max_title_w = crect.x - (trect.x + 10.0) - 6.0;
+                const title_x = trect.x + 30.0;
+                const max_title_w = crect.x - title_x - 6.0;
                 if (font.getTextWidth(title, 0.8) <= max_title_w) {
-                    self.drawText(title, trect.x + 10.0, trect.y + 8.0, col, 0.8);
+                    self.drawText(title, title_x, trect.y + 8.0, col, 0.8);
                 } else {
                     const ellipsis_w = font.getTextWidth("...", 0.8);
                     var end_idx: usize = title.len;
@@ -903,7 +1028,7 @@ pub const UIRenderer = struct {
                     const fit_len = @min(end_idx, 120);
                     @memcpy(t_buf[0..fit_len], title[0..fit_len]);
                     @memcpy(t_buf[fit_len .. fit_len + 3], "...");
-                    self.drawText(t_buf[0 .. fit_len + 3], trect.x + 10.0, trect.y + 8.0, col, 0.8);
+                    self.drawText(t_buf[0 .. fit_len + 3], title_x, trect.y + 8.0, col, 0.8);
                 }
 
                 // Tab [x] Close button
@@ -1023,9 +1148,17 @@ pub const UIRenderer = struct {
             self.drawText(state.notification_text, nrect.x + 16.0, nrect.y + 11.0, state_mod.Color.text_main, 0.85);
         }
 
-        // ── 12. Upload Vertices and Submit Dual Draw Pass ────────────────────────────
-        if (self.vertices.items.len > 0) {
-            const total_vertices: usize = @min(self.vertices.items.len, @as(usize, 16384));
+        // ── 12. Upload Vertices and Submit Draw Passes ────────────────────────────────
+        const ui_vertex_count_usize: usize = @min(self.vertices.items.len, @as(usize, 16384));
+        const remaining_verts: usize = 16384 - ui_vertex_count_usize;
+        const fav_vertex_count_usize: usize = @min(self.favicon_vertices.items.len, remaining_verts);
+        if (fav_vertex_count_usize > 0) {
+            self.vertices.appendSlice(self.allocator, self.favicon_vertices.items[0..fav_vertex_count_usize]) catch |err| {
+                _ = err;
+            };
+        }
+        const total_vertices: usize = @min(self.vertices.items.len, @as(usize, 16384));
+        if (total_vertices > 0) {
             const upload_bytes: usize = total_vertices * @sizeOf(font.UIVertex);
             _ = zgraphics.ZG_UploadBuffer(
                 self.surface,
@@ -1062,21 +1195,30 @@ pub const UIRenderer = struct {
             const offsets = [_]u64{0};
             zgraphics.ZG_CmdBindVertexBuffers(cmd, 0, &buf_ptrs, &offsets, 1);
 
+            const ui_draw_count: u32 = @intCast(ui_vertex_count_usize);
+            const fav_draw_count: u32 = @intCast(total_vertices - ui_vertex_count_usize);
+
             if (wpe_vertex_count > 0 and active_tex != null) {
                 // Pass 1: Bind WPE DMA-BUF texture to slot 0 and draw viewport quad
                 zgraphics.ZG_BindTexture(cmd, active_tex.?, 0);
                 zgraphics.ZG_CmdDraw(cmd, wpe_vertex_count, 1, 0, 0);
 
                 // Pass 2: Bind Font Atlas texture to slot 0 and draw UI elements
-                const ui_vertex_count: u32 = @intCast(total_vertices - wpe_vertex_count);
-                if (ui_vertex_count > 0) {
+                const ui_pass_count: u32 = ui_draw_count - wpe_vertex_count;
+                if (ui_pass_count > 0) {
                     zgraphics.ZG_BindTexture(cmd, self.font_texture, 0);
-                    zgraphics.ZG_CmdDraw(cmd, ui_vertex_count, 1, wpe_vertex_count, 0);
+                    zgraphics.ZG_CmdDraw(cmd, ui_pass_count, 1, wpe_vertex_count, 0);
                 }
-            } else {
-                // Single Pass: Bind Font Atlas texture to slot 0 and draw all UI quads
+            } else if (ui_draw_count > 0) {
+                // Pass 2: Bind Font Atlas texture to slot 0 and draw all UI quads
                 zgraphics.ZG_BindTexture(cmd, self.font_texture, 0);
-                zgraphics.ZG_CmdDraw(cmd, @intCast(total_vertices), 1, 0, 0);
+                zgraphics.ZG_CmdDraw(cmd, ui_draw_count, 1, 0, 0);
+            }
+
+            // Pass 3: Bind Favicon Atlas texture to slot 0 and draw tab favicons
+            if (fav_draw_count > 0) {
+                zgraphics.ZG_BindTexture(cmd, self.favicon_texture, 0);
+                zgraphics.ZG_CmdDraw(cmd, fav_draw_count, 1, ui_draw_count, 0);
             }
 
             zgraphics.ZG_SubmitCommandBuffer(self.surface, cmd);

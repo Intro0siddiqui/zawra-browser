@@ -122,6 +122,19 @@ const WpeSymbols = struct {
     webkit_user_style_sheet_new: ?*const fn ([*:0]const u8, c_int, c_int, ?*const ?[*:0]const u8, ?*const ?[*:0]const u8) callconv(.c) ?*anyopaque = null,
     webkit_user_content_manager_add_style_sheet: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void = null,
     webkit_user_style_sheet_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_web_view_get_network_session: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_network_session_get_website_data_manager: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_website_data_manager_set_favicons_enabled: ?*const fn (?*anyopaque, c_int) callconv(.c) void = null,
+    webkit_web_view_get_page_icons: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_image_list_get_length: ?*const fn (?*anyopaque) callconv(.c) c_uint = null,
+    webkit_image_list_get: ?*const fn (?*anyopaque, c_uint) callconv(.c) ?*anyopaque = null,
+    webkit_image_list_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_image_get_width: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
+    webkit_image_get_height: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
+    webkit_image_get_stride: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
+    webkit_image_as_bytes: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    g_bytes_get_data: ?*const fn (?*anyopaque, ?*usize) callconv(.c) ?[*]const u8 = null,
+    g_bytes_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
 };
 
 var soup_lib: ?std.DynLib = null;
@@ -130,6 +143,7 @@ var soup_lib: ?std.DynLib = null;
 // types and class structs that cannot be safely unloaded via dlclose().
 var wpe_lib: ?std.DynLib = null;
 var gobject_lib: ?std.DynLib = null;
+var glib_lib: ?std.DynLib = null;
 var syms: WpeSymbols = .{};
 
 pub var global_web_view: ?*anyopaque = null;
@@ -140,7 +154,7 @@ var toplevel: ?*anyopaque = null;
 var subsurface: ?*anyopaque = null;
 var child_surface: ?*anyopaque = null;
 var wl_compositor_handle: ?*anyopaque = null;
-var signal_handler_ids: [5]c_ulong = .{ 0, 0, 0, 0, 0 };
+var signal_handler_ids: [6]c_ulong = .{ 0, 0, 0, 0, 0, 0 };
 var initialized: bool = false;
 
 pub fn isInitialized() bool {
@@ -322,6 +336,83 @@ pub fn setMetadataCallback(cb: ?MetadataCallback) void {
     metadata_callback = cb;
 }
 
+pub const FaviconCallback = *const fn (page_uri: []const u8, rgba_32x32: *const [32 * 32 * 4]u8) void;
+var favicon_callback: ?FaviconCallback = null;
+
+pub fn setFaviconCallback(cb: ?FaviconCallback) void {
+    favicon_callback = cb;
+}
+
+pub fn downsampleBgraPremulToRgba32(
+    src: []const u8,
+    src_w: usize,
+    src_h: usize,
+    stride: usize,
+    out_rgba: *[32 * 32 * 4]u8,
+) void {
+    if (src_w == 0 or src_h == 0 or stride < src_w * 4) return;
+    var dy: usize = 0;
+    while (dy < 32) : (dy += 1) {
+        const y0 = (dy * src_h) / 32;
+        const y1 = @min(src_h, @max(y0 + 1, ((dy + 1) * src_h) / 32));
+        var dx: usize = 0;
+        while (dx < 32) : (dx += 1) {
+            const x0 = (dx * src_w) / 32;
+            const x1 = @min(src_w, @max(x0 + 1, ((dx + 1) * src_w) / 32));
+
+            var sum_b: u32 = 0;
+            var sum_g: u32 = 0;
+            var sum_r: u32 = 0;
+            var sum_a: u32 = 0;
+            var count: u32 = 0;
+
+            var y = y0;
+            while (y < y1) : (y += 1) {
+                const row_off = y * stride;
+                var x = x0;
+                while (x < x1) : (x += 1) {
+                    const off = row_off + x * 4;
+                    if (off + 3 < src.len) {
+                        sum_b += src[off + 0];
+                        sum_g += src[off + 1];
+                        sum_r += src[off + 2];
+                        sum_a += src[off + 3];
+                        count += 1;
+                    }
+                }
+            }
+
+            const dst_off = (dy * 32 + dx) * 4;
+            if (count == 0) {
+                out_rgba[dst_off + 0] = 0;
+                out_rgba[dst_off + 1] = 0;
+                out_rgba[dst_off + 2] = 0;
+                out_rgba[dst_off + 3] = 0;
+                continue;
+            }
+
+            const a = sum_a / count;
+            if (a == 0) {
+                out_rgba[dst_off + 0] = 0;
+                out_rgba[dst_off + 1] = 0;
+                out_rgba[dst_off + 2] = 0;
+                out_rgba[dst_off + 3] = 0;
+            } else {
+                const avg_r = sum_r / count;
+                const avg_g = sum_g / count;
+                const avg_b = sum_b / count;
+                const r = @min(@as(u32, 255), (avg_r * 255 + a / 2) / a);
+                const g = @min(@as(u32, 255), (avg_g * 255 + a / 2) / a);
+                const b = @min(@as(u32, 255), (avg_b * 255 + a / 2) / a);
+                out_rgba[dst_off + 0] = @intCast(r);
+                out_rgba[dst_off + 1] = @intCast(g);
+                out_rgba[dst_off + 2] = @intCast(b);
+                out_rgba[dst_off + 3] = @intCast(@min(@as(u32, 255), a));
+            }
+        }
+    }
+}
+
 pub fn syncPageMetadata() void {
     if (web_view) |view| {
         var current_uri: ?[]const u8 = null;
@@ -455,6 +546,76 @@ fn onNotifyUri(
     syncPageMetadata();
 }
 
+fn onNotifyPageIcons(
+    view_ptr: ?*anyopaque,
+    _: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) void {
+    const view = view_ptr orelse web_view orelse return;
+    const cb = favicon_callback orelse return;
+    const get_icons = syms.webkit_web_view_get_page_icons orelse return;
+    const list_len_fn = syms.webkit_image_list_get_length orelse return;
+    const list_get_fn = syms.webkit_image_list_get orelse return;
+    const list_unref_fn = syms.webkit_image_list_unref orelse return;
+    const img_w_fn = syms.webkit_image_get_width orelse return;
+    const img_h_fn = syms.webkit_image_get_height orelse return;
+    const img_stride_fn = syms.webkit_image_get_stride orelse return;
+    const img_bytes_fn = syms.webkit_image_as_bytes orelse return;
+    const bytes_data_fn = syms.g_bytes_get_data orelse return;
+    const bytes_unref_fn = syms.g_bytes_unref orelse return;
+
+    var page_uri: []const u8 = "";
+    if (syms.webkit_web_view_get_uri) |get_uri_fn| {
+        if (get_uri_fn(view)) |u| {
+            page_uri = std.mem.span(u);
+        }
+    }
+
+    const list = get_icons(view) orelse return;
+    defer list_unref_fn(list);
+
+    const count = list_len_fn(list);
+    if (count == 0) return;
+
+    var best_img: ?*anyopaque = null;
+    var best_score: i64 = std.math.maxInt(i64);
+    var idx: c_uint = 0;
+    while (idx < count) : (idx += 1) {
+        const img = list_get_fn(list, idx) orelse continue;
+        const w = img_w_fn(img);
+        const h = img_h_fn(img);
+        if (w <= 0 or h <= 0) continue;
+        const in_range = (w >= 24 and w <= 64 and h >= 24 and h <= 64);
+        const dist: i64 = @as(i64, @abs(w - 32)) + @as(i64, @abs(h - 32));
+        const score: i64 = if (in_range) dist else (10000 + dist);
+        if (score < best_score) {
+            best_score = score;
+            best_img = img;
+        }
+    }
+
+    const chosen = best_img orelse return;
+    const raw_w = img_w_fn(chosen);
+    const raw_h = img_h_fn(chosen);
+    const raw_stride = img_stride_fn(chosen);
+    if (raw_w <= 0 or raw_h <= 0 or raw_stride <= 0) return;
+    const src_w: usize = @intCast(raw_w);
+    const src_h: usize = @intCast(raw_h);
+    const stride: usize = @intCast(raw_stride);
+    if (stride < src_w * 4) return;
+
+    const gbytes = img_bytes_fn(chosen) orelse return;
+    defer bytes_unref_fn(gbytes);
+
+    var data_len: usize = 0;
+    const raw_ptr = bytes_data_fn(gbytes, &data_len) orelse return;
+    if (data_len < stride * src_h) return;
+
+    var out_rgba: [32 * 32 * 4]u8 = [_]u8{0} ** (32 * 32 * 4);
+    downsampleBgraPremulToRgba32(raw_ptr[0..data_len], src_w, src_h, stride, &out_rgba);
+    cb(page_uri, &out_rgba);
+}
+
 fn onNotifyTitle(
     _: ?*anyopaque,
     _: ?*anyopaque,
@@ -524,6 +685,32 @@ pub fn init(
         }
     }
 
+    var bytes_data_fn = lib.lookup(*const fn (?*anyopaque, ?*usize) callconv(.c) ?[*]const u8, "g_bytes_get_data");
+    var bytes_unref_fn = lib.lookup(*const fn (?*anyopaque) callconv(.c) void, "g_bytes_unref");
+    if (bytes_data_fn == null or bytes_unref_fn == null) {
+        if (glib_lib) |*glib| {
+            if (bytes_data_fn == null) bytes_data_fn = glib.lookup(*const fn (?*anyopaque, ?*usize) callconv(.c) ?[*]const u8, "g_bytes_get_data");
+            if (bytes_unref_fn == null) bytes_unref_fn = glib.lookup(*const fn (?*anyopaque) callconv(.c) void, "g_bytes_unref");
+        }
+    }
+    if (bytes_data_fn == null or bytes_unref_fn == null) {
+        const glib_names = [_][]const u8{ "libglib-2.0.so.0", "libglib-2.0.so" };
+        for (glib_names) |name| {
+            if (std.DynLib.open(name)) |glib| {
+                var mut_glib = glib;
+                const d_fn = mut_glib.lookup(*const fn (?*anyopaque, ?*usize) callconv(.c) ?[*]const u8, "g_bytes_get_data");
+                const u_fn = mut_glib.lookup(*const fn (?*anyopaque) callconv(.c) void, "g_bytes_unref");
+                if (d_fn != null and u_fn != null) {
+                    bytes_data_fn = d_fn;
+                    bytes_unref_fn = u_fn;
+                    glib_lib = mut_glib;
+                    break;
+                }
+                mut_glib.close();
+            } else |_| {}
+        }
+    }
+
     var sig_disconnect_fn = lib.lookup(*const fn (?*anyopaque, c_ulong) callconv(.c) void, "g_signal_handler_disconnect");
     if (sig_disconnect_fn == null) {
         if (gobject_lib) |*glib| {
@@ -584,6 +771,19 @@ pub fn init(
         .webkit_user_style_sheet_new = lib.lookup(*const fn ([*:0]const u8, c_int, c_int, ?*const ?[*:0]const u8, ?*const ?[*:0]const u8) callconv(.c) ?*anyopaque, "webkit_user_style_sheet_new"),
         .webkit_user_content_manager_add_style_sheet = lib.lookup(*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void, "webkit_user_content_manager_add_style_sheet"),
         .webkit_user_style_sheet_unref = lib.lookup(*const fn (?*anyopaque) callconv(.c) void, "webkit_user_style_sheet_unref"),
+        .webkit_web_view_get_network_session = lib.lookup(*const fn (?*anyopaque) callconv(.c) ?*anyopaque, "webkit_web_view_get_network_session"),
+        .webkit_network_session_get_website_data_manager = lib.lookup(*const fn (?*anyopaque) callconv(.c) ?*anyopaque, "webkit_network_session_get_website_data_manager"),
+        .webkit_website_data_manager_set_favicons_enabled = lib.lookup(*const fn (?*anyopaque, c_int) callconv(.c) void, "webkit_website_data_manager_set_favicons_enabled"),
+        .webkit_web_view_get_page_icons = lib.lookup(*const fn (?*anyopaque) callconv(.c) ?*anyopaque, "webkit_web_view_get_page_icons"),
+        .webkit_image_list_get_length = lib.lookup(*const fn (?*anyopaque) callconv(.c) c_uint, "webkit_image_list_get_length"),
+        .webkit_image_list_get = lib.lookup(*const fn (?*anyopaque, c_uint) callconv(.c) ?*anyopaque, "webkit_image_list_get"),
+        .webkit_image_list_unref = lib.lookup(*const fn (?*anyopaque) callconv(.c) void, "webkit_image_list_unref"),
+        .webkit_image_get_width = lib.lookup(*const fn (?*anyopaque) callconv(.c) c_int, "webkit_image_get_width"),
+        .webkit_image_get_height = lib.lookup(*const fn (?*anyopaque) callconv(.c) c_int, "webkit_image_get_height"),
+        .webkit_image_get_stride = lib.lookup(*const fn (?*anyopaque) callconv(.c) c_int, "webkit_image_get_stride"),
+        .webkit_image_as_bytes = lib.lookup(*const fn (?*anyopaque) callconv(.c) ?*anyopaque, "webkit_image_as_bytes"),
+        .g_bytes_get_data = bytes_data_fn,
+        .g_bytes_unref = bytes_unref_fn,
     };
 
     if (soup_lib == null) {
@@ -666,7 +866,27 @@ pub fn init(
         signal_handler_ids[2] = connect_sig(created_view, "load-changed", @ptrCast(&onLoadChanged), null, null, 0);
         signal_handler_ids[3] = connect_sig(created_view, "notify::uri", @ptrCast(&onNotifyUri), null, null, 0);
         signal_handler_ids[4] = connect_sig(created_view, "notify::title", @ptrCast(&onNotifyTitle), null, null, 0);
+        signal_handler_ids[5] = connect_sig(created_view, "notify::page-icons", @ptrCast(&onNotifyPageIcons), null, null, 0);
         std.debug.print("[ZAWRA-WPE] Connected process lifecycle & load observability signals\n", .{});
+    }
+
+    if (syms.webkit_website_data_manager_set_favicons_enabled) |set_fav| {
+        var session: ?*anyopaque = null;
+        if (syms.webkit_web_view_get_network_session) |get_ns| {
+            session = get_ns(created_view);
+        }
+        if (session == null) {
+            if (syms.webkit_network_session_get_default) |get_def| {
+                session = get_def();
+            }
+        }
+        if (session) |ns| {
+            if (syms.webkit_network_session_get_website_data_manager) |get_wdm| {
+                if (get_wdm(ns)) |wdm| {
+                    set_fav(wdm, 1);
+                }
+            }
+        }
     }
 
     if (syms.webkit_web_view_get_wpe_view) |f| {
@@ -773,7 +993,7 @@ pub fn deinit() void {
     subsurface = null;
     child_surface = null;
     wl_compositor_handle = null;
-    signal_handler_ids = .{ 0, 0, 0, 0, 0 };
+    signal_handler_ids = .{ 0, 0, 0, 0, 0, 0 };
     initialized = false;
     syms = .{};
 }
@@ -1308,4 +1528,22 @@ test "evdevToKeysym printable and navigation mapping" {
     try std.testing.expectEqual(@as(u32, 0xffe9), evdevToKeysym(56, false)); // XK_Alt_L
     try std.testing.expectEqual(@as(u32, 0xffbe), evdevToKeysym(59, false)); // XK_F1
     try std.testing.expectEqual(@as(u32, 0xffc9), evdevToKeysym(88, false)); // XK_F12
+}
+
+test "downsampleBgraPremulToRgba32 converts premultiplied BGRA8 to straight RGBA8" {
+    var src: [4 * 4 * 4]u8 = undefined;
+    var i: usize = 0;
+    while (i < 16) : (i += 1) {
+        // Premultiplied BGRA for half-transparent red (R=255, G=0, B=0, A=128 -> R_pm=128)
+        src[i * 4 + 0] = 0;
+        src[i * 4 + 1] = 0;
+        src[i * 4 + 2] = 128;
+        src[i * 4 + 3] = 128;
+    }
+    var out: [32 * 32 * 4]u8 = [_]u8{0} ** (32 * 32 * 4);
+    downsampleBgraPremulToRgba32(&src, 4, 4, 16, &out);
+    try std.testing.expectEqual(@as(u8, 255), out[0]);
+    try std.testing.expectEqual(@as(u8, 0), out[1]);
+    try std.testing.expectEqual(@as(u8, 0), out[2]);
+    try std.testing.expectEqual(@as(u8, 128), out[3]);
 }

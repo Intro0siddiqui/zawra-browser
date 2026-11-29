@@ -329,6 +329,14 @@ fn onDownloadEvent(ev: wpe.DownloadEvent) void {
     }
 }
 
+fn onNewTabRequested(url: []const u8, is_private: bool) void {
+    if (global_shell_state) |shell| {
+        shell.openUrlInNewTab(url, is_private) catch |err| {
+            std.debug.print("[ZAWRA-SHELL] openUrlInNewTab failed: {}\n", .{err});
+        };
+    }
+}
+
 pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, target_url: ?[]const u8) !void {
     installFatalSignalHandler();
     const allocator = std.heap.c_allocator;
@@ -368,7 +376,9 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     wpe.setMetadataCallback(&onPageMetadataChanged);
     wpe.setFaviconCallback(&onFaviconReceived);
     wpe.setDownloadCallback(&onDownloadEvent);
+    wpe.setNewTabCallback(&onNewTabRequested);
     defer {
+        wpe.setNewTabCallback(null);
         wpe.setDownloadCallback(null);
         wpe.setFaviconCallback(null);
         wpe.setMetadataCallback(null);

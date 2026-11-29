@@ -592,6 +592,60 @@ pub const UIRenderer = struct {
         );
     }
 
+    pub fn drawStarIcon(self: *UIRenderer, rect: state_mod.Rect, filled: bool, color: [4]f32) void {
+        const bg = if (filled) [4]f32{ color[0], color[1], color[2], 0.22 } else [4]f32{ 0, 0, 0, 0 };
+        const border_col = if (filled) color else [4]f32{ color[0], color[1], color[2], 0.45 };
+        self.drawRoundedRect(rect, 4.0, bg, 1.0, border_col);
+        const scale: f32 = if (rect.w >= 24.0) 1.1 else 0.9;
+        const tw = font.getTextWidth("*", scale);
+        const tx = rect.x + (rect.w - tw) * 0.5;
+        const ty = rect.y + (rect.h - 14.0 * scale) * 0.5 + 1.0;
+        self.drawText("*", tx, ty, color, scale);
+    }
+
+    pub fn drawDownloadIcon(self: *UIRenderer, rect: state_mod.Rect, color: [4]f32) void {
+        const cx = rect.x + rect.w * 0.5;
+        // Vertical arrow shaft
+        self.drawRoundedRect(
+            state_mod.Rect{ .x = cx - 1.25, .y = rect.y + 2.0, .w = 2.5, .h = rect.h * 0.52 },
+            1.0,
+            color,
+            0.0,
+            .{ 0, 0, 0, 0 },
+        );
+        // Arrow head crossbar
+        self.drawRoundedRect(
+            state_mod.Rect{ .x = cx - 4.0, .y = rect.y + rect.h * 0.48, .w = 8.0, .h = 2.0 },
+            1.0,
+            color,
+            0.0,
+            .{ 0, 0, 0, 0 },
+        );
+        // Tray bar at bottom
+        self.drawRoundedRect(
+            state_mod.Rect{ .x = rect.x + 2.0, .y = rect.y + rect.h - 3.5, .w = rect.w - 4.0, .h = 2.0 },
+            1.0,
+            color,
+            0.0,
+            .{ 0, 0, 0, 0 },
+        );
+    }
+
+    fn formatByteSize(buf: *[32]u8, bytes: u64) []const u8 {
+        if (bytes >= 1024 * 1024 * 1024) {
+            const gb = @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0 * 1024.0);
+            return std.fmt.bufPrint(buf, "{d:.2} GB", .{gb}) catch "0 B";
+        } else if (bytes >= 1024 * 1024) {
+            const mb = @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0);
+            return std.fmt.bufPrint(buf, "{d:.1} MB", .{mb}) catch "0 B";
+        } else if (bytes >= 1024) {
+            const kb = @as(f64, @floatFromInt(bytes)) / 1024.0;
+            return std.fmt.bufPrint(buf, "{d:.1} KB", .{kb}) catch "0 B";
+        } else {
+            return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "0 B";
+        }
+    }
+
     pub fn render(self: *UIRenderer, state: *const state_mod.ShellState) void {
         self.vertices.clearRetainingCapacity();
         self.favicon_vertices.clearRetainingCapacity();
@@ -623,6 +677,8 @@ pub const UIRenderer = struct {
         const active_tab = state.getActiveTabConst();
         const active_url = if (active_tab) |tab| tab.getUrl() else "";
         const is_history = state_mod.isHistoryPage(active_url);
+        const is_bookmarks = state_mod.isBookmarksPage(active_url);
+        const is_downloads = state_mod.isDownloadsPage(active_url);
         const is_internal = state_mod.isInternalPage(active_url);
         const active_tex = self.wpe_texture orelse zgraphics.ZG_GetWpeTexture();
         const wpe_vertex_count: u32 = 0;
@@ -742,6 +798,230 @@ pub const UIRenderer = struct {
                         self.drawRoundedRect(del_rect, 4.0, state_mod.Color.pill_bg, 1.0, state_mod.Color.border_subtle);
                         self.drawText("x", del_rect.x + 8.0, del_rect.y + 4.0, state_mod.Color.text_muted, 0.8);
                     }
+                }
+            }
+        } else if (is_bookmarks) {
+            // ── Bookmarks Viewport Canvas (zawra://bookmarks) ────────────────────
+            self.drawTexturedQuad(vp, font.AtlasUV.circuit_bg, .{ 1.0, 1.0, 1.0, 1.0 }, 0.0);
+
+            const title_x = state.layout.bookmarks_page_title_pos[0];
+            const title_y = state.layout.bookmarks_page_title_pos[1];
+            self.drawStarIcon(state_mod.Rect{ .x = title_x, .y = title_y - 2.0, .w = 26.0, .h = 26.0 }, true, state_mod.Color.accent_amber);
+            self.drawText("Bookmarks", title_x + 36.0, title_y, state_mod.Color.text_gold, 1.6);
+
+            const sub_x = state.layout.bookmarks_page_subtitle_pos[0];
+            const sub_y = state.layout.bookmarks_page_subtitle_pos[1];
+            self.drawText("Saved pages persisted locally in BrowserDB (Ctrl+D to toggle)", sub_x + 36.0, sub_y, state_mod.Color.text_muted, 0.85);
+
+            // Search/Filter Bar
+            const bsearch = state.layout.bookmarks_page_search_rect;
+            if (state.focus == .bookmarks_search) {
+                self.drawHalo(bsearch, 8.0, state_mod.Color.accent_amber, 6.0);
+                self.drawRoundedRect(bsearch, 8.0, .{ 0.04, 0.06, 0.10, 0.96 }, 1.5, state_mod.Color.accent_amber);
+            } else {
+                self.drawDropShadow(bsearch, 8.0, 4.0, 10.0, 0.45);
+                self.drawRoundedRect(bsearch, 8.0, .{ 0.04, 0.06, 0.10, 0.94 }, 1.0, .{ 1.0, 1.0, 1.0, 0.10 });
+            }
+            self.drawSearchIcon(state.layout.bookmarks_page_search_icon_rect);
+
+            const bfilter = state.bookmarks_search_input.getText();
+            const btx = state.layout.bookmarks_page_search_text_pos[0];
+            const bty = state.layout.bookmarks_page_search_text_pos[1];
+            if (bfilter.len > 0) {
+                self.drawText(bfilter, btx, bty, state_mod.Color.text_white, 0.85);
+                if (state.focus == .bookmarks_search) {
+                    const tw = font.getTextWidth(bfilter, 0.85);
+                    self.drawText("|", btx + tw + 2.0, bty, state_mod.Color.accent_amber, 0.85);
+                }
+            } else {
+                if (state.focus == .bookmarks_search) {
+                    self.drawText("|", btx, bty, state_mod.Color.accent_amber, 0.85);
+                    self.drawText(state.bookmarks_search_input.placeholder, btx + 8.0, bty, state_mod.Color.text_muted, 0.85);
+                } else {
+                    self.drawText(state.bookmarks_search_input.placeholder, btx, bty, state_mod.Color.text_muted, 0.85);
+                }
+            }
+
+            if (state.layout.bookmarks_page_item_count == 0) {
+                const empty_rect = state_mod.Rect{ .x = title_x, .y = 176.0, .w = bsearch.w, .h = 80.0 };
+                self.drawDropShadow(empty_rect, 10.0, 4.0, 10.0, 0.35);
+                self.drawGlassCard(empty_rect, 10.0, state_mod.Color.sidebar_bg, 1.0, state_mod.Color.border_subtle);
+                if (state.bookmarks.items.len == 0) {
+                    self.drawText("No bookmarks saved yet.", empty_rect.x + 20.0, empty_rect.y + 22.0, state_mod.Color.text_white, 0.95);
+                    self.drawText("Press Ctrl+D or click the star in the omnibar to bookmark any page.", empty_rect.x + 20.0, empty_rect.y + 46.0, state_mod.Color.text_muted, 0.8);
+                } else {
+                    self.drawText("No bookmarks match your filter.", empty_rect.x + 20.0, empty_rect.y + 22.0, state_mod.Color.text_white, 0.95);
+                    self.drawText("Clear or adjust your search query to view all saved bookmarks.", empty_rect.x + 20.0, empty_rect.y + 46.0, state_mod.Color.text_muted, 0.8);
+                }
+            } else {
+                for (0..state.layout.bookmarks_page_item_count) |slot| {
+                    const idx = state.layout.bookmarks_page_item_indices[slot];
+                    if (idx >= state.bookmarks.items.len) continue;
+                    const item = state.bookmarks.items[idx];
+                    const irect = state.layout.bookmarks_page_item_rects[slot];
+                    const hovered = item.hovered;
+
+                    self.drawDropShadow(irect, 8.0, 3.0, 8.0, 0.35);
+                    self.drawGlassCard(
+                        irect,
+                        8.0,
+                        if (hovered) state_mod.Color.hover_bg else state_mod.Color.pill_bg,
+                        1.0,
+                        if (hovered) state_mod.Color.accent_amber else state_mod.Color.border_subtle,
+                    );
+
+                    self.drawStarIcon(state_mod.Rect{ .x = irect.x + 12.0, .y = irect.y + 16.0, .w = 20.0, .h = 20.0 }, true, state_mod.Color.accent_amber);
+
+                    const title_slice = if (item.title.len > 55) item.title[0..55] else item.title;
+                    self.drawText(
+                        title_slice,
+                        irect.x + 42.0,
+                        irect.y + 8.0,
+                        if (hovered) state_mod.Color.text_gold else state_mod.Color.text_white,
+                        0.9,
+                    );
+
+                    const url_slice = if (item.url.len > 70) item.url[0..70] else item.url;
+                    self.drawText(url_slice, irect.x + 42.0, irect.y + 28.0, state_mod.Color.accent_amber, 0.75);
+
+                    const del_rect = state.layout.bookmarks_page_item_delete_rects[slot];
+                    self.drawRoundedRect(
+                        del_rect,
+                        4.0,
+                        if (item.delete_hovered) state_mod.Color.tab_close_hover_bg else state_mod.Color.pill_bg,
+                        1.0,
+                        if (item.delete_hovered) state_mod.Color.dot_close else state_mod.Color.border_subtle,
+                    );
+                    self.drawText("x", del_rect.x + 8.0, del_rect.y + 4.0, if (item.delete_hovered) state_mod.Color.text_white else state_mod.Color.text_muted, 0.8);
+                }
+            }
+        } else if (is_downloads) {
+            // ── Downloads Viewport Canvas (zawra://downloads) ────────────────────
+            self.drawTexturedQuad(vp, font.AtlasUV.circuit_bg, .{ 1.0, 1.0, 1.0, 1.0 }, 0.0);
+
+            const title_x = state.layout.downloads_page_title_pos[0];
+            const title_y = state.layout.downloads_page_title_pos[1];
+            self.drawDownloadIcon(state_mod.Rect{ .x = title_x, .y = title_y - 2.0, .w = 24.0, .h = 24.0 }, state_mod.Color.accent_amber);
+            self.drawText("Downloads", title_x + 34.0, title_y, state_mod.Color.text_gold, 1.6);
+
+            const sub_x = state.layout.downloads_page_subtitle_pos[0];
+            const sub_y = state.layout.downloads_page_subtitle_pos[1];
+            self.drawText("Files saved directly to ~/Downloads", sub_x + 34.0, sub_y, state_mod.Color.text_muted, 0.85);
+
+            // Clear Completed Button
+            const dclr = state.layout.downloads_page_clear_btn_rect;
+            const dclr_hov = state.downloads_clear_hovered;
+            self.drawRoundedRect(
+                dclr,
+                6.0,
+                if (dclr_hov) state_mod.Color.hover_bg else state_mod.Color.pill_bg,
+                1.0,
+                if (dclr_hov) state_mod.Color.accent_amber else state_mod.Color.border_subtle,
+            );
+            self.drawText(
+                "Clear Completed",
+                state.layout.downloads_page_clear_text_pos[0],
+                state.layout.downloads_page_clear_text_pos[1],
+                if (dclr_hov) state_mod.Color.text_gold else state_mod.Color.text_muted,
+                0.78,
+            );
+
+            if (state.downloads.items.len == 0) {
+                const empty_w = @min(vp.w - 100.0, 760.0);
+                const empty_rect = state_mod.Rect{ .x = title_x, .y = 124.0, .w = empty_w, .h = 80.0 };
+                self.drawDropShadow(empty_rect, 10.0, 4.0, 10.0, 0.35);
+                self.drawGlassCard(empty_rect, 10.0, state_mod.Color.sidebar_bg, 1.0, state_mod.Color.border_subtle);
+                self.drawText("No downloads in this session.", empty_rect.x + 20.0, empty_rect.y + 22.0, state_mod.Color.text_white, 0.95);
+                self.drawText("Downloaded files are saved automatically to ~/Downloads.", empty_rect.x + 20.0, empty_rect.y + 46.0, state_mod.Color.text_muted, 0.8);
+            } else {
+                for (state.downloads.items, 0..) |*item, i| {
+                    if (i >= state.layout.downloads_page_item_count) break;
+                    const irect = state.layout.downloads_page_item_rects[i];
+                    const hovered = item.hovered;
+
+                    self.drawDropShadow(irect, 8.0, 3.0, 8.0, 0.35);
+                    self.drawGlassCard(
+                        irect,
+                        8.0,
+                        if (hovered) state_mod.Color.hover_bg else state_mod.Color.pill_bg,
+                        1.0,
+                        if (hovered) state_mod.Color.accent_amber else state_mod.Color.border_subtle,
+                    );
+
+                    self.drawDownloadIcon(state_mod.Rect{ .x = irect.x + 14.0, .y = irect.y + 22.0, .w = 18.0, .h = 18.0 }, state_mod.Color.accent_amber);
+
+                    const fname = item.getFilename();
+                    const fname_slice = if (fname.len > 48) fname[0..48] else fname;
+                    self.drawText(
+                        fname_slice,
+                        irect.x + 42.0,
+                        irect.y + 8.0,
+                        if (hovered) state_mod.Color.text_gold else state_mod.Color.text_white,
+                        0.9,
+                    );
+
+                    const subtitle = if (item.getDestPath().len > 0) item.getDestPath() else item.getUrl();
+                    const sub_slice = if (subtitle.len > 64) subtitle[0..64] else subtitle;
+                    self.drawText(sub_slice, irect.x + 42.0, irect.y + 26.0, state_mod.Color.accent_amber, 0.72);
+
+                    // Progress bar track + copper-amber fill
+                    const bar_x = irect.x + 42.0;
+                    const bar_y = irect.y + 48.0;
+                    const bar_w = @max(120.0, irect.w - 220.0);
+                    const bar_h: f32 = 6.0;
+                    self.drawRoundedRect(
+                        state_mod.Rect{ .x = bar_x, .y = bar_y, .w = bar_w, .h = bar_h },
+                        3.0,
+                        state_mod.Color.bg_dark,
+                        1.0,
+                        state_mod.Color.border_subtle,
+                    );
+                    const clamped_prog: f32 = @floatCast(@max(0.0, @min(1.0, item.progress)));
+                    if (clamped_prog > 0.0) {
+                        const fill_col = switch (item.status) {
+                            .completed => state_mod.Color.dot_maximize,
+                            .failed => state_mod.Color.dot_close,
+                            .in_progress => state_mod.Color.accent_amber,
+                        };
+                        self.drawRoundedRect(
+                            state_mod.Rect{ .x = bar_x, .y = bar_y, .w = @max(6.0, bar_w * clamped_prog), .h = bar_h },
+                            3.0,
+                            fill_col,
+                            0.0,
+                            .{ 0, 0, 0, 0 },
+                        );
+                    }
+
+                    // Bytes downloaded label
+                    var size_buf: [32]u8 = undefined;
+                    const size_str = formatByteSize(&size_buf, item.received_bytes);
+                    self.drawText(size_str, bar_x + bar_w + 12.0, irect.y + 43.0, state_mod.Color.text_muted, 0.72);
+
+                    // Status badge on right
+                    const badge_text: []const u8 = switch (item.status) {
+                        .in_progress => "Downloading",
+                        .completed => "Completed",
+                        .failed => "Failed",
+                    };
+                    const badge_col: [4]f32 = switch (item.status) {
+                        .in_progress => state_mod.Color.accent_amber,
+                        .completed => state_mod.Color.dot_maximize,
+                        .failed => state_mod.Color.dot_close,
+                    };
+                    const badge_rect = state_mod.Rect{
+                        .x = irect.x + irect.w - 102.0,
+                        .y = irect.y + 10.0,
+                        .w = 88.0,
+                        .h = 22.0,
+                    };
+                    self.drawRoundedRect(
+                        badge_rect,
+                        4.0,
+                        .{ badge_col[0], badge_col[1], badge_col[2], 0.16 },
+                        1.0,
+                        badge_col,
+                    );
+                    self.drawText(badge_text, badge_rect.x + 8.0, badge_rect.y + 4.0, badge_col, 0.72);
                 }
             }
         } else {
@@ -924,7 +1204,7 @@ pub const UIRenderer = struct {
 
         const omnibar_text = state.omnibar.getText();
         if (omnibar_text.len > 0) {
-            const max_text_w = (state.layout.omnibar_rect.x + state.layout.omnibar_rect.w) - state.layout.address_text_pos[0] - 14.0;
+            const max_text_w = state.layout.omnibar_star_rect.x - state.layout.address_text_pos[0] - 6.0;
             const full_w = font.getTextWidth(omnibar_text, 0.82);
 
             if (state.focus == .omnibar) {
@@ -957,6 +1237,15 @@ pub const UIRenderer = struct {
             }
         }
 
+        // Omnibar Bookmark Star Toggle Indicator (copper-amber #e59a38 when bookmarked)
+        const star_color = if (state.is_current_bookmarked)
+            state_mod.Color.accent_amber
+        else if (state.omnibar_star_hovered)
+            state_mod.Color.text_gold
+        else
+            state_mod.Color.text_muted;
+        self.drawStarIcon(state.layout.omnibar_star_rect, state.is_current_bookmarked, star_color);
+
         // ── 7. Navigation Explore Section ───────────────────────────────────────────
         self.drawText("Explore", state.layout.explore_heading_pos[0], state.layout.explore_heading_pos[1], state_mod.Color.text_muted, 0.75);
 
@@ -971,6 +1260,23 @@ pub const UIRenderer = struct {
 
                 const col = if (item.active) state_mod.Color.text_white else state_mod.Color.text_main;
                 self.drawText(item.name, irect.x + 12.0, irect.y + 6.0, col, 0.82);
+
+                if (std.mem.eql(u8, item.name, "Downloads")) {
+                    const active_dl = state.activeDownloadCount();
+                    if (active_dl > 0) {
+                        const badge_rect = state_mod.Rect{
+                            .x = irect.x + irect.w - 30.0,
+                            .y = irect.y + 5.0,
+                            .w = 22.0,
+                            .h = 18.0,
+                        };
+                        self.drawRoundedRect(badge_rect, 9.0, state_mod.Color.active_bg, 1.0, state_mod.Color.accent_amber);
+                        var cnt_buf: [8]u8 = undefined;
+                        const cnt_str = std.fmt.bufPrint(&cnt_buf, "{d}", .{active_dl}) catch "+";
+                        const tw = font.getTextWidth(cnt_str, 0.72);
+                        self.drawText(cnt_str, badge_rect.x + (badge_rect.w - tw) * 0.5, badge_rect.y + 2.0, state_mod.Color.accent_amber, 0.72);
+                    }
+                }
             }
         }
 

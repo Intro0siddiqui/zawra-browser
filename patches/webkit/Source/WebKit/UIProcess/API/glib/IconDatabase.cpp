@@ -22,6 +22,7 @@
 #include "config.h"
 #include "IconDatabase.h"
 
+#include <WebCore/BitmapImage.h>
 #include <WebCore/NativeImage.h>
 #include <WebCore/SharedBuffer.h>
 #include <wtf/RunLoop.h>
@@ -96,8 +97,9 @@ void IconDatabase::loadIconsForPageURL(const String& pageURL, AllowDatabaseWrite
         for (auto& encodedBytes : iconBytesList) {
             if (encodedBytes.isEmpty())
                 continue;
-            RefPtr nativeImage = NativeImage::create(SharedBuffer::create(WTF::move(encodedBytes)).get());
-            if (nativeImage)
+            RefPtr bitmapImage = BitmapImage::create();
+            bitmapImage->setData(SharedBuffer::create(WTF::move(encodedBytes)), true);
+            if (RefPtr nativeImage = bitmapImage->currentNativeImage())
                 icons.append(nativeImage->platformImage());
         }
         completionHandler(WTF::move(icons));

@@ -1076,8 +1076,7 @@ pub const ShellState = struct {
                 .created_at = created_at,
                 .hovered = false,
                 .delete_hovered = false,
-            }) catch |err| {
-                _ = err;
+            }) catch {
                 break;
             };
         }
@@ -1143,8 +1142,7 @@ pub const ShellState = struct {
                 .failed => .failed,
                 else => .in_progress,
             };
-            self.downloads.insert(self.allocator, 0, new_item) catch |err| {
-                _ = err;
+            self.downloads.insert(self.allocator, 0, new_item) catch {
                 return;
             };
         } else if (existing) |item| {

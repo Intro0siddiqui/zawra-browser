@@ -422,9 +422,9 @@ pub const UIRenderer = struct {
         if (slot_idx >= 16) return;
         const col: f32 = @floatFromInt(slot_idx % 4);
         const row: f32 = @floatFromInt(slot_idx / 4);
-        const u0 = col * 0.25;
+        const uv_u0 = col * 0.25;
         const v0 = row * 0.25;
-        const u1 = u0 + 0.25;
+        const uv_u1 = uv_u0 + 0.25;
         const v1 = v0 + 0.25;
 
         const half_w = rect.w * 0.5;
@@ -438,15 +438,14 @@ pub const UIRenderer = struct {
         const bcol = [4]f32{ 0, 0, 0, 0 };
 
         const verts = [_]font.UIVertex{
-            .{ .position = .{ x0, y0 }, .tex_coord = .{ u0, v0 }, .local_pos = .{ -half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
-            .{ .position = .{ x1, y0 }, .tex_coord = .{ u1, v0 }, .local_pos = .{ half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
-            .{ .position = .{ x1, y1 }, .tex_coord = .{ u1, v1 }, .local_pos = .{ half_w, half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
-            .{ .position = .{ x0, y0 }, .tex_coord = .{ u0, v0 }, .local_pos = .{ -half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
-            .{ .position = .{ x1, y1 }, .tex_coord = .{ u1, v1 }, .local_pos = .{ half_w, half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
-            .{ .position = .{ x0, y1 }, .tex_coord = .{ u0, v1 }, .local_pos = .{ -half_w, half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+            .{ .position = .{ x0, y0 }, .tex_coord = .{ uv_u0, v0 }, .local_pos = .{ -half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+            .{ .position = .{ x1, y0 }, .tex_coord = .{ uv_u1, v0 }, .local_pos = .{ half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+            .{ .position = .{ x1, y1 }, .tex_coord = .{ uv_u1, v1 }, .local_pos = .{ half_w, half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+            .{ .position = .{ x0, y0 }, .tex_coord = .{ uv_u0, v0 }, .local_pos = .{ -half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+            .{ .position = .{ x1, y1 }, .tex_coord = .{ uv_u1, v1 }, .local_pos = .{ half_w, half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+            .{ .position = .{ x0, y1 }, .tex_coord = .{ uv_u0, v1 }, .local_pos = .{ -half_w, half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
         };
-        self.favicon_vertices.appendSlice(self.allocator, &verts) catch |err| {
-            _ = err;
+        self.favicon_vertices.appendSlice(self.allocator, &verts) catch {
             return;
         };
     }
@@ -1724,9 +1723,7 @@ pub const UIRenderer = struct {
         const remaining_verts: usize = 16384 - ui_vertex_count_usize;
         const fav_vertex_count_usize: usize = @min(self.favicon_vertices.items.len, remaining_verts);
         if (fav_vertex_count_usize > 0) {
-            self.vertices.appendSlice(self.allocator, self.favicon_vertices.items[0..fav_vertex_count_usize]) catch |err| {
-                _ = err;
-            };
+            self.vertices.appendSlice(self.allocator, self.favicon_vertices.items[0..fav_vertex_count_usize]) catch {};
         }
         const total_vertices: usize = @min(self.vertices.items.len, @as(usize, 16384));
         if (total_vertices > 0) {

@@ -1086,14 +1086,11 @@ fn onDownloadDecideDestination(
 
     const home_dir: []const u8 = if (std.c.getenv("HOME")) |h| std.mem.span(h) else "/tmp";
     var dir_buf: [512]u8 = undefined;
-    const downloads_dir = std.fmt.bufPrint(&dir_buf, "{s}/Downloads", .{home_dir}) catch return 0;
-    std.fs.makeDirAbsolute(downloads_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => std.debug.print("[ZAWRA-DOWNLOAD] Failed to ensure Downloads dir: {}\n", .{err}),
-    };
+    const downloads_dir_z = std.fmt.bufPrintZ(&dir_buf, "{s}/Downloads", .{home_dir}) catch return 0;
+    _ = std.c.mkdir(downloads_dir_z.ptr, 0o755);
 
     var dest_buf: [1024]u8 = undefined;
-    const dest_z = std.fmt.bufPrintZ(&dest_buf, "{s}/{s}", .{ downloads_dir, safe_name }) catch return 0;
+    const dest_z = std.fmt.bufPrintZ(&dest_buf, "{s}/{s}", .{ downloads_dir_z, safe_name }) catch return 0;
 
     if (syms.webkit_download_set_destination) |set_dest| {
         set_dest(dl, dest_z.ptr);

@@ -141,6 +141,17 @@ const WpeSymbols = struct {
     webkit_download_get_estimated_progress: ?*const fn (?*anyopaque) callconv(.c) f64 = null,
     webkit_download_get_received_data_length: ?*const fn (?*anyopaque) callconv(.c) u64 = null,
     webkit_download_cancel: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_web_context_get_type: ?*const fn () callconv(.c) usize = null,
+    webkit_web_context_get_default: ?*const fn () callconv(.c) ?*anyopaque = null,
+    webkit_web_context_set_cache_model: ?*const fn (?*anyopaque, c_int) callconv(.c) void = null,
+    webkit_memory_pressure_settings_new: ?*const fn () callconv(.c) ?*anyopaque = null,
+    webkit_memory_pressure_settings_free: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_memory_pressure_settings_set_memory_limit: ?*const fn (?*anyopaque, c_uint) callconv(.c) void = null,
+    webkit_memory_pressure_settings_set_conservative_threshold: ?*const fn (?*anyopaque, f64) callconv(.c) void = null,
+    webkit_memory_pressure_settings_set_strict_threshold: ?*const fn (?*anyopaque, f64) callconv(.c) void = null,
+    webkit_memory_pressure_settings_set_kill_threshold: ?*const fn (?*anyopaque, f64) callconv(.c) void = null,
+    webkit_memory_pressure_settings_set_poll_interval: ?*const fn (?*anyopaque, f64) callconv(.c) void = null,
+    webkit_network_session_set_memory_pressure_settings: ?*const fn (?*anyopaque) callconv(.c) void = null,
 };
 
 var soup_lib: ?std.DynLib = null;
@@ -152,18 +163,86 @@ var gobject_lib: ?std.DynLib = null;
 var glib_lib: ?std.DynLib = null;
 var syms: WpeSymbols = .{};
 
+// WebKitCacheModel enum (WebKitWebContext.h):
+// 0 = WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER
+// 1 = WEBKIT_CACHE_MODEL_WEB_BROWSER
+// 2 = WEBKIT_CACHE_MODEL_DOCUMENT_BROWSER
+const WEBKIT_CACHE_MODEL_DOCUMENT_BROWSER: c_int = 2;
+
+pub const MAX_TAB_VIEWS: usize = 32;
+
+pub const TabWebView = struct {
+    in_use: bool = false,
+    tab_id: u32 = 0,
+    web_view: ?*anyopaque = null,
+    wpe_view: ?*anyopaque = null,
+    toplevel: ?*anyopaque = null,
+    child_surface: ?*anyopaque = null,
+    subsurface: ?*anyopaque = null,
+    signal_handler_ids: [6]c_ulong = .{ 0, 0, 0, 0, 0, 0 },
+    visible: bool = false,
+    pending_first_commit: bool = false,
+    has_loaded: bool = false,
+    last_w: u32 = 0,
+    last_h: u32 = 0,
+    last_x: i32 = 0,
+    last_y: i32 = 0,
+};
+
+// Backwards-compatible pointer to the currently active TabWebView's WebKitWebView.
 pub var global_web_view: ?*anyopaque = null;
-var web_view: ?*anyopaque = null;
-var wpe_view: ?*anyopaque = null;
-var wpe_display: ?*anyopaque = null;
-var toplevel: ?*anyopaque = null;
-var subsurface: ?*anyopaque = null;
-var child_surface: ?*anyopaque = null;
+
+var tab_views: [MAX_TAB_VIEWS]TabWebView = [_]TabWebView{.{}} ** MAX_TAB_VIEWS;
+var active_tab_id: u32 = 0;
+var active_subsurface_allowed: bool = false;
+
+// Shared process-wide Wayland + WPE + WebKit handles
+var wl_display_handle: ?*anyopaque = null;
 var wl_compositor_handle: ?*anyopaque = null;
-var signal_handler_ids: [6]c_ulong = .{ 0, 0, 0, 0, 0, 0 };
+var wl_subcompositor_handle: ?*anyopaque = null;
+var parent_surface_handle: ?*anyopaque = null;
+var wpe_display: ?*anyopaque = null;
+var web_context: ?*anyopaque = null;
+var owns_web_context: bool = false;
 var network_session: ?*anyopaque = null;
 var download_started_handler_id: c_ulong = 0;
+var default_vp_x: i32 = 260;
+var default_vp_y: i32 = 0;
+var default_vp_w: u32 = 1020;
+var default_vp_h: u32 = 800;
 var initialized: bool = false;
+
+fn findTabView(tab_id: u32) ?*TabWebView {
+    if (tab_id == 0) return null;
+    for (&tab_views) |*tv| {
+        if (tv.in_use and tv.tab_id == tab_id) return tv;
+    }
+    return null;
+}
+
+fn findActiveTabView() ?*TabWebView {
+    if (active_tab_id != 0) {
+        if (findTabView(active_tab_id)) |tv| return tv;
+    }
+    return null;
+}
+
+fn decodeTabId(user_data: ?*anyopaque) u32 {
+    if (user_data) |ptr| {
+        const raw = @intFromPtr(ptr);
+        if (raw > 0 and raw <= std.math.maxInt(u32)) {
+            return @intCast(raw);
+        }
+    }
+    return active_tab_id;
+}
+
+pub fn tabHasLoaded(tab_id: u32) bool {
+    if (findTabView(tab_id)) |tv| {
+        return tv.has_loaded;
+    }
+    return false;
+}
 
 pub fn isInitialized() bool {
     return initialized;
@@ -222,14 +301,15 @@ pub const GError = extern struct {
 fn onWebProcessTerminated(
     _: ?*anyopaque,
     reason: c_int,
-    _: ?*anyopaque,
+    user_data: ?*anyopaque,
 ) callconv(.c) void {
+    const tab_id = decodeTabId(user_data);
     // WebKit 2.54 WebKitWebProcessTerminationReason:
     // 0 = WEBKIT_WEB_PROCESS_CRASHED
     // 1 = WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT
     // 2 = WEBKIT_WEB_PROCESS_TERMINATED_BY_API
     if (reason == 2) {
-        std.debug.print("[ZAWRA-WPE] Web process cleanly terminated by API (tab closed or navigated).\n", .{});
+        std.debug.print("[ZAWRA-WPE] Web process terminated for tab {d}: WEBKIT_WEB_PROCESS_TERMINATED_BY_API (2).\n", .{tab_id});
         return;
     }
 
@@ -243,12 +323,12 @@ fn onWebProcessTerminated(
         "\n" ++
         "╔═════════════════════════════════════════════════════════════════════╗\n" ++
         "║ [ZAWRA-CRASH] WebKit Child Process Terminated!                      ║\n" ++
-        "║   Process : WPEWebProcess                                           ║\n" ++
+        "║   Process : WPEWebProcess (tab_id={d:<32})║\n" ++
         "║   Reason  : {s:<48}║\n" ++
         "║   Code    : {d:<48}║\n" ++
         "║   LogFile : ~/.zawra/crash.log                                      ║\n" ++
         "╚═════════════════════════════════════════════════════════════════════╝\n",
-        .{ reason_str, reason },
+        .{ tab_id, reason_str, reason },
     );
 
     appendCrashLog("WPEWebProcess", reason_str);
@@ -337,14 +417,14 @@ fn onLoadFailed(
     return 0; // Return FALSE to allow default handling
 }
 
-pub const MetadataCallback = *const fn (maybe_uri: ?[]const u8, maybe_title: ?[]const u8) void;
+pub const MetadataCallback = *const fn (tab_id: u32, maybe_uri: ?[]const u8, maybe_title: ?[]const u8) void;
 var metadata_callback: ?MetadataCallback = null;
 
 pub fn setMetadataCallback(cb: ?MetadataCallback) void {
     metadata_callback = cb;
 }
 
-pub const FaviconCallback = *const fn (page_uri: []const u8, rgba_32x32: *const [32 * 32 * 4]u8) void;
+pub const FaviconCallback = *const fn (tab_id: u32, page_uri: []const u8, rgba_32x32: *const [32 * 32 * 4]u8) void;
 var favicon_callback: ?FaviconCallback = null;
 
 pub fn setFaviconCallback(cb: ?FaviconCallback) void {
@@ -616,24 +696,29 @@ pub fn downsampleBgraPremulToRgba32(
     }
 }
 
-pub fn syncPageMetadata() void {
-    if (web_view) |view| {
+fn syncPageMetadataForTab(tab_id: u32, view_override: ?*anyopaque) void {
+    const view: ?*anyopaque = if (view_override) |v| v else if (findTabView(tab_id)) |tv| tv.web_view else null;
+    if (view) |v| {
         var current_uri: ?[]const u8 = null;
         if (syms.webkit_web_view_get_uri) |get_uri_fn| {
-            if (get_uri_fn(view)) |u| {
+            if (get_uri_fn(v)) |u| {
                 current_uri = std.mem.span(u);
             }
         }
         var current_title: ?[]const u8 = null;
         if (syms.webkit_web_view_get_title) |get_title_fn| {
-            if (get_title_fn(view)) |t| {
+            if (get_title_fn(v)) |t| {
                 current_title = std.mem.span(t);
             }
         }
         if (metadata_callback) |cb| {
-            cb(current_uri, current_title);
+            cb(tab_id, current_uri, current_title);
         }
     }
+}
+
+pub fn syncPageMetadata() void {
+    syncPageMetadataForTab(active_tab_id, null);
 }
 
 fn getMonotonicNs() i64 {
@@ -657,11 +742,54 @@ fn recordHistoryTimed(url: [*:0]const u8, title: [*:0]const u8) void {
     std.debug.print("[PERF-FFI] Zawra_History_Record took {d:.3} ms\n", .{elapsed_ms});
 }
 
+fn detachSurfaceBuffer(surface_ptr: ?*anyopaque) void {
+    if (surface_ptr) |cs| {
+        const wl_surf: *wayland.wl_surface = @ptrCast(@alignCast(cs));
+        wayland.wl_surface_attach(wl_surf, null, 0, 0);
+        wayland.wl_surface_commit(wl_surf);
+    }
+}
+
+fn applyEmptyInputRegionForSurface(surface_ptr: ?*anyopaque) void {
+    const comp_ptr = wl_compositor_handle orelse return;
+    const cs_ptr = surface_ptr orelse return;
+    const wl_comp: *wayland.wl_compositor = @ptrCast(@alignCast(comp_ptr));
+    const wl_surf: *wayland.wl_surface = @ptrCast(@alignCast(cs_ptr));
+    const empty_region = wayland.wl_compositor_create_region(wl_comp) orelse return;
+    wayland.wl_surface_set_input_region(wl_surf, empty_region);
+    wayland.wl_surface_commit(wl_surf);
+    wayland.wl_region_destroy(empty_region);
+}
+
+fn showTabView(tv: *TabWebView) void {
+    if (tv.wpe_view) |view| {
+        if (syms.wpe_view_set_visible) |f| f(view, 1);
+        if (syms.wpe_view_map) |f| f(view);
+        if (syms.wpe_view_focus_in) |f| f(view);
+    }
+    applyEmptyInputRegionForSurface(tv.child_surface);
+    tv.visible = true;
+}
+
+fn hideTabView(tv: *TabWebView) void {
+    if (tv.wpe_view) |view| {
+        if (syms.wpe_view_focus_out) |f| f(view);
+        if (syms.wpe_view_unmap) |f| f(view);
+        if (syms.wpe_view_set_visible) |f| f(view, 0);
+    }
+    detachSurfaceBuffer(tv.child_surface);
+    tv.visible = false;
+}
+
 fn onLoadChanged(
-    _: ?*anyopaque,
+    view_ptr: ?*anyopaque,
     load_event: c_int,
-    _: ?*anyopaque,
+    user_data: ?*anyopaque,
 ) callconv(.c) void {
+    const tab_id = decodeTabId(user_data);
+    const tv = findTabView(tab_id);
+    const view: ?*anyopaque = if (view_ptr) |v| v else if (tv) |t| t.web_view else null;
+
     const event_name = switch (load_event) {
         0 => "STARTED",
         1 => "REDIRECTED",
@@ -669,13 +797,13 @@ fn onLoadChanged(
         3 => "FINISHED",
         else => "UNKNOWN",
     };
-    std.debug.print("[ZAWRA-LOAD] Page load state: {s} ({d})\n", .{ event_name, load_event });
+    std.debug.print("[ZAWRA-LOAD] Tab {d} page load state: {s} ({d})\n", .{ tab_id, event_name, load_event });
 
     if (load_event == 0 or load_event == 1) {
-        if (web_view) |view| {
+        if (view) |v| {
             if (syms.webkit_web_view_get_uri) |get_uri_fn| {
-                if (get_uri_fn(view)) |u| {
-                    applySieveForUrl(std.mem.span(u));
+                if (get_uri_fn(v)) |u| {
+                    applySieveForUrlOnView(v, std.mem.span(u));
                 }
             }
         }
@@ -700,9 +828,9 @@ fn onLoadChanged(
             else => {},
         }
         var current_url: []const u8 = if (nav_url_len > 0) nav_url_buf[0..nav_url_len] else "<unknown>";
-        if (web_view) |view| {
+        if (view) |v| {
             if (syms.webkit_web_view_get_uri) |get_uri_fn| {
-                if (get_uri_fn(view)) |u| {
+                if (get_uri_fn(v)) |u| {
                     const u_slice = std.mem.span(u);
                     if (u_slice.len > 0) {
                         current_url = u_slice;
@@ -718,18 +846,40 @@ fn onLoadChanged(
         }
     }
 
+    // Zero stale-frame flash: reveal subsurface only once WebKit commits the new page
     if (load_event == 2 or load_event == 3) {
-        syncPageMetadata();
+        if (tv) |t| {
+            if (t.pending_first_commit) {
+                t.pending_first_commit = false;
+                if (tab_id == active_tab_id and active_subsurface_allowed) {
+                    var is_non_internal = true;
+                    if (view) |v| {
+                        if (syms.webkit_web_view_get_uri) |get_uri_fn| {
+                            if (get_uri_fn(v)) |u| {
+                                const u_slice = std.mem.span(u);
+                                if (std.mem.startsWith(u8, u_slice, "zawra://") or std.mem.startsWith(u8, u_slice, "about:")) {
+                                    is_non_internal = false;
+                                }
+                            }
+                        }
+                    }
+                    if (is_non_internal) {
+                        showTabView(t);
+                    }
+                }
+            }
+        }
+        syncPageMetadataForTab(tab_id, view);
     }
     if (load_event == 3) {
-        if (web_view) |view| {
+        if (view) |v| {
             if (syms.webkit_web_view_get_uri) |get_uri_fn| {
-                if (get_uri_fn(view)) |u| {
+                if (get_uri_fn(v)) |u| {
                     const u_slice = std.mem.span(u);
                     if (u_slice.len > 0 and !std.mem.startsWith(u8, u_slice, "zawra://") and !std.mem.startsWith(u8, u_slice, "about:")) {
                         var title_ptr: [*:0]const u8 = "";
                         if (syms.webkit_web_view_get_title) |get_title_fn| {
-                            if (get_title_fn(view)) |t| {
+                            if (get_title_fn(v)) |t| {
                                 title_ptr = t;
                             }
                         }
@@ -742,19 +892,22 @@ fn onLoadChanged(
 }
 
 fn onNotifyUri(
+    view_ptr: ?*anyopaque,
     _: ?*anyopaque,
-    _: ?*anyopaque,
-    _: ?*anyopaque,
+    user_data: ?*anyopaque,
 ) callconv(.c) void {
-    syncPageMetadata();
+    const tab_id = decodeTabId(user_data);
+    syncPageMetadataForTab(tab_id, view_ptr);
 }
 
 fn onNotifyPageIcons(
     view_ptr: ?*anyopaque,
     _: ?*anyopaque,
-    _: ?*anyopaque,
+    user_data: ?*anyopaque,
 ) callconv(.c) void {
-    const view = view_ptr orelse web_view orelse return;
+    const tab_id = decodeTabId(user_data);
+    const fallback_view = if (findTabView(tab_id)) |tv| tv.web_view else global_web_view;
+    const view = view_ptr orelse fallback_view orelse return;
     const cb = favicon_callback orelse return;
     const get_icons = syms.webkit_web_view_get_page_icons orelse return;
     const list_len_fn = syms.webkit_image_list_get_length orelse return;
@@ -816,22 +969,24 @@ fn onNotifyPageIcons(
 
     var out_rgba: [32 * 32 * 4]u8 = [_]u8{0} ** (32 * 32 * 4);
     downsampleBgraPremulToRgba32(raw_ptr[0..data_len], src_w, src_h, stride, &out_rgba);
-    cb(page_uri, &out_rgba);
+    cb(tab_id, page_uri, &out_rgba);
 }
 
 fn onNotifyTitle(
+    view_ptr: ?*anyopaque,
     _: ?*anyopaque,
-    _: ?*anyopaque,
-    _: ?*anyopaque,
+    user_data: ?*anyopaque,
 ) callconv(.c) void {
-    syncPageMetadata();
-    if (web_view) |view| {
+    const tab_id = decodeTabId(user_data);
+    syncPageMetadataForTab(tab_id, view_ptr);
+    const view: ?*anyopaque = if (view_ptr) |v| v else if (findTabView(tab_id)) |tv| tv.web_view else null;
+    if (view) |v| {
         if (syms.webkit_web_view_get_uri) |get_uri_fn| {
-            if (get_uri_fn(view)) |u| {
+            if (get_uri_fn(v)) |u| {
                 const u_slice = std.mem.span(u);
                 if (u_slice.len > 0 and !std.mem.startsWith(u8, u_slice, "zawra://") and !std.mem.startsWith(u8, u_slice, "about:")) {
                     if (syms.webkit_web_view_get_title) |get_title_fn| {
-                        if (get_title_fn(view)) |t| {
+                        if (get_title_fn(v)) |t| {
                             recordHistoryTimed(u, t);
                         }
                     }
@@ -839,17 +994,6 @@ fn onNotifyTitle(
             }
         }
     }
-}
-
-fn applyEmptyInputRegion() void {
-    const comp_ptr = wl_compositor_handle orelse return;
-    const cs_ptr = child_surface orelse return;
-    const wl_comp: *wayland.wl_compositor = @ptrCast(@alignCast(comp_ptr));
-    const wl_surf: *wayland.wl_surface = @ptrCast(@alignCast(cs_ptr));
-    const empty_region = wayland.wl_compositor_create_region(wl_comp) orelse return;
-    wayland.wl_surface_set_input_region(wl_surf, empty_region);
-    wayland.wl_surface_commit(wl_surf);
-    wayland.wl_region_destroy(empty_region);
 }
 
 pub fn init(
@@ -993,6 +1137,17 @@ pub fn init(
         .webkit_download_get_estimated_progress = lib.lookup(*const fn (?*anyopaque) callconv(.c) f64, "webkit_download_get_estimated_progress"),
         .webkit_download_get_received_data_length = lib.lookup(*const fn (?*anyopaque) callconv(.c) u64, "webkit_download_get_received_data_length"),
         .webkit_download_cancel = lib.lookup(*const fn (?*anyopaque) callconv(.c) void, "webkit_download_cancel"),
+        .webkit_web_context_get_type = lib.lookup(*const fn () callconv(.c) usize, "webkit_web_context_get_type"),
+        .webkit_web_context_get_default = lib.lookup(*const fn () callconv(.c) ?*anyopaque, "webkit_web_context_get_default"),
+        .webkit_web_context_set_cache_model = lib.lookup(*const fn (?*anyopaque, c_int) callconv(.c) void, "webkit_web_context_set_cache_model"),
+        .webkit_memory_pressure_settings_new = lib.lookup(*const fn () callconv(.c) ?*anyopaque, "webkit_memory_pressure_settings_new"),
+        .webkit_memory_pressure_settings_free = lib.lookup(*const fn (?*anyopaque) callconv(.c) void, "webkit_memory_pressure_settings_free"),
+        .webkit_memory_pressure_settings_set_memory_limit = lib.lookup(*const fn (?*anyopaque, c_uint) callconv(.c) void, "webkit_memory_pressure_settings_set_memory_limit"),
+        .webkit_memory_pressure_settings_set_conservative_threshold = lib.lookup(*const fn (?*anyopaque, f64) callconv(.c) void, "webkit_memory_pressure_settings_set_conservative_threshold"),
+        .webkit_memory_pressure_settings_set_strict_threshold = lib.lookup(*const fn (?*anyopaque, f64) callconv(.c) void, "webkit_memory_pressure_settings_set_strict_threshold"),
+        .webkit_memory_pressure_settings_set_kill_threshold = lib.lookup(*const fn (?*anyopaque, f64) callconv(.c) void, "webkit_memory_pressure_settings_set_kill_threshold"),
+        .webkit_memory_pressure_settings_set_poll_interval = lib.lookup(*const fn (?*anyopaque, f64) callconv(.c) void, "webkit_memory_pressure_settings_set_poll_interval"),
+        .webkit_network_session_set_memory_pressure_settings = lib.lookup(*const fn (?*anyopaque) callconv(.c) void, "webkit_network_session_set_memory_pressure_settings"),
     };
 
     if (soup_lib == null) {
@@ -1012,11 +1167,17 @@ pub fn init(
 
     errdefer {
         deinit();
-        wl_compositor_handle = null;
         syms = .{};
     }
 
+    wl_display_handle = wl_display;
+    parent_surface_handle = wl_surface;
+    wl_subcompositor_handle = wl_subcompositor;
     wl_compositor_handle = wl_compositor;
+    default_vp_x = x;
+    default_vp_y = y;
+    default_vp_w = if (width > 0) @intCast(width) else 1;
+    default_vp_h = if (height > 0) @intCast(height) else 1;
 
     std.debug.print("[ZAWRA-WPE] Attached Wayland handles: disp={?*anyopaque}, surf={?*anyopaque}, subcomp={?*anyopaque}, comp={?*anyopaque}\n", .{ wl_display, wl_surface, wl_subcompositor, wl_compositor });
 
@@ -1049,17 +1210,119 @@ pub fn init(
         }
     }
 
-    // 3. Create WebKitWebView
+    // 3. WebKit 2.54 Memory Governance — Network Process (must be set before network session spawns)
+    if (syms.webkit_network_session_set_memory_pressure_settings) |set_net_mem| {
+        if (createMemoryPressureSettings(256, 0.5, 0.75, 1.0, 15.0)) |net_mem| {
+            defer if (syms.webkit_memory_pressure_settings_free) |free_fn| free_fn(net_mem);
+            set_net_mem(net_mem);
+            std.debug.print("[ZAWRA-WPE] Network process memory pressure configured (limit=256MB, poll=15.0s)\n", .{});
+        }
+    }
+
+    // 4. WebKit 2.54 Memory Governance — Shared WebKitWebContext (Web Processes)
+    if (syms.webkit_web_context_get_type) |ctx_type_fn| {
+        if (syms.g_object_new) |g_object_new_fn| {
+            if (createMemoryPressureSettings(768, 0.5, 0.75, 1.0, 10.0)) |web_mem| {
+                defer if (syms.webkit_memory_pressure_settings_free) |free_fn| free_fn(web_mem);
+                const ctx_type = ctx_type_fn();
+                if (g_object_new_fn(ctx_type, "memory-pressure-settings", web_mem, @as(?*anyopaque, null))) |ctx| {
+                    web_context = ctx;
+                    owns_web_context = true;
+                    std.debug.print("[ZAWRA-WPE] Shared WebKitWebContext created with memory pressure (limit=768MB, poll=10.0s)\n", .{});
+                }
+            }
+        }
+    }
+    if (web_context == null) {
+        if (syms.webkit_web_context_get_default) |get_def_ctx| {
+            web_context = get_def_ctx();
+            owns_web_context = false;
+        }
+    }
+    if (web_context) |ctx| {
+        if (syms.webkit_web_context_set_cache_model) |set_cache| {
+            set_cache(ctx, WEBKIT_CACHE_MODEL_DOCUMENT_BROWSER);
+            std.debug.print("[ZAWRA-WPE] WebKitWebContext cache model set to DOCUMENT_BROWSER (2)\n", .{});
+        }
+    }
+
+    // 5. Initialize shared NetworkSession (favicons + global download-started listener)
+    if (syms.webkit_network_session_get_default) |get_def| {
+        attachNetworkSession(get_def());
+    }
+
+    initialized = true;
+    register_cookie_inserter_fn(&addCookieToWebKit);
+    if (std.c.getenv("ZAWRA_IMPORT_COOKIES")) |src_ptr| {
+        _ = import_cookies_fn(src_ptr);
+    }
+    std.debug.print("[ZAWRA-WPE] Shared WPEPlatform & WebKitWebContext initialized successfully\n", .{});
+}
+
+fn createMemoryPressureSettings(
+    memory_limit_mb: c_uint,
+    conservative: f64,
+    strict: f64,
+    kill: f64,
+    poll_interval_s: f64,
+) ?*anyopaque {
+    const new_fn = syms.webkit_memory_pressure_settings_new orelse return null;
+    const settings = new_fn() orelse return null;
+    if (syms.webkit_memory_pressure_settings_set_memory_limit) |f| f(settings, memory_limit_mb);
+    if (syms.webkit_memory_pressure_settings_set_conservative_threshold) |f| f(settings, conservative);
+    if (syms.webkit_memory_pressure_settings_set_strict_threshold) |f| f(settings, strict);
+    if (syms.webkit_memory_pressure_settings_set_kill_threshold) |f| f(settings, kill);
+    if (syms.webkit_memory_pressure_settings_set_poll_interval) |f| f(settings, poll_interval_s);
+    return settings;
+}
+
+fn attachNetworkSession(maybe_session: ?*anyopaque) void {
+    if (network_session != null) return;
+    const ns = maybe_session orelse return;
+    network_session = ns;
+    if (syms.webkit_website_data_manager_set_favicons_enabled) |set_fav| {
+        if (syms.webkit_network_session_get_website_data_manager) |get_wdm| {
+            if (get_wdm(ns)) |wdm| {
+                set_fav(wdm, 1);
+            }
+        }
+    }
+    if (syms.g_signal_connect_data) |connect_sig| {
+        download_started_handler_id = connect_sig(ns, "download-started", @ptrCast(&onDownloadStarted), null, null, 0);
+    }
+}
+
+pub fn createTabView(tab_id: u32, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) !void {
+    if (!initialized) return error.NotInitialized;
+    if (tab_id == 0) return error.InvalidTabId;
+    if (findTabView(tab_id) != null) return;
+
+    var slot: ?*TabWebView = null;
+    for (&tab_views) |*tv| {
+        if (!tv.in_use) {
+            slot = tv;
+            break;
+        }
+    }
+    const tv = slot orelse return error.TabPoolFull;
+
+    const display = wpe_display orelse return error.NotInitialized;
     const view_type_fn = syms.webkit_web_view_get_type orelse return error.MissingSymbol;
     const g_object_new_fn = syms.g_object_new orelse return error.MissingSymbol;
 
+    if (syms.wpe_toplevel_wayland_set_parent_surface) |set_parent| {
+        set_parent(parent_surface_handle, wl_subcompositor_handle, vp_x, vp_y);
+    }
+
     const view_type = view_type_fn();
-    const created_view = g_object_new_fn(view_type, "display", display, @as(?*anyopaque, null)) orelse return error.WebViewCreateFailed;
-    web_view = created_view;
-    global_web_view = created_view;
+    const created_view = if (web_context) |ctx|
+        g_object_new_fn(view_type, "display", display, @as([*:0]const u8, "web-context"), ctx, @as(?*anyopaque, null))
+    else
+        g_object_new_fn(view_type, "display", display, @as(?*anyopaque, null));
+    const wv = created_view orelse return error.WebViewCreateFailed;
 
     if (syms.webkit_web_view_get_settings) |get_settings_fn| {
-        if (get_settings_fn(created_view)) |settings| {
+        if (get_settings_fn(wv)) |settings| {
             if (syms.webkit_settings_set_user_agent) |set_ua_fn| {
                 set_ua_fn(settings, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36");
             }
@@ -1069,75 +1332,185 @@ pub fn init(
         }
     }
 
+    var sig_ids: [6]c_ulong = .{ 0, 0, 0, 0, 0, 0 };
     if (syms.g_signal_connect_data) |connect_sig| {
-        signal_handler_ids[0] = connect_sig(created_view, "web-process-terminated", @ptrCast(&onWebProcessTerminated), null, null, 0);
-        signal_handler_ids[1] = connect_sig(created_view, "load-failed", @ptrCast(&onLoadFailed), null, null, 0);
-        signal_handler_ids[2] = connect_sig(created_view, "load-changed", @ptrCast(&onLoadChanged), null, null, 0);
-        signal_handler_ids[3] = connect_sig(created_view, "notify::uri", @ptrCast(&onNotifyUri), null, null, 0);
-        signal_handler_ids[4] = connect_sig(created_view, "notify::title", @ptrCast(&onNotifyTitle), null, null, 0);
-        signal_handler_ids[5] = connect_sig(created_view, "notify::page-icons", @ptrCast(&onNotifyPageIcons), null, null, 0);
-        std.debug.print("[ZAWRA-WPE] Connected process lifecycle & load observability signals\n", .{});
+        const ud: ?*anyopaque = @ptrFromInt(@as(usize, tab_id));
+        sig_ids[0] = connect_sig(wv, "web-process-terminated", @ptrCast(&onWebProcessTerminated), ud, null, 0);
+        sig_ids[1] = connect_sig(wv, "load-failed", @ptrCast(&onLoadFailed), ud, null, 0);
+        sig_ids[2] = connect_sig(wv, "load-changed", @ptrCast(&onLoadChanged), ud, null, 0);
+        sig_ids[3] = connect_sig(wv, "notify::uri", @ptrCast(&onNotifyUri), ud, null, 0);
+        sig_ids[4] = connect_sig(wv, "notify::title", @ptrCast(&onNotifyTitle), ud, null, 0);
+        sig_ids[5] = connect_sig(wv, "notify::page-icons", @ptrCast(&onNotifyPageIcons), ud, null, 0);
     }
 
-    var session: ?*anyopaque = null;
-    if (syms.webkit_web_view_get_network_session) |get_ns| {
-        session = get_ns(created_view);
-    }
-    if (session == null) {
-        if (syms.webkit_network_session_get_default) |get_def| {
-            session = get_def();
+    if (network_session == null) {
+        if (syms.webkit_web_view_get_network_session) |get_ns| {
+            attachNetworkSession(get_ns(wv));
         }
     }
-    if (session) |ns| {
-        network_session = ns;
-        if (syms.webkit_website_data_manager_set_favicons_enabled) |set_fav| {
-            if (syms.webkit_network_session_get_website_data_manager) |get_wdm| {
-                if (get_wdm(ns)) |wdm| {
-                    set_fav(wdm, 1);
-                }
-            }
-        }
-        if (syms.g_signal_connect_data) |connect_sig| {
-            download_started_handler_id = connect_sig(ns, "download-started", @ptrCast(&onDownloadStarted), null, null, 0);
-        }
-    }
+
+    var tab_wpe_view: ?*anyopaque = null;
+    var tab_toplevel: ?*anyopaque = null;
+    var tab_subsurface: ?*anyopaque = null;
+    var tab_child_surface: ?*anyopaque = null;
 
     if (syms.webkit_web_view_get_wpe_view) |f| {
-        wpe_view = f(created_view);
+        tab_wpe_view = f(wv);
     }
     if (syms.wpe_view_get_toplevel) |f| {
-        toplevel = f(wpe_view);
+        tab_toplevel = f(tab_wpe_view);
     }
     if (syms.wpe_toplevel_wayland_get_wl_subsurface) |f| {
-        if (toplevel) |top| subsurface = f(top);
+        if (tab_toplevel) |top| tab_subsurface = f(top);
     }
     if (syms.wpe_toplevel_wayland_get_wl_surface) |f| {
-        if (toplevel) |top| child_surface = f(top);
+        if (tab_toplevel) |top| tab_child_surface = f(top);
     }
 
-    std.debug.print("[ZAWRA-WPE] web_view={?*anyopaque}, wpe_view={?*anyopaque}, toplevel={?*anyopaque}, subsurface={?*anyopaque}, child_surface={?*anyopaque}\n", .{
-        web_view, wpe_view, toplevel, subsurface, child_surface,
-    });
+    const safe_w: u32 = if (vp_w > 0) vp_w else 1;
+    const safe_h: u32 = if (vp_h > 0) vp_h else 1;
 
-    if (toplevel) |top| {
-        if (syms.wpe_toplevel_resize) |f| f(top, width, height);
+    if (tab_toplevel) |top| {
+        if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| f(top, vp_x, vp_y);
+        if (syms.wpe_toplevel_resize) |f| f(top, @intCast(safe_w), @intCast(safe_h));
     }
-    if (wpe_view) |view| {
-        if (syms.wpe_view_map) |f| f(view);
-        if (syms.wpe_view_focus_in) |f| f(view);
-    }
-    if (subsurface) |sub| {
+    if (tab_subsurface) |sub| {
         const wl_sub: *wayland.wl_subsurface = @ptrCast(@alignCast(sub));
         wayland.wl_subsurface_set_desync(wl_sub);
     }
-    applyEmptyInputRegion();
+    applyEmptyInputRegionForSurface(tab_child_surface);
 
-    initialized = true;
-    register_cookie_inserter_fn(&addCookieToWebKit);
-    if (std.c.getenv("ZAWRA_IMPORT_COOKIES")) |src_ptr| {
-        _ = import_cookies_fn(src_ptr);
+    // Keep newly created tab view detached & hidden until explicitly activated
+    if (tab_wpe_view) |v| {
+        if (syms.wpe_view_set_visible) |f| f(v, 0);
     }
-    std.debug.print("[ZAWRA-WPE] WebKit Wayland Subsurface initialized successfully\n", .{});
+    detachSurfaceBuffer(tab_child_surface);
+
+    tv.* = TabWebView{
+        .in_use = true,
+        .tab_id = tab_id,
+        .web_view = wv,
+        .wpe_view = tab_wpe_view,
+        .toplevel = tab_toplevel,
+        .child_surface = tab_child_surface,
+        .subsurface = tab_subsurface,
+        .signal_handler_ids = sig_ids,
+        .visible = false,
+        .pending_first_commit = false,
+        .has_loaded = false,
+        .last_w = safe_w,
+        .last_h = safe_h,
+        .last_x = vp_x,
+        .last_y = vp_y,
+    };
+
+    if (active_tab_id == tab_id) {
+        global_web_view = wv;
+    }
+
+    std.debug.print("[ZAWRA-WPE] Created TabWebView tab_id={d} ({}, {}, {}x{})\n", .{ tab_id, vp_x, vp_y, safe_w, safe_h });
+}
+
+fn destroyTabViewSlot(tv: *TabWebView) void {
+    if (!tv.in_use) return;
+    const closed_id = tv.tab_id;
+
+    // 1. Disconnect all 6 WebKitWebView signals first so no callbacks fire during teardown
+    if (syms.g_signal_handler_disconnect) |disconnect_sig| {
+        if (tv.web_view) |wv| {
+            for (&tv.signal_handler_ids) |*id| {
+                if (id.* != 0) {
+                    disconnect_sig(wv, id.*);
+                    id.* = 0;
+                }
+            }
+        }
+    }
+
+    // 2. Detach Wayland buffer, unfocus, and unmap WPEView
+    detachSurfaceBuffer(tv.child_surface);
+    if (tv.wpe_view) |v| {
+        if (syms.wpe_view_focus_out) |f| f(v);
+        if (syms.wpe_view_unmap) |f| f(v);
+        if (syms.wpe_view_set_visible) |f| f(v, 0);
+    }
+
+    // 3. Unref WebKitWebView — WPEToplevelWayland owns wl_subsurface and child wl_surface
+    // and destroys them in strict LIFO order (wl_subsurface then wl_surface) on dispose.
+    if (syms.g_object_unref) |unref_fn| {
+        if (tv.web_view) |wv| {
+            unref_fn(wv);
+        }
+    }
+
+    tv.* = .{};
+    if (active_tab_id == closed_id) {
+        active_tab_id = 0;
+        global_web_view = null;
+    }
+    std.debug.print("[ZAWRA-WPE] Destroyed TabWebView tab_id={d}\n", .{closed_id});
+}
+
+pub fn destroyTabView(tab_id: u32) void {
+    if (findTabView(tab_id)) |tv| {
+        destroyTabViewSlot(tv);
+    }
+}
+
+pub fn setActiveTab(tab_id: u32, show_subsurface: bool, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) void {
+    if (vp_w > 0 and vp_h > 0) {
+        default_vp_x = vp_x;
+        default_vp_y = vp_y;
+        default_vp_w = vp_w;
+        default_vp_h = vp_h;
+    }
+    active_subsurface_allowed = show_subsurface;
+
+    if (!initialized) {
+        active_tab_id = tab_id;
+        return;
+    }
+
+    if (active_tab_id != 0 and active_tab_id != tab_id) {
+        if (findTabView(active_tab_id)) |old_tv| {
+            hideTabView(old_tv);
+        }
+    }
+
+    active_tab_id = tab_id;
+    var maybe_tv = findTabView(tab_id);
+    if (maybe_tv == null and tab_id != 0 and show_subsurface) {
+        createTabView(tab_id, default_vp_x, default_vp_y, default_vp_w, default_vp_h) catch |err| {
+            std.debug.print("[ZAWRA-WPE] Lazy createTabView({d}) failed: {}\n", .{ tab_id, err });
+        };
+        maybe_tv = findTabView(tab_id);
+    }
+
+    if (maybe_tv) |tv| {
+        global_web_view = tv.web_view;
+        const target_w: u32 = if (vp_w > 0) vp_w else default_vp_w;
+        const target_h: u32 = if (vp_h > 0) vp_h else default_vp_h;
+        if (tv.toplevel) |top| {
+            if (tv.last_x != vp_x or tv.last_y != vp_y) {
+                if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| f(top, vp_x, vp_y);
+                tv.last_x = vp_x;
+                tv.last_y = vp_y;
+            }
+            if (tv.last_w != target_w or tv.last_h != target_h) {
+                if (syms.wpe_toplevel_resize) |f| f(top, @intCast(target_w), @intCast(target_h));
+                applyEmptyInputRegionForSurface(tv.child_surface);
+                tv.last_w = target_w;
+                tv.last_h = target_h;
+            }
+        }
+        if (show_subsurface and !tv.pending_first_commit) {
+            showTabView(tv);
+        } else {
+            hideTabView(tv);
+        }
+    } else {
+        global_web_view = null;
+    }
 }
 
 fn addCookieToWebKit(
@@ -1165,14 +1538,18 @@ fn addCookieToWebKit(
 }
 
 pub fn deinit() void {
-    if (!initialized and web_view == null and wpe_view == null and wpe_display == null and subsurface == null and child_surface == null) {
+    var has_any_tab = false;
+    for (&tab_views) |*tv| {
+        if (tv.in_use) {
+            has_any_tab = true;
+            break;
+        }
+    }
+    if (!initialized and !has_any_tab and wpe_display == null and web_context == null) {
         return;
     }
 
-    if (wpe_view) |view| {
-        if (syms.wpe_view_unmap) |f| f(view);
-    }
-
+    // 1. Disconnect global download listener on shared network_session
     if (syms.g_signal_handler_disconnect) |disconnect_sig| {
         if (network_session) |ns| {
             if (download_started_handler_id != 0) {
@@ -1180,19 +1557,23 @@ pub fn deinit() void {
                 download_started_handler_id = 0;
             }
         }
-        if (web_view) |wv| {
-            for (&signal_handler_ids) |*id| {
-                if (id.* != 0) {
-                    disconnect_sig(wv, id.*);
-                    id.* = 0;
-                }
-            }
+    }
+
+    // 2. Destroy every remaining TabWebView in reverse order (LIFO) before tearing down shared context/display
+    var idx: usize = tab_views.len;
+    while (idx > 0) {
+        idx -= 1;
+        if (tab_views[idx].in_use) {
+            destroyTabViewSlot(&tab_views[idx]);
         }
     }
 
+    // 3. Unref shared WebKitWebContext (if owned) and WPEDisplayWayland while wl_display is still alive
     if (syms.g_object_unref) |unref_fn| {
-        if (web_view) |wv| {
-            unref_fn(wv);
+        if (owns_web_context) {
+            if (web_context) |ctx| {
+                unref_fn(ctx);
+            }
         }
         if (wpe_display) |disp| {
             unref_fn(disp);
@@ -1205,14 +1586,15 @@ pub fn deinit() void {
     }
 
     global_web_view = null;
-    web_view = null;
-    wpe_view = null;
-    wpe_display = null;
-    toplevel = null;
-    subsurface = null;
-    child_surface = null;
+    active_tab_id = 0;
+    active_subsurface_allowed = false;
+    wl_display_handle = null;
     wl_compositor_handle = null;
-    signal_handler_ids = .{ 0, 0, 0, 0, 0, 0 };
+    wl_subcompositor_handle = null;
+    parent_surface_handle = null;
+    wpe_display = null;
+    web_context = null;
+    owns_web_context = false;
     network_session = null;
     download_started_handler_id = 0;
     initialized = false;
@@ -1236,10 +1618,8 @@ pub fn pumpEventsSingle() c_int {
 }
 
 pub fn detachSubsurfaceBuffer() void {
-    if (child_surface) |cs| {
-        const wl_surf: *wayland.wl_surface = @ptrCast(@alignCast(cs));
-        wayland.wl_surface_attach(wl_surf, null, 0, 0);
-        wayland.wl_surface_commit(wl_surf);
+    if (findActiveTabView()) |tv| {
+        detachSurfaceBuffer(tv.child_surface);
     }
 }
 
@@ -1252,10 +1632,15 @@ const WEBKIT_USER_STYLE_LEVEL_USER: c_int = 0;
 /// cosmetic element-hiding CSS, replacing any previously registered entries on the
 /// active `WebKitUserContentManager`.
 pub fn applySieveForUrl(url: []const u8) void {
+    const tv = findActiveTabView() orelse return;
+    const view = tv.web_view orelse return;
+    applySieveForUrlOnView(view, url);
+}
+
+fn applySieveForUrlOnView(view: *anyopaque, url: []const u8) void {
     if (url.len == 0 or std.mem.startsWith(u8, url, "zawra://") or std.mem.startsWith(u8, url, "about:")) {
         return;
     }
-    const view = web_view orelse return;
     const get_ucm = syms.webkit_web_view_get_user_content_manager orelse return;
     const ucm = get_ucm(view) orelse return;
 
@@ -1310,11 +1695,24 @@ pub fn applySieveForUrl(url: []const u8) void {
     }
 }
 
+fn ensureActiveTabView() ?*TabWebView {
+    if (!initialized) return null;
+    if (findActiveTabView()) |tv| return tv;
+    const tid: u32 = if (active_tab_id != 0) active_tab_id else 1;
+    active_tab_id = tid;
+    createTabView(tid, default_vp_x, default_vp_y, default_vp_w, default_vp_h) catch |err| {
+        std.debug.print("[ZAWRA-WPE] Lazy ensureActiveTabView({d}) failed: {}\n", .{ tid, err });
+        return null;
+    };
+    return findTabView(tid);
+}
+
 pub fn loadUrl(url: []const u8) void {
     if (std.mem.startsWith(u8, url, "zawra://") or std.mem.startsWith(u8, url, "about:")) {
         return;
     }
-    const view = web_view orelse return;
+    const tv = ensureActiveTabView() orelse return;
+    const view = tv.web_view orelse return;
     const load_fn = syms.webkit_web_view_load_uri orelse return;
 
     var buf: [2048:0]u8 = undefined;
@@ -1325,7 +1723,15 @@ pub fn loadUrl(url: []const u8) void {
     @memcpy(buf[0..url.len], url);
     buf[url.len] = 0;
 
-    applySieveForUrl(url);
+    // Zero stale-frame flash: if this tab was showing an internal page (detached),
+    // keep its wl_surface detached until WebKit emits WEBKIT_LOAD_COMMITTED.
+    if (!tv.visible) {
+        tv.pending_first_commit = true;
+        detachSurfaceBuffer(tv.child_surface);
+    }
+    tv.has_loaded = true;
+
+    applySieveForUrlOnView(view, url);
 
     nav_t0_ns = getMonotonicNs();
     nav_started_ms = 0.0;
@@ -1334,7 +1740,7 @@ pub fn loadUrl(url: []const u8) void {
     @memcpy(nav_url_buf[0..url.len], url);
     nav_url_len = url.len;
 
-    std.debug.print("[ZAWRA-WPE] Loading URL: {s}\n", .{buf[0..url.len]});
+    std.debug.print("[ZAWRA-WPE] Tab {d} loading URL: {s}\n", .{ tv.tab_id, buf[0..url.len] });
     load_fn(view, &buf);
 }
 
@@ -1343,9 +1749,16 @@ pub var test_reload_bypass_count: u32 = 0;
 pub var test_back_count: u32 = 0;
 pub var test_forward_count: u32 = 0;
 
+fn activeWebViewPtr() ?*anyopaque {
+    if (findActiveTabView()) |tv| {
+        if (tv.web_view) |wv| return wv;
+    }
+    return global_web_view;
+}
+
 pub fn reload() void {
     test_reload_count += 1;
-    const view = global_web_view orelse web_view orelse return;
+    const view = activeWebViewPtr() orelse return;
     if (syms.webkit_web_view_reload) |f| {
         std.debug.print("[ZAWRA-WPE] Reloading page\n", .{});
         f(view);
@@ -1354,7 +1767,7 @@ pub fn reload() void {
 
 pub fn reloadBypassCache() void {
     test_reload_bypass_count += 1;
-    const view = global_web_view orelse web_view orelse return;
+    const view = activeWebViewPtr() orelse return;
     if (syms.webkit_web_view_reload_bypass_cache) |f| {
         std.debug.print("[ZAWRA-WPE] Reloading page (bypass cache)\n", .{});
         f(view);
@@ -1363,7 +1776,7 @@ pub fn reloadBypassCache() void {
 
 pub fn goBack() void {
     test_back_count += 1;
-    const view = global_web_view orelse web_view orelse return;
+    const view = activeWebViewPtr() orelse return;
     if (syms.webkit_web_view_go_back) |f| {
         std.debug.print("[ZAWRA-WPE] Going back\n", .{});
         f(view);
@@ -1372,7 +1785,7 @@ pub fn goBack() void {
 
 pub fn goForward() void {
     test_forward_count += 1;
-    const view = global_web_view orelse web_view orelse return;
+    const view = activeWebViewPtr() orelse return;
     if (syms.webkit_web_view_go_forward) |f| {
         std.debug.print("[ZAWRA-WPE] Going forward\n", .{});
         f(view);
@@ -1380,7 +1793,7 @@ pub fn goForward() void {
 }
 
 pub fn canGoBack() bool {
-    const view = global_web_view orelse web_view orelse return false;
+    const view = activeWebViewPtr() orelse return false;
     if (syms.webkit_web_view_can_go_back) |f| {
         return f(view) != 0;
     }
@@ -1388,7 +1801,7 @@ pub fn canGoBack() bool {
 }
 
 pub fn canGoForward() bool {
-    const view = global_web_view orelse web_view orelse return false;
+    const view = activeWebViewPtr() orelse return false;
     if (syms.webkit_web_view_can_go_forward) |f| {
         return f(view) != 0;
     }
@@ -1396,15 +1809,23 @@ pub fn canGoForward() bool {
 }
 
 pub fn resize(width: u32, height: u32) void {
-    const top = toplevel orelse return;
+    const safe_w: u32 = if (width > 0) width else 1;
+    const safe_h: u32 = if (height > 0) height else 1;
+    default_vp_w = safe_w;
+    default_vp_h = safe_h;
+    const tv = findActiveTabView() orelse return;
+    const top = tv.toplevel orelse return;
     if (syms.wpe_toplevel_resize) |f| {
-        f(top, @intCast(width), @intCast(height));
+        f(top, @intCast(safe_w), @intCast(safe_h));
     }
-    applyEmptyInputRegion();
+    tv.last_w = safe_w;
+    tv.last_h = safe_h;
+    applyEmptyInputRegionForSurface(tv.child_surface);
 }
 
 pub fn setFocus(focused: bool) void {
-    const view = wpe_view orelse return;
+    const tv = findActiveTabView() orelse return;
+    const view = tv.wpe_view orelse return;
     if (focused) {
         if (syms.wpe_view_focus_in) |f| f(view);
     } else {
@@ -1413,31 +1834,32 @@ pub fn setFocus(focused: bool) void {
 }
 
 pub fn setSubsurfacePosition(x: i32, y: i32) void {
-    const top = toplevel orelse return;
+    default_vp_x = x;
+    default_vp_y = y;
+    const tv = findActiveTabView() orelse return;
+    const top = tv.toplevel orelse return;
     if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| {
         f(top, x, y);
     }
+    tv.last_x = x;
+    tv.last_y = y;
 }
 
 pub fn setSubsurfaceVisible(visible: bool) void {
-    const view = wpe_view orelse return;
+    active_subsurface_allowed = visible;
+    const tv = findActiveTabView() orelse return;
     if (visible) {
-        if (syms.wpe_view_set_visible) |f| f(view, 1);
-        if (syms.wpe_view_map) |f| f(view);
-        if (syms.wpe_view_focus_in) |f| f(view);
+        if (tv.pending_first_commit) return;
+        showTabView(tv);
     } else {
-        if (syms.wpe_view_unmap) |f| f(view);
-        if (syms.wpe_view_set_visible) |f| f(view, 0);
-        if (child_surface) |cs| {
-            const wl_surf: *wayland.wl_surface = @ptrCast(@alignCast(cs));
-            wayland.wl_surface_attach(wl_surf, null, 0, 0);
-            wayland.wl_surface_commit(wl_surf);
-        }
+        tv.pending_first_commit = false;
+        hideTabView(tv);
     }
 }
 
 pub fn sendPointer(event_type: u32, local_x: f64, local_y: f64, button: u32, state: u32) void {
-    const view = wpe_view orelse return;
+    const tv = findActiveTabView() orelse return;
+    const view = tv.wpe_view orelse return;
     const event_fn = syms.wpe_view_event orelse return;
     const unref_fn = syms.wpe_event_unref orelse return;
 
@@ -1473,7 +1895,8 @@ pub fn sendPointer(event_type: u32, local_x: f64, local_y: f64, button: u32, sta
 }
 
 pub fn sendScroll(local_x: f64, local_y: f64, delta_x: f64, delta_y: f64, source: u32, time_ms: u32, is_stop: bool) void {
-    const view = wpe_view orelse return;
+    const tv = findActiveTabView() orelse return;
+    const view = tv.wpe_view orelse return;
     const event_fn = syms.wpe_view_event orelse return;
     const unref_fn = syms.wpe_event_unref orelse return;
     const scroll_new_fn = syms.wpe_event_scroll_new orelse return;
@@ -1672,8 +2095,13 @@ pub fn evdevToKeysym(key: u32, shift: bool) u32 {
     return 0;
 }
 
+pub fn sendKey(key: u32, state: u32, modifiers: u32) void {
+    sendKeyboard(key, state, modifiers);
+}
+
 pub fn sendKeyboard(key: u32, state: u32, modifiers: u32) void {
-    const view = wpe_view orelse return;
+    const tv = findActiveTabView() orelse return;
+    const view = tv.wpe_view orelse return;
     const event_fn = syms.wpe_view_event orelse return;
     const unref_fn = syms.wpe_event_unref orelse return;
     const key_new = syms.wpe_event_keyboard_new orelse return;

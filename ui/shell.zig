@@ -252,8 +252,17 @@ fn onKeyboardEvent(key: u32, state: u32, modifiers: u32) callconv(.c) void {
     }
 }
 
-fn onFaviconReceived(page_uri: []const u8, rgba: *const [32 * 32 * 4]u8) void {
+fn onFaviconReceived(tab_id: u32, page_uri: []const u8, rgba: *const [32 * 32 * 4]u8) void {
     if (global_shell_state) |shell| {
+        if (tab_id != 0) {
+            for (shell.tabs.items, 0..) |*tab, i| {
+                if (tab.id == tab_id) {
+                    shell.setTabFavicon(i, rgba);
+                    return;
+                }
+            }
+            return;
+        }
         if (page_uri.len > 0) {
             for (shell.tabs.items, 0..) |*tab, i| {
                 if (std.mem.eql(u8, tab.getUrl(), page_uri)) {
@@ -274,14 +283,27 @@ fn onFaviconReceived(page_uri: []const u8, rgba: *const [32 * 32 * 4]u8) void {
     }
 }
 
-fn onPageMetadataChanged(maybe_uri: ?[]const u8, maybe_title: ?[]const u8) void {
+fn onPageMetadataChanged(tab_id: u32, maybe_uri: ?[]const u8, maybe_title: ?[]const u8) void {
     if (global_shell_state) |shell| {
-        shell.syncNavState();
-        if (shell.getActiveTab()) |tab| {
+        var target_tab: ?*state_mod.TabItem = null;
+        if (tab_id != 0) {
+            for (shell.tabs.items) |*tab| {
+                if (tab.id == tab_id) {
+                    target_tab = tab;
+                    break;
+                }
+            }
+        } else {
+            target_tab = shell.getActiveTab();
+        }
+
+        if (target_tab) |tab| {
             if (maybe_uri) |uri| {
                 if (uri.len > 0) {
                     tab.setUrl(uri);
-                    shell.omnibar.setText(uri);
+                    if (tab.active) {
+                        shell.omnibar.setText(uri);
+                    }
                 }
             }
             if (maybe_title) |title| {
@@ -289,9 +311,12 @@ fn onPageMetadataChanged(maybe_uri: ?[]const u8, maybe_title: ?[]const u8) void 
                     tab.setTitle(title);
                 }
             }
+            if (tab.active) {
+                shell.syncNavState();
+                shell.refreshBookmarkStatus();
+            }
+            shell.ui_dirty = true;
         }
-        shell.refreshBookmarkStatus();
-        shell.ui_dirty = true;
     }
 }
 
@@ -367,7 +392,14 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         wpe.init(wl_disp, wl_surf, wl_subcomp, wl_comp, sub_x, sub_y, vp_w, vp_h) catch |err| {
             std.debug.print("[ZAWRA-SHELL] WPE init failed: {}\n", .{err});
         };
-        wpe.setSubsurfaceVisible(!initial_is_internal);
+        if (shell_state.getActiveTabConst()) |first_tab| {
+            const safe_w: u32 = if (vp_w > 0) @intCast(vp_w) else 1;
+            const safe_h: u32 = if (vp_h > 0) @intCast(vp_h) else 1;
+            wpe.createTabView(first_tab.id, sub_x, sub_y, safe_w, safe_h) catch |err| {
+                std.debug.print("[ZAWRA-SHELL] Initial createTabView({d}) failed: {}\n", .{ first_tab.id, err });
+            };
+            wpe.setActiveTab(first_tab.id, !initial_is_internal, sub_x, sub_y, safe_w, safe_h);
+        }
     }
 
     if (target_url) |url| {

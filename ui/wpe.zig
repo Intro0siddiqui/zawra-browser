@@ -203,6 +203,13 @@ const WpeSymbols = struct {
     webkit_memory_pressure_settings_set_kill_threshold: ?*const fn (?*anyopaque, f64) callconv(.c) void = null,
     webkit_memory_pressure_settings_set_poll_interval: ?*const fn (?*anyopaque, f64) callconv(.c) void = null,
     webkit_network_session_set_memory_pressure_settings: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_network_session_new_ephemeral: ?*const fn () callconv(.c) ?*anyopaque = null,
+    webkit_navigation_action_get_request: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_web_view_get_find_controller: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_find_controller_search: ?*const fn (?*anyopaque, [*:0]const u8, u32, u32) callconv(.c) void = null,
+    webkit_find_controller_search_next: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_find_controller_search_previous: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_find_controller_search_finish: ?*const fn (?*anyopaque) callconv(.c) void = null,
 };
 
 var soup_lib: ?std.DynLib = null;
@@ -225,12 +232,13 @@ pub const MAX_TAB_VIEWS: usize = 32;
 pub const TabWebView = struct {
     in_use: bool = false,
     tab_id: u32 = 0,
+    is_private: bool = false,
     web_view: ?*anyopaque = null,
     wpe_view: ?*anyopaque = null,
     toplevel: ?*anyopaque = null,
     child_surface: ?*anyopaque = null,
     subsurface: ?*anyopaque = null,
-    signal_handler_ids: [6]c_ulong = .{ 0, 0, 0, 0, 0, 0 },
+    signal_handler_ids: [7]c_ulong = .{ 0, 0, 0, 0, 0, 0, 0 },
     visible: bool = false,
     pending_first_commit: bool = false,
     has_loaded: bool = false,
@@ -256,6 +264,7 @@ var wpe_display: ?*anyopaque = null;
 var web_context: ?*anyopaque = null;
 var owns_web_context: bool = false;
 var network_session: ?*anyopaque = null;
+var ephemeral_network_session: ?*anyopaque = null;
 var download_started_handler_id: c_ulong = 0;
 var default_vp_x: i32 = 260;
 var default_vp_y: i32 = 0;
@@ -505,6 +514,35 @@ var download_callback: ?DownloadCallback = null;
 
 pub fn setDownloadCallback(cb: ?DownloadCallback) void {
     download_callback = cb;
+}
+
+pub const NewTabCallback = *const fn (url: []const u8, is_private: bool) void;
+var new_tab_callback: ?NewTabCallback = null;
+
+pub fn setNewTabCallback(cb: ?NewTabCallback) void {
+    new_tab_callback = cb;
+}
+
+fn onCreateNewView(
+    view: ?*anyopaque,
+    navigation_action: ?*anyopaque,
+    user_data: ?*anyopaque,
+) callconv(.c) ?*anyopaque {
+    _ = view;
+    const nav_action = navigation_action orelse return null;
+    const get_req = syms.webkit_navigation_action_get_request orelse return null;
+    const get_uri = syms.webkit_uri_request_get_uri orelse return null;
+    const req = get_req(nav_action) orelse return null;
+    const c_uri = get_uri(req) orelse return null;
+    const uri = std.mem.span(c_uri);
+    if (uri.len == 0) return null;
+
+    const tab_id = decodeTabId(user_data);
+    const is_private = if (findTabView(tab_id)) |tv| tv.is_private else false;
+    if (new_tab_callback) |cb| {
+        cb(uri, is_private);
+    }
+    return null;
 }
 
 pub fn sanitizeFilename(suggested: []const u8, out_buf: []u8) []const u8 {
@@ -922,7 +960,8 @@ fn onLoadChanged(
         }
         syncPageMetadataForTab(tab_id, view);
     }
-    if (load_event == 3) {
+    const is_private_tab = if (tv) |t| t.is_private else false;
+    if (load_event == 3 and !is_private_tab) {
         if (view) |v| {
             if (syms.webkit_web_view_get_uri) |get_uri_fn| {
                 if (get_uri_fn(v)) |u| {
@@ -1030,7 +1069,11 @@ fn onNotifyTitle(
 ) callconv(.c) void {
     const tab_id = decodeTabId(user_data);
     syncPageMetadataForTab(tab_id, view_ptr);
-    const view: ?*anyopaque = if (view_ptr) |v| v else if (findTabView(tab_id)) |tv| tv.web_view else null;
+    const tv = findTabView(tab_id);
+    if (tv) |t| {
+        if (t.is_private) return;
+    }
+    const view: ?*anyopaque = if (view_ptr) |v| v else if (tv) |t| t.web_view else null;
     if (view) |v| {
         if (syms.webkit_web_view_get_uri) |get_uri_fn| {
             if (get_uri_fn(v)) |u| {
@@ -1201,6 +1244,13 @@ pub fn init(
         .webkit_memory_pressure_settings_set_kill_threshold = lib.lookup(*const fn (?*anyopaque, f64) callconv(.c) void, "webkit_memory_pressure_settings_set_kill_threshold"),
         .webkit_memory_pressure_settings_set_poll_interval = lib.lookup(*const fn (?*anyopaque, f64) callconv(.c) void, "webkit_memory_pressure_settings_set_poll_interval"),
         .webkit_network_session_set_memory_pressure_settings = lib.lookup(*const fn (?*anyopaque) callconv(.c) void, "webkit_network_session_set_memory_pressure_settings"),
+        .webkit_network_session_new_ephemeral = lib.lookup(*const fn () callconv(.c) ?*anyopaque, "webkit_network_session_new_ephemeral"),
+        .webkit_navigation_action_get_request = lib.lookup(*const fn (?*anyopaque) callconv(.c) ?*anyopaque, "webkit_navigation_action_get_request"),
+        .webkit_web_view_get_find_controller = lib.lookup(*const fn (?*anyopaque) callconv(.c) ?*anyopaque, "webkit_web_view_get_find_controller"),
+        .webkit_find_controller_search = lib.lookup(*const fn (?*anyopaque, [*:0]const u8, u32, u32) callconv(.c) void, "webkit_find_controller_search"),
+        .webkit_find_controller_search_next = lib.lookup(*const fn (?*anyopaque) callconv(.c) void, "webkit_find_controller_search_next"),
+        .webkit_find_controller_search_previous = lib.lookup(*const fn (?*anyopaque) callconv(.c) void, "webkit_find_controller_search_previous"),
+        .webkit_find_controller_search_finish = lib.lookup(*const fn (?*anyopaque) callconv(.c) void, "webkit_find_controller_search_finish"),
     };
 
     if (soup_lib == null) {
@@ -1338,7 +1388,33 @@ fn attachNetworkSession(maybe_session: ?*anyopaque) void {
     }
 }
 
+fn getOrCreateEphemeralSession() ?*anyopaque {
+    if (ephemeral_network_session) |ns| return ns;
+    const new_ephemeral = syms.webkit_network_session_new_ephemeral orelse return null;
+    if (syms.webkit_network_session_set_memory_pressure_settings) |set_net_mem| {
+        if (createMemoryPressureSettings(256, 0.5, 0.75, 1.0, 15.0)) |net_mem| {
+            defer if (syms.webkit_memory_pressure_settings_free) |free_fn| free_fn(net_mem);
+            set_net_mem(net_mem);
+        }
+    }
+    const ns = new_ephemeral() orelse return null;
+    if (syms.webkit_website_data_manager_set_favicons_enabled) |set_fav| {
+        if (syms.webkit_network_session_get_website_data_manager) |get_wdm| {
+            if (get_wdm(ns)) |wdm| {
+                set_fav(wdm, 1);
+            }
+        }
+    }
+    ephemeral_network_session = ns;
+    std.debug.print("[ZAWRA-WPE] Created lazy ephemeral WebKitNetworkSession (256MB memory pressure)\n", .{});
+    return ns;
+}
+
 pub fn createTabView(tab_id: u32, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) !void {
+    return createTabViewEx(tab_id, false, vp_x, vp_y, vp_w, vp_h);
+}
+
+pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) !void {
     if (!initialized) return error.NotInitialized;
     if (tab_id == 0) return error.InvalidTabId;
     if (findTabView(tab_id) != null) return;
@@ -1361,7 +1437,30 @@ pub fn createTabView(tab_id: u32, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) !v
     }
 
     const view_type = view_type_fn();
-    const created_view = if (web_context) |ctx|
+    const eph_session: ?*anyopaque = if (is_private) getOrCreateEphemeralSession() else null;
+    const created_view = if (eph_session) |ns| blk: {
+        if (web_context) |ctx| {
+            break :blk g_object_new_fn(
+                view_type,
+                "display",
+                display,
+                @as([*:0]const u8, "web-context"),
+                ctx,
+                @as([*:0]const u8, "network-session"),
+                ns,
+                @as(?*anyopaque, null),
+            );
+        } else {
+            break :blk g_object_new_fn(
+                view_type,
+                "display",
+                display,
+                @as([*:0]const u8, "network-session"),
+                ns,
+                @as(?*anyopaque, null),
+            );
+        }
+    } else if (web_context) |ctx|
         g_object_new_fn(view_type, "display", display, @as([*:0]const u8, "web-context"), ctx, @as(?*anyopaque, null))
     else
         g_object_new_fn(view_type, "display", display, @as(?*anyopaque, null));
@@ -1378,7 +1477,7 @@ pub fn createTabView(tab_id: u32, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) !v
         }
     }
 
-    var sig_ids: [6]c_ulong = .{ 0, 0, 0, 0, 0, 0 };
+    var sig_ids: [7]c_ulong = .{ 0, 0, 0, 0, 0, 0, 0 };
     if (syms.g_signal_connect_data) |connect_sig| {
         const ud: ?*anyopaque = @ptrFromInt(@as(usize, tab_id));
         sig_ids[0] = connect_sig(wv, "web-process-terminated", @ptrCast(&onWebProcessTerminated), ud, null, 0);
@@ -1387,9 +1486,10 @@ pub fn createTabView(tab_id: u32, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) !v
         sig_ids[3] = connect_sig(wv, "notify::uri", @ptrCast(&onNotifyUri), ud, null, 0);
         sig_ids[4] = connect_sig(wv, "notify::title", @ptrCast(&onNotifyTitle), ud, null, 0);
         sig_ids[5] = connect_sig(wv, "notify::page-icons", @ptrCast(&onNotifyPageIcons), ud, null, 0);
+        sig_ids[6] = connect_sig(wv, "create", @ptrCast(&onCreateNewView), ud, null, 0);
     }
 
-    if (network_session == null) {
+    if (!is_private and network_session == null) {
         if (syms.webkit_web_view_get_network_session) |get_ns| {
             attachNetworkSession(get_ns(wv));
         }
@@ -1435,6 +1535,7 @@ pub fn createTabView(tab_id: u32, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) !v
     tv.* = TabWebView{
         .in_use = true,
         .tab_id = tab_id,
+        .is_private = is_private,
         .web_view = wv,
         .wpe_view = tab_wpe_view,
         .toplevel = tab_toplevel,
@@ -1461,7 +1562,7 @@ fn destroyTabViewSlot(tv: *TabWebView) void {
     if (!tv.in_use) return;
     const closed_id = tv.tab_id;
 
-    // 1. Disconnect all 6 WebKitWebView signals first so no callbacks fire during teardown
+    // 1. Disconnect all 7 WebKitWebView signals first so no callbacks fire during teardown
     if (syms.g_signal_handler_disconnect) |disconnect_sig| {
         if (tv.web_view) |wv| {
             for (&tv.signal_handler_ids) |*id| {
@@ -1591,7 +1692,7 @@ pub fn deinit() void {
             break;
         }
     }
-    if (!initialized and !has_any_tab and wpe_display == null and web_context == null) {
+    if (!initialized and !has_any_tab and wpe_display == null and web_context == null and ephemeral_network_session == null) {
         return;
     }
 
@@ -1616,6 +1717,9 @@ pub fn deinit() void {
 
     // 3. Unref shared WebKitWebContext (if owned) and WPEDisplayWayland while wl_display is still alive
     if (syms.g_object_unref) |unref_fn| {
+        if (ephemeral_network_session) |ens| {
+            unref_fn(ens);
+        }
         if (owns_web_context) {
             if (web_context) |ctx| {
                 unref_fn(ctx);
@@ -1642,6 +1746,7 @@ pub fn deinit() void {
     web_context = null;
     owns_web_context = false;
     network_session = null;
+    ephemeral_network_session = null;
     download_started_handler_id = 0;
     initialized = false;
     syms = .{};
@@ -1912,6 +2017,63 @@ pub fn zoomOut() void {
 pub fn zoomReset() void {
     test_zoom_reset_count += 1;
     setZoomLevel(1.0);
+}
+
+const WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE: u32 = 1 << 0;
+const WEBKIT_FIND_OPTIONS_WRAP_AROUND: u32 = 1 << 4;
+
+pub var test_find_search_count: u32 = 0;
+pub var test_find_next_count: u32 = 0;
+pub var test_find_prev_count: u32 = 0;
+pub var test_find_finish_count: u32 = 0;
+
+pub fn findText(query: []const u8) void {
+    test_find_search_count += 1;
+    const view = activeWebViewPtr() orelse return;
+    const get_fc = syms.webkit_web_view_get_find_controller orelse return;
+    const fc = get_fc(view) orelse return;
+    if (query.len == 0) {
+        if (syms.webkit_find_controller_search_finish) |finish_fn| {
+            finish_fn(fc);
+        }
+        return;
+    }
+    const search_fn = syms.webkit_find_controller_search orelse return;
+    var buf: [129:0]u8 = undefined;
+    const copy_len = @min(query.len, 128);
+    @memcpy(buf[0..copy_len], query[0..copy_len]);
+    buf[copy_len] = 0;
+    search_fn(fc, &buf, WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE | WEBKIT_FIND_OPTIONS_WRAP_AROUND, 1000);
+}
+
+pub fn findNext() void {
+    test_find_next_count += 1;
+    const view = activeWebViewPtr() orelse return;
+    const get_fc = syms.webkit_web_view_get_find_controller orelse return;
+    const fc = get_fc(view) orelse return;
+    if (syms.webkit_find_controller_search_next) |next_fn| {
+        next_fn(fc);
+    }
+}
+
+pub fn findPrev() void {
+    test_find_prev_count += 1;
+    const view = activeWebViewPtr() orelse return;
+    const get_fc = syms.webkit_web_view_get_find_controller orelse return;
+    const fc = get_fc(view) orelse return;
+    if (syms.webkit_find_controller_search_previous) |prev_fn| {
+        prev_fn(fc);
+    }
+}
+
+pub fn findFinish() void {
+    test_find_finish_count += 1;
+    const view = activeWebViewPtr() orelse return;
+    const get_fc = syms.webkit_web_view_get_find_controller orelse return;
+    const fc = get_fc(view) orelse return;
+    if (syms.webkit_find_controller_search_finish) |finish_fn| {
+        finish_fn(fc);
+    }
 }
 
 pub fn sieveGetBlockedCount() u64 {

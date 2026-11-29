@@ -18,6 +18,8 @@
 #include <WebCore/SharedBuffer.h>
 #include <WebCore/ShouldRelaxThirdPartyCookieBlocking.h>
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -83,6 +85,15 @@ void Zawra_Sieve_FreeString(char* ptr);
 
 namespace WebKit {
 using namespace WebCore;
+
+static bool znetDebugEnabled()
+{
+    static const bool enabled = [] {
+        const char* val = std::getenv("ZAWRA_DEBUG");
+        return val && val[0] != '\0' && std::strcmp(val, "0") != 0;
+    }();
+    return enabled;
+}
 
 struct StreamContext : std::enable_shared_from_this<StreamContext> {
     explicit StreamContext(Ref<NetworkDataTaskZNet>&& task)
@@ -209,7 +220,8 @@ NetworkDataTaskZNet::~NetworkDataTaskZNet()
 
 void NetworkDataTaskZNet::cancel()
 {
-    WTFLogAlways("NetworkDataTaskZNet::cancel() called for %s", m_firstRequest.url().string().utf8().data());
+    if (znetDebugEnabled())
+        WTFLogAlways("NetworkDataTaskZNet::cancel() called for %s", m_firstRequest.url().string().utf8().data());
     m_isCancelled.store(true);
     m_state.store(State::Canceling);
     std::shared_ptr<StreamContext> ctx;
@@ -231,13 +243,15 @@ void NetworkDataTaskZNet::cancel()
 
 void NetworkDataTaskZNet::resume()
 {
-    WTFLogAlways("NetworkDataTaskZNet::resume() called for %s, preconnectOnly=%d",
-        m_firstRequest.url().string().utf8().data(), m_shouldPreconnectOnly == PreconnectOnly::Yes);
+    if (znetDebugEnabled())
+        WTFLogAlways("NetworkDataTaskZNet::resume() called for %s, preconnectOnly=%d",
+            m_firstRequest.url().string().utf8().data(), m_shouldPreconnectOnly == PreconnectOnly::Yes);
     if (m_state.load() != State::Suspended)
         return;
 
     if (m_shouldPreconnectOnly == PreconnectOnly::Yes) {
-        WTFLogAlways("NetworkDataTaskZNet: Handling PreconnectOnly task for %s", m_firstRequest.url().string().utf8().data());
+        if (znetDebugEnabled())
+            WTFLogAlways("NetworkDataTaskZNet: Handling PreconnectOnly task for %s", m_firstRequest.url().string().utf8().data());
         m_state.store(State::Completed);
         RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }] {
             if (m_isCancelled.load())
@@ -289,7 +303,8 @@ void NetworkDataTaskZNet::startFetch()
 
     while (!m_isCancelled.load() && m_state.load() != State::Canceling) {
         URL url = m_firstRequest.url();
-        WTFLogAlways("NetworkDataTaskZNet::startFetch() fetching %s", url.string().utf8().data());
+        if (znetDebugEnabled())
+            WTFLogAlways("NetworkDataTaskZNet::startFetch() fetching %s", url.string().utf8().data());
 
         // 0. Zawra Sieve network request filter (runs before z-net socket/stream dispatch)
         {
@@ -305,8 +320,9 @@ void NetworkDataTaskZNet::startFetch()
                 sieveMethod.data()
             );
             if (sieveDecision == 1) {
-                WTFLogAlways("NetworkDataTaskZNet: [ZAWRA-SIEVE] Blocked %s (type=%s, method=%s, source=%s)",
-                    sieveUrl.data(), sieveReqType, sieveMethod.data(), sieveSourceUrl.data());
+                if (znetDebugEnabled())
+                    WTFLogAlways("NetworkDataTaskZNet: [ZAWRA-SIEVE] Blocked %s (type=%s, method=%s, source=%s)",
+                        sieveUrl.data(), sieveReqType, sieveMethod.data(), sieveSourceUrl.data());
                 m_state.store(State::Completed);
                 RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, blockedUrl = url]() mutable {
                     if (protectedTask->isCancelled())
@@ -337,8 +353,9 @@ void NetworkDataTaskZNet::startFetch()
                     }
                     Zawra_Sieve_FreeString(payloadPtr);
                 }
-                WTFLogAlways("NetworkDataTaskZNet: [ZAWRA-SIEVE] Redirected %s -> %s (%zu bytes)",
-                    sieveUrl.data(), mimeStr.utf8().data(), bodyStr.size());
+                if (znetDebugEnabled())
+                    WTFLogAlways("NetworkDataTaskZNet: [ZAWRA-SIEVE] Redirected %s -> %s (%zu bytes)",
+                        sieveUrl.data(), mimeStr.utf8().data(), bodyStr.size());
                 m_state.store(State::Completed);
                 RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, redirUrl = url, mimeStr = WTF::move(mimeStr), bodyStr = WTF::move(bodyStr)]() mutable {
                     if (protectedTask->isCancelled())
@@ -430,7 +447,8 @@ void NetworkDataTaskZNet::startFetch()
         }
 
         auto onHeadersCallback = [](uint16_t status, const char* reason, size_t headerCount, const char* const* names, const char* const* values, void* userData) {
-            WTFLogAlways("NetworkDataTaskZNet: onHeadersCallback status=%u, count=%zu", status, headerCount);
+            if (znetDebugEnabled())
+                WTFLogAlways("NetworkDataTaskZNet: onHeadersCallback status=%u, count=%zu", status, headerCount);
             auto* rawCtx = static_cast<StreamContext*>(userData);
             if (!rawCtx || rawCtx->cancelled.load() || rawCtx->task->isCancelled())
                 return;
@@ -470,9 +488,10 @@ void NetworkDataTaskZNet::startFetch()
                     response->setMimeType("text/html"_s);
             }
             response->setExpectedContentLength(expectedLength);
-            WTFLogAlways("NetworkDataTaskZNet: onHeadersCallback url=%s mimeType=%s textEncoding=%s expectedLength=%lld httpVersion=%s",
-                response->url().string().utf8().data(), response->mimeType().utf8().data(), response->textEncodingName().utf8().data(),
-                response->expectedContentLength(), response->httpVersion().utf8().data());
+            if (znetDebugEnabled())
+                WTFLogAlways("NetworkDataTaskZNet: onHeadersCallback url=%s mimeType=%s textEncoding=%s expectedLength=%lld httpVersion=%s",
+                    response->url().string().utf8().data(), response->mimeType().utf8().data(), response->textEncodingName().utf8().data(),
+                    response->expectedContentLength(), response->httpVersion().utf8().data());
 
             String location = response->httpHeaderField(HTTPHeaderName::Location);
             bool isRedirect = (status >= 300 && status < 400 && !location.isEmpty());
@@ -594,7 +613,8 @@ void NetworkDataTaskZNet::startFetch()
 
                 // Normal (non-redirect) response: dispatch to WebKit's didReceiveResponse
                 ctx->task->didReceiveResponse(WTF::move(*response), NegotiatedLegacyTLS::No, PrivateRelayed::No, std::nullopt, [ctx](WebCore::PolicyAction action) {
-                    WTFLogAlways("NetworkDataTaskZNet: didReceiveResponse callback action=%u", static_cast<unsigned>(action));
+                    if (znetDebugEnabled())
+                        WTFLogAlways("NetworkDataTaskZNet: didReceiveResponse callback action=%u", static_cast<unsigned>(action));
                     ctx->policyAction.store(action);
                     ctx->policyDispatched.store(true);
                     ctx->policySemaphore.signal();
@@ -623,7 +643,8 @@ void NetworkDataTaskZNet::startFetch()
         };
 
         auto onCompleteCallback = [](bool /*keepAlive*/, void* userData) {
-            WTFLogAlways("NetworkDataTaskZNet: onCompleteCallback");
+            if (znetDebugEnabled())
+                WTFLogAlways("NetworkDataTaskZNet: onCompleteCallback");
             auto* ctx = static_cast<StreamContext*>(userData);
             if (!ctx || ctx->completedDispatched)
                 return;
@@ -648,13 +669,15 @@ void NetworkDataTaskZNet::startFetch()
             if (!ctx)
                 return true;
             if (ctx->cancelled.load() || ctx->task->isCancelled()) {
-                WTFLogAlways("NetworkDataTaskZNet: isCancelled true: task->isCancelled()");
+                if (znetDebugEnabled())
+                    WTFLogAlways("NetworkDataTaskZNet: isCancelled true: task->isCancelled()");
                 return true;
             }
             if (ctx->isRedirected)
                 return true; // Stop reading 3xx body early and proceed to fetch the redirect target
             if (ctx->policyDispatched.load() && ctx->policyAction.load() != WebCore::PolicyAction::Use) {
-                WTFLogAlways("NetworkDataTaskZNet: isCancelled true: policyAction=%u", static_cast<unsigned>(ctx->policyAction.load()));
+                if (znetDebugEnabled())
+                    WTFLogAlways("NetworkDataTaskZNet: isCancelled true: policyAction=%u", static_cast<unsigned>(ctx->policyAction.load()));
                 return true;
             }
             return false;
@@ -670,7 +693,8 @@ void NetworkDataTaskZNet::startFetch()
         CString methodStr = m_firstRequest.httpMethod().utf8();
         CString urlStr = m_firstRequest.url().string().utf8();
 
-        WTFLogAlways("NetworkDataTaskZNet: calling net_http_execute_streaming for %s", urlStr.data());
+        if (znetDebugEnabled())
+            WTFLogAlways("NetworkDataTaskZNet: calling net_http_execute_streaming for %s", urlStr.data());
         int32_t res = net_http_execute_streaming(
             engine,
             sessionId,
@@ -684,7 +708,8 @@ void NetworkDataTaskZNet::startFetch()
             0, // body_ring_id
             &callbacks
         );
-        WTFLogAlways("NetworkDataTaskZNet: net_http_execute_streaming returned %d", res);
+        if ((res != 0 && !m_isCancelled.load()) || znetDebugEnabled())
+            WTFLogAlways("NetworkDataTaskZNet: net_http_execute_streaming returned %d", res);
 
         {
             std::lock_guard<std::mutex> lock(m_streamContextMutex);
@@ -714,7 +739,8 @@ void NetworkDataTaskZNet::startFetch()
             }
 
             m_firstRequest = WTF::move(context->redirectRequest);
-            WTFLogAlways("NetworkDataTaskZNet: Following redirect #%u to %s", redirectCount, m_firstRequest.url().string().utf8().data());
+            if (znetDebugEnabled())
+                WTFLogAlways("NetworkDataTaskZNet: Following redirect #%u to %s", redirectCount, m_firstRequest.url().string().utf8().data());
             continue; // Loop to fetch redirected URL!
         }
 
@@ -726,7 +752,8 @@ void NetworkDataTaskZNet::startFetch()
                 protectedTask->setCompleted();
                 if (RefPtr client = protectedTask->client()) {
                     if (res == 0) {
-                        WTFLogAlways("NetworkDataTaskZNet: dispatching didCompleteWithError(success)");
+                        if (znetDebugEnabled())
+                            WTFLogAlways("NetworkDataTaskZNet: dispatching didCompleteWithError(success)");
                         client->didCompleteWithError(ResourceError());
                     } else {
                         client->didCompleteWithError(ResourceError(String(), 0, protectedTask->firstRequest().url(), "Network request failed in z-net"_s));

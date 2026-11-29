@@ -8,7 +8,7 @@
 //! exports (`Zawra_Sieve_*`) for UIProcess (Zig/WPE) and WPENetworkProcess (C++).
 
 use std::collections::HashMap;
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_int, CStr, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -154,10 +154,12 @@ youtube.com##.ytp-ad-overlay-container
 youtube.com##.ytp-ad-player-overlay
 youtube.com##.ytp-ad-progress-list
 youtube.com##ytd-ad-slot-renderer
+youtube.com##ytd-rich-item-renderer:has(ytd-ad-slot-renderer)
 youtube.com##ytd-banner-promo-renderer
 youtube.com##ytd-companion-slot-renderer
 youtube.com##ytd-display-ad-renderer
 youtube.com##ytd-in-feed-ad-layout-renderer
+youtube.com##ytd-rich-item-renderer:has(ytd-in-feed-ad-layout-renderer)
 youtube.com##ytd-promoted-sparkles-web-renderer
 youtube.com##ytd-promoted-video-renderer
 youtube.com###player-ads
@@ -987,6 +989,53 @@ pub extern "C" fn Zawra_Sieve_FreeString(ptr: *mut c_char) {
     }
 }
 
+/// Returns the total number of network requests blocked by the global Zawra Sieve instance.
+#[unsafe(no_mangle)]
+pub extern "C" fn Zawra_Sieve_GetBlockedCount() -> u64 {
+    ZawraSieve::global().blocked_count()
+}
+
+/// Returns the total number of network requests evaluated by the global Zawra Sieve instance.
+#[unsafe(no_mangle)]
+pub extern "C" fn Zawra_Sieve_GetTotalRequests() -> u64 {
+    ZawraSieve::global().total_requests()
+}
+
+/// Enables (`enabled != 0`) or disables (`enabled == 0`) Zawra Sieve for `domain`.
+///
+/// # Return values
+/// - `1`: domain toggle applied
+/// - `0`: invalid, null, or empty domain (no-op)
+#[unsafe(no_mangle)]
+pub extern "C" fn Zawra_Sieve_SetDomainEnabled(domain: *const c_char, enabled: c_int) -> c_int {
+    let Some(domain_str) = (unsafe { cstr_to_str(domain) }) else {
+        return 0;
+    };
+    let norm = normalize_domain(domain_str);
+    if norm.is_empty() {
+        return 0;
+    }
+    ZawraSieve::global().set_enabled_for_domain(&norm, enabled != 0);
+    1
+}
+
+/// Queries whether Zawra Sieve is active for `domain` (defaults to enabled for unknown domains).
+///
+/// # Return values
+/// - `1`: enabled (or null/invalid/empty domain, matching default-enabled behavior)
+/// - `0`: disabled
+#[unsafe(no_mangle)]
+pub extern "C" fn Zawra_Sieve_IsDomainEnabled(domain: *const c_char) -> c_int {
+    let Some(domain_str) = (unsafe { cstr_to_str(domain) }) else {
+        return 1;
+    };
+    if ZawraSieve::global().is_enabled_for_domain(domain_str) {
+        1
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1301,5 +1350,64 @@ example.com###ad-banner
             "ping",
         );
         assert!(matches!(decision, ShieldDecision::Block { .. }));
+    }
+
+    #[test]
+    fn test_youtube_grid_card_has_cosmetic_rules() {
+        let sieve = ZawraSieve::new();
+        let css = sieve
+            .get_cosmetic_css("https://www.youtube.com/")
+            .expect("Expected cosmetic CSS for YouTube homepage");
+
+        assert!(
+            css.contains("ytd-rich-item-renderer:has(ytd-ad-slot-renderer)"),
+            "Expected YouTube CSS to collapse parent grid card containing ytd-ad-slot-renderer, got: {}",
+            css
+        );
+        assert!(
+            css.contains("ytd-rich-item-renderer:has(ytd-in-feed-ad-layout-renderer)"),
+            "Expected YouTube CSS to collapse parent grid card containing ytd-in-feed-ad-layout-renderer, got: {}",
+            css
+        );
+    }
+
+    #[test]
+    fn test_ffi_settings_stats_and_domain_toggle_with_null_safety() {
+        // Null and empty string safety
+        assert_eq!(Zawra_Sieve_SetDomainEnabled(ptr::null(), 0), 0);
+        assert_eq!(Zawra_Sieve_IsDomainEnabled(ptr::null()), 1);
+
+        let empty = CString::new("").unwrap();
+        assert_eq!(Zawra_Sieve_SetDomainEnabled(empty.as_ptr(), 0), 0);
+        assert_eq!(Zawra_Sieve_IsDomainEnabled(empty.as_ptr()), 1);
+
+        // Domain toggle round-trip on an isolated test domain
+        let domain = CString::new("settings-ffi-test.example.org").unwrap();
+        let sub_url = CString::new("https://sub.settings-ffi-test.example.org/page").unwrap();
+        assert_eq!(Zawra_Sieve_IsDomainEnabled(domain.as_ptr()), 1);
+        assert_eq!(Zawra_Sieve_SetDomainEnabled(domain.as_ptr(), 0), 1);
+        assert_eq!(Zawra_Sieve_IsDomainEnabled(domain.as_ptr()), 0);
+        assert_eq!(Zawra_Sieve_IsDomainEnabled(sub_url.as_ptr()), 0);
+
+        // Re-enable domain and verify restored state
+        assert_eq!(Zawra_Sieve_SetDomainEnabled(domain.as_ptr(), 1), 1);
+        assert_eq!(Zawra_Sieve_IsDomainEnabled(domain.as_ptr()), 1);
+        assert_eq!(Zawra_Sieve_IsDomainEnabled(sub_url.as_ptr()), 1);
+
+        // Live stats getters reflect blocked and total requests via FFI
+        let total_before = Zawra_Sieve_GetTotalRequests();
+        let blocked_before = Zawra_Sieve_GetBlockedCount();
+
+        let ad_url = CString::new("https://googleads.g.doubleclick.net/pagead/ads").unwrap();
+        let source = CString::new("https://settings-ffi-test.example.org/").unwrap();
+        let script = CString::new("script").unwrap();
+        let get = CString::new("GET").unwrap();
+        assert_eq!(
+            Zawra_Sieve_CheckRequest(ad_url.as_ptr(), source.as_ptr(), script.as_ptr(), get.as_ptr()),
+            1
+        );
+
+        assert!(Zawra_Sieve_GetTotalRequests() > total_before);
+        assert!(Zawra_Sieve_GetBlockedCount() > blocked_before);
     }
 }

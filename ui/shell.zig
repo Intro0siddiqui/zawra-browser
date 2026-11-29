@@ -301,6 +301,9 @@ fn onPageMetadataChanged(tab_id: u32, maybe_uri: ?[]const u8, maybe_title: ?[]co
             if (maybe_uri) |uri| {
                 if (uri.len > 0) {
                     tab.setUrl(uri);
+                    if (!state_mod.isInternalPage(uri)) {
+                        shell.recordLastWebDomain(uri);
+                    }
                     if (tab.active) {
                         shell.omnibar.setText(uri);
                     }

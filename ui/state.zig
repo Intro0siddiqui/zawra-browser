@@ -224,6 +224,32 @@ pub fn isDownloadsPage(url: []const u8) bool {
     return std.mem.eql(u8, trimmed, "zawra://downloads");
 }
 
+pub fn isSettingsPage(url: []const u8) bool {
+    const trimmed = std.mem.trim(u8, url, " \t\r\n");
+    return std.mem.eql(u8, trimmed, "zawra://settings");
+}
+
+pub fn extractHost(url: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, url, " \t\r\n");
+    if (isInternalPage(trimmed)) return "";
+    var rest = trimmed;
+    if (std.mem.startsWith(u8, rest, "https://")) {
+        rest = rest[8..];
+    } else if (std.mem.startsWith(u8, rest, "http://")) {
+        rest = rest[7..];
+    } else {
+        return "";
+    }
+    var end: usize = rest.len;
+    for (rest, 0..) |ch, idx| {
+        if (ch == '/' or ch == '?' or ch == '#' or ch == ':') {
+            end = idx;
+            break;
+        }
+    }
+    return rest[0..end];
+}
+
 pub fn isInternalPage(url: []const u8) bool {
     const trimmed = std.mem.trim(u8, url, " \t\r\n");
     if (trimmed.len == 0) return true;
@@ -243,6 +269,7 @@ pub const FocusTarget = enum {
 pub const SearchEngine = enum {
     google,
     duckduckgo,
+    brave,
 };
 
 pub const TabItem = struct {
@@ -508,6 +535,16 @@ pub const ShellLayout = struct {
     downloads_page_item_rects: [16]Rect,
     downloads_page_item_count: usize,
 
+    // Settings Page (zawra://settings viewport)
+    settings_page_title_pos: [2]f32,
+    settings_page_subtitle_pos: [2]f32,
+    settings_sieve_card_rect: Rect,
+    settings_sieve_toggle_rect: Rect,
+    settings_appearance_card_rect: Rect,
+    settings_dark_mode_toggle_rect: Rect,
+    settings_search_card_rect: Rect,
+    settings_engine_rects: [3]Rect,
+
     // Notification pill
     notification_rect: Rect,
     notification_visible: bool,
@@ -557,6 +594,17 @@ pub const ShellState = struct {
 
     downloads: std.ArrayList(DownloadItem) = .empty,
     downloads_clear_hovered: bool = false,
+
+    settings_btn_hovered: bool = false,
+    web_dark_mode: bool = true,
+    last_web_domain_buf: [256]u8 = [_]u8{0} ** 256,
+    last_web_domain_len: usize = 0,
+    sieve_blocked_count: u64 = 0,
+    sieve_total_requests: u64 = 0,
+    sieve_domain_enabled: bool = true,
+    settings_sieve_toggle_hovered: bool = false,
+    settings_dark_mode_hovered: bool = false,
+    settings_engine_hovered: [3]bool = .{ false, false, false },
 
     start_search_hovered: bool = false,
     notification_text: []const u8 = "✨ Zawra Native Wayland UI Shell: Live WebKit DMA-BUF Engine",
@@ -737,12 +785,16 @@ pub const ShellState = struct {
                     } else if (isBookmarksPage(tab.getUrl())) {
                         self.focus = .none;
                         self.loadBookmarks();
+                    } else if (isSettingsPage(tab.getUrl())) {
+                        self.focus = .none;
+                        self.refreshSettingsState();
                     } else {
                         self.focus = .none;
                     }
                     wpe.setActiveTab(tab.id, false, vp.x, vp.y, vp.w, vp.h);
                 } else {
                     self.focus = .none;
+                    self.recordLastWebDomain(tab.getUrl());
                     wpe.setActiveTab(tab.id, !self.history_open, vp.x, vp.y, vp.w, vp.h);
                     if (wpe.isInitialized() and !wpe.tabHasLoaded(tab.id)) {
                         wpe.loadUrl(tab.getUrl());
@@ -824,7 +876,10 @@ pub const ShellState = struct {
                 .url = url,
                 .visit_time = entry.visit_time,
                 .hovered = false,
-            }) catch {};
+            }) catch |err| {
+                std.debug.print("[ZAWRA-STATE] loadRecentHistory append failed: {}\n", .{err});
+                break;
+            };
         }
     }
 
@@ -1087,6 +1142,7 @@ pub const ShellState = struct {
         const prefix = switch (engine) {
             .google => "https://www.google.com/search?q=",
             .duckduckgo => "https://duckduckgo.com/?q=",
+            .brave => "https://search.brave.com/search?q=",
         };
         var out_idx: usize = 0;
         @memcpy(buf[0..prefix.len], prefix);
@@ -1119,6 +1175,7 @@ pub const ShellState = struct {
         const is_hist = isHistoryPage(url);
         const is_bmark = isBookmarksPage(url);
         const is_dl = isDownloadsPage(url);
+        const is_settings = isSettingsPage(url);
 
         if (self.getActiveTab()) |tab| {
             tab.clearFavicon();
@@ -1131,6 +1188,8 @@ pub const ShellState = struct {
                 "Bookmarks"
             else if (is_dl)
                 "Downloads"
+            else if (is_settings)
+                "Settings"
             else if (is_internal)
                 url
             else
@@ -1148,8 +1207,11 @@ pub const ShellState = struct {
                 self.loadRecentHistory();
             } else if (is_bmark) {
                 self.loadBookmarks();
+            } else if (is_settings) {
+                self.refreshSettingsState();
             }
         } else {
+            self.recordLastWebDomain(url);
             var c_url: [512:0]u8 = undefined;
             const u_len = @min(url.len, 511);
             @memcpy(c_url[0..u_len], url[0..u_len]);
@@ -1174,6 +1236,58 @@ pub const ShellState = struct {
     pub fn syncNavState(self: *ShellState) void {
         self.can_go_back = wpe.canGoBack();
         self.can_go_forward = wpe.canGoForward();
+    }
+
+    pub fn getLastWebDomain(self: *const ShellState) []const u8 {
+        return self.last_web_domain_buf[0..self.last_web_domain_len];
+    }
+
+    pub fn recordLastWebDomain(self: *ShellState, url: []const u8) void {
+        const host = extractHost(url);
+        if (host.len == 0) return;
+        const copy_len = @min(host.len, self.last_web_domain_buf.len);
+        @memcpy(self.last_web_domain_buf[0..copy_len], host[0..copy_len]);
+        self.last_web_domain_len = copy_len;
+        self.sieve_domain_enabled = wpe.sieveIsDomainEnabled(self.getLastWebDomain());
+    }
+
+    pub fn refreshSettingsState(self: *ShellState) void {
+        self.sieve_blocked_count = wpe.sieveGetBlockedCount();
+        self.sieve_total_requests = wpe.sieveGetTotalRequests();
+        const domain = self.getLastWebDomain();
+        self.sieve_domain_enabled = if (domain.len > 0) wpe.sieveIsDomainEnabled(domain) else true;
+        self.ui_dirty = true;
+    }
+
+    pub fn toggleSieveForLastDomain(self: *ShellState) void {
+        const domain = self.getLastWebDomain();
+        if (domain.len == 0) return;
+        const next_enabled = !self.sieve_domain_enabled;
+        _ = wpe.sieveSetDomainEnabled(domain, next_enabled);
+        self.sieve_domain_enabled = wpe.sieveIsDomainEnabled(domain);
+        self.sieve_blocked_count = wpe.sieveGetBlockedCount();
+        self.sieve_total_requests = wpe.sieveGetTotalRequests();
+        self.ui_dirty = true;
+    }
+
+    pub fn toggleDarkMode(self: *ShellState) void {
+        self.web_dark_mode = !self.web_dark_mode;
+        wpe.setDarkMode(self.web_dark_mode);
+        self.ui_dirty = true;
+    }
+
+    pub fn setSearchEngine(self: *ShellState, engine: SearchEngine) void {
+        self.search_engine = engine;
+        self.ui_dirty = true;
+    }
+
+    pub fn cycleSearchEngine(self: *ShellState) void {
+        self.search_engine = switch (self.search_engine) {
+            .google => .duckduckgo,
+            .duckduckgo => .brave,
+            .brave => .google,
+        };
+        self.ui_dirty = true;
     }
 
     fn evdevToAscii(code: u32, shift: bool) ?u8 {
@@ -1281,22 +1395,74 @@ pub const ShellState = struct {
             return;
         }
 
-        // Ctrl+T opens new tab
+        // Ctrl+T opens new tab (zawra://start) and focuses omnibar
         if (is_ctrl and (key == 't' or key == 'T' or key == 20)) {
             self.ui_dirty = true;
-            self.addNewTab() catch {};
+            self.addNewTab() catch |err| {
+                std.debug.print("[ZAWRA-STATE] Ctrl+T addNewTab failed: {}\n", .{err});
+                return;
+            };
+            self.focus = .omnibar;
+            self.omnibar.focused = true;
             return;
         }
 
-        // Ctrl+W closes current tab
+        // Ctrl+W closes active tab
         if (is_ctrl and (key == 'w' or key == 'W' or key == 17)) {
             for (self.tabs.items, 0..) |tab, i| {
                 if (tab.active) {
                     self.ui_dirty = true;
-                    self.closeTab(i) catch {};
+                    self.closeTab(i) catch |err| {
+                        std.debug.print("[ZAWRA-STATE] Ctrl+W closeTab failed: {}\n", .{err});
+                    };
                     return;
                 }
             }
+            return;
+        }
+
+        // Ctrl+Tab / Ctrl+Shift+Tab cycles next / previous tab
+        if (is_ctrl and (key == 15 or key == '\t')) {
+            if (self.tabs.items.len > 1) {
+                var active_idx: usize = 0;
+                for (self.tabs.items, 0..) |tab, i| {
+                    if (tab.active) {
+                        active_idx = i;
+                        break;
+                    }
+                }
+                const next_idx = if (self.shift_pressed)
+                    (if (active_idx == 0) self.tabs.items.len - 1 else active_idx - 1)
+                else
+                    (active_idx + 1) % self.tabs.items.len;
+                self.setActiveTab(next_idx);
+            }
+            return;
+        }
+
+        // Ctrl+1..Ctrl+9 (evdev KEY_1=2 .. KEY_9=10) switches directly to tab index 0..8
+        if (is_ctrl and key >= 2 and key <= 10) {
+            const target_idx: usize = @intCast(key - 2);
+            if (target_idx < self.tabs.items.len) {
+                self.setActiveTab(target_idx);
+            }
+            return;
+        }
+
+        // Page zoom: Ctrl++ (KEY_EQUAL=13, KEY_KPPLUS=78), Ctrl+- (KEY_MINUS=12, KEY_KPMINUS=74), Ctrl+0 (KEY_0=11, KEY_KP0=82)
+        if (is_ctrl and (key == 13 or key == 78)) {
+            wpe.zoomIn();
+            self.ui_dirty = true;
+            return;
+        }
+        if (is_ctrl and (key == 12 or key == 74)) {
+            wpe.zoomOut();
+            self.ui_dirty = true;
+            return;
+        }
+        if (is_ctrl and (key == 11 or key == 82)) {
+            wpe.zoomReset();
+            self.ui_dirty = true;
             return;
         }
 
@@ -1704,7 +1870,30 @@ pub const ShellState = struct {
                         }
                     }
                 }
+            } else if (isSettingsPage(tab.getUrl())) {
+                const hov_sieve = self.layout.settings_sieve_toggle_rect.contains(mx, my);
+                if (self.settings_sieve_toggle_hovered != hov_sieve) {
+                    self.settings_sieve_toggle_hovered = hov_sieve;
+                    hover_changed = true;
+                }
+                const hov_dark = self.layout.settings_dark_mode_toggle_rect.contains(mx, my);
+                if (self.settings_dark_mode_hovered != hov_dark) {
+                    self.settings_dark_mode_hovered = hov_dark;
+                    hover_changed = true;
+                }
+                for (0..3) |i| {
+                    const hov_eng = self.layout.settings_engine_rects[i].contains(mx, my);
+                    if (self.settings_engine_hovered[i] != hov_eng) {
+                        self.settings_engine_hovered[i] = hov_eng;
+                        hover_changed = true;
+                    }
+                }
             }
+        }
+        const hov_settings_btn = !self.sidebar_collapsed and self.layout.settings_btn_rect.contains(mx, my);
+        if (self.settings_btn_hovered != hov_settings_btn) {
+            self.settings_btn_hovered = hov_settings_btn;
+            hover_changed = true;
         }
 
         if (hover_changed) {
@@ -1750,6 +1939,7 @@ pub const ShellState = struct {
             return;
         }
         if (self.layout.settings_btn_rect.contains(mx, my)) {
+            self.history_open = false;
             self.navigateToUrl("zawra://settings");
             return;
         }
@@ -1788,7 +1978,9 @@ pub const ShellState = struct {
 
         // Tab [+] button click
         if (self.layout.tab_new_btn_rect.contains(mx, my)) {
-            self.addNewTab() catch {};
+            self.addNewTab() catch |err| {
+                std.debug.print("[ZAWRA-STATE] tab [+] addNewTab failed: {}\n", .{err});
+            };
             return;
         }
 
@@ -1796,7 +1988,9 @@ pub const ShellState = struct {
         for (self.tabs.items, 0..) |_, i| {
             if (i < self.layout.tab_count) {
                 if (self.layout.tab_close_rects[i].contains(mx, my)) {
-                    self.closeTab(i) catch {};
+                    self.closeTab(i) catch |err| {
+                        std.debug.print("[ZAWRA-STATE] tab [x] closeTab failed: {}\n", .{err});
+                    };
                     return;
                 }
                 if (self.layout.tab_rects[i].contains(mx, my)) {
@@ -1880,6 +2074,22 @@ pub const ShellState = struct {
                 if (self.layout.downloads_page_clear_btn_rect.contains(mx, my)) {
                     self.clearCompletedDownloads();
                     return;
+                }
+            } else if (isSettingsPage(tab.getUrl())) {
+                if (self.layout.settings_sieve_toggle_rect.contains(mx, my)) {
+                    self.toggleSieveForLastDomain();
+                    return;
+                }
+                if (self.layout.settings_dark_mode_toggle_rect.contains(mx, my)) {
+                    self.toggleDarkMode();
+                    return;
+                }
+                const engines = [_]SearchEngine{ .google, .duckduckgo, .brave };
+                for (engines, 0..) |eng, i| {
+                    if (self.layout.settings_engine_rects[i].contains(mx, my)) {
+                        self.setSearchEngine(eng);
+                        return;
+                    }
                 }
             } else if (isStartPage(tab.getUrl())) {
                 // Search pills inside HUD
@@ -2239,6 +2449,41 @@ pub const ShellState = struct {
                 .y = iy,
                 .w = hp_w,
                 .h = 68.0,
+            };
+        }
+
+        // 13. Settings Page Layout (zawra://settings viewport)
+        self.layout.settings_page_title_pos = .{ hp_x, 50.0 };
+        self.layout.settings_page_subtitle_pos = .{ hp_x, 82.0 };
+
+        const sieve_card = Rect{ .x = hp_x, .y = 124.0, .w = hp_w, .h = 148.0 };
+        self.layout.settings_sieve_card_rect = sieve_card;
+        self.layout.settings_sieve_toggle_rect = Rect{
+            .x = sieve_card.x + sieve_card.w - 152.0,
+            .y = sieve_card.y + 98.0,
+            .w = 132.0,
+            .h = 34.0,
+        };
+
+        const appearance_card = Rect{ .x = hp_x, .y = 290.0, .w = hp_w, .h = 98.0 };
+        self.layout.settings_appearance_card_rect = appearance_card;
+        self.layout.settings_dark_mode_toggle_rect = Rect{
+            .x = appearance_card.x + appearance_card.w - 152.0,
+            .y = appearance_card.y + 32.0,
+            .w = 132.0,
+            .h = 34.0,
+        };
+
+        const search_card = Rect{ .x = hp_x, .y = 406.0, .w = hp_w, .h = 112.0 };
+        self.layout.settings_search_card_rect = search_card;
+        const eng_w: f32 = 148.0;
+        const eng_gap: f32 = 12.0;
+        for (0..3) |i| {
+            self.layout.settings_engine_rects[i] = Rect{
+                .x = search_card.x + 20.0 + @as(f32, @floatFromInt(i)) * (eng_w + eng_gap),
+                .y = search_card.y + 58.0,
+                .w = eng_w,
+                .h = 34.0,
             };
         }
     }
@@ -2753,4 +2998,168 @@ test "normaliseSearchOrUrl routes bare file extensions to search while keeping d
         "https://example.com/logo.png",
         ShellState.normaliseSearchOrUrl(&buf, "example.com/logo.png", .google),
     );
+}
+
+test "zawra://settings routing, Sieve FFI toggle, dark mode, and search engine selection" {
+    const allocator = std.testing.allocator;
+    wpe.resetMockSieveState();
+    wpe.mock_sieve_blocked_count = 42;
+    wpe.mock_sieve_total_requests = 310;
+    wpe.web_dark_mode = true;
+    const initial_dark_calls = wpe.test_dark_mode_calls;
+
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    // Visit a web page so last_web_domain is populated
+    state.navigateToUrl("https://news.ycombinator.com/newest");
+    try std.testing.expectEqualStrings("news.ycombinator.com", state.getLastWebDomain());
+
+    // Click sidebar footer Settings button -> routes to zawra://settings
+    const sbtn = state.layout.settings_btn_rect;
+    state.handleMouseDown(sbtn.x + 10.0, sbtn.y + 10.0);
+    const active = state.getActiveTab().?;
+    try std.testing.expectEqualStrings("zawra://settings", active.getUrl());
+    try std.testing.expectEqualStrings("Settings", active.getTitle());
+    try std.testing.expect(isInternalPage(active.getUrl()));
+    try std.testing.expect(isSettingsPage(active.getUrl()));
+    try std.testing.expectEqual(@as(u64, 42), state.sieve_blocked_count);
+    try std.testing.expectEqual(@as(u64, 310), state.sieve_total_requests);
+    try std.testing.expect(state.sieve_domain_enabled);
+
+    // Toggle Sieve domain off then back on via settings card button
+    const sieve_btn = state.layout.settings_sieve_toggle_rect;
+    state.handleMouseDown(sieve_btn.x + 10.0, sieve_btn.y + 10.0);
+    try std.testing.expect(!state.sieve_domain_enabled);
+    try std.testing.expect(!wpe.sieveIsDomainEnabled("news.ycombinator.com"));
+
+    state.handleMouseDown(sieve_btn.x + 10.0, sieve_btn.y + 10.0);
+    try std.testing.expect(state.sieve_domain_enabled);
+    try std.testing.expect(wpe.sieveIsDomainEnabled("news.ycombinator.com"));
+
+    // Toggle Web Dark Mode off then back on
+    const dark_btn = state.layout.settings_dark_mode_toggle_rect;
+    state.handleMouseDown(dark_btn.x + 10.0, dark_btn.y + 10.0);
+    try std.testing.expect(!state.web_dark_mode);
+    try std.testing.expect(!wpe.web_dark_mode);
+    try std.testing.expectEqual(initial_dark_calls + 1, wpe.test_dark_mode_calls);
+
+    state.handleMouseDown(dark_btn.x + 10.0, dark_btn.y + 10.0);
+    try std.testing.expect(state.web_dark_mode);
+    try std.testing.expect(wpe.web_dark_mode);
+    try std.testing.expectEqual(initial_dark_calls + 2, wpe.test_dark_mode_calls);
+
+    // Select Brave Search (index 2), then DuckDuckGo (index 1), then Google (index 0)
+    const brave_btn = state.layout.settings_engine_rects[2];
+    state.handleMouseDown(brave_btn.x + 10.0, brave_btn.y + 10.0);
+    try std.testing.expectEqual(SearchEngine.brave, state.search_engine);
+
+    var url_buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "https://search.brave.com/search?q=zig+wayland",
+        ShellState.normaliseSearchOrUrl(&url_buf, "zig wayland", state.search_engine),
+    );
+
+    const ddg_btn = state.layout.settings_engine_rects[1];
+    state.handleMouseDown(ddg_btn.x + 10.0, ddg_btn.y + 10.0);
+    try std.testing.expectEqual(SearchEngine.duckduckgo, state.search_engine);
+
+    const google_btn = state.layout.settings_engine_rects[0];
+    state.handleMouseDown(google_btn.x + 10.0, google_btn.y + 10.0);
+    try std.testing.expectEqual(SearchEngine.google, state.search_engine);
+}
+
+test "keyboard tab ergonomics: Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+1..9" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    // Ctrl+T opens new tab (zawra://start) and focuses omnibar
+    state.handleKey(20, true, true); // evdev KEY_T
+    try std.testing.expectEqual(@as(usize, 2), state.tabs.items.len);
+    try std.testing.expect(state.tabs.items[1].active);
+    try std.testing.expectEqualStrings("zawra://start", state.tabs.items[1].getUrl());
+    try std.testing.expectEqual(FocusTarget.omnibar, state.focus);
+    try std.testing.expect(state.omnibar.focused);
+
+    // Open a 3rd tab
+    state.handleKey(20, true, true);
+    try std.testing.expectEqual(@as(usize, 3), state.tabs.items.len);
+    try std.testing.expect(state.tabs.items[2].active);
+
+    // Ctrl+Tab wraps from tab 2 -> tab 0
+    state.handleKey(15, true, true); // evdev KEY_TAB
+    try std.testing.expect(state.tabs.items[0].active);
+
+    // Ctrl+Tab moves tab 0 -> tab 1
+    state.handleKey(15, true, true);
+    try std.testing.expect(state.tabs.items[1].active);
+
+    // Ctrl+Shift+Tab moves tab 1 -> tab 0, then wraps 0 -> 2
+    state.handleKey(42, true, false); // shift down
+    state.handleKey(15, true, true);
+    try std.testing.expect(state.tabs.items[0].active);
+    state.handleKey(15, true, true);
+    try std.testing.expect(state.tabs.items[2].active);
+    state.handleKey(42, false, false); // shift up
+
+    // Ctrl+1..Ctrl+9 direct tab selection (evdev 2..10)
+    state.handleKey(2, true, true); // Ctrl+1 -> index 0
+    try std.testing.expect(state.tabs.items[0].active);
+    state.handleKey(4, true, true); // Ctrl+3 -> index 2
+    try std.testing.expect(state.tabs.items[2].active);
+    state.handleKey(10, true, true); // Ctrl+9 -> out of range, stays on index 2
+    try std.testing.expect(state.tabs.items[2].active);
+
+    // Ctrl+W closes active tab (index 2 -> leaves 2 tabs)
+    state.handleKey(17, true, true); // evdev KEY_W
+    try std.testing.expectEqual(@as(usize, 2), state.tabs.items.len);
+    try std.testing.expect(state.tabs.items[1].active);
+}
+
+test "keyboard page zoom shortcuts: Ctrl++, Ctrl+-, Ctrl+0 and bounds clamping" {
+    const allocator = std.testing.allocator;
+    wpe.setZoomLevel(1.0);
+    const in_before = wpe.test_zoom_in_count;
+    const out_before = wpe.test_zoom_out_count;
+    const reset_before = wpe.test_zoom_reset_count;
+
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    // Ctrl+= (evdev 13) zooms in +0.1 -> 1.1
+    state.handleKey(13, true, true);
+    try std.testing.expectEqual(in_before + 1, wpe.test_zoom_in_count);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.1), wpe.getZoomLevel(), 0.001);
+
+    // Ctrl+KP+ (evdev 78) zooms in +0.1 -> 1.2
+    state.handleKey(78, true, true);
+    try std.testing.expectEqual(in_before + 2, wpe.test_zoom_in_count);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.2), wpe.getZoomLevel(), 0.001);
+
+    // Ctrl+- (evdev 12) and Ctrl+KP- (evdev 74) zoom out -> 1.0
+    state.handleKey(12, true, true);
+    state.handleKey(74, true, true);
+    try std.testing.expectEqual(out_before + 2, wpe.test_zoom_out_count);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), wpe.getZoomLevel(), 0.001);
+
+    // Upper clamp at 3.0
+    wpe.setZoomLevel(3.0);
+    state.handleKey(13, true, true);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.0), wpe.getZoomLevel(), 0.001);
+
+    // Lower clamp at 0.5
+    wpe.setZoomLevel(0.5);
+    state.handleKey(12, true, true);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), wpe.getZoomLevel(), 0.001);
+
+    // Ctrl+0 (evdev 11) and Ctrl+KP0 (evdev 82) reset to 1.0
+    state.handleKey(11, true, true);
+    try std.testing.expectEqual(reset_before + 1, wpe.test_zoom_reset_count);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), wpe.getZoomLevel(), 0.001);
+
+    wpe.setZoomLevel(1.5);
+    state.handleKey(82, true, true);
+    try std.testing.expectEqual(reset_before + 2, wpe.test_zoom_reset_count);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), wpe.getZoomLevel(), 0.001);
 }

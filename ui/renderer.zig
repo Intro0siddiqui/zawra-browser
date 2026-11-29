@@ -1286,9 +1286,14 @@ pub const UIRenderer = struct {
                 const rail_y = 12.0 + @as(f32, @floatFromInt(i)) * 32.0;
                 const rail_rect = state_mod.Rect{ .x = 6.0, .y = rail_y, .w = 24.0, .h = 24.0 };
                 if (tab.active) {
-                    self.drawRoundedRect(rail_rect, 6.0, state_mod.Color.active_bg, 1.0, state_mod.Color.accent_amber);
+                    const active_fill = if (tab.is_private) state_mod.Color.private_bg else state_mod.Color.active_bg;
+                    const active_border = if (tab.is_private) state_mod.Color.private_violet else state_mod.Color.accent_amber;
+                    self.drawRoundedRect(rail_rect, 6.0, active_fill, 1.0, active_border);
                 } else if (tab.hovered) {
-                    self.drawRoundedRect(rail_rect, 6.0, state_mod.Color.hover_bg, 1.0, state_mod.Color.border_pill);
+                    const hov_border = if (tab.is_private) state_mod.Color.private_border else state_mod.Color.border_pill;
+                    self.drawRoundedRect(rail_rect, 6.0, state_mod.Color.hover_bg, 1.0, hov_border);
+                } else if (tab.is_private) {
+                    self.drawRoundedRect(rail_rect, 6.0, state_mod.Color.private_bg, 1.0, state_mod.Color.private_border);
                 }
                 const icon_rect = state_mod.Rect{ .x = rail_rect.x + 2.0, .y = rail_rect.y + 2.0, .w = 20.0, .h = 20.0 };
                 if (tab.has_favicon) {
@@ -1333,14 +1338,31 @@ pub const UIRenderer = struct {
         self.drawText("r", state.layout.nav_reload_rect.x + 8.0, state.layout.nav_reload_rect.y + 4.0, reload_text, 0.85);
 
         // ── 6. Omnibar / Address Container ──────────────────────────────────────────
+        const active_is_private = if (active_tab) |t| t.is_private else false;
+        const omnibar_fill = if (active_is_private) [4]f32{ 0.085, 0.055, 0.145, 1.0 } else state_mod.Color.bg_dark;
+        const omnibar_border = if (active_is_private)
+            (if (state.focus == .omnibar) state_mod.Color.private_violet else state_mod.Color.private_border)
+        else
+            (if (state.focus == .omnibar) state_mod.Color.accent_amber else state_mod.Color.border_subtle);
         self.drawRoundedRect(
             state.layout.omnibar_rect,
             16.0,
-            state_mod.Color.bg_dark,
-            1.0,
-            if (state.focus == .omnibar) state_mod.Color.accent_amber else state_mod.Color.border_subtle,
+            omnibar_fill,
+            if (active_is_private or state.focus == .omnibar) 1.3 else 1.0,
+            omnibar_border,
         );
-        self.drawSearchIcon(state.layout.search_icon_rect);
+        if (active_is_private) {
+            const pbadge = state_mod.Rect{
+                .x = state.layout.omnibar_rect.x + 7.0,
+                .y = state.layout.omnibar_rect.y + 8.0,
+                .w = 22.0,
+                .h = 18.0,
+            };
+            self.drawRoundedRect(pbadge, 5.0, state_mod.Color.private_bg, 1.0, state_mod.Color.private_violet);
+            self.drawText("P", pbadge.x + 7.0, pbadge.y + 2.0, state_mod.Color.private_text, 0.72);
+        } else {
+            self.drawSearchIcon(state.layout.search_icon_rect);
+        }
 
         const omnibar_text = state.omnibar.getText();
         if (omnibar_text.len > 0) {
@@ -1385,6 +1407,49 @@ pub const UIRenderer = struct {
         else
             state_mod.Color.text_muted;
         self.drawStarIcon(state.layout.omnibar_star_rect, state.is_current_bookmarked, star_color);
+
+        // ── 6b. Find in Page Bar (inside sidebar, x < 260) ─────────────────────────
+        if (state.find_open) {
+            const frect = state.layout.find_bar_rect;
+            const f_focused = (state.focus == .find_bar);
+            self.drawRoundedRect(
+                frect,
+                8.0,
+                state_mod.Color.bg_dark,
+                if (f_focused) 1.4 else 1.0,
+                if (f_focused) state_mod.Color.accent_amber else state_mod.Color.border_pill,
+            );
+            const find_text = state.getFindText();
+            const ftx = frect.x + 8.0;
+            const fty = frect.y + 7.0;
+            const max_find_w = state.layout.find_prev_rect.x - ftx - 6.0;
+            if (find_text.len > 0) {
+                var start_idx: usize = 0;
+                while (start_idx < find_text.len and font.getTextWidth(find_text[start_idx..], 0.78) > max_find_w - 8.0) : (start_idx += 1) {}
+                const vis = find_text[start_idx..];
+                self.drawText(vis, ftx, fty, state_mod.Color.text_white, 0.78);
+                if (f_focused) {
+                    const fw = font.getTextWidth(vis, 0.78);
+                    self.drawText("|", ftx + fw + 1.0, fty, state_mod.Color.accent_amber, 0.78);
+                }
+            } else {
+                if (f_focused) {
+                    self.drawText("|", ftx, fty, state_mod.Color.accent_amber, 0.78);
+                    self.drawText("Find in page...", ftx + 7.0, fty, state_mod.Color.text_muted, 0.75);
+                } else {
+                    self.drawText("Find in page...", ftx, fty, state_mod.Color.text_muted, 0.75);
+                }
+            }
+            const prev_r = state.layout.find_prev_rect;
+            self.drawRoundedRect(prev_r, 4.0, state_mod.Color.pill_bg, 1.0, state_mod.Color.border_subtle);
+            self.drawText("<", prev_r.x + 5.0, prev_r.y + 2.0, state_mod.Color.text_gold, 0.75);
+            const next_r = state.layout.find_next_rect;
+            self.drawRoundedRect(next_r, 4.0, state_mod.Color.pill_bg, 1.0, state_mod.Color.border_subtle);
+            self.drawText(">", next_r.x + 5.0, next_r.y + 2.0, state_mod.Color.text_gold, 0.75);
+            const close_r = state.layout.find_close_rect;
+            self.drawRoundedRect(close_r, 4.0, state_mod.Color.pill_bg, 1.0, state_mod.Color.border_subtle);
+            self.drawText("x", close_r.x + 5.0, close_r.y + 2.0, state_mod.Color.text_muted, 0.75);
+        }
 
         // ── 7. Navigation Explore Section ───────────────────────────────────────────
         self.drawText("Explore", state.layout.explore_heading_pos[0], state.layout.explore_heading_pos[1], state_mod.Color.text_muted, 0.75);
@@ -1436,13 +1501,24 @@ pub const UIRenderer = struct {
                 const crect = state.layout.tab_close_rects[i];
 
                 if (tab.active) {
-                    // Active Tab Capsule with glowing copper/amber halo outline (#e59a38)
-                    self.drawHalo(trect, 8.0, state_mod.Color.accent_amber, 6.0);
-                    self.drawRoundedRect(trect, 8.0, .{ 0.90, 0.60, 0.22, 0.15 }, 1.5, state_mod.Color.accent_amber);
+                    if (tab.is_private) {
+                        // Active Private Tab Capsule with violet halo outline (#a855f7)
+                        self.drawHalo(trect, 8.0, state_mod.Color.private_violet, 6.0);
+                        self.drawRoundedRect(trect, 8.0, state_mod.Color.private_bg, 1.5, state_mod.Color.private_violet);
+                    } else {
+                        // Active Tab Capsule with glowing copper/amber halo outline (#e59a38)
+                        self.drawHalo(trect, 8.0, state_mod.Color.accent_amber, 6.0);
+                        self.drawRoundedRect(trect, 8.0, .{ 0.90, 0.60, 0.22, 0.15 }, 1.5, state_mod.Color.accent_amber);
+                    }
                 } else {
-                    // Inactive tabs: subtle rounded rectangle pills with dark borders
+                    // Inactive tabs: subtle rounded rectangle pills with dark or violet borders
                     const bg_col = if (tab.hovered) state_mod.Color.hover_bg else state_mod.Color.bg_dark;
-                    const border_col = if (tab.hovered) state_mod.Color.border_pill else state_mod.Color.border_subtle;
+                    const border_col = if (tab.is_private)
+                        state_mod.Color.private_border
+                    else if (tab.hovered)
+                        state_mod.Color.border_pill
+                    else
+                        state_mod.Color.border_subtle;
                     self.drawRoundedRect(trect, 6.0, bg_col, 1.0, border_col);
                 }
 
@@ -1459,10 +1535,22 @@ pub const UIRenderer = struct {
                     self.drawTabLetterBadge(fav_rect, &tab);
                 }
 
+                var title_x = trect.x + 30.0;
+                if (tab.is_private) {
+                    const p_rect = state_mod.Rect{
+                        .x = trect.x + 28.0,
+                        .y = trect.y + 7.0,
+                        .w = 24.0,
+                        .h = 18.0,
+                    };
+                    self.drawRoundedRect(p_rect, 4.0, state_mod.Color.private_bg, 1.0, state_mod.Color.private_violet);
+                    self.drawText("[P]", p_rect.x + 3.0, p_rect.y + 2.0, state_mod.Color.private_text, 0.68);
+                    title_x = p_rect.x + p_rect.w + 5.0;
+                }
+
                 // Tab Title (pixel-measured and truncated to fit before close button)
                 const col = if (tab.active) state_mod.Color.text_white else (if (tab.hovered) state_mod.Color.text_white else state_mod.Color.text_muted);
                 const title = tab.getTitle();
-                const title_x = trect.x + 30.0;
                 const max_title_w = crect.x - title_x - 6.0;
                 if (font.getTextWidth(title, 0.8) <= max_title_w) {
                     self.drawText(title, title_x, trect.y + 8.0, col, 0.8);
@@ -1511,6 +1599,36 @@ pub const UIRenderer = struct {
         const c_border = if (state.collapse_btn_hovered) state_mod.Color.border_pill else state_mod.Color.border_subtle;
         self.drawRoundedRect(crect, 4.0, c_bg, 1.0, c_border);
         self.drawText("Collapse", crect.x + 8.0, crect.y + 6.0, if (state.collapse_btn_hovered) state_mod.Color.text_gold else state_mod.Color.text_muted, 0.75);
+
+        // ── 9b. Omnibar Autocomplete Suggestion List (inside sidebar, x < 260) ─────
+        if (state.omnibar.focused and state.autocomplete_count > 0) {
+            const ac_box = state.layout.autocomplete_container_rect;
+            const ac_border = if (active_is_private) state_mod.Color.private_violet else state_mod.Color.accent_amber;
+            self.drawDropShadow(ac_box, 8.0, 4.0, 10.0, 0.55);
+            self.drawRoundedRect(ac_box, 8.0, .{ 0.043, 0.063, 0.106, 0.98 }, 1.2, ac_border);
+            for (0..state.autocomplete_count) |i| {
+                const item = &state.autocomplete_items[i];
+                const irect = state.layout.autocomplete_item_rects[i];
+                const is_sel = (state.autocomplete_selected != null and state.autocomplete_selected.? == i);
+                const is_hov = (state.autocomplete_hovered != null and state.autocomplete_hovered.? == i);
+                if (is_sel or is_hov) {
+                    const row_bg = if (active_is_private) state_mod.Color.private_bg else state_mod.Color.active_bg;
+                    const row_border = if (active_is_private) state_mod.Color.private_violet else state_mod.Color.accent_amber;
+                    self.drawRoundedRect(irect, 6.0, row_bg, 1.0, row_border);
+                } else {
+                    self.drawRoundedRect(irect, 6.0, state_mod.Color.pill_bg, 0.0, .{ 0, 0, 0, 0 });
+                }
+                const src_tag: []const u8 = if (item.source == .bookmark) "*" else "H";
+                const src_col = if (item.source == .bookmark) state_mod.Color.accent_amber else state_mod.Color.text_muted;
+                self.drawText(src_tag, irect.x + 6.0, irect.y + 4.0, src_col, 0.74);
+                const t_full = item.getTitle();
+                const t_slice = if (t_full.len > 24) t_full[0..24] else t_full;
+                self.drawText(t_slice, irect.x + 18.0, irect.y + 3.0, if (is_sel or is_hov) state_mod.Color.text_gold else state_mod.Color.text_white, 0.74);
+                const u_full = item.getUrl();
+                const u_slice = if (u_full.len > 28) u_full[0..28] else u_full;
+                self.drawText(u_slice, irect.x + 18.0, irect.y + 18.0, state_mod.Color.text_muted, 0.64);
+            }
+        }
         }
 
         // ── 10. Slide-out Glassmorphic History Drawer ───────────────────────────────

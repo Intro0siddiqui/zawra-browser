@@ -3,6 +3,7 @@ const zgraphics = @import("lib");
 const shaders = @import("shaders");
 const font = @import("font.zig");
 const state_mod = @import("state.zig");
+const wpe = @import("wpe.zig");
 
 /// Single-window global UIRenderer pointer used by the C-ABI `wpeTextureCallback`.
 /// Ownership is single-instance: `setGlobalUIRenderer` guards against overwriting
@@ -631,6 +632,29 @@ pub const UIRenderer = struct {
         );
     }
 
+    pub fn drawSettingsIcon(self: *UIRenderer, rect: state_mod.Rect, color: [4]f32) void {
+        const cx = rect.x + rect.w * 0.5;
+        const cy = rect.y + rect.h * 0.5;
+        // Outer gear ring
+        self.drawRoundedRect(rect, rect.w * 0.5, .{ 0, 0, 0, 0 }, 2.0, color);
+        // Inner core ring
+        const inner = rect.w * 0.36;
+        self.drawRoundedRect(
+            state_mod.Rect{ .x = cx - inner * 0.5, .y = cy - inner * 0.5, .w = inner, .h = inner },
+            inner * 0.5,
+            .{ 0, 0, 0, 0 },
+            1.8,
+            color,
+        );
+        // 4 cardinal gear teeth
+        const tooth_w: f32 = 3.0;
+        const tooth_h: f32 = 4.0;
+        self.drawRoundedRect(state_mod.Rect{ .x = cx - tooth_w * 0.5, .y = rect.y - 2.0, .w = tooth_w, .h = tooth_h }, 1.0, color, 0.0, .{ 0, 0, 0, 0 });
+        self.drawRoundedRect(state_mod.Rect{ .x = cx - tooth_w * 0.5, .y = rect.y + rect.h - 2.0, .w = tooth_w, .h = tooth_h }, 1.0, color, 0.0, .{ 0, 0, 0, 0 });
+        self.drawRoundedRect(state_mod.Rect{ .x = rect.x - 2.0, .y = cy - tooth_w * 0.5, .w = tooth_h, .h = tooth_w }, 1.0, color, 0.0, .{ 0, 0, 0, 0 });
+        self.drawRoundedRect(state_mod.Rect{ .x = rect.x + rect.w - 2.0, .y = cy - tooth_w * 0.5, .w = tooth_h, .h = tooth_w }, 1.0, color, 0.0, .{ 0, 0, 0, 0 });
+    }
+
     fn formatByteSize(buf: *[32]u8, bytes: u64) []const u8 {
         if (bytes >= 1024 * 1024 * 1024) {
             const gb = @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0 * 1024.0);
@@ -679,6 +703,7 @@ pub const UIRenderer = struct {
         const is_history = state_mod.isHistoryPage(active_url);
         const is_bookmarks = state_mod.isBookmarksPage(active_url);
         const is_downloads = state_mod.isDownloadsPage(active_url);
+        const is_settings = state_mod.isSettingsPage(active_url);
         const is_internal = state_mod.isInternalPage(active_url);
         const active_tex = self.wpe_texture orelse zgraphics.ZG_GetWpeTexture();
         const wpe_vertex_count: u32 = 0;
@@ -1024,6 +1049,121 @@ pub const UIRenderer = struct {
                     self.drawText(badge_text, badge_rect.x + 8.0, badge_rect.y + 4.0, badge_col, 0.72);
                 }
             }
+        } else if (is_settings) {
+            // ── Settings Viewport Canvas (zawra://settings) ──────────────────────
+            self.drawTexturedQuad(vp, font.AtlasUV.circuit_bg, .{ 1.0, 1.0, 1.0, 1.0 }, 0.0);
+
+            const title_x = state.layout.settings_page_title_pos[0];
+            const title_y = state.layout.settings_page_title_pos[1];
+            self.drawSettingsIcon(state_mod.Rect{ .x = title_x, .y = title_y - 2.0, .w = 24.0, .h = 24.0 }, state_mod.Color.accent_amber);
+            self.drawText("Settings", title_x + 34.0, title_y, state_mod.Color.text_gold, 1.6);
+
+            const sub_x = state.layout.settings_page_subtitle_pos[0];
+            const sub_y = state.layout.settings_page_subtitle_pos[1];
+            self.drawText("Privacy, appearance, and search preferences", sub_x + 34.0, sub_y, state_mod.Color.text_muted, 0.85);
+
+            // Section 1: Zawra Sieve (Ad & Tracker Filter)
+            const sieve_card = state.layout.settings_sieve_card_rect;
+            self.drawDropShadow(sieve_card, 10.0, 4.0, 10.0, 0.35);
+            self.drawGlassCard(sieve_card, 10.0, state_mod.Color.sidebar_bg, 1.0, state_mod.Color.border_subtle);
+            self.drawText("Zawra Sieve - Ad & Tracker Filter", sieve_card.x + 20.0, sieve_card.y + 14.0, state_mod.Color.text_gold, 1.0);
+            self.drawText("Live network & cosmetic filter engine", sieve_card.x + 20.0, sieve_card.y + 34.0, state_mod.Color.text_muted, 0.76);
+
+            const blocked_count = wpe.sieveGetBlockedCount();
+            const total_count = wpe.sieveGetTotalRequests();
+            var blocked_buf: [64]u8 = undefined;
+            const blocked_str: []const u8 = std.fmt.bufPrint(&blocked_buf, "Blocked: {d}", .{blocked_count}) catch "Blocked: 0";
+            var total_buf: [64]u8 = undefined;
+            const total_str: []const u8 = std.fmt.bufPrint(&total_buf, "Total Requests: {d}", .{total_count}) catch "Total Requests: 0";
+
+            const stat_w: f32 = @min(220.0, (sieve_card.w - 56.0) * 0.5);
+            const blocked_pill = state_mod.Rect{ .x = sieve_card.x + 20.0, .y = sieve_card.y + 56.0, .w = stat_w, .h = 30.0 };
+            const total_pill = state_mod.Rect{ .x = blocked_pill.x + stat_w + 12.0, .y = sieve_card.y + 56.0, .w = stat_w, .h = 30.0 };
+            self.drawRoundedRect(blocked_pill, 6.0, state_mod.Color.pill_bg, 1.0, state_mod.Color.accent_amber);
+            self.drawText(blocked_str, blocked_pill.x + 12.0, blocked_pill.y + 7.0, state_mod.Color.text_gold, 0.80);
+            self.drawRoundedRect(total_pill, 6.0, state_mod.Color.pill_bg, 1.0, state_mod.Color.border_subtle);
+            self.drawText(total_str, total_pill.x + 12.0, total_pill.y + 7.0, state_mod.Color.text_white, 0.80);
+
+            const recent_domain = state.getLastWebDomain();
+            var domain_buf: [128]u8 = undefined;
+            const domain_label: []const u8 = if (recent_domain.len > 0)
+                (std.fmt.bufPrint(&domain_buf, "Recent site: {s}", .{recent_domain[0..@min(recent_domain.len, 64)]}) catch "Recent site")
+            else
+                "Recent site: No web domain visited yet";
+            self.drawText(domain_label, sieve_card.x + 20.0, sieve_card.y + 106.0, state_mod.Color.text_white, 0.82);
+
+            const stog = state.layout.settings_sieve_toggle_rect;
+            const stog_hov = state.settings_sieve_toggle_hovered;
+            const has_domain = recent_domain.len > 0;
+            const sieve_on = has_domain and state.sieve_domain_enabled;
+            const stog_border = if (!has_domain)
+                state_mod.Color.border_subtle
+            else if (sieve_on)
+                state_mod.Color.dot_maximize
+            else
+                state_mod.Color.dot_close;
+            const stog_bg = if (stog_hov and has_domain) state_mod.Color.hover_bg else state_mod.Color.pill_bg;
+            self.drawRoundedRect(stog, 6.0, stog_bg, 1.2, stog_border);
+            const stog_text: []const u8 = if (!has_domain) "No Site" else if (sieve_on) "Shield: ON" else "Shield: OFF";
+            const stog_text_col = if (!has_domain)
+                state_mod.Color.text_muted
+            else if (sieve_on)
+                state_mod.Color.dot_maximize
+            else
+                state_mod.Color.dot_close;
+            self.drawText(stog_text, stog.x + 16.0, stog.y + 9.0, stog_text_col, 0.82);
+
+            // Section 2: Appearance (Web Dark Mode)
+            const app_card = state.layout.settings_appearance_card_rect;
+            self.drawDropShadow(app_card, 10.0, 4.0, 10.0, 0.35);
+            self.drawGlassCard(app_card, 10.0, state_mod.Color.sidebar_bg, 1.0, state_mod.Color.border_subtle);
+            self.drawText("Appearance", app_card.x + 20.0, app_card.y + 18.0, state_mod.Color.text_gold, 1.0);
+            self.drawText("Web Dark Mode (prefers-color-scheme: dark)", app_card.x + 20.0, app_card.y + 44.0, state_mod.Color.text_muted, 0.80);
+
+            const dtog = state.layout.settings_dark_mode_toggle_rect;
+            const dtog_hov = state.settings_dark_mode_hovered;
+            const dtog_border = if (state.web_dark_mode or dtog_hov) state_mod.Color.accent_amber else state_mod.Color.border_subtle;
+            const dtog_bg = if (dtog_hov) state_mod.Color.hover_bg else state_mod.Color.pill_bg;
+            self.drawRoundedRect(dtog, 6.0, dtog_bg, 1.2, dtog_border);
+            self.drawText(
+                if (state.web_dark_mode) @as([]const u8, "Dark: ON") else @as([]const u8, "Dark: OFF"),
+                dtog.x + 24.0,
+                dtog.y + 9.0,
+                if (state.web_dark_mode) state_mod.Color.text_gold else state_mod.Color.text_muted,
+                0.82,
+            );
+
+            // Section 3: Search Engine
+            const eng_card = state.layout.settings_search_card_rect;
+            self.drawDropShadow(eng_card, 10.0, 4.0, 10.0, 0.35);
+            self.drawGlassCard(eng_card, 10.0, state_mod.Color.sidebar_bg, 1.0, state_mod.Color.border_subtle);
+            self.drawText("Search Engine", eng_card.x + 20.0, eng_card.y + 16.0, state_mod.Color.text_gold, 1.0);
+            self.drawText("Default engine for omnibar and Start Page queries", eng_card.x + 20.0, eng_card.y + 36.0, state_mod.Color.text_muted, 0.76);
+
+            const engine_defs = [_]struct { eng: state_mod.SearchEngine, label: []const u8 }{
+                .{ .eng = .google, .label = "Google" },
+                .{ .eng = .duckduckgo, .label = "DuckDuckGo" },
+                .{ .eng = .brave, .label = "Brave Search" },
+            };
+            for (engine_defs, 0..) |item, i| {
+                const erect = state.layout.settings_engine_rects[i];
+                const selected = (state.search_engine == item.eng);
+                const hov = state.settings_engine_hovered[i];
+                self.drawRoundedRect(
+                    erect,
+                    6.0,
+                    if (selected or hov) state_mod.Color.hover_bg else state_mod.Color.pill_bg,
+                    if (selected) 1.5 else 1.0,
+                    if (selected) state_mod.Color.accent_amber else if (hov) state_mod.Color.border_pill else state_mod.Color.border_subtle,
+                );
+                self.drawText(
+                    item.label,
+                    erect.x + 16.0,
+                    erect.y + 9.0,
+                    if (selected) state_mod.Color.text_gold else state_mod.Color.text_white,
+                    0.82,
+                );
+            }
         } else {
             // ── 1. Start Page Viewport Canvas (zawra://start) ────────────────────────
             // Draw glowing dark cybernetic circuit board texture across viewport
@@ -1355,8 +1495,15 @@ pub const UIRenderer = struct {
 
         // Settings button
         const srect = state.layout.settings_btn_rect;
-        self.drawRoundedRect(srect, 4.0, state_mod.Color.bg_dark, 1.0, state_mod.Color.border_subtle);
-        self.drawText("Settings", srect.x + 10.0, srect.y + 6.0, state_mod.Color.text_muted, 0.75);
+        const s_active = is_settings or state.settings_btn_hovered;
+        self.drawRoundedRect(
+            srect,
+            4.0,
+            if (s_active) state_mod.Color.hover_bg else state_mod.Color.bg_dark,
+            1.0,
+            if (s_active) state_mod.Color.border_pill else state_mod.Color.border_subtle,
+        );
+        self.drawText("Settings", srect.x + 10.0, srect.y + 6.0, if (s_active) state_mod.Color.text_gold else state_mod.Color.text_muted, 0.75);
 
         // Collapse button (Ctrl+B)
         const crect = state.layout.collapse_btn_rect;

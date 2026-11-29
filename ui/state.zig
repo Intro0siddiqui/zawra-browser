@@ -648,6 +648,16 @@ pub const ShellState = struct {
         return self.addNewTab();
     }
 
+    fn getViewportCoords(self: *const ShellState) struct { x: i32, y: i32, w: u32, h: u32 } {
+        const vp = self.layout.viewport_rect;
+        return .{
+            .x = @intFromFloat(vp.x),
+            .y = @intFromFloat(vp.y),
+            .w = if (vp.w > 0) @intFromFloat(vp.w) else 1,
+            .h = if (vp.h > 0) @intFromFloat(vp.h) else 1,
+        };
+    }
+
     pub fn addNewTab(self: *ShellState) !void {
         self.ui_dirty = true;
         var tab = TabItem{
@@ -658,6 +668,12 @@ pub const ShellState = struct {
         tab.setTitle("New Tab");
         self.next_tab_id += 1;
         try self.tabs.append(self.allocator, tab);
+        if (wpe.isInitialized()) {
+            const vp = self.getViewportCoords();
+            wpe.createTabView(tab.id, vp.x, vp.y, vp.w, vp.h) catch |err| {
+                std.debug.print("[ZAWRA-STATE] createTabView({d}) failed: {}\n", .{ tab.id, err });
+            };
+        }
         self.setActiveTab(self.tabs.items.len - 1);
     }
 
@@ -671,13 +687,21 @@ pub const ShellState = struct {
         tab.setTitle(title);
         self.next_tab_id += 1;
         try self.tabs.append(self.allocator, tab);
+        if (wpe.isInitialized()) {
+            const vp = self.getViewportCoords();
+            wpe.createTabView(tab.id, vp.x, vp.y, vp.w, vp.h) catch |err| {
+                std.debug.print("[ZAWRA-STATE] createTabView({d}) failed: {}\n", .{ tab.id, err });
+            };
+        }
         self.recomputeLayout();
     }
 
     pub fn closeTab(self: *ShellState, index: usize) !void {
         self.ui_dirty = true;
         if (index >= self.tabs.items.len) return;
+        const closed_tab_id = self.tabs.items[index].id;
         const was_active = self.tabs.items[index].active;
+        wpe.destroyTabView(closed_tab_id);
         _ = self.tabs.orderedRemove(index);
 
         if (self.tabs.items.len == 0) {
@@ -690,10 +714,15 @@ pub const ShellState = struct {
         }
     }
 
+    pub fn switchToTab(self: *ShellState, index: usize) void {
+        self.setActiveTab(index);
+    }
+
     pub fn setActiveTab(self: *ShellState, index: usize) void {
         self.ui_dirty = true;
         if (index >= self.tabs.items.len) return;
         if (self.tabs.items[index].active) return; // Already active: never reload or cancel in-flight navigation
+        const vp = self.getViewportCoords();
         for (self.tabs.items, 0..) |*tab, i| {
             tab.active = (i == index);
             if (i == index) {
@@ -711,15 +740,17 @@ pub const ShellState = struct {
                     } else {
                         self.focus = .none;
                     }
-                    wpe.setSubsurfaceVisible(false);
-                    wpe.detachSubsurfaceBuffer();
+                    wpe.setActiveTab(tab.id, false, vp.x, vp.y, vp.w, vp.h);
                 } else {
                     self.focus = .none;
-                    wpe.setSubsurfaceVisible(true);
-                    wpe.loadUrl(tab.getUrl());
+                    wpe.setActiveTab(tab.id, !self.history_open, vp.x, vp.y, vp.w, vp.h);
+                    if (wpe.isInitialized() and !wpe.tabHasLoaded(tab.id)) {
+                        wpe.loadUrl(tab.getUrl());
+                    }
                 }
             }
         }
+        self.syncNavState();
         self.refreshBookmarkStatus();
         self.recomputeLayout();
     }
@@ -1010,6 +1041,21 @@ pub const ShellState = struct {
         return count;
     }
 
+    fn hasCommonFileExtension(token: []const u8) bool {
+        const dot_idx = std.mem.lastIndexOfScalar(u8, token, '.') orelse return false;
+        const ext = token[dot_idx..];
+        const file_exts = [_][]const u8{
+            ".png",  ".jpg",  ".jpeg", ".gif",  ".webp", ".svg",  ".ico",
+            ".pdf",  ".zip",  ".tar",  ".gz",   ".txt",  ".md",   ".rs",
+            ".zig",  ".c",    ".cpp",  ".h",    ".py",   ".js",   ".ts",
+            ".json", ".toml", ".html", ".css",  ".mp3",  ".mp4",  ".wav",
+        };
+        for (file_exts) |candidate| {
+            if (std.ascii.eqlIgnoreCase(ext, candidate)) return true;
+        }
+        return false;
+    }
+
     pub fn normaliseSearchOrUrl(buf: *[512]u8, input: []const u8, engine: SearchEngine) []const u8 {
         const trimmed = std.mem.trim(u8, input, " \t\r\n");
         if (trimmed.len == 0) return "";
@@ -1027,8 +1073,10 @@ pub const ShellState = struct {
 
         const has_space = std.mem.indexOfScalar(u8, trimmed, ' ') != null;
         const has_dot = std.mem.indexOfScalar(u8, trimmed, '.') != null;
+        const has_slash = std.mem.indexOfScalar(u8, trimmed, '/') != null;
+        const is_bare_file = !has_slash and hasCommonFileExtension(trimmed);
 
-        if (!has_space and has_dot) {
+        if (!has_space and has_dot and !is_bare_file) {
             const prefix = "https://";
             const copy_len = @min(trimmed.len, buf.len - prefix.len);
             @memcpy(buf[0..prefix.len], prefix);
@@ -1115,8 +1163,8 @@ pub const ShellState = struct {
 
             _ = recordHistory(&c_url, &c_title);
 
-            wpe.setSubsurfaceVisible(true);
             wpe.loadUrl(url);
+            wpe.setSubsurfaceVisible(!self.history_open);
         }
         self.refreshBookmarkStatus();
         self.syncNavState();
@@ -2661,4 +2709,48 @@ test "downloads tracking, active count, and Clear Completed" {
     const clr = state.layout.downloads_page_clear_btn_rect;
     state.handleMouseDown(clr.x + 5.0, clr.y + 5.0);
     try std.testing.expectEqual(@as(usize, 0), state.downloads.items.len);
+}
+
+test "normaliseSearchOrUrl routes bare file extensions to search while keeping domains and explicit schemes as URLs" {
+    var buf: [512]u8 = undefined;
+
+    // Bare file extensions without scheme must route to search engine
+    try std.testing.expectEqualStrings(
+        "https://www.google.com/search?q=example.png",
+        ShellState.normaliseSearchOrUrl(&buf, "example.png", .google),
+    );
+    try std.testing.expectEqualStrings(
+        "https://duckduckgo.com/?q=example.png",
+        ShellState.normaliseSearchOrUrl(&buf, "example.png", .duckduckgo),
+    );
+    try std.testing.expectEqualStrings(
+        "https://www.google.com/search?q=PHOTO.JPG",
+        ShellState.normaliseSearchOrUrl(&buf, "PHOTO.JPG", .google),
+    );
+    try std.testing.expectEqualStrings(
+        "https://www.google.com/search?q=main.zig",
+        ShellState.normaliseSearchOrUrl(&buf, "main.zig", .google),
+    );
+    try std.testing.expectEqualStrings(
+        "https://www.google.com/search?q=archive.tar.gz",
+        ShellState.normaliseSearchOrUrl(&buf, "archive.tar.gz", .google),
+    );
+
+    // Regular domains and explicit schemes must route as URLs
+    try std.testing.expectEqualStrings(
+        "https://example.com",
+        ShellState.normaliseSearchOrUrl(&buf, "example.com", .google),
+    );
+    try std.testing.expectEqualStrings(
+        "https://example.png",
+        ShellState.normaliseSearchOrUrl(&buf, "https://example.png", .google),
+    );
+    try std.testing.expectEqualStrings(
+        "http://example.png",
+        ShellState.normaliseSearchOrUrl(&buf, "http://example.png", .google),
+    );
+    try std.testing.expectEqualStrings(
+        "https://example.com/logo.png",
+        ShellState.normaliseSearchOrUrl(&buf, "example.com/logo.png", .google),
+    );
 }

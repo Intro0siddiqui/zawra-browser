@@ -290,7 +290,14 @@ fn onPageMetadataChanged(maybe_uri: ?[]const u8, maybe_title: ?[]const u8) void 
                 }
             }
         }
+        shell.refreshBookmarkStatus();
         shell.ui_dirty = true;
+    }
+}
+
+fn onDownloadEvent(ev: wpe.DownloadEvent) void {
+    if (global_shell_state) |shell| {
+        shell.handleDownloadEvent(ev);
     }
 }
 
@@ -332,7 +339,9 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     zgraphics.ZG_SetKeyboardCallback(&onKeyboardEvent);
     wpe.setMetadataCallback(&onPageMetadataChanged);
     wpe.setFaviconCallback(&onFaviconReceived);
+    wpe.setDownloadCallback(&onDownloadEvent);
     defer {
+        wpe.setDownloadCallback(null);
         wpe.setFaviconCallback(null);
         wpe.setMetadataCallback(null);
         zgraphics.ZG_SetPointerCallback(null);

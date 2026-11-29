@@ -135,6 +135,12 @@ const WpeSymbols = struct {
     webkit_image_as_bytes: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
     g_bytes_get_data: ?*const fn (?*anyopaque, ?*usize) callconv(.c) ?[*]const u8 = null,
     g_bytes_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_download_set_destination: ?*const fn (?*anyopaque, [*:0]const u8) callconv(.c) void = null,
+    webkit_download_get_request: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_uri_request_get_uri: ?*const fn (?*anyopaque) callconv(.c) ?[*:0]const u8 = null,
+    webkit_download_get_estimated_progress: ?*const fn (?*anyopaque) callconv(.c) f64 = null,
+    webkit_download_get_received_data_length: ?*const fn (?*anyopaque) callconv(.c) u64 = null,
+    webkit_download_cancel: ?*const fn (?*anyopaque) callconv(.c) void = null,
 };
 
 var soup_lib: ?std.DynLib = null;
@@ -155,6 +161,8 @@ var subsurface: ?*anyopaque = null;
 var child_surface: ?*anyopaque = null;
 var wl_compositor_handle: ?*anyopaque = null;
 var signal_handler_ids: [6]c_ulong = .{ 0, 0, 0, 0, 0, 0 };
+var network_session: ?*anyopaque = null;
+var download_started_handler_id: c_ulong = 0;
 var initialized: bool = false;
 
 pub fn isInitialized() bool {
@@ -341,6 +349,201 @@ var favicon_callback: ?FaviconCallback = null;
 
 pub fn setFaviconCallback(cb: ?FaviconCallback) void {
     favicon_callback = cb;
+}
+
+pub const DownloadEventKind = enum(u8) {
+    started = 0,
+    destination_decided = 1,
+    progress = 2,
+    finished = 3,
+    failed = 4,
+};
+
+pub const DownloadEvent = struct {
+    id: u64,
+    kind: DownloadEventKind,
+    url: []const u8,
+    filename: []const u8,
+    dest_path: []const u8,
+    received_bytes: u64,
+    progress: f64,
+};
+
+pub const DownloadCallback = *const fn (event: DownloadEvent) void;
+var download_callback: ?DownloadCallback = null;
+
+pub fn setDownloadCallback(cb: ?DownloadCallback) void {
+    download_callback = cb;
+}
+
+pub fn sanitizeFilename(suggested: []const u8, out_buf: []u8) []const u8 {
+    if (out_buf.len == 0) return "";
+    // Take only the trailing path component after '/' or '\'
+    var base = suggested;
+    if (std.mem.lastIndexOfAny(u8, base, "/\\")) |sep_idx| {
+        base = base[sep_idx + 1 ..];
+    }
+    base = std.mem.trim(u8, base, " \t\r\n");
+
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < base.len and out_len < out_buf.len) {
+        if (i + 1 < base.len and base[i] == '.' and base[i + 1] == '.') {
+            i += 2;
+            continue;
+        }
+        const ch = base[i];
+        i += 1;
+        if (ch == '/' or ch == '\\' or ch == 0 or ch < 0x20) continue;
+        out_buf[out_len] = ch;
+        out_len += 1;
+    }
+
+    const cleaned = std.mem.trim(u8, out_buf[0..out_len], " .");
+    if (cleaned.len == 0) {
+        const fallback = "download";
+        const copy_len = @min(fallback.len, out_buf.len);
+        @memcpy(out_buf[0..copy_len], fallback[0..copy_len]);
+        return out_buf[0..copy_len];
+    }
+    if (cleaned.ptr != out_buf.ptr) {
+        std.mem.copyForwards(u8, out_buf[0..cleaned.len], cleaned);
+    }
+    return out_buf[0..cleaned.len];
+}
+
+fn getDownloadUri(download: ?*anyopaque) []const u8 {
+    const dl = download orelse return "";
+    const get_req = syms.webkit_download_get_request orelse return "";
+    const get_uri = syms.webkit_uri_request_get_uri orelse return "";
+    const req = get_req(dl) orelse return "";
+    if (get_uri(req)) |u| {
+        return std.mem.span(u);
+    }
+    return "";
+}
+
+fn onDownloadDecideDestination(
+    download: ?*anyopaque,
+    suggested_filename: ?[*:0]const u8,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    const dl = download orelse return 0;
+    const raw_name = if (suggested_filename) |sf| std.mem.span(sf) else "";
+
+    var safe_name_buf: [256]u8 = undefined;
+    const safe_name = sanitizeFilename(raw_name, &safe_name_buf);
+
+    const home_dir: []const u8 = if (std.c.getenv("HOME")) |h| std.mem.span(h) else "/tmp";
+    var dir_buf: [512]u8 = undefined;
+    const downloads_dir = std.fmt.bufPrint(&dir_buf, "{s}/Downloads", .{home_dir}) catch return 0;
+    std.fs.makeDirAbsolute(downloads_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => std.debug.print("[ZAWRA-DOWNLOAD] Failed to ensure Downloads dir: {}\n", .{err}),
+    };
+
+    var dest_buf: [1024]u8 = undefined;
+    const dest_z = std.fmt.bufPrintZ(&dest_buf, "{s}/{s}", .{ downloads_dir, safe_name }) catch return 0;
+
+    if (syms.webkit_download_set_destination) |set_dest| {
+        set_dest(dl, dest_z.ptr);
+    }
+
+    if (download_callback) |cb| {
+        cb(DownloadEvent{
+            .id = @intFromPtr(dl),
+            .kind = .destination_decided,
+            .url = getDownloadUri(dl),
+            .filename = safe_name,
+            .dest_path = dest_z,
+            .received_bytes = if (syms.webkit_download_get_received_data_length) |f| f(dl) else 0,
+            .progress = if (syms.webkit_download_get_estimated_progress) |f| f(dl) else 0.0,
+        });
+    }
+    return 1;
+}
+
+fn onDownloadReceivedData(
+    download: ?*anyopaque,
+    _: u64,
+    _: ?*anyopaque,
+) callconv(.c) void {
+    const dl = download orelse return;
+    if (download_callback) |cb| {
+        cb(DownloadEvent{
+            .id = @intFromPtr(dl),
+            .kind = .progress,
+            .url = getDownloadUri(dl),
+            .filename = "",
+            .dest_path = "",
+            .received_bytes = if (syms.webkit_download_get_received_data_length) |f| f(dl) else 0,
+            .progress = if (syms.webkit_download_get_estimated_progress) |f| f(dl) else 0.0,
+        });
+    }
+}
+
+fn onDownloadFinished(
+    download: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) void {
+    const dl = download orelse return;
+    if (download_callback) |cb| {
+        cb(DownloadEvent{
+            .id = @intFromPtr(dl),
+            .kind = .finished,
+            .url = getDownloadUri(dl),
+            .filename = "",
+            .dest_path = "",
+            .received_bytes = if (syms.webkit_download_get_received_data_length) |f| f(dl) else 0,
+            .progress = 1.0,
+        });
+    }
+}
+
+fn onDownloadFailed(
+    download: ?*anyopaque,
+    gerror: ?*const GError,
+    _: ?*anyopaque,
+) callconv(.c) void {
+    const dl = download orelse return;
+    const err_msg = if (gerror) |ge| if (ge.message) |m| std.mem.span(m) else "Unknown error" else "Unknown error";
+    std.debug.print("[ZAWRA-DOWNLOAD] Download failed: {s}\n", .{err_msg});
+    if (download_callback) |cb| {
+        cb(DownloadEvent{
+            .id = @intFromPtr(dl),
+            .kind = .failed,
+            .url = getDownloadUri(dl),
+            .filename = "",
+            .dest_path = "",
+            .received_bytes = if (syms.webkit_download_get_received_data_length) |f| f(dl) else 0,
+            .progress = if (syms.webkit_download_get_estimated_progress) |f| f(dl) else 0.0,
+        });
+    }
+}
+
+fn onDownloadStarted(
+    _: ?*anyopaque,
+    download: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) void {
+    const dl = download orelse return;
+    if (syms.g_signal_connect_data) |connect_sig| {
+        _ = connect_sig(dl, "decide-destination", @ptrCast(&onDownloadDecideDestination), null, null, 0);
+        _ = connect_sig(dl, "received-data", @ptrCast(&onDownloadReceivedData), null, null, 0);
+        _ = connect_sig(dl, "finished", @ptrCast(&onDownloadFinished), null, null, 0);
+        _ = connect_sig(dl, "failed", @ptrCast(&onDownloadFailed), null, null, 0);
+    }
+    if (download_callback) |cb| {
+        cb(DownloadEvent{
+            .id = @intFromPtr(dl),
+            .kind = .started,
+            .url = getDownloadUri(dl),
+            .filename = "",
+            .dest_path = "",
+            .received_bytes = 0,
+            .progress = 0.0,
+        });
+    }
 }
 
 pub fn downsampleBgraPremulToRgba32(
@@ -784,6 +987,12 @@ pub fn init(
         .webkit_image_as_bytes = lib.lookup(*const fn (?*anyopaque) callconv(.c) ?*anyopaque, "webkit_image_as_bytes"),
         .g_bytes_get_data = bytes_data_fn,
         .g_bytes_unref = bytes_unref_fn,
+        .webkit_download_set_destination = lib.lookup(*const fn (?*anyopaque, [*:0]const u8) callconv(.c) void, "webkit_download_set_destination"),
+        .webkit_download_get_request = lib.lookup(*const fn (?*anyopaque) callconv(.c) ?*anyopaque, "webkit_download_get_request"),
+        .webkit_uri_request_get_uri = lib.lookup(*const fn (?*anyopaque) callconv(.c) ?[*:0]const u8, "webkit_uri_request_get_uri"),
+        .webkit_download_get_estimated_progress = lib.lookup(*const fn (?*anyopaque) callconv(.c) f64, "webkit_download_get_estimated_progress"),
+        .webkit_download_get_received_data_length = lib.lookup(*const fn (?*anyopaque) callconv(.c) u64, "webkit_download_get_received_data_length"),
+        .webkit_download_cancel = lib.lookup(*const fn (?*anyopaque) callconv(.c) void, "webkit_download_cancel"),
     };
 
     if (soup_lib == null) {
@@ -870,22 +1079,26 @@ pub fn init(
         std.debug.print("[ZAWRA-WPE] Connected process lifecycle & load observability signals\n", .{});
     }
 
-    if (syms.webkit_website_data_manager_set_favicons_enabled) |set_fav| {
-        var session: ?*anyopaque = null;
-        if (syms.webkit_web_view_get_network_session) |get_ns| {
-            session = get_ns(created_view);
+    var session: ?*anyopaque = null;
+    if (syms.webkit_web_view_get_network_session) |get_ns| {
+        session = get_ns(created_view);
+    }
+    if (session == null) {
+        if (syms.webkit_network_session_get_default) |get_def| {
+            session = get_def();
         }
-        if (session == null) {
-            if (syms.webkit_network_session_get_default) |get_def| {
-                session = get_def();
-            }
-        }
-        if (session) |ns| {
+    }
+    if (session) |ns| {
+        network_session = ns;
+        if (syms.webkit_website_data_manager_set_favicons_enabled) |set_fav| {
             if (syms.webkit_network_session_get_website_data_manager) |get_wdm| {
                 if (get_wdm(ns)) |wdm| {
                     set_fav(wdm, 1);
                 }
             }
+        }
+        if (syms.g_signal_connect_data) |connect_sig| {
+            download_started_handler_id = connect_sig(ns, "download-started", @ptrCast(&onDownloadStarted), null, null, 0);
         }
     }
 
@@ -960,8 +1173,14 @@ pub fn deinit() void {
         if (syms.wpe_view_unmap) |f| f(view);
     }
 
-    if (web_view) |wv| {
-        if (syms.g_signal_handler_disconnect) |disconnect_sig| {
+    if (syms.g_signal_handler_disconnect) |disconnect_sig| {
+        if (network_session) |ns| {
+            if (download_started_handler_id != 0) {
+                disconnect_sig(ns, download_started_handler_id);
+                download_started_handler_id = 0;
+            }
+        }
+        if (web_view) |wv| {
             for (&signal_handler_ids) |*id| {
                 if (id.* != 0) {
                     disconnect_sig(wv, id.*);
@@ -994,6 +1213,8 @@ pub fn deinit() void {
     child_surface = null;
     wl_compositor_handle = null;
     signal_handler_ids = .{ 0, 0, 0, 0, 0, 0 };
+    network_session = null;
+    download_started_handler_id = 0;
     initialized = false;
     syms = .{};
 }
@@ -1546,4 +1767,12 @@ test "downsampleBgraPremulToRgba32 converts premultiplied BGRA8 to straight RGBA
     try std.testing.expectEqual(@as(u8, 0), out[1]);
     try std.testing.expectEqual(@as(u8, 0), out[2]);
     try std.testing.expectEqual(@as(u8, 128), out[3]);
+}
+
+test "sanitizeFilename strips path separators and traversal" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("report.pdf", sanitizeFilename("../../etc/report.pdf", &buf));
+    try std.testing.expectEqualStrings("archive.tar.gz", sanitizeFilename("/tmp/dir/archive.tar.gz", &buf));
+    try std.testing.expectEqualStrings("download", sanitizeFilename("../../..", &buf));
+    try std.testing.expectEqualStrings("download", sanitizeFilename("", &buf));
 }

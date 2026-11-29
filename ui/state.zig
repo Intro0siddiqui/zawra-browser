@@ -70,6 +70,104 @@ pub const clearHistoryStorage = if (builtin.is_test) mockHistoryClear else Zawra
 pub const clearHistoryLastHourStorage = if (builtin.is_test) mockHistoryClear else Zawra_History_Clear_Last_Hour;
 pub const deleteHistoryUrlStorage = if (builtin.is_test) mockHistoryDeleteUrl else Zawra_History_Delete_Url;
 
+extern "c" fn Zawra_Bookmark_Add(url: [*:0]const u8, title: [*:0]const u8) callconv(.c) c_int;
+extern "c" fn Zawra_Bookmark_Remove(url: [*:0]const u8) callconv(.c) c_int;
+extern "c" fn Zawra_Bookmark_IsBookmarked(url: [*:0]const u8) callconv(.c) c_int;
+extern "c" fn Zawra_Bookmark_List(out_buf: *?[*]u8, out_len: *usize) callconv(.c) c_int;
+extern "c" fn Z_Free_Buffer(ptr: ?[*]u8, len: usize) callconv(.c) void;
+
+const MockBookmarkRecord = struct {
+    url: [256]u8 = [_]u8{0} ** 256,
+    url_len: usize = 0,
+    title: [128]u8 = [_]u8{0} ** 128,
+    title_len: usize = 0,
+    created_at: u64 = 1700000000,
+};
+
+var mock_bookmark_count: usize = 0;
+var mock_bookmarks: [16]MockBookmarkRecord = undefined;
+var mock_bookmark_list_buf: [8192]u8 = undefined;
+
+fn mockBookmarkAdd(url: [*:0]const u8, title: [*:0]const u8) callconv(.c) c_int {
+    const u_slice = std.mem.span(url);
+    const t_slice = std.mem.span(title);
+    if (u_slice.len == 0 or std.mem.startsWith(u8, u_slice, "zawra://") or std.mem.startsWith(u8, u_slice, "about:")) {
+        return -1;
+    }
+    for (mock_bookmarks[0..mock_bookmark_count]) |*rec| {
+        if (std.mem.eql(u8, rec.url[0..rec.url_len], u_slice)) {
+            const t_len = @min(t_slice.len, rec.title.len);
+            @memcpy(rec.title[0..t_len], t_slice[0..t_len]);
+            rec.title_len = t_len;
+            return 0;
+        }
+    }
+    if (mock_bookmark_count < mock_bookmarks.len) {
+        var rec = MockBookmarkRecord{};
+        const u_len = @min(u_slice.len, rec.url.len);
+        @memcpy(rec.url[0..u_len], u_slice[0..u_len]);
+        rec.url_len = u_len;
+        const t_len = @min(t_slice.len, rec.title.len);
+        @memcpy(rec.title[0..t_len], t_slice[0..t_len]);
+        rec.title_len = t_len;
+        mock_bookmarks[mock_bookmark_count] = rec;
+        mock_bookmark_count += 1;
+    }
+    return 0;
+}
+
+fn mockBookmarkRemove(url: [*:0]const u8) callconv(.c) c_int {
+    const u_slice = std.mem.span(url);
+    var i: usize = 0;
+    while (i < mock_bookmark_count) : (i += 1) {
+        if (std.mem.eql(u8, mock_bookmarks[i].url[0..mock_bookmarks[i].url_len], u_slice)) {
+            var j = i;
+            while (j + 1 < mock_bookmark_count) : (j += 1) {
+                mock_bookmarks[j] = mock_bookmarks[j + 1];
+            }
+            mock_bookmark_count -= 1;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+fn mockBookmarkIsBookmarked(url: [*:0]const u8) callconv(.c) c_int {
+    const u_slice = std.mem.span(url);
+    for (mock_bookmarks[0..mock_bookmark_count]) |rec| {
+        if (std.mem.eql(u8, rec.url[0..rec.url_len], u_slice)) return 1;
+    }
+    return 0;
+}
+
+fn mockBookmarkList(out_buf: *?[*]u8, out_len: *usize) callconv(.c) c_int {
+    var offset: usize = 0;
+    for (mock_bookmarks[0..mock_bookmark_count]) |rec| {
+        const written = std.fmt.bufPrint(
+            mock_bookmark_list_buf[offset..],
+            "{s}\t{s}\t{d}\n",
+            .{ rec.url[0..rec.url_len], rec.title[0..rec.title_len], rec.created_at },
+        ) catch break;
+        offset += written.len;
+    }
+    if (offset == 0) {
+        out_buf.* = null;
+        out_len.* = 0;
+    } else {
+        out_buf.* = &mock_bookmark_list_buf;
+        out_len.* = offset;
+    }
+    return 0;
+}
+
+fn mockFreeBuffer(_: ?[*]u8, _: usize) callconv(.c) void {}
+
+pub const addBookmarkStorage = if (builtin.is_test) mockBookmarkAdd else Zawra_Bookmark_Add;
+pub const removeBookmarkStorage = if (builtin.is_test) mockBookmarkRemove else Zawra_Bookmark_Remove;
+pub const isBookmarkedStorage = if (builtin.is_test) mockBookmarkIsBookmarked else Zawra_Bookmark_IsBookmarked;
+pub const listBookmarksStorage = if (builtin.is_test) mockBookmarkList else Zawra_Bookmark_List;
+pub const freeStorageBuffer = if (builtin.is_test) mockFreeBuffer else Z_Free_Buffer;
+
 pub const Rect = struct {
     x: f32,
     y: f32,
@@ -116,6 +214,16 @@ pub fn isHistoryPage(url: []const u8) bool {
     return std.mem.eql(u8, trimmed, "zawra://history");
 }
 
+pub fn isBookmarksPage(url: []const u8) bool {
+    const trimmed = std.mem.trim(u8, url, " \t\r\n");
+    return std.mem.eql(u8, trimmed, "zawra://bookmarks");
+}
+
+pub fn isDownloadsPage(url: []const u8) bool {
+    const trimmed = std.mem.trim(u8, url, " \t\r\n");
+    return std.mem.eql(u8, trimmed, "zawra://downloads");
+}
+
 pub fn isInternalPage(url: []const u8) bool {
     const trimmed = std.mem.trim(u8, url, " \t\r\n");
     if (trimmed.len == 0) return true;
@@ -129,6 +237,7 @@ pub const FocusTarget = enum {
     omnibar,
     search_hud,
     history_search,
+    bookmarks_search,
 };
 
 pub const SearchEngine = enum {
@@ -182,6 +291,65 @@ pub const HistoryEntryItem = struct {
     url: []const u8,
     visit_time: u64 = 0,
     hovered: bool = false,
+};
+
+pub const BookmarkEntry = struct {
+    title: []const u8,
+    url: []const u8,
+    created_at: u64 = 0,
+    hovered: bool = false,
+    delete_hovered: bool = false,
+};
+
+pub const DownloadStatus = enum {
+    in_progress,
+    completed,
+    failed,
+};
+
+pub const DownloadItem = struct {
+    id: u64,
+    url_buf: [512]u8 = [_]u8{0} ** 512,
+    url_len: usize = 0,
+    filename_buf: [256]u8 = [_]u8{0} ** 256,
+    filename_len: usize = 0,
+    dest_path_buf: [512]u8 = [_]u8{0} ** 512,
+    dest_path_len: usize = 0,
+    received_bytes: u64 = 0,
+    progress: f64 = 0.0,
+    status: DownloadStatus = .in_progress,
+    hovered: bool = false,
+
+    pub fn getUrl(self: *const DownloadItem) []const u8 {
+        return self.url_buf[0..self.url_len];
+    }
+
+    pub fn setUrl(self: *DownloadItem, url: []const u8) void {
+        const n = @min(url.len, self.url_buf.len);
+        @memcpy(self.url_buf[0..n], url[0..n]);
+        self.url_len = n;
+    }
+
+    pub fn getFilename(self: *const DownloadItem) []const u8 {
+        if (self.filename_len == 0) return "download";
+        return self.filename_buf[0..self.filename_len];
+    }
+
+    pub fn setFilename(self: *DownloadItem, name: []const u8) void {
+        const n = @min(name.len, self.filename_buf.len);
+        @memcpy(self.filename_buf[0..n], name[0..n]);
+        self.filename_len = n;
+    }
+
+    pub fn getDestPath(self: *const DownloadItem) []const u8 {
+        return self.dest_path_buf[0..self.dest_path_len];
+    }
+
+    pub fn setDestPath(self: *DownloadItem, path: []const u8) void {
+        const n = @min(path.len, self.dest_path_buf.len);
+        @memcpy(self.dest_path_buf[0..n], path[0..n]);
+        self.dest_path_len = n;
+    }
 };
 
 pub const OmnibarInput = struct {
@@ -265,6 +433,7 @@ pub const ShellLayout = struct {
     // Omnibar
     omnibar_rect: Rect,
     search_icon_rect: Rect,
+    omnibar_star_rect: Rect,
     address_text_pos: [2]f32,
 
     // Explore section
@@ -320,6 +489,25 @@ pub const ShellLayout = struct {
     history_page_item_delete_rects: [16]Rect,
     history_page_item_count: usize,
 
+    // Bookmarks Page (zawra://bookmarks viewport)
+    bookmarks_page_title_pos: [2]f32,
+    bookmarks_page_subtitle_pos: [2]f32,
+    bookmarks_page_search_rect: Rect,
+    bookmarks_page_search_icon_rect: Rect,
+    bookmarks_page_search_text_pos: [2]f32,
+    bookmarks_page_item_rects: [16]Rect,
+    bookmarks_page_item_delete_rects: [16]Rect,
+    bookmarks_page_item_indices: [16]usize,
+    bookmarks_page_item_count: usize,
+
+    // Downloads Page (zawra://downloads viewport)
+    downloads_page_title_pos: [2]f32,
+    downloads_page_subtitle_pos: [2]f32,
+    downloads_page_clear_btn_rect: Rect,
+    downloads_page_clear_text_pos: [2]f32,
+    downloads_page_item_rects: [16]Rect,
+    downloads_page_item_count: usize,
+
     // Notification pill
     notification_rect: Rect,
     notification_visible: bool,
@@ -344,6 +532,9 @@ pub const ShellState = struct {
     history_search_input: OmnibarInput = .{
         .placeholder = "Search browsing history...",
     },
+    bookmarks_search_input: OmnibarInput = .{
+        .placeholder = "Search bookmarks...",
+    },
 
     explore_items: [4]ExploreItem,
     pills: [2]PillItem,
@@ -358,6 +549,14 @@ pub const ShellState = struct {
     history_clear_hovered: bool = false,
     history_items: std.ArrayList(HistoryEntryItem) = .empty,
     history_arena: std.heap.ArenaAllocator,
+
+    bookmarks: std.ArrayList(BookmarkEntry) = .empty,
+    bookmarks_arena: std.heap.ArenaAllocator,
+    is_current_bookmarked: bool = false,
+    omnibar_star_hovered: bool = false,
+
+    downloads: std.ArrayList(DownloadItem) = .empty,
+    downloads_clear_hovered: bool = false,
 
     start_search_hovered: bool = false,
     notification_text: []const u8 = "✨ Zawra Native Wayland UI Shell: Live WebKit DMA-BUF Engine",
@@ -390,6 +589,9 @@ pub const ShellState = struct {
             .allocator = allocator,
             .history_arena = std.heap.ArenaAllocator.init(allocator),
             .history_items = .empty,
+            .bookmarks_arena = std.heap.ArenaAllocator.init(allocator),
+            .bookmarks = .empty,
+            .downloads = .empty,
             .explore_items = [_]ExploreItem{
                 .{ .name = "History", .icon = "H", .active = false },
                 .{ .name = "Bookmarks", .icon = "B", .active = false },
@@ -427,11 +629,16 @@ pub const ShellState = struct {
         state.focus = .search_hud;
 
         state.loadRecentHistory();
+        state.loadBookmarks();
+        state.refreshBookmarkStatus();
         state.recomputeLayout();
         return state;
     }
 
     pub fn deinit(self: *ShellState) void {
+        self.downloads.deinit(self.allocator);
+        self.bookmarks.deinit(self.allocator);
+        self.bookmarks_arena.deinit();
         self.history_items.deinit(self.allocator);
         self.history_arena.deinit();
         self.tabs.deinit(self.allocator);
@@ -498,6 +705,9 @@ pub const ShellState = struct {
                     } else if (isHistoryPage(tab.getUrl())) {
                         self.focus = .none;
                         self.loadRecentHistory();
+                    } else if (isBookmarksPage(tab.getUrl())) {
+                        self.focus = .none;
+                        self.loadBookmarks();
                     } else {
                         self.focus = .none;
                     }
@@ -510,6 +720,7 @@ pub const ShellState = struct {
                 }
             }
         }
+        self.refreshBookmarkStatus();
         self.recomputeLayout();
     }
 
@@ -614,6 +825,191 @@ pub const ShellState = struct {
         self.recomputeLayout();
     }
 
+    fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+        if (needle.len == 0) return true;
+        if (needle.len > haystack.len) return false;
+        var i: usize = 0;
+        while (i + needle.len <= haystack.len) : (i += 1) {
+            var matched = true;
+            for (needle, 0..) |nc, j| {
+                if (std.ascii.toLower(haystack[i + j]) != std.ascii.toLower(nc)) {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched) return true;
+        }
+        return false;
+    }
+
+    pub fn matchesBookmarkFilter(self: *const ShellState, item: BookmarkEntry) bool {
+        const q = std.mem.trim(u8, self.bookmarks_search_input.getText(), " \t\r\n");
+        if (q.len == 0) return true;
+        return containsAsciiIgnoreCase(item.title, q) or containsAsciiIgnoreCase(item.url, q);
+    }
+
+    pub fn refreshBookmarkStatus(self: *ShellState) void {
+        const active_tab = self.getActiveTabConst() orelse {
+            self.is_current_bookmarked = false;
+            return;
+        };
+        const url = active_tab.getUrl();
+        if (isInternalPage(url)) {
+            self.is_current_bookmarked = false;
+            return;
+        }
+        var c_url: [512:0]u8 = undefined;
+        const n = @min(url.len, 511);
+        @memcpy(c_url[0..n], url[0..n]);
+        c_url[n] = 0;
+        self.is_current_bookmarked = (isBookmarkedStorage(&c_url) != 0);
+    }
+
+    pub fn loadBookmarks(self: *ShellState) void {
+        _ = self.bookmarks_arena.reset(.retain_capacity);
+        self.bookmarks.clearRetainingCapacity();
+        const arena = self.bookmarks_arena.allocator();
+
+        var raw_ptr: ?[*]u8 = null;
+        var raw_len: usize = 0;
+        if (listBookmarksStorage(&raw_ptr, &raw_len) != 0) return;
+        const ptr = raw_ptr orelse return;
+        defer freeStorageBuffer(ptr, raw_len);
+        if (raw_len == 0) return;
+
+        const data = ptr[0..raw_len];
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            var cols = std.mem.splitScalar(u8, line, '\t');
+            const url_raw = cols.next() orelse continue;
+            if (url_raw.len == 0) continue;
+            const title_raw = cols.next() orelse url_raw;
+            const created_raw = cols.next() orelse "0";
+
+            const url_copy = arena.dupe(u8, url_raw) catch continue;
+            const title_copy = arena.dupe(u8, if (title_raw.len > 0) title_raw else url_raw) catch continue;
+            const created_at = std.fmt.parseInt(u64, created_raw, 10) catch 0;
+
+            self.bookmarks.append(self.allocator, BookmarkEntry{
+                .title = title_copy,
+                .url = url_copy,
+                .created_at = created_at,
+                .hovered = false,
+                .delete_hovered = false,
+            }) catch |err| {
+                _ = err;
+                break;
+            };
+        }
+    }
+
+    pub fn toggleBookmark(self: *ShellState) void {
+        const active_tab = self.getActiveTabConst() orelse return;
+        const url = active_tab.getUrl();
+        if (isInternalPage(url)) return;
+
+        var c_url: [512:0]u8 = undefined;
+        const u_len = @min(url.len, 511);
+        @memcpy(c_url[0..u_len], url[0..u_len]);
+        c_url[u_len] = 0;
+
+        if (self.is_current_bookmarked) {
+            _ = removeBookmarkStorage(&c_url);
+        } else {
+            const title = active_tab.getTitle();
+            var c_title: [256:0]u8 = undefined;
+            const t_len = @min(title.len, 255);
+            @memcpy(c_title[0..t_len], title[0..t_len]);
+            c_title[t_len] = 0;
+            _ = addBookmarkStorage(&c_url, &c_title);
+        }
+
+        self.refreshBookmarkStatus();
+        self.loadBookmarks();
+        self.ui_dirty = true;
+        self.recomputeLayout();
+    }
+
+    pub fn deleteBookmarkByUrl(self: *ShellState, url: []const u8) void {
+        if (url.len == 0) return;
+        var c_url: [512:0]u8 = undefined;
+        const n = @min(url.len, 511);
+        @memcpy(c_url[0..n], url[0..n]);
+        c_url[n] = 0;
+        _ = removeBookmarkStorage(&c_url);
+        self.refreshBookmarkStatus();
+        self.loadBookmarks();
+        self.ui_dirty = true;
+        self.recomputeLayout();
+    }
+
+    pub fn handleDownloadEvent(self: *ShellState, ev: wpe.DownloadEvent) void {
+        var existing: ?*DownloadItem = null;
+        for (self.downloads.items) |*item| {
+            if (item.id == ev.id) {
+                existing = item;
+                break;
+            }
+        }
+        if (existing == null) {
+            var new_item = DownloadItem{ .id = ev.id };
+            if (ev.url.len > 0) new_item.setUrl(ev.url);
+            if (ev.filename.len > 0) new_item.setFilename(ev.filename);
+            if (ev.dest_path.len > 0) new_item.setDestPath(ev.dest_path);
+            new_item.received_bytes = ev.received_bytes;
+            new_item.progress = ev.progress;
+            new_item.status = switch (ev.kind) {
+                .finished => .completed,
+                .failed => .failed,
+                else => .in_progress,
+            };
+            self.downloads.insert(self.allocator, 0, new_item) catch |err| {
+                _ = err;
+                return;
+            };
+        } else if (existing) |item| {
+            if (ev.url.len > 0) item.setUrl(ev.url);
+            if (ev.filename.len > 0) item.setFilename(ev.filename);
+            if (ev.dest_path.len > 0) item.setDestPath(ev.dest_path);
+            if (ev.received_bytes > 0 or ev.kind == .started) {
+                item.received_bytes = ev.received_bytes;
+            }
+            item.progress = switch (ev.kind) {
+                .finished => 1.0,
+                else => @max(0.0, @min(1.0, ev.progress)),
+            };
+            item.status = switch (ev.kind) {
+                .finished => .completed,
+                .failed => .failed,
+                else => .in_progress,
+            };
+        }
+        self.ui_dirty = true;
+        self.recomputeLayout();
+    }
+
+    pub fn clearCompletedDownloads(self: *ShellState) void {
+        var i: usize = 0;
+        while (i < self.downloads.items.len) {
+            if (self.downloads.items[i].status != .in_progress) {
+                _ = self.downloads.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.ui_dirty = true;
+        self.recomputeLayout();
+    }
+
+    pub fn activeDownloadCount(self: *const ShellState) usize {
+        var count: usize = 0;
+        for (self.downloads.items) |item| {
+            if (item.status == .in_progress) count += 1;
+        }
+        return count;
+    }
+
     pub fn normaliseSearchOrUrl(buf: *[512]u8, input: []const u8, engine: SearchEngine) []const u8 {
         const trimmed = std.mem.trim(u8, input, " \t\r\n");
         if (trimmed.len == 0) return "";
@@ -673,6 +1069,8 @@ pub const ShellState = struct {
 
         const is_internal = isInternalPage(url);
         const is_hist = isHistoryPage(url);
+        const is_bmark = isBookmarksPage(url);
+        const is_dl = isDownloadsPage(url);
 
         if (self.getActiveTab()) |tab| {
             tab.clearFavicon();
@@ -681,6 +1079,10 @@ pub const ShellState = struct {
                 "New Tab"
             else if (is_hist)
                 "Browsing History"
+            else if (is_bmark)
+                "Bookmarks"
+            else if (is_dl)
+                "Downloads"
             else if (is_internal)
                 url
             else
@@ -696,6 +1098,8 @@ pub const ShellState = struct {
             wpe.detachSubsurfaceBuffer();
             if (is_hist) {
                 self.loadRecentHistory();
+            } else if (is_bmark) {
+                self.loadBookmarks();
             }
         } else {
             var c_url: [512:0]u8 = undefined;
@@ -714,6 +1118,7 @@ pub const ShellState = struct {
             wpe.setSubsurfaceVisible(true);
             wpe.loadUrl(url);
         }
+        self.refreshBookmarkStatus();
         self.syncNavState();
         self.recomputeLayout();
     }
@@ -816,6 +1221,12 @@ pub const ShellState = struct {
             return;
         }
 
+        // Ctrl+D toggles bookmark for the current page (ASCII 'd', 'D', or Linux KEY_D 32)
+        if (is_ctrl and (key == 'd' or key == 'D' or key == 32)) {
+            self.toggleBookmark();
+            return;
+        }
+
         // Ctrl+B toggles sidebar collapse
         if (is_ctrl and (key == 'b' or key == 'B' or key == 48)) {
             self.toggleSidebar();
@@ -858,6 +1269,9 @@ pub const ShellState = struct {
                     self.ui_dirty = true;
                 } else if (isHistoryPage(tab.getUrl())) {
                     self.focus = .history_search;
+                    self.ui_dirty = true;
+                } else if (isBookmarksPage(tab.getUrl())) {
+                    self.focus = .bookmarks_search;
                     self.ui_dirty = true;
                 }
             }
@@ -1006,6 +1420,54 @@ pub const ShellState = struct {
                     self.ui_dirty = true;
                 }
             }
+        } else if (self.focus == .bookmarks_search) {
+            // Enter key navigates to first matching bookmark if any
+            if (key == 28 or key == '\r' or key == '\n') {
+                if (self.layout.bookmarks_page_item_count > 0) {
+                    const idx = self.layout.bookmarks_page_item_indices[0];
+                    if (idx < self.bookmarks.items.len) {
+                        self.navigateToUrl(self.bookmarks.items[idx].url);
+                    }
+                }
+                self.ui_dirty = true;
+                return;
+            }
+
+            // Backspace
+            if (key == 14 or key == 8) {
+                if (self.bookmarks_search_input.len > 0) {
+                    self.bookmarks_search_input.len -= 1;
+                    self.bookmarks_search_input.cursor_pos = self.bookmarks_search_input.len;
+                    self.recomputeLayout();
+                    self.ui_dirty = true;
+                }
+                return;
+            }
+
+            // Escape
+            if (key == 1 or key == 27) {
+                self.focus = .none;
+                self.ui_dirty = true;
+                return;
+            }
+
+            // Printable character
+            const char_byte: ?u8 = if (evdevToAscii(key, self.shift_pressed)) |c|
+                c
+            else if (key >= 32 and key <= 126)
+                @intCast(key)
+            else
+                null;
+
+            if (char_byte) |c| {
+                if (self.bookmarks_search_input.len < self.bookmarks_search_input.buffer.len) {
+                    self.bookmarks_search_input.buffer[self.bookmarks_search_input.len] = c;
+                    self.bookmarks_search_input.len += 1;
+                    self.bookmarks_search_input.cursor_pos = self.bookmarks_search_input.len;
+                    self.recomputeLayout();
+                    self.ui_dirty = true;
+                }
+            }
         }
     }
 
@@ -1138,7 +1600,14 @@ pub const ShellState = struct {
             hover_changed = true;
         }
 
-        // Check History page hover
+        // Check omnibar bookmark star button hover
+        const hov_star = !self.sidebar_collapsed and self.layout.omnibar_star_rect.contains(mx, my);
+        if (self.omnibar_star_hovered != hov_star) {
+            self.omnibar_star_hovered = hov_star;
+            hover_changed = true;
+        }
+
+        // Check History / Bookmarks / Downloads page hover
         if (self.getActiveTabConst()) |tab| {
             if (isHistoryPage(tab.getUrl())) {
                 const hov_clear = self.layout.history_page_clear_btn_rect.contains(mx, my);
@@ -1149,6 +1618,38 @@ pub const ShellState = struct {
                 for (self.history_items.items, 0..) |*item, i| {
                     if (i < self.layout.history_page_item_count) {
                         const hov = self.layout.history_page_item_rects[i].contains(mx, my);
+                        if (item.hovered != hov) {
+                            item.hovered = hov;
+                            hover_changed = true;
+                        }
+                    }
+                }
+            } else if (isBookmarksPage(tab.getUrl())) {
+                for (self.bookmarks.items) |*item| {
+                    item.hovered = false;
+                    item.delete_hovered = false;
+                }
+                for (0..self.layout.bookmarks_page_item_count) |slot| {
+                    const idx = self.layout.bookmarks_page_item_indices[slot];
+                    if (idx < self.bookmarks.items.len) {
+                        const del_hov = self.layout.bookmarks_page_item_delete_rects[slot].contains(mx, my);
+                        const card_hov = self.layout.bookmarks_page_item_rects[slot].contains(mx, my) and !del_hov;
+                        if (self.bookmarks.items[idx].delete_hovered != del_hov or self.bookmarks.items[idx].hovered != card_hov) {
+                            self.bookmarks.items[idx].delete_hovered = del_hov;
+                            self.bookmarks.items[idx].hovered = card_hov;
+                            hover_changed = true;
+                        }
+                    }
+                }
+            } else if (isDownloadsPage(tab.getUrl())) {
+                const hov_dl_clear = self.layout.downloads_page_clear_btn_rect.contains(mx, my);
+                if (self.downloads_clear_hovered != hov_dl_clear) {
+                    self.downloads_clear_hovered = hov_dl_clear;
+                    hover_changed = true;
+                }
+                for (self.downloads.items, 0..) |*item, i| {
+                    if (i < self.layout.downloads_page_item_count) {
+                        const hov = self.layout.downloads_page_item_rects[i].contains(mx, my);
                         if (item.hovered != hov) {
                             item.hovered = hov;
                             hover_changed = true;
@@ -1266,8 +1767,13 @@ pub const ShellState = struct {
                     self.history_open = false;
                     self.navigateToUrl("zawra://history");
                 } else if (std.mem.eql(u8, item.name, "Bookmarks")) {
+                    self.history_open = false;
                     self.navigateToUrl("zawra://bookmarks");
+                } else if (std.mem.eql(u8, item.name, "Downloads")) {
+                    self.history_open = false;
+                    self.navigateToUrl("zawra://downloads");
                 } else if (std.mem.eql(u8, item.name, "Settings")) {
+                    self.history_open = false;
                     self.navigateToUrl("zawra://settings");
                 }
                 return;
@@ -1302,6 +1808,31 @@ pub const ShellState = struct {
                         }
                     }
                 }
+            } else if (isBookmarksPage(tab.getUrl())) {
+                if (self.layout.bookmarks_page_search_rect.contains(mx, my)) {
+                    self.focus = .bookmarks_search;
+                    self.omnibar.focused = false;
+                    return;
+                }
+                for (0..self.layout.bookmarks_page_item_count) |slot| {
+                    const idx = self.layout.bookmarks_page_item_indices[slot];
+                    if (idx < self.bookmarks.items.len) {
+                        if (self.layout.bookmarks_page_item_delete_rects[slot].contains(mx, my)) {
+                            const target_url = self.bookmarks.items[idx].url;
+                            self.deleteBookmarkByUrl(target_url);
+                            return;
+                        }
+                        if (self.layout.bookmarks_page_item_rects[slot].contains(mx, my)) {
+                            self.navigateToUrl(self.bookmarks.items[idx].url);
+                            return;
+                        }
+                    }
+                }
+            } else if (isDownloadsPage(tab.getUrl())) {
+                if (self.layout.downloads_page_clear_btn_rect.contains(mx, my)) {
+                    self.clearCompletedDownloads();
+                    return;
+                }
             } else if (isStartPage(tab.getUrl())) {
                 // Search pills inside HUD
                 if (self.layout.pill_google_rect.contains(mx, my)) {
@@ -1332,6 +1863,12 @@ pub const ShellState = struct {
                     return;
                 }
             }
+        }
+
+        // Omnibar bookmark star toggle (checked before omnibar_rect)
+        if (self.layout.omnibar_star_rect.contains(mx, my)) {
+            self.toggleBookmark();
+            return;
         }
 
         // Omnibar focus
@@ -1384,6 +1921,7 @@ pub const ShellState = struct {
         const omnibar_y: f32 = 116.0;
         self.layout.omnibar_rect = Rect{ .x = 16.0, .y = omnibar_y, .w = 228.0, .h = 34.0 };
         self.layout.search_icon_rect = Rect{ .x = 26.0, .y = omnibar_y + 10.0, .w = 14.0, .h = 14.0 };
+        self.layout.omnibar_star_rect = Rect{ .x = 16.0 + 228.0 - 26.0, .y = omnibar_y + 7.0, .w = 20.0, .h = 20.0 };
         self.layout.address_text_pos = .{ 48.0, omnibar_y + 9.0 };
 
         // 5. Explore Section (History, Bookmarks, Downloads, Settings)
@@ -1590,6 +2128,69 @@ pub const ShellState = struct {
                 .y = iy + 14.0,
                 .w = 24.0,
                 .h = 24.0,
+            };
+        }
+
+        // 11. Bookmarks Page Layout (zawra://bookmarks viewport)
+        self.layout.bookmarks_page_title_pos = .{ hp_x, 50.0 };
+        self.layout.bookmarks_page_subtitle_pos = .{ hp_x, 82.0 };
+        self.layout.bookmarks_page_search_rect = Rect{
+            .x = hp_x,
+            .y = 114.0,
+            .w = hp_w,
+            .h = 40.0,
+        };
+        self.layout.bookmarks_page_search_icon_rect = Rect{
+            .x = hp_x + 14.0,
+            .y = 126.0,
+            .w = 16.0,
+            .h = 16.0,
+        };
+        self.layout.bookmarks_page_search_text_pos = .{ hp_x + 40.0, 126.0 };
+
+        var bm_slot: usize = 0;
+        for (self.bookmarks.items, 0..) |item, idx| {
+            if (bm_slot >= 10) break;
+            if (!self.matchesBookmarkFilter(item)) continue;
+            const iy = hp_items_y + @as(f32, @floatFromInt(bm_slot)) * 62.0;
+            self.layout.bookmarks_page_item_rects[bm_slot] = Rect{
+                .x = hp_x,
+                .y = iy,
+                .w = hp_w,
+                .h = 52.0,
+            };
+            self.layout.bookmarks_page_item_delete_rects[bm_slot] = Rect{
+                .x = hp_x + hp_w - 36.0,
+                .y = iy + 14.0,
+                .w = 24.0,
+                .h = 24.0,
+            };
+            self.layout.bookmarks_page_item_indices[bm_slot] = idx;
+            bm_slot += 1;
+        }
+        self.layout.bookmarks_page_item_count = bm_slot;
+
+        // 12. Downloads Page Layout (zawra://downloads viewport)
+        self.layout.downloads_page_title_pos = .{ hp_x, 50.0 };
+        self.layout.downloads_page_subtitle_pos = .{ hp_x, 82.0 };
+        self.layout.downloads_page_clear_btn_rect = Rect{
+            .x = hp_x + hp_w - 140.0,
+            .y = 56.0,
+            .w = 140.0,
+            .h = 36.0,
+        };
+        self.layout.downloads_page_clear_text_pos = .{ hp_x + hp_w - 124.0, 66.0 };
+
+        const dl_items_y: f32 = 124.0;
+        const max_dl_items = @min(self.downloads.items.len, 10);
+        self.layout.downloads_page_item_count = max_dl_items;
+        for (0..max_dl_items) |i| {
+            const iy = dl_items_y + @as(f32, @floatFromInt(i)) * 78.0;
+            self.layout.downloads_page_item_rects[i] = Rect{
+                .x = hp_x,
+                .y = iy,
+                .w = hp_w,
+                .h = 68.0,
             };
         }
     }
@@ -1981,4 +2582,83 @@ test "history search filter typing and focus" {
     // Escape unfocuses
     state.handleKey(1, true, false);
     try std.testing.expectEqual(FocusTarget.none, state.focus);
+}
+
+test "bookmarks toggle via Ctrl+D, star click, zawra://bookmarks search and delete" {
+    const allocator = std.testing.allocator;
+    mock_bookmark_count = 0;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    state.navigateToUrl("https://ziglang.org");
+    try std.testing.expect(!state.is_current_bookmarked);
+
+    // Toggle on via Ctrl+D (evdev KEY_D = 32)
+    state.handleKey(32, true, true);
+    try std.testing.expect(state.is_current_bookmarked);
+    try std.testing.expectEqual(@as(usize, 1), state.bookmarks.items.len);
+
+    // Navigate to zawra://bookmarks and verify card click & delete
+    state.navigateToUrl("zawra://bookmarks");
+    try std.testing.expect(isBookmarksPage(state.getActiveTab().?.getUrl()));
+    try std.testing.expectEqual(@as(usize, 1), state.layout.bookmarks_page_item_count);
+
+    // Delete via [x] button
+    const del_rect = state.layout.bookmarks_page_item_delete_rects[0];
+    state.handleMouseDown(del_rect.x + 4.0, del_rect.y + 4.0);
+    try std.testing.expectEqual(@as(usize, 0), state.bookmarks.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.layout.bookmarks_page_item_count);
+
+    // Toggle on via omnibar star click
+    state.navigateToUrl("https://rust-lang.org");
+    const star = state.layout.omnibar_star_rect;
+    state.handleMouseDown(star.x + 4.0, star.y + 4.0);
+    try std.testing.expect(state.is_current_bookmarked);
+}
+
+test "downloads tracking, active count, and Clear Completed" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    state.handleDownloadEvent(.{
+        .id = 101,
+        .kind = .started,
+        .url = "https://example.com/file.tar.gz",
+        .filename = "",
+        .dest_path = "",
+        .received_bytes = 0,
+        .progress = 0.0,
+    });
+    try std.testing.expectEqual(@as(usize, 1), state.downloads.items.len);
+    try std.testing.expectEqual(@as(usize, 1), state.activeDownloadCount());
+
+    state.handleDownloadEvent(.{
+        .id = 101,
+        .kind = .destination_decided,
+        .url = "https://example.com/file.tar.gz",
+        .filename = "file.tar.gz",
+        .dest_path = "/home/user/Downloads/file.tar.gz",
+        .received_bytes = 0,
+        .progress = 0.0,
+    });
+    try std.testing.expectEqualStrings("file.tar.gz", state.downloads.items[0].getFilename());
+
+    state.handleDownloadEvent(.{
+        .id = 101,
+        .kind = .finished,
+        .url = "https://example.com/file.tar.gz",
+        .filename = "",
+        .dest_path = "",
+        .received_bytes = 2048,
+        .progress = 1.0,
+    });
+    try std.testing.expectEqual(@as(usize, 0), state.activeDownloadCount());
+    try std.testing.expectEqual(DownloadStatus.completed, state.downloads.items[0].status);
+
+    state.navigateToUrl("zawra://downloads");
+    try std.testing.expect(isDownloadsPage(state.getActiveTab().?.getUrl()));
+    const clr = state.layout.downloads_page_clear_btn_rect;
+    state.handleMouseDown(clr.x + 5.0, clr.y + 5.0);
+    try std.testing.expectEqual(@as(usize, 0), state.downloads.items.len);
 }

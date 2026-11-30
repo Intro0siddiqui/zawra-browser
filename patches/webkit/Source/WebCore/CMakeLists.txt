@@ -77,7 +77,6 @@ set(WebCore_PRIVATE_INCLUDE_DIRECTORIES
     "${WEBCORE_DIR}/Modules/webauthn/cbor"
     "${WEBCORE_DIR}/Modules/webauthn/fido"
     "${WEBCORE_DIR}/Modules/webcodecs"
-    "${WEBCORE_DIR}/Modules/webdatabase"
     "${WEBCORE_DIR}/Modules/webdriver"
     "${WEBCORE_DIR}/Modules/websockets"
     "${WEBCORE_DIR}/Modules/webtransport"
@@ -331,7 +330,6 @@ set(WebCore_IDL_INCLUDES
     Modules/streams
     Modules/web-locks
     Modules/webaudio
-    Modules/webdatabase
     Modules/websockets
     Modules/webtransport
 
@@ -887,17 +885,6 @@ set(WebCore_NON_SVG_IDL_FILES
     Modules/webcodecs/WebCodecsVideoEncoderSupport.idl
     Modules/webcodecs/WebCodecsVideoFrame.idl
     Modules/webcodecs/WebCodecsVideoFrameOutputCallback.idl
-
-    Modules/webdatabase/Database.idl
-    Modules/webdatabase/DatabaseCallback.idl
-    Modules/webdatabase/SQLError.idl
-    Modules/webdatabase/SQLResultSet.idl
-    Modules/webdatabase/SQLResultSetRowList.idl
-    Modules/webdatabase/SQLStatementCallback.idl
-    Modules/webdatabase/SQLStatementErrorCallback.idl
-    Modules/webdatabase/SQLTransaction.idl
-    Modules/webdatabase/SQLTransactionCallback.idl
-    Modules/webdatabase/SQLTransactionErrorCallback.idl
 
 
     Modules/websockets/CloseEvent.idl
@@ -2004,8 +1991,6 @@ set(WebCore_SUPPLEMENTAL_IDL_FILES
     Modules/streams/GenericTransformStream.idl
 
     Modules/web-locks/NavigatorLocks.idl
-
-    Modules/webdatabase/DOMWindow+WebDatabase.idl
 
     Modules/webdriver/Navigator+WebDriver.idl
 
@@ -3181,24 +3166,6 @@ list(APPEND WebCore_SOURCES ${WebCore_DERIVED_SOURCES_DIR}/Namespace.cpp)
 WEBKIT_COMPUTE_SOURCES(WebCore)
 
 list(APPEND WebCore_SOURCES
-    Modules/webdatabase/ChangeVersionWrapper.cpp
-    Modules/webdatabase/Database.cpp
-    Modules/webdatabase/DatabaseAuthorizer.cpp
-    Modules/webdatabase/DatabaseContext.cpp
-    Modules/webdatabase/DatabaseManager.cpp
-    Modules/webdatabase/DatabaseTask.cpp
-    Modules/webdatabase/DatabaseThread.cpp
-    Modules/webdatabase/DatabaseTracker.cpp
-    Modules/webdatabase/LocalDOMWindowWebDatabase.cpp
-    Modules/webdatabase/OriginLock.cpp
-    Modules/webdatabase/SQLResultSet.cpp
-    Modules/webdatabase/SQLResultSetRowList.cpp
-    Modules/webdatabase/SQLStatement.cpp
-    Modules/webdatabase/SQLTransaction.cpp
-    Modules/webdatabase/SQLTransactionBackend.cpp
-    Modules/webdatabase/SQLTransactionCoordinator.cpp
-    Modules/webdatabase/SQLTransactionStateMachine.cpp
-    Modules/webdatabase/ZWebSQLBridge.cpp
     platform/sql/SQLiteFileSystem.cpp
 )
 

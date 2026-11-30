@@ -1,74 +1,46 @@
-//! Zawra Browser — Top-Level Module
+//! WPE WebKit C-ABI Glue Layer
 //!
-//! Organises the entire WPE integration layer:
+//! Exposes Zawra's Rust subsystems (z-net networking, BrowserDB storage,
+//! Hajr IPC/process/threading primitives, crypto, zero-copy JSC buffers,
+//! settings/session persistence, and cookie import) to WPE WebKit and the
+//! Zig UI shell over a C-compatible ABI.
 //!
-//! | Submodule          | Replaces                                        |
-//! |--------------------|-------------------------------------------------|
-//! | `networking`       | WPE Networking Layer (Soup/Custom)              |
-//! | `storage`          | WPE Storage / WebsiteData                       |
-//! | `init`             | Unified startup / shutdown entry points         |
-//! | `launcher`         | dlopen libWPE, WPE bootstrap                    |
-//! | `factory`          | WPE protocol registration                       |
-//! | `streaming`        | BodyRing full pull-style integration            |
-//! | `zero_copy_bridge` | JavaScriptCore ArrayBuffer ↔ BrowserDB          |
+//! ## C-ABI Surface
 //!
-//! ## Complete C-ABI Surface
-//!
-//! ### Bootstrap
+//! ### Initialization & Lifecycle
 //! ```c
-//! int32_t Zawra_Bootstrap(const char *profile_path);
-//! int32_t Zawra_Init_Subsystems(const char *profile_path);
-//! void    Zawra_Shutdown_Subsystems(void);
-//! void    Zawra_ProcessShutdown(void);
+//! int32_t Z_Init_Subsystems(const char *profile_path);
+//! void    Z_Shutdown_Subsystems(void);
+//! int32_t Z_Bootstrap(const char *profile_path);
+//! void    Z_ProcessShutdown(void);
 //! ```
 //!
-//! ### Protocol Factory
+//! ### Storage (BrowserDB)
 //! ```c
-//! int32_t     Zawra_Register_Protocols(void);
-//! const void *Zawra_Get_Protocol_Handler(int32_t is_https);
-//! ```
-//!
-//! ### Networking (WPE bypass)
-//! ```c
-//! void   *Zawra_Net_CreateChannel(const char *url);
-//! void    Zawra_Net_DestroyChannel(void *channel);
-//! int32_t Zawra_Net_Open(void *channel, void **out_stream);
-//! int32_t Zawra_Net_AsyncOpen(void *channel, void *listener);
-//! int32_t Zawra_Net_Read(void *stream, char *buf, uint32_t count, uint32_t *bytes_read);
-//! ```
-//!
-//! ### Streaming
-//! ```c
-//! int32_t Zawra_ParseHttpHead(const uint8_t *buf, size_t len,
-//!                             uint16_t *status, size_t *body_offset, int64_t *content_len);
-//! ```
-//!
-//! ### Storage (WPE bypass)
-//! ```c
-//! int32_t Zawra_Storage_Init(const char *profile_path);
-//! int32_t Zawra_Cache_Put(...);   int32_t Zawra_Cache_Get(...);
-//! int32_t Zawra_Cache_Has(uint64_t url_hi, uint64_t url_lo);
-//! int32_t Zawra_Storage_PutBlob(...); int32_t Zawra_Storage_GetBlob(...);
-//! int32_t Zawra_Storage_DeleteBlob(...);
-//! int32_t Zawra_Cookie_Put(...);  int32_t Zawra_Cookie_Get(...);
-//! int32_t Zawra_LocalStorage_Put(...); int32_t Zawra_LocalStorage_Get(...);
-//! int32_t Zawra_History_Put(...);
-//! int32_t Zawra_Storage_Stats(ZawraStorageStats *stats);
-//! int32_t Zawra_Storage_Wipe(void);
+//! int32_t Z_Storage_Init(const char *profile_path);
+//! int32_t Z_IDBStore_Put(const uint8_t *key, size_t key_len, const uint8_t *val, size_t val_len);
+//! int32_t Z_IDBStore_Get(const uint8_t *key, size_t key_len, uint8_t **out_ptr, size_t *out_len);
+//! int32_t Z_Storage_Stats(ZawraStorageStats *stats);
+//! int32_t Z_Storage_Wipe(void);
 //! void    Z_Free_Buffer(uint8_t *ptr, size_t len);
 //! ```
 //!
-//! ### JavaScriptCore Zero-Copy
+//! ### Settings, Session Restore & Cookie Import
 //! ```c
-//! JSObject *Zawra_JS_CreateCacheBuffer(JSContext *cx, uint64_t url_hi, uint64_t url_lo);
+//! int     Zawra_Setting_Set(const char *key, const char *value);
+//! char   *Zawra_Setting_Get(const char *key, size_t *out_len);
+//! int     Zawra_Session_Save(const char *urls_tsv);
+//! char   *Zawra_Session_Load(size_t *out_len);
+//! int32_t Zawra_Import_Cookies_From_Browser(uint32_t browser_id);
 //! ```
 
+pub mod init;
 pub mod networking;
 pub mod storage;
-pub mod init;
 pub mod launcher;
 pub mod factory;
 pub mod streaming;
 pub mod zero_copy_bridge;
 pub mod threading;
 pub mod crypto;
+pub mod settings;

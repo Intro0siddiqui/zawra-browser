@@ -1323,6 +1323,12 @@ pub const ShellState = struct {
                 _ = recordHistory(&c_url, &c_title);
             }
 
+            if (self.getActiveTabConst()) |tab| {
+                if (wpe.getActiveTabId() != tab.id) {
+                    const vp = self.getViewportCoords();
+                    wpe.setActiveTab(tab.id, false, vp.x, vp.y, vp.w, vp.h);
+                }
+            }
             wpe.loadUrl(url);
             wpe.setSubsurfaceVisible(!self.history_open);
         }

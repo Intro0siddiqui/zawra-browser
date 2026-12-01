@@ -1584,16 +1584,22 @@ pub const ShellState = struct {
             return;
         }
 
-        // Ctrl+Shift+N opens new Private / Ephemeral tab and focuses omnibar
+        // Ctrl+Shift+N opens new Private / Ephemeral tab and focuses omnibar (or search HUD if collapsed)
         if (is_ctrl and self.shift_pressed and (key == 'n' or key == 'N' or key == 49)) {
             self.ui_dirty = true;
             self.addNewPrivateTab() catch |err| {
                 std.debug.print("[ZAWRA-STATE] Ctrl+Shift+N addNewPrivateTab failed: {}\n", .{err});
                 return;
             };
-            self.focus = .omnibar;
-            self.omnibar.focused = true;
-            self.updateAutocomplete();
+            if (self.sidebar_collapsed) {
+                self.focus = .search_hud;
+                self.omnibar.focused = false;
+                self.clearAutocomplete();
+            } else {
+                self.focus = .omnibar;
+                self.omnibar.focused = true;
+                self.updateAutocomplete();
+            }
             return;
         }
 
@@ -1603,16 +1609,22 @@ pub const ShellState = struct {
             return;
         }
 
-        // Ctrl+T opens new tab (zawra://start) and focuses omnibar
+        // Ctrl+T opens new tab (zawra://start) and focuses omnibar (or search HUD if collapsed)
         if (is_ctrl and (key == 't' or key == 'T' or key == 20)) {
             self.ui_dirty = true;
             self.addNewTab() catch |err| {
                 std.debug.print("[ZAWRA-STATE] Ctrl+T addNewTab failed: {}\n", .{err});
                 return;
             };
-            self.focus = .omnibar;
-            self.omnibar.focused = true;
-            self.updateAutocomplete();
+            if (self.sidebar_collapsed) {
+                self.focus = .search_hud;
+                self.omnibar.focused = false;
+                self.clearAutocomplete();
+            } else {
+                self.focus = .omnibar;
+                self.omnibar.focused = true;
+                self.updateAutocomplete();
+            }
             return;
         }
 
@@ -1675,8 +1687,12 @@ pub const ShellState = struct {
             return;
         }
 
-        // Ctrl+L focuses omnibar
+        // Ctrl+L focuses omnibar (expanding collapsed sidebar if needed)
         if (is_ctrl and (key == 'l' or key == 'L' or key == 38)) {
+            if (self.sidebar_collapsed) {
+                self.sidebar_collapsed = false;
+                self.recomputeLayout();
+            }
             self.focus = .omnibar;
             self.omnibar.focused = true;
             self.updateAutocomplete();
@@ -2216,44 +2232,51 @@ pub const ShellState = struct {
     pub fn handleMouseDown(self: *ShellState, mx: f32, my: f32) void {
         self.ui_dirty = true;
 
-        // Nav cluster controls (Back, Forward, Reload)
-        if (self.layout.nav_reload_rect.contains(mx, my)) {
-            wpe.reload();
-            self.syncNavState();
-            self.ui_dirty = true;
-            return;
-        }
-        if (self.layout.nav_back_rect.contains(mx, my)) {
-            wpe.goBack();
-            self.syncNavState();
-            self.ui_dirty = true;
-            return;
-        }
-        if (self.layout.nav_fwd_rect.contains(mx, my)) {
-            wpe.goForward();
-            self.syncNavState();
-            self.ui_dirty = true;
-            return;
-        }
-
-        // Collapse/Expand button click in footer
+        // Collapse/Expand button click in footer (always active)
         if (self.layout.collapse_btn_rect.contains(mx, my)) {
             self.toggleSidebar();
             return;
         }
-        if (self.sidebar_collapsed) {
-            return;
-        }
 
-        // 0. History & Settings button click in footer
-        if (self.layout.history_btn_rect.contains(mx, my)) {
-            self.toggleHistory();
-            return;
-        }
-        if (self.layout.settings_btn_rect.contains(mx, my)) {
-            self.history_open = false;
-            self.navigateToUrl("zawra://settings");
-            return;
+        // Collapsed tab-rail icon clicks switch tabs
+        if (self.sidebar_collapsed) {
+            for (self.tabs.items, 0..) |_, i| {
+                if (i < self.layout.tab_count and self.layout.tab_rects[i].contains(mx, my)) {
+                    self.setActiveTab(i);
+                    return;
+                }
+            }
+        } else {
+            // Nav cluster controls (Back, Forward, Reload)
+            if (self.layout.nav_reload_rect.contains(mx, my)) {
+                wpe.reload();
+                self.syncNavState();
+                self.ui_dirty = true;
+                return;
+            }
+            if (self.layout.nav_back_rect.contains(mx, my)) {
+                wpe.goBack();
+                self.syncNavState();
+                self.ui_dirty = true;
+                return;
+            }
+            if (self.layout.nav_fwd_rect.contains(mx, my)) {
+                wpe.goForward();
+                self.syncNavState();
+                self.ui_dirty = true;
+                return;
+            }
+
+            // 0. History & Settings button click in footer
+            if (self.layout.history_btn_rect.contains(mx, my)) {
+                self.toggleHistory();
+                return;
+            }
+            if (self.layout.settings_btn_rect.contains(mx, my)) {
+                self.history_open = false;
+                self.navigateToUrl("zawra://settings");
+                return;
+            }
         }
 
         // If History drawer is open
@@ -2288,89 +2311,91 @@ pub const ShellState = struct {
             }
         }
 
-        // Omnibar Autocomplete suggestion clicks (drawn above Explore/Tabs inside sidebar)
-        if (self.omnibar.focused and self.autocomplete_count > 0) {
-            for (0..self.autocomplete_count) |i| {
-                if (self.layout.autocomplete_item_rects[i].contains(mx, my)) {
-                    var selected_buf: [256]u8 = undefined;
-                    const sel_url = self.autocomplete_items[i].getUrl();
-                    const copy_len = @min(sel_url.len, selected_buf.len);
-                    @memcpy(selected_buf[0..copy_len], sel_url[0..copy_len]);
+        if (!self.sidebar_collapsed) {
+            // Omnibar Autocomplete suggestion clicks (drawn above Explore/Tabs inside sidebar)
+            if (self.omnibar.focused and self.autocomplete_count > 0) {
+                for (0..self.autocomplete_count) |i| {
+                    if (self.layout.autocomplete_item_rects[i].contains(mx, my)) {
+                        var selected_buf: [256]u8 = undefined;
+                        const sel_url = self.autocomplete_items[i].getUrl();
+                        const copy_len = @min(sel_url.len, selected_buf.len);
+                        @memcpy(selected_buf[0..copy_len], sel_url[0..copy_len]);
+                        self.clearAutocomplete();
+                        self.navigateToUrl(selected_buf[0..copy_len]);
+                        return;
+                    }
+                }
+                if (self.layout.autocomplete_container_rect.contains(mx, my)) {
+                    return;
+                }
+            }
+
+            // Find in Page bar clicks
+            if (self.find_open) {
+                if (self.layout.find_close_rect.contains(mx, my)) {
+                    self.closeFindBar();
+                    return;
+                }
+                if (self.layout.find_prev_rect.contains(mx, my)) {
+                    wpe.findPrev();
+                    return;
+                }
+                if (self.layout.find_next_rect.contains(mx, my)) {
+                    wpe.findNext();
+                    return;
+                }
+                if (self.layout.find_bar_rect.contains(mx, my)) {
+                    self.focus = .find_bar;
+                    self.omnibar.focused = false;
                     self.clearAutocomplete();
-                    self.navigateToUrl(selected_buf[0..copy_len]);
                     return;
                 }
             }
-            if (self.layout.autocomplete_container_rect.contains(mx, my)) {
-                return;
-            }
-        }
 
-        // Find in Page bar clicks
-        if (self.find_open) {
-            if (self.layout.find_close_rect.contains(mx, my)) {
-                self.closeFindBar();
+            // Tab [+] button click
+            if (self.layout.tab_new_btn_rect.contains(mx, my)) {
+                self.addNewTab() catch |err| {
+                    std.debug.print("[ZAWRA-STATE] tab [+] addNewTab failed: {}\n", .{err});
+                };
                 return;
             }
-            if (self.layout.find_prev_rect.contains(mx, my)) {
-                wpe.findPrev();
-                return;
-            }
-            if (self.layout.find_next_rect.contains(mx, my)) {
-                wpe.findNext();
-                return;
-            }
-            if (self.layout.find_bar_rect.contains(mx, my)) {
-                self.focus = .find_bar;
-                self.omnibar.focused = false;
-                self.clearAutocomplete();
-                return;
-            }
-        }
 
-        // Tab [+] button click
-        if (self.layout.tab_new_btn_rect.contains(mx, my)) {
-            self.addNewTab() catch |err| {
-                std.debug.print("[ZAWRA-STATE] tab [+] addNewTab failed: {}\n", .{err});
-            };
-            return;
-        }
+            // Tab [x] close click & tab selection click
+            for (self.tabs.items, 0..) |_, i| {
+                if (i < self.layout.tab_count) {
+                    if (self.layout.tab_close_rects[i].contains(mx, my)) {
+                        self.closeTab(i) catch |err| {
+                            std.debug.print("[ZAWRA-STATE] tab [x] closeTab failed: {}\n", .{err});
+                        };
+                        return;
+                    }
+                    if (self.layout.tab_rects[i].contains(mx, my)) {
+                        self.setActiveTab(i);
+                        return;
+                    }
+                }
+            }
 
-        // Tab [x] close click & tab selection click
-        for (self.tabs.items, 0..) |_, i| {
-            if (i < self.layout.tab_count) {
-                if (self.layout.tab_close_rects[i].contains(mx, my)) {
-                    self.closeTab(i) catch |err| {
-                        std.debug.print("[ZAWRA-STATE] tab [x] closeTab failed: {}\n", .{err});
-                    };
+            // Explore click
+            for (&self.explore_items, 0..) |*item, i| {
+                if (i < 4 and self.layout.explore_item_rects[i].contains(mx, my)) {
+                    for (&self.explore_items) |*other| other.active = false;
+                    item.active = true;
+                    if (std.mem.eql(u8, item.name, "History")) {
+                        self.history_open = false;
+                        self.navigateToUrl("zawra://history");
+                    } else if (std.mem.eql(u8, item.name, "Bookmarks")) {
+                        self.history_open = false;
+                        self.navigateToUrl("zawra://bookmarks");
+                    } else if (std.mem.eql(u8, item.name, "Downloads")) {
+                        self.history_open = false;
+                        self.navigateToUrl("zawra://downloads");
+                    } else if (std.mem.eql(u8, item.name, "Settings")) {
+                        self.history_open = false;
+                        self.navigateToUrl("zawra://settings");
+                    }
                     return;
                 }
-                if (self.layout.tab_rects[i].contains(mx, my)) {
-                    self.setActiveTab(i);
-                    return;
-                }
-            }
-        }
-
-        // Explore click
-        for (&self.explore_items, 0..) |*item, i| {
-            if (i < 4 and self.layout.explore_item_rects[i].contains(mx, my)) {
-                for (&self.explore_items) |*other| other.active = false;
-                item.active = true;
-                if (std.mem.eql(u8, item.name, "History")) {
-                    self.history_open = false;
-                    self.navigateToUrl("zawra://history");
-                } else if (std.mem.eql(u8, item.name, "Bookmarks")) {
-                    self.history_open = false;
-                    self.navigateToUrl("zawra://bookmarks");
-                } else if (std.mem.eql(u8, item.name, "Downloads")) {
-                    self.history_open = false;
-                    self.navigateToUrl("zawra://downloads");
-                } else if (std.mem.eql(u8, item.name, "Settings")) {
-                    self.history_open = false;
-                    self.navigateToUrl("zawra://settings");
-                }
-                return;
             }
         }
 
@@ -2475,18 +2500,20 @@ pub const ShellState = struct {
             }
         }
 
-        // Omnibar bookmark star toggle (checked before omnibar_rect)
-        if (self.layout.omnibar_star_rect.contains(mx, my)) {
-            self.toggleBookmark();
-            return;
-        }
+        if (!self.sidebar_collapsed) {
+            // Omnibar bookmark star toggle (checked before omnibar_rect)
+            if (self.layout.omnibar_star_rect.contains(mx, my)) {
+                self.toggleBookmark();
+                return;
+            }
 
-        // Omnibar focus
-        if (self.layout.omnibar_rect.contains(mx, my)) {
-            self.focus = .omnibar;
-            self.omnibar.focused = true;
-            self.updateAutocomplete();
-            return;
+            // Omnibar focus
+            if (self.layout.omnibar_rect.contains(mx, my)) {
+                self.focus = .omnibar;
+                self.omnibar.focused = true;
+                self.updateAutocomplete();
+                return;
+            }
         }
 
         self.focus = .none;
@@ -2593,15 +2620,21 @@ pub const ShellState = struct {
         const visible_tab_count = @min(self.tabs.items.len, 16);
         self.layout.tab_count = visible_tab_count;
         for (0..visible_tab_count) |i| {
-            const ty = tab_start_y + @as(f32, @floatFromInt(i)) * 36.0;
-            const trect = Rect{ .x = 16.0, .y = ty, .w = 228.0, .h = 32.0 };
-            self.layout.tab_rects[i] = trect;
-            self.layout.tab_close_rects[i] = Rect{
-                .x = trect.x + trect.w - 22.0,
-                .y = trect.y + (trect.h - 16.0) * 0.5,
-                .w = 16.0,
-                .h = 16.0,
-            };
+            if (self.sidebar_collapsed) {
+                const rail_y = 12.0 + @as(f32, @floatFromInt(i)) * 32.0;
+                self.layout.tab_rects[i] = Rect{ .x = 6.0, .y = rail_y, .w = 24.0, .h = 24.0 };
+                self.layout.tab_close_rects[i] = Rect{ .x = 0, .y = 0, .w = 0, .h = 0 };
+            } else {
+                const ty = tab_start_y + @as(f32, @floatFromInt(i)) * 36.0;
+                const trect = Rect{ .x = 16.0, .y = ty, .w = 228.0, .h = 32.0 };
+                self.layout.tab_rects[i] = trect;
+                self.layout.tab_close_rects[i] = Rect{
+                    .x = trect.x + trect.w - 22.0,
+                    .y = trect.y + (trect.h - 16.0) * 0.5,
+                    .w = 16.0,
+                    .h = 16.0,
+                };
+            }
         }
 
         // 7. Sidebar footer: History, Settings, Collapse
@@ -3688,4 +3721,122 @@ test "omnibar autocomplete matches bookmarks and history, deduplicates, and navi
     try std.testing.expectEqualStrings("https://github.com/ziglang/zig", state.getActiveTab().?.getUrl());
     try std.testing.expectEqual(@as(usize, 0), state.autocomplete_count);
     try std.testing.expect(!state.omnibar.focused);
+}
+
+test "Ctrl+T and Ctrl+Shift+N focus search_hud when sidebar is collapsed" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    state.toggleSidebar();
+    try std.testing.expect(state.sidebar_collapsed);
+
+    // Ctrl+T (evdev KEY_T = 20) opens new tab and focuses search_hud without expanding sidebar
+    state.handleKey(20, true, true);
+    try std.testing.expectEqual(@as(usize, 2), state.tabs.items.len);
+    try std.testing.expect(state.tabs.items[1].active);
+    try std.testing.expect(state.sidebar_collapsed);
+    try std.testing.expectEqual(FocusTarget.search_hud, state.focus);
+    try std.testing.expect(!state.omnibar.focused);
+
+    // Typing goes directly into Start Page Search HUD
+    state.handleKey(44, true, false); // z
+    state.handleKey(23, true, false); // i
+    state.handleKey(34, true, false); // g
+    try std.testing.expectEqualStrings("zig", state.search_hud_input.getText());
+
+    // Ctrl+Shift+N (evdev KEY_N = 49) opens private tab and also focuses search_hud when collapsed
+    state.handleKey(42, true, false); // shift down
+    state.handleKey(49, true, true); // Ctrl+Shift+N
+    state.handleKey(42, false, false); // shift up
+    try std.testing.expectEqual(@as(usize, 3), state.tabs.items.len);
+    try std.testing.expect(state.tabs.items[2].active);
+    try std.testing.expect(state.tabs.items[2].is_private);
+    try std.testing.expect(state.sidebar_collapsed);
+    try std.testing.expectEqual(FocusTarget.search_hud, state.focus);
+    try std.testing.expect(!state.omnibar.focused);
+}
+
+test "Ctrl+L auto-expands collapsed sidebar and focuses omnibar" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    state.toggleSidebar();
+    try std.testing.expect(state.sidebar_collapsed);
+    try std.testing.expectApproxEqAbs(@as(f32, 36.0), state.layout.sidebar_rect.w, 0.001);
+
+    // Ctrl+L (evdev KEY_L = 38) expands sidebar, recomputes layout, and focuses omnibar
+    state.handleKey(38, true, true);
+    try std.testing.expect(!state.sidebar_collapsed);
+    try std.testing.expectApproxEqAbs(@as(f32, 260.0), state.layout.sidebar_rect.w, 0.001);
+    try std.testing.expectEqual(FocusTarget.omnibar, state.focus);
+    try std.testing.expect(state.omnibar.focused);
+}
+
+test "collapsed tab_rects geometry and click switching" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    state.navigateToUrl("https://ziglang.org");
+    try state.addNewTab();
+    try std.testing.expectEqual(@as(usize, 2), state.tabs.items.len);
+    try std.testing.expect(state.tabs.items[1].active);
+
+    state.toggleSidebar();
+    try std.testing.expect(state.sidebar_collapsed);
+
+    // Verify collapsed rail geometry matches renderer (x=6, y=12+i*32, w=24, h=24)
+    try std.testing.expectApproxEqAbs(@as(f32, 6.0), state.layout.tab_rects[0].x, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), state.layout.tab_rects[0].y, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 24.0), state.layout.tab_rects[0].w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 24.0), state.layout.tab_rects[0].h, 0.001);
+
+    try std.testing.expectApproxEqAbs(@as(f32, 6.0), state.layout.tab_rects[1].x, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 44.0), state.layout.tab_rects[1].y, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 24.0), state.layout.tab_rects[1].w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 24.0), state.layout.tab_rects[1].h, 0.001);
+
+    // Click collapsed tab_rects[0] -> switches back to tab 0
+    state.handleMouseDown(state.layout.tab_rects[0].x + 12.0, state.layout.tab_rects[0].y + 12.0);
+    try std.testing.expect(state.tabs.items[0].active);
+    try std.testing.expect(!state.tabs.items[1].active);
+    try std.testing.expect(state.sidebar_collapsed);
+
+    // Expanded-only omnibar rect must not focus omnibar when collapsed
+    const omni = state.layout.omnibar_rect;
+    state.handleMouseDown(omni.x + 10.0, omni.y + 10.0);
+    try std.testing.expect(!state.omnibar.focused);
+    try std.testing.expect(state.focus != .omnibar);
+}
+
+test "Start Page click handling works when sidebar is collapsed" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    state.toggleSidebar();
+    try std.testing.expect(state.sidebar_collapsed);
+
+    // Click empty area to unfocus
+    state.handleMouseDown(500.0, 50.0);
+    try std.testing.expectEqual(FocusTarget.none, state.focus);
+
+    // Click Start Page search box -> focuses search_hud
+    const hud = state.layout.start_search_rect;
+    state.handleMouseDown(hud.x + 10.0, hud.y + 10.0);
+    try std.testing.expectEqual(FocusTarget.search_hud, state.focus);
+    try std.testing.expect(!state.omnibar.focused);
+
+    // Click DuckDuckGo pill -> updates search_engine and keeps search_hud focus
+    const dp = state.layout.pill_duck_rect;
+    state.handleMouseDown(dp.x + 5.0, dp.y + 5.0);
+    try std.testing.expectEqual(SearchEngine.duckduckgo, state.search_engine);
+    try std.testing.expectEqual(FocusTarget.search_hud, state.focus);
+
+    // Click shortcut card -> navigates to shortcut URL
+    const sc = state.layout.shortcut_rects[0];
+    state.handleMouseDown(sc.x + 10.0, sc.y + 10.0);
+    try std.testing.expectEqualStrings(state.shortcuts[0].url, state.getActiveTab().?.getUrl());
 }

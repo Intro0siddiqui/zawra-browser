@@ -24,6 +24,7 @@
 #include <mutex>
 #include <span>
 #include <wtf/ASCIICType.h>
+#include <wtf/FileSystem.h>
 #include <wtf/URL.h>
 #include <wtf/text/ASCIILiteral.h>
 #include <wtf/text/AtomString.h>
@@ -435,8 +436,32 @@ void NetworkDataTaskZNet::startFetch()
         // 2. Prepare Request Body (POST/PUT/FormData)
         Vector<uint8_t> bodyBytes;
         if (RefPtr body = m_firstRequest.httpBody()) {
-            if (!body->isEmpty())
-                bodyBytes = body->flatten();
+            if (!body->isEmpty()) {
+                auto* session = networkSession();
+                auto resolvedBody = body->resolveBlobReferences(session ? &session->blobRegistry() : nullptr);
+                for (const auto& element : resolvedBody->elements()) {
+                    WTF::switchOn(element.data,
+                        [&](const Vector<uint8_t>& bytes) {
+                            bodyBytes.append(bytes.span());
+                        },
+                        [&](const WebCore::FormDataElement::EncodedFileData& fileData) {
+                            if (auto fileBytes = FileSystem::readEntireFile(fileData.filename)) {
+                                size_t start = fileData.fileStart > 0 ? static_cast<size_t>(fileData.fileStart) : 0;
+                                if (start < fileBytes->size()) {
+                                    size_t available = fileBytes->size() - start;
+                                    size_t len = (fileData.fileLength >= 0 && static_cast<size_t>(fileData.fileLength) < available)
+                                        ? static_cast<size_t>(fileData.fileLength)
+                                        : available;
+                                    bodyBytes.append(fileBytes->subspan(start, len));
+                                }
+                            }
+                        },
+                        [&](const WebCore::FormDataElement::EncodedBlobData&) {
+                            // Should already be resolved by resolveBlobReferences above.
+                        }
+                    );
+                }
+            }
         }
 
         // 3. Setup Streaming Callbacks & Flow Control Context

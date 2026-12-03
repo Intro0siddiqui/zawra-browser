@@ -1163,6 +1163,44 @@ pub const UIRenderer = struct {
                     0.82,
                 );
             }
+
+            // Section 4: Browser Data & Cookie Import
+            const cookies_card = state.layout.settings_cookies_card_rect;
+            self.drawDropShadow(cookies_card, 10.0, 4.0, 10.0, 0.35);
+            self.drawGlassCard(cookies_card, 10.0, state_mod.Color.sidebar_bg, 1.0, state_mod.Color.border_subtle);
+            self.drawText("Browser Data & Cookies", cookies_card.x + 20.0, cookies_card.y + 16.0, state_mod.Color.text_gold, 1.0);
+            self.drawText("Import session cookies from installed browsers", cookies_card.x + 20.0, cookies_card.y + 36.0, state_mod.Color.text_muted, 0.76);
+
+            const brave_imp = state.layout.settings_import_brave_rect;
+            const brave_hov = state.settings_import_brave_hovered;
+            self.drawRoundedRect(
+                brave_imp,
+                6.0,
+                if (brave_hov) state_mod.Color.hover_bg else state_mod.Color.pill_bg,
+                1.0,
+                if (brave_hov) state_mod.Color.accent_amber else state_mod.Color.border_pill,
+            );
+            self.drawText("Import Cookies from Brave", brave_imp.x + 12.0, brave_imp.y + 9.0, state_mod.Color.text_white, 0.78);
+
+            const ff_imp = state.layout.settings_import_firefox_rect;
+            const ff_hov = state.settings_import_firefox_hovered;
+            self.drawRoundedRect(
+                ff_imp,
+                6.0,
+                if (ff_hov) state_mod.Color.hover_bg else state_mod.Color.pill_bg,
+                1.0,
+                if (ff_hov) state_mod.Color.accent_amber else state_mod.Color.border_pill,
+            );
+            self.drawText("Import Cookies from Firefox", ff_imp.x + 12.0, ff_imp.y + 9.0, state_mod.Color.text_white, 0.78);
+
+            const import_status = state.getCookieImportStatus();
+            if (import_status.len > 0) {
+                const status_col = if (state.cookie_import_status_is_error)
+                    state_mod.Color.dot_close
+                else
+                    state_mod.Color.dot_maximize;
+                self.drawText(import_status, cookies_card.x + 20.0, cookies_card.y + 100.0, status_col, 0.78);
+            }
         } else {
             // ── 1. Start Page Viewport Canvas (zawra://start) ────────────────────────
             // Draw glowing dark cybernetic circuit board texture across viewport

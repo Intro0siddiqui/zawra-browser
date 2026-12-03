@@ -586,6 +586,9 @@ fn onCreateNewView(
 }
 
 const G_BUS_TYPE_SESSION: c_int = 2;
+const G_DBUS_SIGNAL_FLAGS_NONE: u32 = 0;
+const G_DBUS_CALL_FLAGS_NONE: u32 = 0;
+const G_DBUS_TIMEOUT_DEFAULT: c_int = -1;
 
 const FileChooserPortalCtx = struct {
     conn: ?*anyopaque = null,
@@ -865,6 +868,7 @@ fn buildOpenFileParams(handle_token: [*:0]const u8, select_multiple: bool) ?*any
     const new_var_fn = syms.g_variant_new_variant orelse return null;
     const new_dict_fn = syms.g_variant_new_dict_entry orelse return null;
     const new_tuple_fn = syms.g_variant_new_tuple orelse return null;
+    const unref_var_fn = syms.g_variant_unref orelse return null;
 
     const dict_type = type_new_fn("a{sv}") orelse return null;
     defer type_free_fn(dict_type);
@@ -873,23 +877,58 @@ fn buildOpenFileParams(handle_token: [*:0]const u8, select_multiple: bool) ?*any
     defer builder_unref_fn(builder);
 
     const k_token = new_str_fn("handle_token") orelse return null;
-    const v_token_raw = new_str_fn(handle_token) orelse return null;
-    const v_token = new_var_fn(v_token_raw) orelse return null;
-    const e_token = new_dict_fn(k_token, v_token) orelse return null;
+    const v_token_raw = new_str_fn(handle_token) orelse {
+        unref_var_fn(k_token);
+        return null;
+    };
+    const v_token = new_var_fn(v_token_raw) orelse {
+        unref_var_fn(v_token_raw);
+        unref_var_fn(k_token);
+        return null;
+    };
+    const e_token = new_dict_fn(k_token, v_token) orelse {
+        unref_var_fn(v_token);
+        unref_var_fn(k_token);
+        return null;
+    };
     builder_add_fn(builder, e_token);
 
     const k_mult = new_str_fn("multiple") orelse return null;
-    const v_mult_raw = new_bool_fn(if (select_multiple) 1 else 0) orelse return null;
-    const v_mult = new_var_fn(v_mult_raw) orelse return null;
-    const e_mult = new_dict_fn(k_mult, v_mult) orelse return null;
+    const v_mult_raw = new_bool_fn(if (select_multiple) 1 else 0) orelse {
+        unref_var_fn(k_mult);
+        return null;
+    };
+    const v_mult = new_var_fn(v_mult_raw) orelse {
+        unref_var_fn(v_mult_raw);
+        unref_var_fn(k_mult);
+        return null;
+    };
+    const e_mult = new_dict_fn(k_mult, v_mult) orelse {
+        unref_var_fn(v_mult);
+        unref_var_fn(k_mult);
+        return null;
+    };
     builder_add_fn(builder, e_mult);
 
     const options_dict = builder_end_fn(builder) orelse return null;
-    const parent_window = new_str_fn("") orelse return null;
-    const title = new_str_fn("Select File") orelse return null;
+    const parent_window = new_str_fn("") orelse {
+        unref_var_fn(options_dict);
+        return null;
+    };
+    const title = new_str_fn("Select File") orelse {
+        unref_var_fn(parent_window);
+        unref_var_fn(options_dict);
+        return null;
+    };
 
     const children = [_]?*anyopaque{ parent_window, title, options_dict };
-    return new_tuple_fn(&children, children.len);
+    const tuple = new_tuple_fn(&children, children.len) orelse {
+        unref_var_fn(title);
+        unref_var_fn(parent_window);
+        unref_var_fn(options_dict);
+        return null;
+    };
+    return tuple;
 }
 
 fn onRunFileChooser(
@@ -997,7 +1036,7 @@ fn onRunFileChooser(
         "Response",
         req_path_z.ptr,
         null,
-        0,
+        G_DBUS_SIGNAL_FLAGS_NONE,
         @ptrCast(&onPortalFileChooserResponse),
         ctx,
         null,
@@ -1017,8 +1056,8 @@ fn onRunFileChooser(
         "OpenFile",
         params,
         null,
-        0,
-        -1,
+        G_DBUS_CALL_FLAGS_NONE,
+        G_DBUS_TIMEOUT_DEFAULT,
         null,
         @ptrCast(&onPortalOpenFileReply),
         ctx,
@@ -1359,9 +1398,15 @@ fn showTabView(tv: *TabWebView) void {
     const target_w: u32 = if (tv.last_w > 0) tv.last_w else default_vp_w;
     const target_h: u32 = if (tv.last_h > 0) tv.last_h else default_vp_h;
     if (target_w > 0 and target_h > 0) {
-        const nudge_w: c_int = if (target_w > 1) @intCast(target_w - 1) else @intCast(target_w + 1);
-        const final_w: c_int = @intCast(target_w);
-        const final_h: c_int = @intCast(target_h);
+        const max_dim: u32 = @intCast(std.math.maxInt(c_int));
+        const clamped_w: u32 = @min(target_w, max_dim);
+        const clamped_h: u32 = @min(target_h, max_dim);
+        const nudge_w: c_int = if (clamped_w > 1)
+            @intCast(clamped_w - 1)
+        else
+            @intCast(@min(clamped_w + 1, max_dim));
+        const final_w: c_int = @intCast(clamped_w);
+        const final_h: c_int = @intCast(clamped_h);
         if (tv.toplevel) |top| {
             if (syms.wpe_toplevel_resize) |resize_top| resize_top(top, nudge_w, final_h);
         }

@@ -307,6 +307,9 @@ fn onPageMetadataChanged(tab_id: u32, maybe_uri: ?[]const u8, maybe_title: ?[]co
                     if (tab.active) {
                         shell.omnibar.setText(uri);
                     }
+                    if (!tab.is_private) {
+                        shell.saveSession();
+                    }
                 }
             }
             if (maybe_title) |title| {
@@ -405,6 +408,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         wpe.init(wl_disp, wl_surf, wl_subcomp, wl_comp, sub_x, sub_y, vp_w, vp_h) catch |err| {
             std.debug.print("[ZAWRA-SHELL] WPE init failed: {}\n", .{err});
         };
+        wpe.setDarkMode(shell_state.web_dark_mode);
         if (shell_state.getActiveTabConst()) |first_tab| {
             const safe_w: u32 = if (vp_w > 0) @intCast(vp_w) else 1;
             const safe_h: u32 = if (vp_h > 0) @intCast(vp_h) else 1;
@@ -417,6 +421,8 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
 
     if (target_url) |url| {
         shell_state.navigateToUrl(url);
+    } else {
+        shell_state.restoreSession();
     }
 
     std.debug.print("[ZAWRA-SHELL] UI Shell initialized successfully! Entering frame loop...\n", .{});
@@ -515,6 +521,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         }
     }
 
+    shell_state.saveSession();
     std.debug.print("[ZAWRA-SHELL] Frame loop finished after {} frames.\n", .{frame_count});
 }
 

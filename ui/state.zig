@@ -168,6 +168,107 @@ pub const isBookmarkedStorage = if (builtin.is_test) mockBookmarkIsBookmarked el
 pub const listBookmarksStorage = if (builtin.is_test) mockBookmarkList else Zawra_Bookmark_List;
 pub const freeStorageBuffer = if (builtin.is_test) mockFreeBuffer else Z_Free_Buffer;
 
+extern "c" fn Zawra_Setting_Set(key: [*:0]const u8, value: [*:0]const u8) callconv(.c) c_int;
+extern "c" fn Zawra_Setting_Get(key: [*:0]const u8, out_len: *usize) callconv(.c) ?[*]u8;
+extern "c" fn Zawra_Session_Save(urls_tsv: [*:0]const u8) callconv(.c) c_int;
+extern "c" fn Zawra_Session_Load(out_len: *usize) callconv(.c) ?[*]u8;
+extern "c" fn Zawra_Import_Cookies_From_Browser(browser_id: u32) callconv(.c) i32;
+
+const MockSettingRecord = struct {
+    key: [64]u8 = [_]u8{0} ** 64,
+    key_len: usize = 0,
+    val: [128]u8 = [_]u8{0} ** 128,
+    val_len: usize = 0,
+};
+
+var mock_setting_count: usize = 0;
+var mock_settings: [16]MockSettingRecord = undefined;
+var mock_setting_get_buf: [128]u8 = undefined;
+var mock_session_buf: [8192]u8 = undefined;
+var mock_session_len: usize = 0;
+var mock_session_out_buf: [8192]u8 = undefined;
+var mock_import_cookies_override: ?i32 = null;
+
+pub fn resetMockTier1Storage() void {
+    mock_setting_count = 0;
+    mock_session_len = 0;
+    mock_import_cookies_override = null;
+}
+
+fn mockSettingSet(key: [*:0]const u8, value: [*:0]const u8) callconv(.c) c_int {
+    const k_slice = std.mem.span(key);
+    const v_slice = std.mem.span(value);
+    if (k_slice.len == 0) return -1;
+    for (mock_settings[0..mock_setting_count]) |*rec| {
+        if (std.mem.eql(u8, rec.key[0..rec.key_len], k_slice)) {
+            const v_len = @min(v_slice.len, rec.val.len);
+            @memcpy(rec.val[0..v_len], v_slice[0..v_len]);
+            rec.val_len = v_len;
+            return 0;
+        }
+    }
+    if (mock_setting_count < mock_settings.len) {
+        var rec = MockSettingRecord{};
+        const k_len = @min(k_slice.len, rec.key.len);
+        @memcpy(rec.key[0..k_len], k_slice[0..k_len]);
+        rec.key_len = k_len;
+        const v_len = @min(v_slice.len, rec.val.len);
+        @memcpy(rec.val[0..v_len], v_slice[0..v_len]);
+        rec.val_len = v_len;
+        mock_settings[mock_setting_count] = rec;
+        mock_setting_count += 1;
+        return 0;
+    }
+    return -1;
+}
+
+fn mockSettingGet(key: [*:0]const u8, out_len: *usize) callconv(.c) ?[*]u8 {
+    out_len.* = 0;
+    const k_slice = std.mem.span(key);
+    if (k_slice.len == 0) return null;
+    for (mock_settings[0..mock_setting_count]) |rec| {
+        if (std.mem.eql(u8, rec.key[0..rec.key_len], k_slice)) {
+            const copy_len = @min(rec.val_len, mock_setting_get_buf.len);
+            @memcpy(mock_setting_get_buf[0..copy_len], rec.val[0..copy_len]);
+            out_len.* = copy_len;
+            return &mock_setting_get_buf;
+        }
+    }
+    return null;
+}
+
+fn mockSessionSave(urls_tsv: [*:0]const u8) callconv(.c) c_int {
+    const tsv_slice = std.mem.span(urls_tsv);
+    const copy_len = @min(tsv_slice.len, mock_session_buf.len);
+    @memcpy(mock_session_buf[0..copy_len], tsv_slice[0..copy_len]);
+    mock_session_len = copy_len;
+    return 0;
+}
+
+fn mockSessionLoad(out_len: *usize) callconv(.c) ?[*]u8 {
+    out_len.* = 0;
+    if (mock_session_len == 0) return null;
+    const copy_len = @min(mock_session_len, mock_session_out_buf.len);
+    @memcpy(mock_session_out_buf[0..copy_len], mock_session_buf[0..copy_len]);
+    out_len.* = copy_len;
+    return &mock_session_out_buf;
+}
+
+fn mockImportCookiesFromBrowser(browser_id: u32) callconv(.c) i32 {
+    if (mock_import_cookies_override) |forced| return forced;
+    return switch (browser_id) {
+        1 => 14,
+        2 => 9,
+        else => -2,
+    };
+}
+
+pub const settingSetStorage = if (builtin.is_test) mockSettingSet else Zawra_Setting_Set;
+pub const settingGetStorage = if (builtin.is_test) mockSettingGet else Zawra_Setting_Get;
+pub const sessionSaveStorage = if (builtin.is_test) mockSessionSave else Zawra_Session_Save;
+pub const sessionLoadStorage = if (builtin.is_test) mockSessionLoad else Zawra_Session_Load;
+pub const importCookiesStorage = if (builtin.is_test) mockImportCookiesFromBrowser else Zawra_Import_Cookies_From_Browser;
+
 pub const Rect = struct {
     x: f32,
     y: f32,
@@ -594,6 +695,9 @@ pub const ShellLayout = struct {
     settings_dark_mode_toggle_rect: Rect,
     settings_search_card_rect: Rect,
     settings_engine_rects: [3]Rect,
+    settings_cookies_card_rect: Rect,
+    settings_import_brave_rect: Rect,
+    settings_import_firefox_rect: Rect,
 
     // Notification pill
     notification_rect: Rect,
@@ -663,9 +767,16 @@ pub const ShellState = struct {
     sieve_blocked_count: u64 = 0,
     sieve_total_requests: u64 = 0,
     sieve_domain_enabled: bool = true,
+    sieve_enabled: bool = true,
+    restoring_session: bool = false,
     settings_sieve_toggle_hovered: bool = false,
     settings_dark_mode_hovered: bool = false,
     settings_engine_hovered: [3]bool = .{ false, false, false },
+    settings_import_brave_hovered: bool = false,
+    settings_import_firefox_hovered: bool = false,
+    cookie_import_status_buf: [128]u8 = [_]u8{0} ** 128,
+    cookie_import_status_len: usize = 0,
+    cookie_import_status_is_error: bool = false,
 
     start_search_hovered: bool = false,
     notification_text: []const u8 = "✨ Zawra Native Wayland UI Shell: Live WebKit DMA-BUF Engine",
@@ -737,6 +848,7 @@ pub const ShellState = struct {
         state.omnibar.setText("zawra://start");
         state.focus = .search_hud;
 
+        state.loadSettings();
         state.loadRecentHistory();
         state.loadBookmarks();
         state.refreshBookmarkStatus();
@@ -785,6 +897,7 @@ pub const ShellState = struct {
             };
         }
         self.setActiveTab(self.tabs.items.len - 1);
+        self.saveSession();
     }
 
     pub fn addNewPrivateTab(self: *ShellState) !void {
@@ -835,6 +948,7 @@ pub const ShellState = struct {
             };
         }
         self.recomputeLayout();
+        self.saveSession();
     }
 
     pub fn closeTab(self: *ShellState, index: usize) !void {
@@ -853,6 +967,7 @@ pub const ShellState = struct {
         } else {
             self.recomputeLayout();
         }
+        self.saveSession();
     }
 
     pub fn switchToTab(self: *ShellState, index: usize) void {
@@ -945,6 +1060,13 @@ pub const ShellState = struct {
 
     pub fn toggleSidebar(self: *ShellState) void {
         self.sidebar_collapsed = !self.sidebar_collapsed;
+        if (self.sidebar_collapsed) {
+            const on_start = if (self.getActiveTabConst()) |tab| isStartPage(tab.getUrl()) else true;
+            self.focus = if (on_start) .search_hud else .none;
+            self.omnibar.focused = false;
+            self.find_open = false;
+            self.clearAutocomplete();
+        }
         self.ui_dirty = true;
         self.recomputeLayout();
     }
@@ -1330,6 +1452,9 @@ pub const ShellState = struct {
             wpe.loadUrl(url);
             wpe.setSubsurfaceVisible(!self.history_open);
         }
+        if (!active_is_private) {
+            self.saveSession();
+        }
         self.refreshBookmarkStatus();
         self.syncNavState();
         self.recomputeLayout();
@@ -1353,11 +1478,148 @@ pub const ShellState = struct {
         self.sieve_domain_enabled = wpe.sieveIsDomainEnabled(self.getLastWebDomain());
     }
 
+    fn saveSetting(key: [*:0]const u8, value: [*:0]const u8) void {
+        _ = settingSetStorage(key, value);
+    }
+
+    fn parseBoolSetting(raw: []const u8) ?bool {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.mem.eql(u8, trimmed, "1") or std.mem.eql(u8, trimmed, "true")) return true;
+        if (std.mem.eql(u8, trimmed, "0") or std.mem.eql(u8, trimmed, "false")) return false;
+        return null;
+    }
+
+    pub fn loadSettings(self: *ShellState) void {
+        var sieve_len: usize = 0;
+        if (settingGetStorage("sieve_enabled", &sieve_len)) |ptr| {
+            defer freeStorageBuffer(ptr, sieve_len);
+            if (parseBoolSetting(ptr[0..sieve_len])) |enabled| {
+                self.sieve_enabled = enabled;
+                self.sieve_domain_enabled = enabled;
+            }
+        }
+
+        var dark_len: usize = 0;
+        if (settingGetStorage("dark_mode", &dark_len)) |ptr| {
+            defer freeStorageBuffer(ptr, dark_len);
+            if (parseBoolSetting(ptr[0..dark_len])) |enabled| {
+                self.web_dark_mode = enabled;
+                wpe.setDarkMode(enabled);
+            }
+        }
+
+        var eng_len: usize = 0;
+        if (settingGetStorage("search_engine", &eng_len)) |ptr| {
+            defer freeStorageBuffer(ptr, eng_len);
+            const raw = std.mem.trim(u8, ptr[0..eng_len], " \t\r\n");
+            if (std.mem.eql(u8, raw, "google")) {
+                self.search_engine = .google;
+            } else if (std.mem.eql(u8, raw, "duckduckgo")) {
+                self.search_engine = .duckduckgo;
+            } else if (std.mem.eql(u8, raw, "brave")) {
+                self.search_engine = .brave;
+            }
+        }
+    }
+
+    pub fn saveSession(self: *const ShellState) void {
+        if (self.restoring_session) return;
+        var tsv_buf: [8192:0]u8 = undefined;
+        var offset: usize = 0;
+        var first: bool = true;
+
+        for (self.tabs.items) |tab| {
+            if (tab.is_private) continue;
+            const raw_url = std.mem.trim(u8, tab.getUrl(), " \t\r\n");
+            if (raw_url.len == 0 or isStartPage(raw_url)) continue;
+            if (std.mem.indexOfAny(u8, raw_url, "\t\r\n") != null) continue;
+
+            const sep_len: usize = if (first) 0 else 1;
+            if (offset + sep_len + raw_url.len >= tsv_buf.len) break;
+            if (!first) {
+                tsv_buf[offset] = '\t';
+                offset += 1;
+            }
+            @memcpy(tsv_buf[offset .. offset + raw_url.len], raw_url);
+            offset += raw_url.len;
+            first = false;
+        }
+        tsv_buf[offset] = 0;
+        _ = sessionSaveStorage(&tsv_buf);
+    }
+
+    pub fn restoreSession(self: *ShellState) void {
+        var out_len: usize = 0;
+        const ptr = sessionLoadStorage(&out_len) orelse return;
+        defer freeStorageBuffer(ptr, out_len);
+        if (out_len == 0) return;
+
+        self.restoring_session = true;
+        defer self.restoring_session = false;
+
+        const raw = ptr[0..out_len];
+        var it = std.mem.splitScalar(u8, raw, '\t');
+        var restored_count: usize = 0;
+        while (it.next()) |segment| {
+            if (restored_count >= 32) break;
+            const url = std.mem.trim(u8, segment, " \t\r\n");
+            if (url.len == 0 or isStartPage(url)) continue;
+            if (restored_count == 0) {
+                self.navigateToUrl(url);
+            } else {
+                self.openUrlInNewTab(url, false) catch |err| {
+                    std.debug.print("[ZAWRA-STATE] restoreSession openUrlInNewTab failed: {}\n", .{err});
+                    break;
+                };
+            }
+            restored_count += 1;
+        }
+    }
+
+    pub fn getCookieImportStatus(self: *const ShellState) []const u8 {
+        return self.cookie_import_status_buf[0..self.cookie_import_status_len];
+    }
+
+    pub fn importCookiesFromBrowser(self: *ShellState, browser_id: u32) void {
+        const browser_name: []const u8 = switch (browser_id) {
+            1 => "Brave",
+            2 => "Firefox",
+            else => "Browser",
+        };
+        const res = importCookiesStorage(browser_id);
+        if (res >= 0) {
+            const msg = std.fmt.bufPrint(
+                &self.cookie_import_status_buf,
+                "Imported {d} cookies from {s}",
+                .{ res, browser_name },
+            ) catch "Cookies imported";
+            self.cookie_import_status_len = msg.len;
+            self.cookie_import_status_is_error = false;
+        } else if (res == -2) {
+            const msg = std.fmt.bufPrint(
+                &self.cookie_import_status_buf,
+                "Unsupported browser for cookie import",
+                .{},
+            ) catch "Unsupported browser";
+            self.cookie_import_status_len = msg.len;
+            self.cookie_import_status_is_error = true;
+        } else {
+            const msg = std.fmt.bufPrint(
+                &self.cookie_import_status_buf,
+                "Failed to import cookies from {s}",
+                .{browser_name},
+            ) catch "Cookie import failed";
+            self.cookie_import_status_len = msg.len;
+            self.cookie_import_status_is_error = true;
+        }
+        self.ui_dirty = true;
+    }
+
     pub fn refreshSettingsState(self: *ShellState) void {
         self.sieve_blocked_count = wpe.sieveGetBlockedCount();
         self.sieve_total_requests = wpe.sieveGetTotalRequests();
         const domain = self.getLastWebDomain();
-        self.sieve_domain_enabled = if (domain.len > 0) wpe.sieveIsDomainEnabled(domain) else true;
+        self.sieve_domain_enabled = if (domain.len > 0) wpe.sieveIsDomainEnabled(domain) else self.sieve_enabled;
         self.ui_dirty = true;
     }
 
@@ -1367,6 +1629,8 @@ pub const ShellState = struct {
         const next_enabled = !self.sieve_domain_enabled;
         _ = wpe.sieveSetDomainEnabled(domain, next_enabled);
         self.sieve_domain_enabled = wpe.sieveIsDomainEnabled(domain);
+        self.sieve_enabled = self.sieve_domain_enabled;
+        saveSetting("sieve_enabled", if (self.sieve_enabled) "1" else "0");
         self.sieve_blocked_count = wpe.sieveGetBlockedCount();
         self.sieve_total_requests = wpe.sieveGetTotalRequests();
         self.ui_dirty = true;
@@ -1375,21 +1639,27 @@ pub const ShellState = struct {
     pub fn toggleDarkMode(self: *ShellState) void {
         self.web_dark_mode = !self.web_dark_mode;
         wpe.setDarkMode(self.web_dark_mode);
+        saveSetting("dark_mode", if (self.web_dark_mode) "1" else "0");
         self.ui_dirty = true;
     }
 
     pub fn setSearchEngine(self: *ShellState, engine: SearchEngine) void {
         self.search_engine = engine;
+        saveSetting("search_engine", switch (engine) {
+            .google => "google",
+            .duckduckgo => "duckduckgo",
+            .brave => "brave",
+        });
         self.ui_dirty = true;
     }
 
     pub fn cycleSearchEngine(self: *ShellState) void {
-        self.search_engine = switch (self.search_engine) {
+        const next: SearchEngine = switch (self.search_engine) {
             .google => .duckduckgo,
             .duckduckgo => .brave,
             .brave => .google,
         };
-        self.ui_dirty = true;
+        self.setSearchEngine(next);
     }
 
     pub fn getFindText(self: *const ShellState) []const u8 {
@@ -2002,17 +2272,17 @@ pub const ShellState = struct {
         var hover_changed: bool = false;
 
         // Check dots hover
-        const hov_dot0 = self.layout.dot_close_rect.contains(mx, my);
+        const hov_dot0 = !self.sidebar_collapsed and self.layout.dot_close_rect.contains(mx, my);
         if (self.control_dots[0].hovered != hov_dot0) {
             self.control_dots[0].hovered = hov_dot0;
             hover_changed = true;
         }
-        const hov_dot1 = self.layout.dot_minimize_rect.contains(mx, my);
+        const hov_dot1 = !self.sidebar_collapsed and self.layout.dot_minimize_rect.contains(mx, my);
         if (self.control_dots[1].hovered != hov_dot1) {
             self.control_dots[1].hovered = hov_dot1;
             hover_changed = true;
         }
-        const hov_dot2 = self.layout.dot_maximize_rect.contains(mx, my);
+        const hov_dot2 = !self.sidebar_collapsed and self.layout.dot_maximize_rect.contains(mx, my);
         if (self.control_dots[2].hovered != hov_dot2) {
             self.control_dots[2].hovered = hov_dot2;
             hover_changed = true;
@@ -2033,7 +2303,7 @@ pub const ShellState = struct {
         // Check explore items hover
         for (&self.explore_items, 0..) |*item, i| {
             if (i < 4) {
-                const hov = self.layout.explore_item_rects[i].contains(mx, my);
+                const hov = !self.sidebar_collapsed and self.layout.explore_item_rects[i].contains(mx, my);
                 if (item.hovered != hov) {
                     item.hovered = hov;
                     hover_changed = true;
@@ -2042,7 +2312,7 @@ pub const ShellState = struct {
         }
 
         // Check tab [+] button hover
-        const hov_new_btn = self.layout.tab_new_btn_rect.contains(mx, my);
+        const hov_new_btn = !self.sidebar_collapsed and self.layout.tab_new_btn_rect.contains(mx, my);
         if (self.tab_new_btn_hovered != hov_new_btn) {
             self.tab_new_btn_hovered = hov_new_btn;
             hover_changed = true;
@@ -2065,17 +2335,17 @@ pub const ShellState = struct {
         }
 
         // Check navigation cluster hover (Back, Forward, Reload)
-        const hov_nav_back = self.layout.nav_back_rect.contains(mx, my);
+        const hov_nav_back = !self.sidebar_collapsed and self.layout.nav_back_rect.contains(mx, my);
         if (self.nav_back_hovered != hov_nav_back) {
             self.nav_back_hovered = hov_nav_back;
             hover_changed = true;
         }
-        const hov_nav_fwd = self.layout.nav_fwd_rect.contains(mx, my);
+        const hov_nav_fwd = !self.sidebar_collapsed and self.layout.nav_fwd_rect.contains(mx, my);
         if (self.nav_fwd_hovered != hov_nav_fwd) {
             self.nav_fwd_hovered = hov_nav_fwd;
             hover_changed = true;
         }
-        const hov_nav_reload = self.layout.nav_reload_rect.contains(mx, my);
+        const hov_nav_reload = !self.sidebar_collapsed and self.layout.nav_reload_rect.contains(mx, my);
         if (self.nav_reload_hovered != hov_nav_reload) {
             self.nav_reload_hovered = hov_nav_reload;
             hover_changed = true;
@@ -2213,6 +2483,16 @@ pub const ShellState = struct {
                         self.settings_engine_hovered[i] = hov_eng;
                         hover_changed = true;
                     }
+                }
+                const hov_brave_imp = self.layout.settings_import_brave_rect.contains(mx, my);
+                if (self.settings_import_brave_hovered != hov_brave_imp) {
+                    self.settings_import_brave_hovered = hov_brave_imp;
+                    hover_changed = true;
+                }
+                const hov_ff_imp = self.layout.settings_import_firefox_rect.contains(mx, my);
+                if (self.settings_import_firefox_hovered != hov_ff_imp) {
+                    self.settings_import_firefox_hovered = hov_ff_imp;
+                    hover_changed = true;
                 }
             }
         }
@@ -2466,16 +2746,24 @@ pub const ShellState = struct {
                         return;
                     }
                 }
+                if (self.layout.settings_import_brave_rect.contains(mx, my)) {
+                    self.importCookiesFromBrowser(1);
+                    return;
+                }
+                if (self.layout.settings_import_firefox_rect.contains(mx, my)) {
+                    self.importCookiesFromBrowser(2);
+                    return;
+                }
             } else if (isStartPage(tab.getUrl())) {
                 // Search pills inside HUD
                 if (self.layout.pill_google_rect.contains(mx, my)) {
-                    self.search_engine = .google;
+                    self.setSearchEngine(.google);
                     self.focus = .search_hud;
                     self.omnibar.focused = false;
                     return;
                 }
                 if (self.layout.pill_duck_rect.contains(mx, my)) {
-                    self.search_engine = .duckduckgo;
+                    self.setSearchEngine(.duckduckgo);
                     self.focus = .search_hud;
                     self.omnibar.focused = false;
                     return;
@@ -2909,6 +3197,21 @@ pub const ShellState = struct {
                 .h = 34.0,
             };
         }
+
+        const cookies_card = Rect{ .x = hp_x, .y = 536.0, .w = hp_w, .h = 128.0 };
+        self.layout.settings_cookies_card_rect = cookies_card;
+        self.layout.settings_import_brave_rect = Rect{
+            .x = cookies_card.x + 20.0,
+            .y = cookies_card.y + 56.0,
+            .w = 216.0,
+            .h = 34.0,
+        };
+        self.layout.settings_import_firefox_rect = Rect{
+            .x = cookies_card.x + 248.0,
+            .y = cookies_card.y + 56.0,
+            .w = 216.0,
+            .h = 34.0,
+        };
     }
 };
 
@@ -3837,4 +4140,140 @@ test "Start Page click handling works when sidebar is collapsed" {
     const sc = state.layout.shortcut_rects[0];
     state.handleMouseDown(sc.x + 10.0, sc.y + 10.0);
     try std.testing.expectEqualStrings(state.shortcuts[0].url, state.getActiveTab().?.getUrl());
+}
+
+test "toggleSidebar resets focus, omnibar, find bar, and autocomplete when collapsed" {
+    const allocator = std.testing.allocator;
+    resetMockTier1Storage();
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    // Case 1: Web page -> focus resets to .none
+    state.navigateToUrl("https://ziglang.org");
+    state.focus = .omnibar;
+    state.omnibar.focused = true;
+    state.find_open = true;
+    state.autocomplete_count = 2;
+
+    state.toggleSidebar();
+    try std.testing.expect(state.sidebar_collapsed);
+    try std.testing.expectEqual(FocusTarget.none, state.focus);
+    try std.testing.expect(!state.omnibar.focused);
+    try std.testing.expect(!state.find_open);
+    try std.testing.expectEqual(@as(usize, 0), state.autocomplete_count);
+
+    // Expand back and test Case 2: Start Page -> focus resets to .search_hud
+    state.toggleSidebar();
+    try std.testing.expect(!state.sidebar_collapsed);
+    state.navigateToUrl("zawra://start");
+    state.focus = .find_bar;
+    state.omnibar.focused = true;
+    state.find_open = true;
+    state.autocomplete_count = 1;
+
+    state.toggleSidebar();
+    try std.testing.expect(state.sidebar_collapsed);
+    try std.testing.expectEqual(FocusTarget.search_hud, state.focus);
+    try std.testing.expect(!state.omnibar.focused);
+    try std.testing.expect(!state.find_open);
+    try std.testing.expectEqual(@as(usize, 0), state.autocomplete_count);
+}
+
+test "handleMouseMove gates sidebar hover targets when collapsed" {
+    const allocator = std.testing.allocator;
+    resetMockTier1Storage();
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    // Capture expanded rects before collapsing
+    const dot0 = state.layout.dot_close_rect;
+    const exp0 = state.layout.explore_item_rects[0];
+    const new_btn = state.layout.tab_new_btn_rect;
+    const nav_back = state.layout.nav_back_rect;
+    const nav_fwd = state.layout.nav_fwd_rect;
+    const nav_reload = state.layout.nav_reload_rect;
+
+    // Hover while expanded -> active
+    state.handleMouseMove(dot0.x + 2.0, dot0.y + 2.0);
+    try std.testing.expect(state.control_dots[0].hovered);
+
+    // Collapse sidebar -> hovering over old sidebar rects must clear/gate hover
+    state.toggleSidebar();
+    try std.testing.expect(state.sidebar_collapsed);
+
+    state.handleMouseMove(dot0.x + 2.0, dot0.y + 2.0);
+    try std.testing.expect(!state.control_dots[0].hovered);
+
+    state.handleMouseMove(exp0.x + 5.0, exp0.y + 5.0);
+    try std.testing.expect(!state.explore_items[0].hovered);
+
+    state.handleMouseMove(new_btn.x + 5.0, new_btn.y + 5.0);
+    try std.testing.expect(!state.tab_new_btn_hovered);
+
+    state.handleMouseMove(nav_back.x + 5.0, nav_back.y + 5.0);
+    try std.testing.expect(!state.nav_back_hovered);
+
+    state.handleMouseMove(nav_fwd.x + 5.0, nav_fwd.y + 5.0);
+    try std.testing.expect(!state.nav_fwd_hovered);
+
+    state.handleMouseMove(nav_reload.x + 5.0, nav_reload.y + 5.0);
+    try std.testing.expect(!state.nav_reload_hovered);
+}
+
+test "Tier 1 persistent settings, session restore, and cookie import" {
+    const allocator = std.testing.allocator;
+    resetMockTier1Storage();
+    defer resetMockTier1Storage();
+
+    wpe.resetMockSieveState();
+    wpe.web_dark_mode = true;
+
+    {
+        var state = try ShellState.init(allocator, 1280, 800);
+        defer state.deinit();
+
+        state.navigateToUrl("https://ziglang.org");
+        try state.openUrlInNewTab("https://github.com", false);
+        try state.openUrlInNewTab("https://private.example.org", true);
+
+        // Switch to settings, toggle dark mode, search engine, sieve, and import cookies
+        state.navigateToUrl("zawra://settings");
+        const dark_btn = state.layout.settings_dark_mode_toggle_rect;
+        state.handleMouseDown(dark_btn.x + 10.0, dark_btn.y + 10.0);
+        try std.testing.expect(!state.web_dark_mode);
+
+        const brave_eng = state.layout.settings_engine_rects[2];
+        state.handleMouseDown(brave_eng.x + 10.0, brave_eng.y + 10.0);
+        try std.testing.expectEqual(SearchEngine.brave, state.search_engine);
+
+        const sieve_btn = state.layout.settings_sieve_toggle_rect;
+        state.handleMouseDown(sieve_btn.x + 10.0, sieve_btn.y + 10.0);
+        try std.testing.expect(!state.sieve_enabled);
+
+        const imp_brave = state.layout.settings_import_brave_rect;
+        state.handleMouseDown(imp_brave.x + 10.0, imp_brave.y + 10.0);
+        try std.testing.expect(!state.cookie_import_status_is_error);
+        try std.testing.expectEqualStrings("Imported 14 cookies from Brave", state.getCookieImportStatus());
+
+        const imp_ff = state.layout.settings_import_firefox_rect;
+        state.handleMouseDown(imp_ff.x + 10.0, imp_ff.y + 10.0);
+        try std.testing.expect(!state.cookie_import_status_is_error);
+        try std.testing.expectEqualStrings("Imported 9 cookies from Firefox", state.getCookieImportStatus());
+
+        // Close settings tab so only web tabs + private tab remain, then saveSession
+        try state.closeTab(3);
+        state.saveSession();
+    }
+
+    // Re-init fresh ShellState -> settings & session should restore (excluding private tab)
+    var restored = try ShellState.init(allocator, 1280, 800);
+    defer restored.deinit();
+    try std.testing.expect(!restored.web_dark_mode);
+    try std.testing.expectEqual(SearchEngine.brave, restored.search_engine);
+    try std.testing.expect(!restored.sieve_enabled);
+
+    restored.restoreSession();
+    try std.testing.expectEqual(@as(usize, 2), restored.tabs.items.len);
+    try std.testing.expectEqualStrings("https://ziglang.org", restored.tabs.items[0].getUrl());
+    try std.testing.expectEqualStrings("https://github.com", restored.tabs.items[1].getUrl());
 }

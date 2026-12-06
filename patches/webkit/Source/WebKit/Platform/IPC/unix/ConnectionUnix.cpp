@@ -37,6 +37,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -496,7 +497,26 @@ void Connection::readyReadHandler()
                 msg.msg_control = cmsgBuf.data();
                 msg.msg_controllen = cmsgBuf.size();
 
-                ssize_t recvResult = recvmsg(m_fdTransferFd, &msg, MSG_NOSIGNAL);
+                ssize_t recvResult = -1;
+                while (true) {
+                    recvResult = recvmsg(m_fdTransferFd, &msg, MSG_NOSIGNAL);
+                    if (recvResult >= 0)
+                        break;
+                    if (errno == EINTR)
+                        continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        struct pollfd pfd;
+                        pfd.fd = m_fdTransferFd;
+                        pfd.events = POLLIN;
+                        pfd.revents = 0;
+                        int pollRes = poll(&pfd, 1, 500);
+                        if (pollRes > 0 && (pfd.revents & POLLIN))
+                            continue;
+                        if (pollRes < 0 && errno == EINTR)
+                            continue;
+                    }
+                    break;
+                }
                 if (recvResult <= 0) {
                     fprintf(stderr, "[ZAWRA] readyReadHandler - SCM_RIGHTS recvmsg failed: res=%zd errno=%d\n", recvResult, errno);
                     attachmentFail = true;
@@ -553,12 +573,65 @@ void Connection::readyReadHandler()
             }
 
             if (msgInfo.isBodyOutOfLine()) {
+                if (attachmentCount == 0 || !msgInfo.bodySize() || bodySize != 0) {
+                    fprintf(stderr, "[ZAWRA] readyReadHandler - INVALID OOL FRAME: attachmentCount=%u, msgBodySize=%zu, frameBodySize=%u\n",
+                        attachmentCount, msgInfo.bodySize(), bodySize);
+                    for (; fdIdx < receivedFds.size(); ++fdIdx)
+                        close(receivedFds[fdIdx]);
+                    connectionDidClose();
+                    return;
+                }
+
                 int oolFd = (handles[attachmentCount - 1] >= 0 && fdIdx < receivedFds.size()) ? receivedFds[fdIdx++] : -1;
-                if (oolFd != -1)
-                    close(oolFd);
+                auto fd = WTF::UnixFileDescriptor { oolFd, WTF::UnixFileDescriptor::Adopt };
+                if (!fd) {
+                    fprintf(stderr, "[ZAWRA] readyReadHandler - OOL message missing valid SharedMemory fd\n");
+                    connectionDidClose();
+                    return;
+                }
+
+                auto handle = WebCore::SharedMemory::Handle { WTF::move(fd), msgInfo.bodySize() };
+                RefPtr<WebCore::SharedMemory> oolMessageBody = WebCore::SharedMemory::map(WTF::move(handle), WebCore::SharedMemory::Protection::ReadOnly);
+                if (!oolMessageBody) {
+                    fprintf(stderr, "[ZAWRA] readyReadHandler - SharedMemory::map failed for OOL bodySize=%zu\n", msgInfo.bodySize());
+                    connectionDidClose();
+                    return;
+                }
+
+                uint32_t computedChecksum = hajr_ipc_message_checksum(
+                    reinterpret_cast<const uint8_t*>(&msgInfo),
+                    sizeof(msgInfo),
+                    nullptr,
+                    0
+                );
+
+                if (computedChecksum != receivedChecksum) {
+                    fprintf(stderr, "[ZAWRA] readyReadHandler - OOL CHECKSUM MISMATCH: expected 0x%08X, got 0x%08X\n", receivedChecksum, computedChecksum);
+                    connectionDidClose();
+                    return;
+                }
+
+                auto oolSpan = oolMessageBody->mutableSpan().first(msgInfo.bodySize());
+                auto decoder = Decoder::create(
+                    oolSpan,
+                    [oolMessageBody = WTF::move(oolMessageBody)](std::span<const uint8_t>) { },
+                    WTF::move(fds)
+                );
+
+                if (decoder)
+                    processIncomingMessage(makeUniqueRefFromNonNullUniquePtr(WTF::move(decoder)));
+                else
+                    fprintf(stderr, "[ZAWRA] readyReadHandler - OOL Decoder::create FAILED bodySize=%zu\n", msgInfo.bodySize());
+                continue;
             }
 
-            uint8_t* payloadBuffer = static_cast<uint8_t*>(fastMalloc(bodySize));
+            if (bodySize != msgInfo.bodySize()) {
+                fprintf(stderr, "[ZAWRA] readyReadHandler - INLINE BODY SIZE MISMATCH: frame=%u, msgInfo=%zu\n", bodySize, msgInfo.bodySize());
+                connectionDidClose();
+                return;
+            }
+
+            uint8_t* payloadBuffer = bodySize > 0 ? static_cast<uint8_t*>(fastMalloc(bodySize)) : nullptr;
             size_t bodyBytesRead = 0;
             if (bodySize > 0) {
                 res = hajr_ring_read(m_inboundRing, payloadBuffer, bodySize, &bodyBytesRead);
@@ -578,13 +651,17 @@ void Connection::readyReadHandler()
 
             if (computedChecksum != receivedChecksum) {
                 fprintf(stderr, "[ZAWRA] readyReadHandler - CHECKSUM MISMATCH: expected 0x%08X, got 0x%08X\n", receivedChecksum, computedChecksum);
-                fastFree(payloadBuffer);
+                if (payloadBuffer)
+                    fastFree(payloadBuffer);
                 break;
             }
 
             auto decoder = Decoder::create(
                 std::span { payloadBuffer, msgInfo.bodySize() },
-                [](std::span<const uint8_t> span) { fastFree(const_cast<uint8_t*>(span.data())); },
+                [](std::span<const uint8_t> span) {
+                    if (span.data())
+                        fastFree(const_cast<uint8_t*>(span.data()));
+                },
                 WTF::move(fds)
             );
 
@@ -592,7 +669,8 @@ void Connection::readyReadHandler()
                 processIncomingMessage(makeUniqueRefFromNonNullUniquePtr(WTF::move(decoder)));
             } else {
                 fprintf(stderr, "[ZAWRA] readyReadHandler - Decoder::create FAILED bodySize=%zu\n", msgInfo.bodySize());
-                fastFree(payloadBuffer);
+                if (payloadBuffer)
+                    fastFree(payloadBuffer);
             }
         }
         return;
@@ -817,23 +895,24 @@ bool Connection::sendOutputMessage(UnixMessage&& outputMessage)
         auto& messageInfo = outputMessage.messageInfo();
         auto& attachments = outputMessage.attachments();
         uint32_t attachmentCount = attachments.size();
-        uint32_t bodySize = outputMessage.bodySize();
+        uint32_t inlineBodySize = messageInfo.isBodyOutOfLine() ? 0 : outputMessage.bodySize();
+        const uint8_t* inlineBodyData = inlineBodySize ? outputMessage.body().data() : nullptr;
 
         uint32_t checksum = hajr_ipc_message_checksum(
             reinterpret_cast<const uint8_t*>(&messageInfo),
             sizeof(messageInfo),
-            outputMessage.body().data(),
-            bodySize
+            inlineBodyData,
+            inlineBodySize
         );
 
         IpcPacketFrameHeader frameHeader {
             messageInfo,
             attachmentCount,
-            bodySize,
+            inlineBodySize,
             checksum,
         };
 
-        size_t totalPayloadSize = sizeof(IpcPacketFrameHeader) + (attachmentCount * sizeof(int32_t)) + bodySize;
+        size_t totalPayloadSize = sizeof(IpcPacketFrameHeader) + (attachmentCount * sizeof(int32_t)) + inlineBodySize;
         Vector<uint8_t> payload;
         payload.grow(totalPayloadSize);
 
@@ -850,44 +929,94 @@ bool Connection::sendOutputMessage(UnixMessage&& outputMessage)
             handles[i] = handle;
         }
 
-        // Write contiguous body payload
-        if (bodySize > 0)
-            memcpy(payload.mutableSpan().data() + sizeof(IpcPacketFrameHeader) + (attachmentCount * sizeof(int32_t)), outputMessage.body().data(), bodySize);
-
-        if (hajr_ring_write(m_outboundRing, payload.span().data(), payload.size()) == 1) {
-            if (validFdCount > 0 && m_fdTransferFd != -1) {
-                char dummy = 0;
-                struct iovec iov;
-                iov.iov_base = &dummy;
-                iov.iov_len = 1;
-
-                std::vector<char> cmsgBuf(CMSG_SPACE(sizeof(int) * validFdCount));
-                struct msghdr msg;
-                memset(&msg, 0, sizeof(msg));
-                msg.msg_iov = &iov;
-                msg.msg_iovlen = 1;
-                msg.msg_control = cmsgBuf.data();
-                msg.msg_controllen = cmsgBuf.size();
-
-                struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
-                cmsg->cmsg_level = SOL_SOCKET;
-                cmsg->cmsg_type = SCM_RIGHTS;
-                cmsg->cmsg_len = CMSG_LEN(sizeof(int) * validFdCount);
-
-                int* fdPtr = reinterpret_cast<int*>(CMSG_DATA(cmsg));
-                size_t fdIdx = 0;
-                for (size_t i = 0; i < attachmentCount; ++i) {
-                    if (attachments[i].value() >= 0)
-                        fdPtr[fdIdx++] = attachments[i].value();
-                }
-
-                ssize_t sendResult = sendmsg(m_fdTransferFd, &msg, MSG_NOSIGNAL);
-                if (sendResult == -1)
-                    LOG(IPC, "sendOutputMessage: SCM_RIGHTS failed fd=%d errno=%d (%s)", m_fdTransferFd, errno, strerror(errno));
-            }
-            hajr_ring_signal(m_outboundRing);
-            return true;
+        if (validFdCount > 0 && m_fdTransferFd == -1) {
+            fprintf(stderr, "[ZAWRA] sendOutputMessage: %zu attachment FDs to send but m_fdTransferFd is invalid\n", validFdCount);
+            connectionDidClose();
+            return false;
         }
+
+        // Write contiguous inline body payload (empty when body is out-of-line in SharedMemory)
+        if (inlineBodySize > 0)
+            memcpy(payload.mutableSpan().data() + sizeof(IpcPacketFrameHeader) + (attachmentCount * sizeof(int32_t)), inlineBodyData, inlineBodySize);
+
+        // Bounded backpressure retry when outbound Hajr ring is full (returns 0)
+        int32_t writeRes = 0;
+        constexpr int maxWriteRetries = 500; // ~500ms total
+        for (int attempt = 0; attempt < maxWriteRetries; ++attempt) {
+            writeRes = hajr_ring_write(m_outboundRing, payload.span().data(), payload.size());
+            if (writeRes != 0)
+                break;
+            hajr_ring_signal(m_outboundRing);
+            if (attempt < 10)
+                sched_yield();
+            else
+                usleep(1000);
+        }
+
+        if (writeRes != 1) {
+            fprintf(stderr, "[ZAWRA] sendOutputMessage: hajr_ring_write failed (res=%d, payloadSize=%zu, inlineBodySize=%u, ool=%d, fullBodySize=%zu)\n",
+                writeRes, payload.size(), inlineBodySize, messageInfo.isBodyOutOfLine() ? 1 : 0, outputMessage.bodySize());
+            connectionDidClose();
+            return false;
+        }
+
+        if (validFdCount > 0) {
+            char dummy = 0;
+            struct iovec iov;
+            iov.iov_base = &dummy;
+            iov.iov_len = 1;
+
+            std::vector<char> cmsgBuf(CMSG_SPACE(sizeof(int) * validFdCount));
+            struct msghdr msg;
+            memset(&msg, 0, sizeof(msg));
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsgBuf.data();
+            msg.msg_controllen = cmsgBuf.size();
+
+            struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+            cmsg->cmsg_level = SOL_SOCKET;
+            cmsg->cmsg_type = SCM_RIGHTS;
+            cmsg->cmsg_len = CMSG_LEN(sizeof(int) * validFdCount);
+
+            int* fdPtr = reinterpret_cast<int*>(CMSG_DATA(cmsg));
+            size_t fdIdx = 0;
+            for (size_t i = 0; i < attachmentCount; ++i) {
+                if (attachments[i].value() >= 0)
+                    fdPtr[fdIdx++] = attachments[i].value();
+            }
+
+            while (true) {
+                ssize_t sendResult = sendmsg(m_fdTransferFd, &msg, MSG_NOSIGNAL);
+                if (sendResult >= 0)
+                    break;
+                if (errno == EINTR)
+                    continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    struct pollfd pfd;
+                    pfd.fd = m_fdTransferFd;
+                    pfd.events = POLLOUT;
+                    pfd.revents = 0;
+                    int pollRes = poll(&pfd, 1, 500);
+                    if (pollRes > 0 && (pfd.revents & POLLOUT))
+                        continue;
+                    if (pollRes < 0 && errno == EINTR)
+                        continue;
+                }
+                fprintf(stderr, "[ZAWRA] sendOutputMessage: SCM_RIGHTS sendmsg failed fd=%d errno=%d (%s)\n", m_fdTransferFd, errno, safeStrerror(errno).data());
+                connectionDidClose();
+                return false;
+            }
+        }
+
+        hajr_ring_signal(m_outboundRing);
+        return true;
+    }
+
+    if (m_isHajrEnabled) {
+        fprintf(stderr, "[ZAWRA] sendOutputMessage: Hajr enabled but outbound ring is null\n");
+        connectionDidClose();
+        return false;
     }
 
     auto& messageInfo = outputMessage.messageInfo();

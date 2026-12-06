@@ -470,7 +470,7 @@ void Connection::readyReadHandler()
             if (attachmentCount > 0) {
                 size_t handlesBytesRead = 0;
                 size_t handlesSize = attachmentCount * sizeof(int32_t);
-                res = hajr_ring_read(m_inboundRing, reinterpret_cast<uint8_t*>(handles.data()), handlesSize, &handlesBytesRead);
+                res = hajr_ring_read(m_inboundRing, reinterpret_cast<uint8_t*>(handles.mutableSpan().data()), handlesSize, &handlesBytesRead);
                 if (res != 1 || handlesBytesRead != handlesSize) {
                     fprintf(stderr, "[ZAWRA] readyReadHandler - ATTACHMENT HANDLES READ FAILED: got %zu, expected %zu\n", handlesBytesRead, handlesSize);
                     attachmentFail = true;

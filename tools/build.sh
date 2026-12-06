@@ -8,6 +8,10 @@ if [ "$MODE" = "--dev" ]; then
     echo "=== Building dependencies/hajr/ (Zig Debug) ==="
     (cd "$ROOT_DIR/dependencies/hajr" && zig build)
 
+    if [ -d "$ROOT_DIR/webkit/build/lib" ] && [ -f "$ROOT_DIR/dependencies/hajr/zig-out/lib/libhajr_ffi.so" ]; then
+        cp "$ROOT_DIR/dependencies/hajr/zig-out/lib/libhajr_ffi.so" "$ROOT_DIR/webkit/build/lib/libhajr_ffi.so"
+    fi
+
     echo "=== Building ui/ (Zig Debug) ==="
     (cd "$ROOT_DIR/ui" && zig build)
 
@@ -16,6 +20,10 @@ if [ "$MODE" = "--dev" ]; then
 else
     echo "=== Building dependencies/hajr/ (Zig ReleaseSafe) ==="
     (cd "$ROOT_DIR/dependencies/hajr" && zig build -Doptimize=ReleaseSafe)
+
+    if [ -d "$ROOT_DIR/webkit/build/lib" ] && [ -f "$ROOT_DIR/dependencies/hajr/zig-out/lib/libhajr_ffi.so" ]; then
+        cp "$ROOT_DIR/dependencies/hajr/zig-out/lib/libhajr_ffi.so" "$ROOT_DIR/webkit/build/lib/libhajr_ffi.so"
+    fi
 
     echo "=== Building ui/ (Zig ReleaseFast) ==="
     (cd "$ROOT_DIR/ui" && zig build -Doptimize=ReleaseFast)

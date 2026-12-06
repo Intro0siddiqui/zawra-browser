@@ -788,6 +788,7 @@ fn selectFilesFromPortalResponse(request: *anyopaque, parameters: *anyopaque) bo
         }
 
         if (converted) |path_z| {
+            std.debug.print("[ZAWRA-PORTAL] selected file: {s}\n", .{path_z});
             owned_paths[out_count] = path_z;
             c_files[out_count] = path_z.ptr;
             out_count += 1;
@@ -1427,10 +1428,16 @@ fn showTabView(tv: *TabWebView) void {
 fn hideTabView(tv: *TabWebView) void {
     if (tv.wpe_view) |view| {
         if (syms.wpe_view_focus_out) |f| f(view);
-        if (syms.wpe_view_unmap) |f| f(view);
         if (syms.wpe_view_set_visible) |f| f(view, 0);
     }
-    detachSurfaceBuffer(tv.child_surface);
+    if (tv.subsurface) |sub| {
+        if (parent_surface_handle) |ps| {
+            const wl_sub: *wayland.wl_subsurface = @ptrCast(@alignCast(sub));
+            const wl_parent: *wayland.wl_surface = @ptrCast(@alignCast(ps));
+            wayland.wl_subsurface_place_below(wl_sub, wl_parent);
+            wayland.wl_surface_commit(wl_parent);
+        }
+    }
     tv.visible = false;
 }
 
@@ -2217,13 +2224,16 @@ fn destroyTabViewSlot(tv: *TabWebView) void {
         }
     }
 
-    // 2. Detach Wayland buffer, unfocus, and unmap WPEView
-    detachSurfaceBuffer(tv.child_surface);
-    if (tv.wpe_view) |v| {
-        if (syms.wpe_view_focus_out) |f| f(v);
-        if (syms.wpe_view_unmap) |f| f(v);
-        if (syms.wpe_view_set_visible) |f| f(v, 0);
+    // 2. Unfocus/unmap WPEView only if currently visible (avoid double-unmap), then detach buffer
+    if (tv.visible) {
+        if (tv.wpe_view) |v| {
+            if (syms.wpe_view_focus_out) |f| f(v);
+            if (syms.wpe_view_unmap) |f| f(v);
+            if (syms.wpe_view_set_visible) |f| f(v, 0);
+        }
+        tv.visible = false;
     }
+    detachSurfaceBuffer(tv.child_surface);
 
     // 3. Unref WebKitWebView — WPEToplevelWayland owns wl_subsurface and child wl_surface
     // and destroys them in strict LIFO order (wl_subsurface then wl_surface) on dispose.

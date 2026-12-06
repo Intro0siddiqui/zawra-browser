@@ -14,7 +14,7 @@ export WEBKIT_USE_SCCACHE=1
 # --- Configuration ---
 BUILD_DIR="webkit/build"
 TARGET="${1:-MiniBrowser}"
-JOBS="${JOBS:-12}"       # 12 parallel jobs across 14 CPU cores
+JOBS="${JOBS:-8}"        # 8 parallel jobs to fit comfortably within 15 GiB RAM
 TEMP_HIGH=92            # Safe threshold for Intel Core Ultra (TjMax 105C)
 TEMP_LOW=72             # Quick resume threshold
 POLL_INTERVAL=5     # seconds between temperature checks

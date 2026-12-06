@@ -439,13 +439,20 @@ void NetworkDataTaskZNet::startFetch()
             if (!body->isEmpty()) {
                 auto* session = networkSession();
                 auto resolvedBody = body->resolveBlobReferences(session ? &session->blobRegistry() : nullptr);
+                if (znetDebugEnabled())
+                    WTFLogAlways("NetworkDataTaskZNet: body elements=%zu resolved=%zu session=%p", body->elements().size(), resolvedBody->elements().size(), session);
                 for (const auto& element : resolvedBody->elements()) {
                     WTF::switchOn(element.data,
                         [&](const Vector<uint8_t>& bytes) {
+                            if (znetDebugEnabled())
+                                WTFLogAlways("NetworkDataTaskZNet: element Data bytes=%zu", bytes.size());
                             bodyBytes.append(bytes.span());
                         },
                         [&](const WebCore::FormDataElement::EncodedFileData& fileData) {
-                            if (auto fileBytes = FileSystem::readEntireFile(fileData.filename)) {
+                            auto fileBytes = FileSystem::readEntireFile(fileData.filename);
+                            if (znetDebugEnabled())
+                                WTFLogAlways("NetworkDataTaskZNet: element File path=%s readOk=%d size=%zu", fileData.filename.utf8().data(), fileBytes.has_value() ? 1 : 0, fileBytes ? fileBytes->size() : 0);
+                            if (fileBytes) {
                                 size_t start = fileData.fileStart > 0 ? static_cast<size_t>(fileData.fileStart) : 0;
                                 if (start < fileBytes->size()) {
                                     size_t available = fileBytes->size() - start;
@@ -456,13 +463,16 @@ void NetworkDataTaskZNet::startFetch()
                                 }
                             }
                         },
-                        [&](const WebCore::FormDataElement::EncodedBlobData&) {
-                            // Should already be resolved by resolveBlobReferences above.
+                        [&](const WebCore::FormDataElement::EncodedBlobData& blobData) {
+                            if (znetDebugEnabled())
+                                WTFLogAlways("NetworkDataTaskZNet: element UNRESOLVED Blob url=%s", blobData.url.string().utf8().data());
                         }
                     );
                 }
             }
         }
+        if (znetDebugEnabled())
+            WTFLogAlways("NetworkDataTaskZNet: prepared bodyBytes.size()=%zu", bodyBytes.size());
 
         // 3. Setup Streaming Callbacks & Flow Control Context
         auto context = std::make_shared<StreamContext>(Ref { *this });

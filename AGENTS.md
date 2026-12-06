@@ -46,8 +46,8 @@ cargo run --release -p zawra-setup
 
 ## ⚙️ Runtime & Environment
 
-*   **Display**: Runs on **Sway (Wayland)** with XWayland for X11 graphics. 
-*   **Headless Tests**: Clear environment variables (`WAYLAND_DISPLAY="" DISPLAY=""`) to force `z-graphics` into headless mode and bypass window mapping.
+*   **Display**: Runs on **River (Wayland)** with **kwm** and XWayland for X11 graphics.
+*   **GUI / WM Testing (Void Linux Only)**: Only if working locally in Void Linux, read [tools/VOID_GUI_TESTING.md](tools/VOID_GUI_TESTING.md).
 *   **Hajr IPC Tracing**: Activated via `HAJR_TRACE_FILE` env var.
     ```bash
     # Trace to Perfetto JSON

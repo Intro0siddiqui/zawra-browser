@@ -402,38 +402,9 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
         Vector<const char*> headerNamePtrs;
         Vector<const char*> headerValPtrs;
 
-        bool isChrome134UA = false;
-        bool hasSecChUa = false;
-        bool hasSecChUaMobile = false;
-        bool hasSecChUaPlatform = false;
-
         for (auto& header : m_firstRequest.httpHeaderFields()) {
-            if (equalLettersIgnoringASCIICase(header.key, "user-agent"_s) && header.value.contains("Chrome/134."_s))
-                isChrome134UA = true;
-            else if (equalLettersIgnoringASCIICase(header.key, "sec-ch-ua"_s))
-                hasSecChUa = true;
-            else if (equalLettersIgnoringASCIICase(header.key, "sec-ch-ua-mobile"_s))
-                hasSecChUaMobile = true;
-            else if (equalLettersIgnoringASCIICase(header.key, "sec-ch-ua-platform"_s))
-                hasSecChUaPlatform = true;
-
             headerNames.append(header.key.utf8());
             headerValues.append(header.value.utf8());
-        }
-
-        if (url.protocolIs("https"_s) && isChrome134UA) {
-            if (!hasSecChUa) {
-                headerNames.append(String("sec-ch-ua"_s).utf8());
-                headerValues.append(String("\"Chromium\";v=\"134\", \"Not:A-Brand\";v=\"24\", \"Google Chrome\";v=\"134\""_s).utf8());
-            }
-            if (!hasSecChUaMobile) {
-                headerNames.append(String("sec-ch-ua-mobile"_s).utf8());
-                headerValues.append(String("?0"_s).utf8());
-            }
-            if (!hasSecChUaPlatform) {
-                headerNames.append(String("sec-ch-ua-platform"_s).utf8());
-                headerValues.append(String("\"Linux\""_s).utf8());
-            }
         }
 
         headerNamePtrs.reserveInitialCapacity(headerNames.size());

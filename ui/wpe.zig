@@ -161,6 +161,7 @@ const WpeSymbols = struct {
     webkit_web_view_set_zoom_level: ?*const fn (?*anyopaque, f64) callconv(.c) void = null,
     webkit_network_session_get_default: ?*const fn () callconv(.c) ?*anyopaque = null,
     webkit_network_session_get_cookie_manager: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_cookie_manager_set_persistent_storage: ?*const fn (?*anyopaque, [*:0]const u8, c_int) callconv(.c) void = null,
     webkit_cookie_manager_add_cookie: ?*const fn (?*anyopaque, ?*anyopaque, ?*anyopaque, ?*const anyopaque, ?*anyopaque) callconv(.c) void = null,
     soup_cookie_new: ?*const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, [*:0]const u8, i64) callconv(.c) ?*anyopaque = null,
     soup_cookie_set_secure: ?*const fn (?*anyopaque, c_int) callconv(.c) void = null,
@@ -1812,6 +1813,7 @@ pub fn init(
         .webkit_web_view_set_zoom_level = lib.lookup(*const fn (?*anyopaque, f64) callconv(.c) void, "webkit_web_view_set_zoom_level"),
         .webkit_network_session_get_default = lib.lookup(*const fn () callconv(.c) ?*anyopaque, "webkit_network_session_get_default"),
         .webkit_network_session_get_cookie_manager = lib.lookup(*const fn (?*anyopaque) callconv(.c) ?*anyopaque, "webkit_network_session_get_cookie_manager"),
+        .webkit_cookie_manager_set_persistent_storage = lib.lookup(*const fn (?*anyopaque, [*:0]const u8, c_int) callconv(.c) void, "webkit_cookie_manager_set_persistent_storage"),
         .webkit_cookie_manager_add_cookie = lib.lookup(*const fn (?*anyopaque, ?*anyopaque, ?*anyopaque, ?*const anyopaque, ?*anyopaque) callconv(.c) void, "webkit_cookie_manager_add_cookie"),
         .webkit_web_view_get_user_content_manager = lib.lookup(*const fn (?*anyopaque) callconv(.c) ?*anyopaque, "webkit_web_view_get_user_content_manager"),
         .webkit_user_content_manager_remove_all_scripts = lib.lookup(*const fn (?*anyopaque) callconv(.c) void, "webkit_user_content_manager_remove_all_scripts"),
@@ -2032,6 +2034,13 @@ fn attachNetworkSession(maybe_session: ?*anyopaque) void {
             }
         }
     }
+    if (syms.webkit_network_session_get_cookie_manager) |get_cm| {
+        if (syms.webkit_cookie_manager_set_persistent_storage) |set_storage| {
+            if (get_cm(ns)) |cm| {
+                set_storage(cm, "/home/intro/.zawra/profile/cookies.txt", 0);
+            }
+        }
+    }
     if (syms.g_signal_connect_data) |connect_sig| {
         download_started_handler_id = connect_sig(ns, "download-started", @ptrCast(&onDownloadStarted), null, null, 0);
     }
@@ -2051,6 +2060,13 @@ fn getOrCreateEphemeralSession() ?*anyopaque {
         if (syms.webkit_network_session_get_website_data_manager) |get_wdm| {
             if (get_wdm(ns)) |wdm| {
                 set_fav(wdm, 1);
+            }
+        }
+    }
+    if (syms.webkit_network_session_get_cookie_manager) |get_cm| {
+        if (syms.webkit_cookie_manager_set_persistent_storage) |set_storage| {
+            if (get_cm(ns)) |cm| {
+                set_storage(cm, "/home/intro/.zawra/profile/cookies.txt", 0);
             }
         }
     }
@@ -2118,7 +2134,7 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
     if (syms.webkit_web_view_get_settings) |get_settings_fn| {
         if (get_settings_fn(wv)) |settings| {
             if (syms.webkit_settings_set_user_agent) |set_ua_fn| {
-                set_ua_fn(settings, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36");
+                set_ua_fn(settings, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
             }
             if (syms.webkit_settings_set_enable_developer_extras) |set_dev_extras_fn| {
                 set_dev_extras_fn(settings, 1);

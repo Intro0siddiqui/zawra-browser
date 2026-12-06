@@ -3,6 +3,7 @@
 #include "NetworkDataTask.h"
 #include "NetworkLoadParameters.h"
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <wtf/RunLoop.h>
@@ -32,7 +33,7 @@ private:
     void invalidateAndCancel() override;
     NetworkDataTask::State state() const override;
 
-    void startFetch();
+    void startFetch(uint64_t sessionId);
 
     std::atomic<State> m_state { State::Suspended };
     RefPtr<Thread> m_thread;

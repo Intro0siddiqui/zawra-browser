@@ -263,12 +263,26 @@ void NetworkDataTaskZNet::resume()
         return;
     }
 
+    auto* session = networkSession();
+
     // Cookie synchronization: query WebKit's NetworkStorageSession before launch
-    applyStoredCookiesToRequest(networkSession(), m_firstRequest);
+    applyStoredCookiesToRequest(session, m_firstRequest);
+
+    // Resolve Blob references on the main thread before spawning ZNetFetcher
+    // (BlobRegistryImpl::blobDataFromURL asserts isMainThread() and networkSession() is main-thread-bound).
+    if (RefPtr body = m_firstRequest.httpBody(); body && !body->isEmpty()) {
+        RefPtr<WebCore::FormData> resolvedBody = body->resolveBlobReferences(session ? &session->blobRegistry() : nullptr);
+        if (znetDebugEnabled())
+            WTFLogAlways("NetworkDataTaskZNet::resume(): resolved body elements=%zu -> %zu session=%p",
+                body->elements().size(), resolvedBody ? resolvedBody->elements().size() : 0, session);
+        m_firstRequest.setHTTPBody(WTF::move(resolvedBody));
+    }
+
+    uint64_t sessionId = session ? session->sessionID().toUInt64() : 0;
 
     m_state.store(State::Running);
-    m_thread = Thread::create("ZNetFetcher"_s, [this, protectedThis = Ref { *this }] {
-        startFetch();
+    m_thread = Thread::create("ZNetFetcher"_s, [this, protectedThis = Ref { *this }, sessionId] {
+        startFetch(sessionId);
     });
 }
 
@@ -282,7 +296,7 @@ NetworkDataTask::State NetworkDataTaskZNet::state() const
     return m_state.load();
 }
 
-void NetworkDataTaskZNet::startFetch()
+void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
 {
     NetEngineHandle engine = sharedNetEngine();
     if (!engine) {
@@ -294,10 +308,6 @@ void NetworkDataTaskZNet::startFetch()
         m_state.store(State::Completed);
         return;
     }
-
-    uint64_t sessionId = 0;
-    if (auto* session = networkSession())
-        sessionId = session->sessionID().toUInt64();
 
     unsigned redirectCount = 0;
     const unsigned maxRedirects = 20;
@@ -434,14 +444,13 @@ void NetworkDataTaskZNet::startFetch()
         }
 
         // 2. Prepare Request Body (POST/PUT/FormData)
+        // Blob references were already resolved on the main thread in resume().
         Vector<uint8_t> bodyBytes;
         if (RefPtr body = m_firstRequest.httpBody()) {
             if (!body->isEmpty()) {
-                auto* session = networkSession();
-                auto resolvedBody = body->resolveBlobReferences(session ? &session->blobRegistry() : nullptr);
                 if (znetDebugEnabled())
-                    WTFLogAlways("NetworkDataTaskZNet: body elements=%zu resolved=%zu session=%p", body->elements().size(), resolvedBody->elements().size(), session);
-                for (const auto& element : resolvedBody->elements()) {
+                    WTFLogAlways("NetworkDataTaskZNet: body elements=%zu", body->elements().size());
+                for (const auto& element : body->elements()) {
                     WTF::switchOn(element.data,
                         [&](const Vector<uint8_t>& bytes) {
                             if (znetDebugEnabled())
@@ -451,12 +460,14 @@ void NetworkDataTaskZNet::startFetch()
                         [&](const WebCore::FormDataElement::EncodedFileData& fileData) {
                             auto fileBytes = FileSystem::readEntireFile(fileData.filename);
                             if (znetDebugEnabled())
-                                WTFLogAlways("NetworkDataTaskZNet: element File path=%s readOk=%d size=%zu", fileData.filename.utf8().data(), fileBytes.has_value() ? 1 : 0, fileBytes ? fileBytes->size() : 0);
+                                WTFLogAlways("NetworkDataTaskZNet: element File path=%s readOk=%d size=%zu fileStart=%lld fileLength=%lld",
+                                    fileData.filename.utf8().data(), fileBytes.has_value() ? 1 : 0, fileBytes ? fileBytes->size() : 0,
+                                    static_cast<long long>(fileData.fileStart), static_cast<long long>(fileData.fileLength));
                             if (fileBytes) {
                                 size_t start = fileData.fileStart > 0 ? static_cast<size_t>(fileData.fileStart) : 0;
                                 if (start < fileBytes->size()) {
                                     size_t available = fileBytes->size() - start;
-                                    size_t len = (fileData.fileLength >= 0 && static_cast<size_t>(fileData.fileLength) < available)
+                                    size_t len = (fileData.fileLength > 0 && static_cast<size_t>(fileData.fileLength) < available)
                                         ? static_cast<size_t>(fileData.fileLength)
                                         : available;
                                     bodyBytes.append(fileBytes->subspan(start, len));

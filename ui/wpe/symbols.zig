@@ -1,0 +1,219 @@
+//! Zawra Browser — WPE WebKit, GLib, GIO, and libsoup Dynamic Symbol Table
+//!
+//! Declares C-ABI function pointer types and provides comptime struct-field
+//! reflection helpers (`loadSymbols`, `fillMissingSymbols`) to resolve symbols
+//! from `std.DynLib` without manual per-symbol lookup boilerplate.
+
+const std = @import("std");
+
+pub const GError = extern struct {
+    domain: u32,
+    code: c_int,
+    message: ?[*:0]const u8,
+};
+
+pub const GObjectNewFn = *const fn (usize, [*:0]const u8, ...) callconv(.c) ?*anyopaque;
+
+pub const WpeSymbols = struct {
+    wpe_display_wayland_set_custom_wl_display: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    wpe_toplevel_wayland_set_parent_surface: ?*const fn (?*anyopaque, ?*anyopaque, c_int, c_int) callconv(.c) void = null,
+    wpe_toplevel_wayland_set_subsurface_position: ?*const fn (?*anyopaque, c_int, c_int) callconv(.c) void = null,
+    wpe_toplevel_wayland_get_wl_subsurface: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    wpe_toplevel_wayland_get_wl_surface: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    wpe_display_wayland_new: ?*const fn () callconv(.c) ?*anyopaque = null,
+    wpe_display_connect: ?*const fn (?*anyopaque, ?*?*anyopaque) callconv(.c) c_int = null,
+    wpe_display_get_settings: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    wpe_settings_set_boolean: ?*const fn (?*anyopaque, [*:0]const u8, c_int, u32, ?*?*anyopaque) callconv(.c) c_int = null,
+    webkit_web_view_get_type: ?*const fn () callconv(.c) usize = null,
+    g_object_new: ?GObjectNewFn = null,
+    webkit_web_view_get_wpe_view: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    wpe_view_get_toplevel: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    wpe_toplevel_resize: ?*const fn (?*anyopaque, c_int, c_int) callconv(.c) void = null,
+    wpe_view_resized: ?*const fn (?*anyopaque, c_int, c_int) callconv(.c) void = null,
+    wpe_view_map: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    wpe_view_unmap: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    wpe_view_set_visible: ?*const fn (?*anyopaque, c_int) callconv(.c) void = null,
+    wpe_view_focus_in: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    wpe_view_focus_out: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    g_object_ref: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    g_object_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_web_view_load_uri: ?*const fn (?*anyopaque, [*:0]const u8) callconv(.c) void = null,
+    wpe_view_event: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void = null,
+    wpe_event_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    wpe_event_pointer_move_new: ?*const fn (u32, ?*anyopaque, u32, u32, u32, f64, f64, f64, f64) callconv(.c) ?*anyopaque = null,
+    wpe_event_pointer_button_new: ?*const fn (u32, ?*anyopaque, u32, u32, u32, u32, f64, f64, u32) callconv(.c) ?*anyopaque = null,
+    wpe_event_scroll_new: ?*const fn (?*anyopaque, u32, u32, u32, f64, f64, c_int, c_int, f64, f64) callconv(.c) ?*anyopaque = null,
+    wpe_event_keyboard_new: ?*const fn (u32, ?*anyopaque, u32, u32, u32, u32, u32) callconv(.c) ?*anyopaque = null,
+    g_signal_connect_data: ?*const fn (
+        instance: ?*anyopaque,
+        detailed_signal: [*:0]const u8,
+        c_handler: ?*const anyopaque,
+        data: ?*anyopaque,
+        destroy_data: ?*anyopaque,
+        connect_flags: c_int,
+    ) callconv(.c) c_ulong = null,
+    g_signal_handler_disconnect: ?*const fn (instance: ?*anyopaque, handler_id: c_ulong) callconv(.c) void = null,
+    webkit_web_view_get_settings: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_settings_set_user_agent: ?*const fn (?*anyopaque, [*:0]const u8) callconv(.c) void = null,
+    webkit_settings_set_enable_developer_extras: ?*const fn (?*anyopaque, c_int) callconv(.c) void = null,
+    webkit_web_view_get_uri: ?*const fn (?*anyopaque) callconv(.c) ?[*:0]const u8 = null,
+    webkit_web_view_get_title: ?*const fn (?*anyopaque) callconv(.c) ?[*:0]const u8 = null,
+    webkit_web_view_reload: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_web_view_reload_bypass_cache: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_web_view_go_back: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_web_view_go_forward: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_web_view_can_go_back: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
+    webkit_web_view_can_go_forward: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
+    webkit_web_view_get_zoom_level: ?*const fn (?*anyopaque) callconv(.c) f64 = null,
+    webkit_web_view_set_zoom_level: ?*const fn (?*anyopaque, f64) callconv(.c) void = null,
+    webkit_network_session_get_default: ?*const fn () callconv(.c) ?*anyopaque = null,
+    webkit_network_session_get_cookie_manager: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_cookie_manager_set_persistent_storage: ?*const fn (?*anyopaque, [*:0]const u8, c_int) callconv(.c) void = null,
+    webkit_cookie_manager_add_cookie: ?*const fn (?*anyopaque, ?*anyopaque, ?*anyopaque, ?*const anyopaque, ?*anyopaque) callconv(.c) void = null,
+    soup_cookie_new: ?*const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, [*:0]const u8, i64) callconv(.c) ?*anyopaque = null,
+    soup_cookie_set_secure: ?*const fn (?*anyopaque, c_int) callconv(.c) void = null,
+    soup_cookie_set_http_only: ?*const fn (?*anyopaque, c_int) callconv(.c) void = null,
+    soup_cookie_free: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_web_view_get_user_content_manager: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_user_content_manager_remove_all_scripts: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_user_content_manager_remove_all_style_sheets: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_user_script_new: ?*const fn ([*:0]const u8, c_int, c_int, ?*const ?[*:0]const u8, ?*const ?[*:0]const u8) callconv(.c) ?*anyopaque = null,
+    webkit_user_content_manager_add_script: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void = null,
+    webkit_user_script_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_user_style_sheet_new: ?*const fn ([*:0]const u8, c_int, c_int, ?*const ?[*:0]const u8, ?*const ?[*:0]const u8) callconv(.c) ?*anyopaque = null,
+    webkit_user_content_manager_add_style_sheet: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void = null,
+    webkit_user_style_sheet_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_web_view_get_network_session: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_network_session_get_website_data_manager: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_website_data_manager_set_favicons_enabled: ?*const fn (?*anyopaque, c_int) callconv(.c) void = null,
+    webkit_web_view_get_page_icons: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_image_list_get_length: ?*const fn (?*anyopaque) callconv(.c) c_uint = null,
+    webkit_image_list_get: ?*const fn (?*anyopaque, c_uint) callconv(.c) ?*anyopaque = null,
+    webkit_image_list_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_image_get_width: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
+    webkit_image_get_height: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
+    webkit_image_get_stride: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
+    webkit_image_as_bytes: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    g_bytes_get_data: ?*const fn (?*anyopaque, ?*usize) callconv(.c) ?[*]const u8 = null,
+    g_bytes_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_download_set_destination: ?*const fn (?*anyopaque, [*:0]const u8) callconv(.c) void = null,
+    webkit_download_get_request: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_uri_request_get_uri: ?*const fn (?*anyopaque) callconv(.c) ?[*:0]const u8 = null,
+    webkit_download_get_estimated_progress: ?*const fn (?*anyopaque) callconv(.c) f64 = null,
+    webkit_download_get_received_data_length: ?*const fn (?*anyopaque) callconv(.c) u64 = null,
+    webkit_download_cancel: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_web_context_get_type: ?*const fn () callconv(.c) usize = null,
+    webkit_web_context_get_default: ?*const fn () callconv(.c) ?*anyopaque = null,
+    webkit_web_context_set_cache_model: ?*const fn (?*anyopaque, c_int) callconv(.c) void = null,
+    webkit_memory_pressure_settings_new: ?*const fn () callconv(.c) ?*anyopaque = null,
+    webkit_memory_pressure_settings_free: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_memory_pressure_settings_set_memory_limit: ?*const fn (?*anyopaque, c_uint) callconv(.c) void = null,
+    webkit_memory_pressure_settings_set_conservative_threshold: ?*const fn (?*anyopaque, f64) callconv(.c) void = null,
+    webkit_memory_pressure_settings_set_strict_threshold: ?*const fn (?*anyopaque, f64) callconv(.c) void = null,
+    webkit_memory_pressure_settings_set_kill_threshold: ?*const fn (?*anyopaque, f64) callconv(.c) void = null,
+    webkit_memory_pressure_settings_set_poll_interval: ?*const fn (?*anyopaque, f64) callconv(.c) void = null,
+    webkit_network_session_set_memory_pressure_settings: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_network_session_new_ephemeral: ?*const fn () callconv(.c) ?*anyopaque = null,
+    webkit_navigation_action_get_request: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_web_view_get_find_controller: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_find_controller_search: ?*const fn (?*anyopaque, [*:0]const u8, u32, u32) callconv(.c) void = null,
+    webkit_find_controller_search_next: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_find_controller_search_previous: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_find_controller_search_finish: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_file_chooser_request_get_select_multiple: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
+    webkit_file_chooser_request_select_files: ?*const fn (?*anyopaque, [*c]const [*c]const u8) callconv(.c) void = null,
+    webkit_file_chooser_request_cancel: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    g_variant_type_new: ?*const fn ([*:0]const u8) callconv(.c) ?*anyopaque = null,
+    g_variant_type_free: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    g_variant_builder_new: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    g_variant_builder_add_value: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void = null,
+    g_variant_builder_end: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    g_variant_builder_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    g_variant_new_string: ?*const fn ([*:0]const u8) callconv(.c) ?*anyopaque = null,
+    g_variant_new_boolean: ?*const fn (c_int) callconv(.c) ?*anyopaque = null,
+    g_variant_new_variant: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    g_variant_new_dict_entry: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque = null,
+    g_variant_new_tuple: ?*const fn ([*]const ?*anyopaque, usize) callconv(.c) ?*anyopaque = null,
+    g_variant_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    g_variant_n_children: ?*const fn (?*anyopaque) callconv(.c) usize = null,
+    g_variant_get_child_value: ?*const fn (?*anyopaque, usize) callconv(.c) ?*anyopaque = null,
+    g_variant_get_uint32: ?*const fn (?*anyopaque) callconv(.c) u32 = null,
+    g_variant_lookup_value: ?*const fn (?*anyopaque, [*:0]const u8, ?*anyopaque) callconv(.c) ?*anyopaque = null,
+    g_variant_get_string: ?*const fn (?*anyopaque, ?*usize) callconv(.c) ?[*:0]const u8 = null,
+    g_filename_from_uri: ?*const fn ([*:0]const u8, ?*?[*:0]u8, ?*?*GError) callconv(.c) ?[*:0]u8 = null,
+    g_free: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    g_error_free: ?*const fn (?*GError) callconv(.c) void = null,
+    g_bus_get_sync: ?*const fn (c_int, ?*anyopaque, ?*?*GError) callconv(.c) ?*anyopaque = null,
+    g_dbus_connection_get_unique_name: ?*const fn (?*anyopaque) callconv(.c) ?[*:0]const u8 = null,
+    g_dbus_connection_signal_subscribe: ?*const fn (?*anyopaque, ?[*:0]const u8, ?[*:0]const u8, ?[*:0]const u8, ?[*:0]const u8, ?[*:0]const u8, u32, ?*const anyopaque, ?*anyopaque, ?*const anyopaque) callconv(.c) u32 = null,
+    g_dbus_connection_signal_unsubscribe: ?*const fn (?*anyopaque, u32) callconv(.c) void = null,
+    g_dbus_connection_call: ?*const fn (?*anyopaque, ?[*:0]const u8, [*:0]const u8, [*:0]const u8, [*:0]const u8, ?*anyopaque, ?*anyopaque, u32, c_int, ?*anyopaque, ?*const anyopaque, ?*anyopaque) callconv(.c) void = null,
+    g_dbus_connection_call_finish: ?*const fn (?*anyopaque, ?*anyopaque, ?*?*GError) callconv(.c) ?*anyopaque = null,
+};
+
+/// Opens the first shared library name from `names` that succeeds via `std.DynLib.open`.
+pub fn openFirstAvailable(names: []const []const u8) ?std.DynLib {
+    for (names) |name| {
+        if (std.DynLib.open(name)) |lib| {
+            return lib;
+        } else |_| {}
+    }
+    return null;
+}
+
+/// Resolves every optional function-pointer field in `dest` from `lib` using
+/// comptime struct-field reflection.
+pub fn loadSymbols(comptime T: type, lib: *std.DynLib, dest: *T) void {
+    inline for (@typeInfo(T).@"struct".fields) |field| {
+        const opt_info = @typeInfo(field.type);
+        if (opt_info != .optional) {
+            @compileError("loadSymbols requires optional function pointer fields, found " ++ @typeName(field.type));
+        }
+        const FieldPtrType = opt_info.optional.child;
+        @field(dest, field.name) = lib.lookup(FieldPtrType, field.name);
+    }
+}
+
+/// Resolves only currently-`null` optional function-pointer fields in `dest` from `lib`,
+/// preserving symbols already resolved from higher-priority libraries.
+pub fn fillMissingSymbols(comptime T: type, lib: *std.DynLib, dest: *T) void {
+    inline for (@typeInfo(T).@"struct".fields) |field| {
+        const opt_info = @typeInfo(field.type);
+        if (opt_info != .optional) {
+            @compileError("fillMissingSymbols requires optional function pointer fields, found " ++ @typeName(field.type));
+        }
+        if (@field(dest, field.name) == null) {
+            const FieldPtrType = opt_info.optional.child;
+            @field(dest, field.name) = lib.lookup(FieldPtrType, field.name);
+        }
+    }
+}
+
+test "WpeSymbols comptime reflection and loadSymbols/fillMissingSymbols compile cleanly" {
+    const fields = @typeInfo(WpeSymbols).@"struct".fields;
+    try std.testing.expect(fields.len >= 120);
+
+    inline for (fields) |field| {
+        const opt_info = @typeInfo(field.type);
+        try std.testing.expect(opt_info == .optional);
+        try std.testing.expect(field.name.len > 0);
+    }
+
+    const empty: WpeSymbols = .{};
+    try std.testing.expect(empty.wpe_display_wayland_new == null);
+    try std.testing.expect(empty.g_dbus_connection_call_finish == null);
+
+    // Force full semantic analysis of comptime reflection against WpeSymbols.
+    const load_wrapper = struct {
+        fn run(lib: *std.DynLib, dest: *WpeSymbols) void {
+            loadSymbols(WpeSymbols, lib, dest);
+        }
+    }.run;
+    const fill_wrapper = struct {
+        fn run(lib: *std.DynLib, dest: *WpeSymbols) void {
+            fillMissingSymbols(WpeSymbols, lib, dest);
+        }
+    }.run;
+    try std.testing.expect(@intFromPtr(&load_wrapper) != 0);
+    try std.testing.expect(@intFromPtr(&fill_wrapper) != 0);
+}

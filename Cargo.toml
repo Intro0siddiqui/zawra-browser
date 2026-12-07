@@ -2,7 +2,7 @@
 name = "zawra-browser"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85" # Required for Edition 2024
+rust-version = "1.100" # Rust 1.100+ (Edition 2024)
 description = "Zawra — a next-generation browser powered by WPE, z-net, and BrowserDB"
 license = "MPL-2.0"
 autobins = false

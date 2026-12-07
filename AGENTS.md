@@ -17,14 +17,11 @@
 # Setup submodules
 git submodule update --init --recursive --depth 1
 
-# Build Rust Engines
-cargo build --release
-
-# Build Zig IPC
-cd dependencies/hajr && zig build
+# Build hajr, ui/, and zawra (auto-sweeps target/ > 6GB; pass --dev for debug)
+./tools/build.sh
 ```
 
-### ### 2. Apply WebKit Patches
+### 2. Apply WebKit Patches
 ```bash
 # Mirror patches to Source tree (Run from root)
 cargo run --release -p zawra-setup
@@ -32,7 +29,9 @@ cargo run --release -p zawra-setup
 
 ### 3. Build WPE WebKit
 ```bash
-# Compile via burst-mode thermal controller
+# Configure (set ENABLE_UNIFIED_BUILDS=OFF for incremental C++ edits)
+./tools/configure_webkit.sh
+ninja -j8 -C webkit/build lib/libWPEWebKit-2.0.so
 ./thermal_build_control.sh
 ```
 

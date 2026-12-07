@@ -422,6 +422,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                 if (znetDebugEnabled())
                     WTFLogAlways("NetworkDataTaskZNet: body elements=%zu", body->elements().size());
                 for (const auto& element : body->elements()) {
+                    bool bodyError = false;
                     WTF::switchOn(element.data,
                         [&](const Vector<uint8_t>& bytes) {
                             if (znetDebugEnabled())
@@ -443,13 +444,34 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                                         : available;
                                     bodyBytes.append(fileBytes->subspan(start, len));
                                 }
+                            } else {
+                                WTFLogAlways("NetworkDataTaskZNet: FAILED to read EncodedFileData path=%s", fileData.filename.utf8().data());
+                                RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, path = fileData.filename] {
+                                    if (protectedTask->isCancelled())
+                                        return;
+                                    protectedTask->setCompleted();
+                                    if (RefPtr client = protectedTask->client())
+                                        client->didCompleteWithError(ResourceError(String(), -1, protectedTask->firstRequest().url(), makeString("Failed to read upload file: "_s, path)));
+                                });
+                                m_state.store(State::Completed);
+                                bodyError = true;
                             }
                         },
                         [&](const WebCore::FormDataElement::EncodedBlobData& blobData) {
-                            if (znetDebugEnabled())
-                                WTFLogAlways("NetworkDataTaskZNet: element UNRESOLVED Blob url=%s", blobData.url.string().utf8().data());
+                            WTFLogAlways("NetworkDataTaskZNet: FAILED unresolved Blob in upload body url=%s", blobData.url.string().utf8().data());
+                            RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, blobUrl = blobData.url.string()] {
+                                if (protectedTask->isCancelled())
+                                    return;
+                                protectedTask->setCompleted();
+                                if (RefPtr client = protectedTask->client())
+                                    client->didCompleteWithError(ResourceError(String(), -1, protectedTask->firstRequest().url(), makeString("Unresolved upload blob: "_s, blobUrl)));
+                            });
+                            m_state.store(State::Completed);
+                            bodyError = true;
                         }
                     );
+                    if (bodyError)
+                        return;
                 }
             }
         }
@@ -773,7 +795,8 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                             WTFLogAlways("NetworkDataTaskZNet: dispatching didCompleteWithError(success)");
                         client->didCompleteWithError(ResourceError());
                     } else {
-                        client->didCompleteWithError(ResourceError(String(), 0, protectedTask->firstRequest().url(), "Network request failed in z-net"_s));
+                        WTFLogAlways("NetworkDataTaskZNet: failing request url=%s res=%d", protectedTask->firstRequest().url().string().utf8().data(), res);
+                        client->didCompleteWithError(ResourceError("z-net"_s, res, protectedTask->firstRequest().url(), makeString("Network request failed in z-net (code="_s, res, ')')));
                     }
                 }
             });

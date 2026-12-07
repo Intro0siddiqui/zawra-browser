@@ -553,7 +553,8 @@ void Connection::readyReadHandler()
                         for (size_t f = 0; f < numFds; ++f) {
                             int fd = rawFds[f];
                             if (!setCloseOnExec(fd)) {
-                                close(fd);
+                                for (size_t k = f; k < numFds; ++k)
+                                    close(rawFds[k]);
                                 attachmentFail = true;
                                 break;
                             }
@@ -571,11 +572,12 @@ void Connection::readyReadHandler()
             }
 
             if (attachmentFail) {
-                fprintf(stderr, "[ZAWRA] readyReadHandler - ATTACHMENT RETRIEVAL FAILED\n");
+                fprintf(stderr, "[ZAWRA] readyReadHandler - ATTACHMENT RETRIEVAL FAILED, closing connection\n");
                 for (int fd : receivedFds)
                     close(fd);
                 hajr_ipc_ool_release(&oolMsg);
-                break;
+                connectionDidClose();
+                return;
             }
 
             Vector<Attachment> fds(attachmentCount);
@@ -607,18 +609,32 @@ void Connection::readyReadHandler()
                 return;
             }
 
-            auto decoder = Decoder::create(
-                std::span<const uint8_t>(bodyPtr, bodySize),
-                [oolMsg](std::span<const uint8_t>) mutable {
-                    hajr_ipc_ool_release(&oolMsg);
-                },
-                WTF::move(fds)
-            );
+            if (!bodyPtr) {
+                fprintf(stderr, "[ZAWRA] readyReadHandler - empty body (bodySize=%u), closing connection\n", bodySize);
+                hajr_ipc_ool_release(&oolMsg);
+                connectionDidClose();
+                return;
+            }
+
+            std::unique_ptr<Decoder> decoder;
+            if (reinterpret_cast<uintptr_t>(bodyPtr) % alignof(uint64_t) != 0) {
+                decoder = Decoder::create(std::span<const uint8_t>(bodyPtr, bodySize), WTF::move(fds));
+                hajr_ipc_ool_release(&oolMsg);
+            } else {
+                decoder = Decoder::create(
+                    std::span<const uint8_t>(bodyPtr, bodySize),
+                    [oolMsg](std::span<const uint8_t>) mutable {
+                        hajr_ipc_ool_release(&oolMsg);
+                    },
+                    WTF::move(fds)
+                );
+            }
             if (decoder)
                 processIncomingMessage(makeUniqueRefFromNonNullUniquePtr(WTF::move(decoder)));
             else {
-                fprintf(stderr, "[ZAWRA] readyReadHandler - Decoder::create FAILED bodySize=%u\n", bodySize);
-                hajr_ipc_ool_release(&oolMsg);
+                fprintf(stderr, "[ZAWRA] readyReadHandler - Decoder::create FAILED bodySize=%u, closing connection\n", bodySize);
+                connectionDidClose();
+                return;
             }
         }
         return;

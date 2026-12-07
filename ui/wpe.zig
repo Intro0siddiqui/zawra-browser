@@ -1148,7 +1148,10 @@ pub fn init(
     }
 
     // 5. Initialize shared NetworkSession (favicons + global download-started listener)
-    if (syms.webkit_network_session_get_default) |get_def| {
+    // Use ~/.zawra/profile/{data,cache} so NetworkProcess Landlock allows CacheStorage/HSTS writes.
+    if (syms.webkit_network_session_new) |new_ns| {
+        attachNetworkSession(new_ns("/home/intro/.zawra/profile/data", "/home/intro/.zawra/profile/cache"));
+    } else if (syms.webkit_network_session_get_default) |get_def| {
         attachNetworkSession(get_def());
     }
 
@@ -1294,6 +1297,11 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
             }
             if (syms.webkit_settings_set_enable_developer_extras) |set_dev_extras_fn| {
                 set_dev_extras_fn(settings, 1);
+            }
+            if (std.c.getenv("ZAWRA_CONSOLE_DEBUG") != null) {
+                if (syms.webkit_settings_set_enable_write_console_messages_to_stdout) |set_console_fn| {
+                    set_console_fn(settings, 1);
+                }
             }
         }
     }

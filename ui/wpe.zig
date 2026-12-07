@@ -172,6 +172,7 @@ var default_vp_y: i32 = 0;
 var default_vp_w: u32 = 1020;
 var default_vp_h: u32 = 800;
 var initialized: bool = false;
+var console_debug_enabled: bool = false;
 
 fn findTabView(tab_id: u32) ?*TabWebView {
     if (tab_id == 0) return null;
@@ -823,6 +824,43 @@ fn hideTabView(tv: *TabWebView) void {
     tv.visible = false;
 }
 
+const RELATED_DOM_DIAG_JS: [*:0]const u8 =
+    "(function(){var el=document.querySelector('#related');if(!el)return JSON.stringify({exists:false});var r=el.getBoundingClientRect();var cs=getComputedStyle(el);return JSON.stringify({exists:true,childrenLength:el.children.length,rect:{top:Math.round(r.top),left:Math.round(r.left),width:Math.round(r.width),height:Math.round(r.height)},display:cs.display,visibility:cs.visibility,contentVisibility:cs.contentVisibility||'',innerHTMLLength:el.innerHTML.length});})()";
+
+fn onRelatedDomDiagReady(
+    source_object: ?*anyopaque,
+    result: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) void {
+    const finish_fn = syms.webkit_web_view_evaluate_javascript_finish orelse return;
+    var gerr: ?*GError = null;
+    const jsc_val = finish_fn(source_object, result, &gerr) orelse {
+        if (gerr) |e| {
+            const msg: []const u8 = if (e.message) |m| std.mem.span(m) else "unknown error";
+            std.debug.print("[ZAWRA-DOM-DIAG] #related: eval error: {s}\n", .{msg});
+            if (syms.g_error_free) |efree| efree(e);
+        } else {
+            std.debug.print("[ZAWRA-DOM-DIAG] #related: null result\n", .{});
+        }
+        return;
+    };
+    defer if (syms.g_object_unref) |unref_fn| unref_fn(jsc_val);
+
+    if (gerr) |e| {
+        if (syms.g_error_free) |efree| efree(e);
+    }
+
+    const to_str_fn = syms.jsc_value_to_string orelse return;
+    const c_str = to_str_fn(jsc_val) orelse {
+        std.debug.print("[ZAWRA-DOM-DIAG] #related: <null string>\n", .{});
+        return;
+    };
+    defer if (syms.g_free) |free_fn| free_fn(c_str);
+
+    const str_slice = std.mem.span(c_str);
+    std.debug.print("[ZAWRA-DOM-DIAG] #related: {s}\n", .{str_slice});
+}
+
 fn onLoadChanged(
     view_ptr: ?*anyopaque,
     load_event: c_int,
@@ -929,6 +967,13 @@ fn onLoadChanged(
                         recordHistoryTimed(u, title_ptr);
                     }
                 }
+            }
+        }
+    }
+    if (load_event == 3 and console_debug_enabled) {
+        if (view) |v| {
+            if (syms.webkit_web_view_evaluate_javascript) |eval_js| {
+                eval_js(v, RELATED_DOM_DIAG_JS, -1, null, null, null, @ptrCast(&onRelatedDomDiagReady), null);
             }
         }
     }
@@ -1086,6 +1131,7 @@ pub fn init(
     default_vp_y = y;
     default_vp_w = if (width > 0) @intCast(width) else 1;
     default_vp_h = if (height > 0) @intCast(height) else 1;
+    console_debug_enabled = std.c.getenv("ZAWRA_CONSOLE_DEBUG") != null;
 
     std.debug.print("[ZAWRA-WPE] Attached Wayland handles: disp={?*anyopaque}, surf={?*anyopaque}, subcomp={?*anyopaque}, comp={?*anyopaque}\n", .{ wl_display, wl_surface, wl_subcompositor, wl_compositor });
 
@@ -1298,7 +1344,7 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
             if (syms.webkit_settings_set_enable_developer_extras) |set_dev_extras_fn| {
                 set_dev_extras_fn(settings, 1);
             }
-            if (std.c.getenv("ZAWRA_CONSOLE_DEBUG") != null) {
+            if (console_debug_enabled) {
                 if (syms.webkit_settings_set_enable_write_console_messages_to_stdout) |set_console_fn| {
                     set_console_fn(settings, 1);
                 }
@@ -1582,6 +1628,7 @@ pub fn deinit() void {
     ephemeral_network_session = null;
     download_started_handler_id = 0;
     initialized = false;
+    console_debug_enabled = false;
     portal.bindSymbols(null);
     syms = .{};
 }

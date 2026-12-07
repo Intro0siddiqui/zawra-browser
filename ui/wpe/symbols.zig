@@ -67,6 +67,9 @@ pub const WpeSymbols = struct {
     webkit_web_view_can_go_forward: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
     webkit_web_view_get_zoom_level: ?*const fn (?*anyopaque) callconv(.c) f64 = null,
     webkit_web_view_set_zoom_level: ?*const fn (?*anyopaque, f64) callconv(.c) void = null,
+    webkit_web_view_evaluate_javascript: ?*const fn (?*anyopaque, [*:0]const u8, isize, ?[*:0]const u8, ?[*:0]const u8, ?*anyopaque, ?*const anyopaque, ?*anyopaque) callconv(.c) void = null,
+    webkit_web_view_evaluate_javascript_finish: ?*const fn (?*anyopaque, ?*anyopaque, ?*?*GError) callconv(.c) ?*anyopaque = null,
+    jsc_value_to_string: ?*const fn (?*anyopaque) callconv(.c) ?[*:0]u8 = null,
     webkit_network_session_new: ?*const fn ([*:0]const u8, [*:0]const u8) callconv(.c) ?*anyopaque = null,
     webkit_network_session_get_default: ?*const fn () callconv(.c) ?*anyopaque = null,
     webkit_network_session_get_cookie_manager: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
@@ -204,6 +207,9 @@ test "WpeSymbols comptime reflection and loadSymbols/fillMissingSymbols compile 
     const empty: WpeSymbols = .{};
     try std.testing.expect(empty.wpe_display_wayland_new == null);
     try std.testing.expect(empty.g_dbus_connection_call_finish == null);
+    try std.testing.expect(empty.webkit_web_view_evaluate_javascript == null);
+    try std.testing.expect(empty.webkit_web_view_evaluate_javascript_finish == null);
+    try std.testing.expect(empty.jsc_value_to_string == null);
 
     // Force full semantic analysis of comptime reflection against WpeSymbols.
     const load_wrapper = struct {

@@ -84,6 +84,17 @@ extern "C" {
     void hajr_ipc_set_other_pidfd(int pidfd);
     uint32_t hajr_ipc_message_checksum(const uint8_t* header, size_t header_len, const uint8_t* payload, size_t payload_len);
     bool hajr_ipc_verify_checksum(const uint8_t* header, size_t header_len, const uint8_t* payload, size_t payload_len, uint32_t expected_checksum);
+    typedef struct C_OolMessage {
+        const uint8_t* data;
+        size_t length;
+        bool is_ool;
+        int32_t memfd;
+        size_t _backing_len;
+    } C_OolMessage;
+    size_t hajr_ipc_ool_threshold(C_HardenedRingBuffer*);
+    int32_t hajr_ipc_send_with_ool(C_HardenedRingBuffer*, int32_t fd_sock, const uint8_t* data, size_t length);
+    int32_t hajr_ipc_recv_with_ool(C_HardenedRingBuffer*, int32_t fd_sock, C_OolMessage* out_msg);
+    void hajr_ipc_ool_release(C_OolMessage* msg);
 }
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN // Unix port
@@ -447,40 +458,51 @@ void Connection::readyReadHandler()
 {
     if (m_isHajrEnabled && m_inboundRing) {
         while (true) {
-            IpcPacketFrameHeader frameHeader;
-            size_t bytesRead = 0;
-            int32_t res = hajr_ring_read(m_inboundRing, reinterpret_cast<uint8_t*>(&frameHeader), sizeof(frameHeader), &bytesRead);
-            if (res != 1 || bytesRead == 0)
+            C_OolMessage oolMsg { };
+            int32_t res = hajr_ipc_recv_with_ool(m_inboundRing, m_fdTransferFd, &oolMsg);
+            if (res == 0)
                 break;
-
-            if (bytesRead != sizeof(frameHeader)) {
-                fprintf(stderr, "[ZAWRA] readyReadHandler - PARTIAL FRAME HEADER READ: got %zu, expected %zu\n", bytesRead, sizeof(frameHeader));
-                break;
+            if (res < 0) {
+                fprintf(stderr, "[ZAWRA] readyReadHandler - hajr_ipc_recv_with_ool failed: res=%d\n", res);
+                hajr_ipc_ool_release(&oolMsg);
+                connectionDidClose();
+                return;
             }
+
+            if (!oolMsg.data || oolMsg.length < sizeof(IpcPacketFrameHeader)) {
+                fprintf(stderr, "[ZAWRA] readyReadHandler - INVALID PACKET LENGTH: %zu\n", oolMsg.length);
+                hajr_ipc_ool_release(&oolMsg);
+                connectionDidClose();
+                return;
+            }
+
+            IpcPacketFrameHeader frameHeader;
+            memcpy(&frameHeader, oolMsg.data, sizeof(IpcPacketFrameHeader));
 
             auto& msgInfo = frameHeader.messageInfo;
             uint32_t attachmentCount = frameHeader.attachmentCount;
             uint32_t bodySize = frameHeader.bodySize;
             uint32_t receivedChecksum = frameHeader.checksum;
 
+            size_t expectedLen = sizeof(IpcPacketFrameHeader) + (static_cast<size_t>(attachmentCount) * sizeof(int32_t)) + bodySize;
+            if (oolMsg.length < expectedLen) {
+                fprintf(stderr, "[ZAWRA] readyReadHandler - TRUNCATED PACKET: got %zu, expected %zu\n", oolMsg.length, expectedLen);
+                hajr_ipc_ool_release(&oolMsg);
+                connectionDidClose();
+                return;
+            }
+
             Vector<int32_t> handles(attachmentCount);
             size_t validFdCount = 0;
-            bool attachmentFail = false;
-
             if (attachmentCount > 0) {
-                size_t handlesBytesRead = 0;
-                size_t handlesSize = attachmentCount * sizeof(int32_t);
-                res = hajr_ring_read(m_inboundRing, reinterpret_cast<uint8_t*>(handles.mutableSpan().data()), handlesSize, &handlesBytesRead);
-                if (res != 1 || handlesBytesRead != handlesSize) {
-                    fprintf(stderr, "[ZAWRA] readyReadHandler - ATTACHMENT HANDLES READ FAILED: got %zu, expected %zu\n", handlesBytesRead, handlesSize);
-                    attachmentFail = true;
-                } else {
-                    for (uint32_t i = 0; i < attachmentCount; ++i) {
-                        if (handles[i] >= 0)
-                            validFdCount++;
-                    }
+                memcpy(handles.mutableSpan().data(), oolMsg.data + sizeof(IpcPacketFrameHeader), attachmentCount * sizeof(int32_t));
+                for (uint32_t i = 0; i < attachmentCount; ++i) {
+                    if (handles[i] >= 0)
+                        validFdCount++;
                 }
             }
+
+            bool attachmentFail = false;
 
             Vector<int> receivedFds;
             if (!attachmentFail && validFdCount > 0 && m_fdTransferFd != -1) {
@@ -549,128 +571,54 @@ void Connection::readyReadHandler()
             }
 
             if (attachmentFail) {
-                fprintf(stderr, "[ZAWRA] readyReadHandler - ATTACHMENT RETRIEVAL FAILED, skipping body\n");
+                fprintf(stderr, "[ZAWRA] readyReadHandler - ATTACHMENT RETRIEVAL FAILED\n");
                 for (int fd : receivedFds)
                     close(fd);
-                if (bodySize > 0) {
-                    uint8_t* skipBuf = static_cast<uint8_t*>(fastMalloc(bodySize));
-                    size_t skipRead = 0;
-                    hajr_ring_read(m_inboundRing, skipBuf, bodySize, &skipRead);
-                    fastFree(skipBuf);
-                }
+                hajr_ipc_ool_release(&oolMsg);
                 break;
             }
 
-            uint32_t effectiveAttachmentCount = attachmentCount;
-            if (msgInfo.isBodyOutOfLine() && effectiveAttachmentCount > 0)
-                effectiveAttachmentCount--;
-
-            Vector<Attachment> fds(effectiveAttachmentCount);
+            Vector<Attachment> fds(attachmentCount);
             size_t fdIdx = 0;
-            for (size_t i = 0; i < effectiveAttachmentCount; ++i) {
+            for (size_t i = 0; i < attachmentCount; ++i) {
                 int fd = (handles[i] >= 0 && fdIdx < receivedFds.size()) ? receivedFds[fdIdx++] : -1;
-                fds[effectiveAttachmentCount - i - 1] = UnixFileDescriptor { fd, UnixFileDescriptor::Adopt };
-            }
-
-            if (msgInfo.isBodyOutOfLine()) {
-                if (attachmentCount == 0 || !msgInfo.bodySize() || bodySize != 0) {
-                    fprintf(stderr, "[ZAWRA] readyReadHandler - INVALID OOL FRAME: attachmentCount=%u, msgBodySize=%zu, frameBodySize=%u\n",
-                        attachmentCount, msgInfo.bodySize(), bodySize);
-                    for (; fdIdx < receivedFds.size(); ++fdIdx)
-                        close(receivedFds[fdIdx]);
-                    connectionDidClose();
-                    return;
-                }
-
-                int oolFd = (handles[attachmentCount - 1] >= 0 && fdIdx < receivedFds.size()) ? receivedFds[fdIdx++] : -1;
-                auto fd = WTF::UnixFileDescriptor { oolFd, WTF::UnixFileDescriptor::Adopt };
-                if (!fd) {
-                    fprintf(stderr, "[ZAWRA] readyReadHandler - OOL message missing valid SharedMemory fd\n");
-                    connectionDidClose();
-                    return;
-                }
-
-                auto handle = WebCore::SharedMemory::Handle { WTF::move(fd), msgInfo.bodySize() };
-                RefPtr<WebCore::SharedMemory> oolMessageBody = WebCore::SharedMemory::map(WTF::move(handle), WebCore::SharedMemory::Protection::ReadOnly);
-                if (!oolMessageBody) {
-                    fprintf(stderr, "[ZAWRA] readyReadHandler - SharedMemory::map failed for OOL bodySize=%zu\n", msgInfo.bodySize());
-                    connectionDidClose();
-                    return;
-                }
-
-                uint32_t computedChecksum = hajr_ipc_message_checksum(
-                    reinterpret_cast<const uint8_t*>(&msgInfo),
-                    sizeof(msgInfo),
-                    nullptr,
-                    0
-                );
-
-                if (computedChecksum != receivedChecksum) {
-                    fprintf(stderr, "[ZAWRA] readyReadHandler - OOL CHECKSUM MISMATCH: expected 0x%08X, got 0x%08X\n", receivedChecksum, computedChecksum);
-                    connectionDidClose();
-                    return;
-                }
-
-                auto oolSpan = oolMessageBody->mutableSpan().first(msgInfo.bodySize());
-                auto decoder = Decoder::create(
-                    oolSpan,
-                    [oolMessageBody = WTF::move(oolMessageBody)](std::span<const uint8_t>) { },
-                    WTF::move(fds)
-                );
-
-                if (decoder)
-                    processIncomingMessage(makeUniqueRefFromNonNullUniquePtr(WTF::move(decoder)));
-                else
-                    fprintf(stderr, "[ZAWRA] readyReadHandler - OOL Decoder::create FAILED bodySize=%zu\n", msgInfo.bodySize());
-                continue;
+                fds[attachmentCount - i - 1] = UnixFileDescriptor { fd, UnixFileDescriptor::Adopt };
             }
 
             if (bodySize != msgInfo.bodySize()) {
-                fprintf(stderr, "[ZAWRA] readyReadHandler - INLINE BODY SIZE MISMATCH: frame=%u, msgInfo=%zu\n", bodySize, msgInfo.bodySize());
+                fprintf(stderr, "[ZAWRA] readyReadHandler - BODY SIZE MISMATCH: frame=%u, msgInfo=%zu\n", bodySize, msgInfo.bodySize());
+                hajr_ipc_ool_release(&oolMsg);
                 connectionDidClose();
                 return;
             }
 
-            uint8_t* payloadBuffer = bodySize > 0 ? static_cast<uint8_t*>(fastMalloc(bodySize)) : nullptr;
-            size_t bodyBytesRead = 0;
-            if (bodySize > 0) {
-                res = hajr_ring_read(m_inboundRing, payloadBuffer, bodySize, &bodyBytesRead);
-                if (res != 1 || bodyBytesRead != bodySize) {
-                    fprintf(stderr, "[ZAWRA] readyReadHandler - BODY READ FAILED\n");
-                    fastFree(payloadBuffer);
-                    break;
-                }
-            }
-
+            const uint8_t* bodyPtr = bodySize > 0 ? (oolMsg.data + sizeof(IpcPacketFrameHeader) + (attachmentCount * sizeof(int32_t))) : nullptr;
             uint32_t computedChecksum = hajr_ipc_message_checksum(
                 reinterpret_cast<const uint8_t*>(&msgInfo),
                 sizeof(msgInfo),
-                payloadBuffer,
+                bodyPtr,
                 bodySize
             );
 
             if (computedChecksum != receivedChecksum) {
                 fprintf(stderr, "[ZAWRA] readyReadHandler - CHECKSUM MISMATCH: expected 0x%08X, got 0x%08X\n", receivedChecksum, computedChecksum);
-                if (payloadBuffer)
-                    fastFree(payloadBuffer);
-                break;
+                hajr_ipc_ool_release(&oolMsg);
+                connectionDidClose();
+                return;
             }
 
             auto decoder = Decoder::create(
-                std::span { payloadBuffer, msgInfo.bodySize() },
-                [](std::span<const uint8_t> span) {
-                    if (span.data())
-                        fastFree(const_cast<uint8_t*>(span.data()));
+                std::span<const uint8_t>(bodyPtr, bodySize),
+                [oolMsg](std::span<const uint8_t>) mutable {
+                    hajr_ipc_ool_release(&oolMsg);
                 },
                 WTF::move(fds)
             );
-
-            if (decoder) {
+            if (decoder)
                 processIncomingMessage(makeUniqueRefFromNonNullUniquePtr(WTF::move(decoder)));
-            } else {
-                fprintf(stderr, "[ZAWRA] readyReadHandler - Decoder::create FAILED bodySize=%zu\n", msgInfo.bodySize());
-                if (payloadBuffer)
-                    fastFree(payloadBuffer);
+            else {
+                fprintf(stderr, "[ZAWRA] readyReadHandler - Decoder::create FAILED bodySize=%u\n", bodySize);
+                hajr_ipc_ool_release(&oolMsg);
             }
         }
         return;
@@ -879,11 +827,12 @@ bool Connection::sendOutgoingMessage(UniqueRef<Encoder>&& encoder)
         return false;
     }
 
-    size_t maxInlineSize = m_isHajrEnabled ? (512 * 1024) : messageMaxSize;
-    size_t messageSizeWithBodyInline = sizeof(MessageInfo) + (outputMessage.attachments().size() * sizeof(AttachmentInfo)) + outputMessage.bodySize();
-    if (messageSizeWithBodyInline > maxInlineSize && outputMessage.bodySize()) {
-        if (!outputMessage.setBodyOutOfLine())
-            return false;
+    if (!m_isHajrEnabled) {
+        size_t messageSizeWithBodyInline = sizeof(MessageInfo) + (outputMessage.attachments().size() * sizeof(AttachmentInfo)) + outputMessage.bodySize();
+        if (messageSizeWithBodyInline > messageMaxSize && outputMessage.bodySize()) {
+            if (!outputMessage.setBodyOutOfLine())
+                return false;
+        }
     }
 
     return sendOutputMessage(WTF::move(outputMessage));
@@ -943,7 +892,7 @@ bool Connection::sendOutputMessage(UnixMessage&& outputMessage)
         int32_t writeRes = 0;
         constexpr int maxWriteRetries = 500; // ~500ms total
         for (int attempt = 0; attempt < maxWriteRetries; ++attempt) {
-            writeRes = hajr_ring_write(m_outboundRing, payload.span().data(), payload.size());
+            writeRes = hajr_ipc_send_with_ool(m_outboundRing, m_fdTransferFd, payload.span().data(), payload.size());
             if (writeRes != 0)
                 break;
             hajr_ring_signal(m_outboundRing);
@@ -953,9 +902,9 @@ bool Connection::sendOutputMessage(UnixMessage&& outputMessage)
                 usleep(1000);
         }
 
-        if (writeRes != 1) {
-            fprintf(stderr, "[ZAWRA] sendOutputMessage: hajr_ring_write failed (res=%d, payloadSize=%zu, inlineBodySize=%u, ool=%d, fullBodySize=%zu)\n",
-                writeRes, payload.size(), inlineBodySize, messageInfo.isBodyOutOfLine() ? 1 : 0, outputMessage.bodySize());
+        if (writeRes != 1 && writeRes != 2) {
+            fprintf(stderr, "[ZAWRA] sendOutputMessage: hajr_ipc_send_with_ool failed (res=%d, payloadSize=%zu, inlineBodySize=%u, fullBodySize=%zu)\n",
+                writeRes, payload.size(), inlineBodySize, outputMessage.bodySize());
             connectionDidClose();
             return false;
         }

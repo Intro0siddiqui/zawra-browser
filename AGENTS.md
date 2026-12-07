@@ -6,7 +6,7 @@
 *   **Graphics**: Render Hardware Interface (RHI) handled by **z-graphics** (Zig) for Vulkan GPU acceleration.
 *   **IPC & Sandbox**: Handled by **Hajr** (Zig), providing memory isolation (MPK/MTE) and syscall/filesystem isolation (`hajr_seal_process()`).
 *   **Networking**: Handled by **Z-Net** (Zig/Rust) supporting HTTP/3.
-*   **Storage**: Handled by **BrowserDB** (Rust) replacing LocalStorage/IndexedDB.
+*   **UI & Backend Split**: The Zig frontend lives in `ui/` (Wayland/Vulkan shell, `zawra://history`, `zawra://bookmarks`, `Ctrl+D`, etc.), while its Rust backend lives in `src/` (WPE glue, `BrowserDB` storage/bookmarks/history FFI, networking, IPC). Always check both `ui/` and `src/` before assuming a browser feature is missing.
 
 ---
 

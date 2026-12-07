@@ -826,7 +826,7 @@ fn hideTabView(tv: *TabWebView) void {
 }
 
 const RELATED_DOM_DIAG_JS: [*:0]const u8 =
-    "(function(){var el=document.querySelector('#related');if(!el)return JSON.stringify({exists:false});var r=el.getBoundingClientRect();var cs=getComputedStyle(el);return JSON.stringify({exists:true,childrenLength:el.children.length,rect:{top:Math.round(r.top),left:Math.round(r.left),width:Math.round(r.width),height:Math.round(r.height)},display:cs.display,visibility:cs.visibility,contentVisibility:cs.contentVisibility||'',innerHTMLLength:el.innerHTML.length});})()";
+    "(function(){function snap(){var sr=document.querySelector('#secondary-inner #related');var kids=[];if(sr){for(var i=0;i<sr.children.length&&i<6;i++){var c=sr.children[i];var cr=c.getBoundingClientRect();var ccs=getComputedStyle(c);var contents=c.querySelector('#contents,#items');kids.push({tag:c.tagName.toLowerCase(),id:c.id||'',h:Math.round(cr.height),display:ccs.display,hidden:!!c.hidden,htmlLen:c.innerHTML.length,subKids:contents?contents.children.length:-1});}}var r=sr?sr.getBoundingClientRect():null;var flexy=document.querySelector('ytd-watch-flexy');return JSON.stringify({w:window.innerWidth,twoCol:flexy?flexy.hasAttribute('is-two-columns_'):false,srRect:r?{t:Math.round(r.top),l:Math.round(r.left),w:Math.round(r.width),h:Math.round(r.height)}:null,kids:kids});}if(!window.__zawraDiag3s){window.__zawraDiag3s=true;setTimeout(function(){console.log('[ZAWRA-DOM-DIAG-3S] '+snap());},3000);}return snap();})()";
 
 fn onRelatedDomDiagReady(
     source_object: ?*anyopaque,
@@ -1766,6 +1766,9 @@ pub fn applySieveForUrl(url: []const u8) void {
 }
 
 fn applySieveForUrlOnView(view: *anyopaque, url: []const u8) void {
+    if (std.c.getenv("ZAWRA_DISABLE_SIEVE") != null) {
+        return;
+    }
     if (url.len == 0 or std.mem.startsWith(u8, url, "zawra://") or std.mem.startsWith(u8, url, "about:")) {
         return;
     }

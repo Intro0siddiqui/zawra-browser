@@ -136,9 +136,10 @@ pub const DEFAULT_FILTER_RULES: &str = r#"
 ! --- YouTube Scriptlets (document_start) ---
 youtube.com##+js(json-prune, adPlacements playerAds adSlots auxiliaryUi.messageRenderers.enforcementMessageViewModel playerResponse.adPlacements playerResponse.playerAds playerResponse.adSlots playerResponse.auxiliaryUi.messageRenderers.enforcementMessageViewModel)
 youtube.com##+js(set-constant, google_ad_status, 1)
-youtube.com##+js(set-constant, Object.prototype.adBlocksFound, 0)
-youtube.com##+js(set-constant, Object.prototype.hasAllowedInstreamAd, true)
-youtube.com##+js(set-constant, yt.config_.openPopupConfig.supportedPopups.adBlockMessageViewModel, false)
+! Disabled: Object.prototype / yt.config_ traps break YouTube secondaryResults hydration
+! youtube.com##+js(set-constant, Object.prototype.adBlocksFound, 0)
+! youtube.com##+js(set-constant, Object.prototype.hasAllowedInstreamAd, true)
+! youtube.com##+js(set-constant, yt.config_.openPopupConfig.supportedPopups.adBlockMessageViewModel, false)
 youtube.com##+js(set-constant, ytInitialPlayerResponse.adPlacements, undefined)
 youtube.com##+js(set-constant, ytInitialPlayerResponse.playerAds, undefined)
 youtube.com##+js(set-constant, ytInitialPlayerResponse.adSlots, undefined)

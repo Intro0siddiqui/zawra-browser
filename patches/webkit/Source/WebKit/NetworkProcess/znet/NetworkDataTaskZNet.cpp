@@ -539,6 +539,9 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             String location = response->httpHeaderField(HTTPHeaderName::Location);
             bool isRedirect = (status >= 300 && status < 400 && !location.isEmpty());
 
+            // Drop ZNetFetcher stack reference to Content-Type StringImpl before dispatching response to main thread.
+            contentType = { };
+
             RunLoop::mainSingleton().dispatch([ctx, response = WTF::move(response), isRedirect, location = WTF::move(location).isolatedCopy(), setCookieHeaders = WTF::move(setCookieHeaders)]() mutable {
                 if (ctx->cancelled.load() || ctx->task->isCancelled()) {
                     if (isRedirect)

@@ -94,21 +94,12 @@ pub fn build(b: *std.Build) void {
     state_mod.link_libc = true;
     state_mod.linkSystemLibrary("wayland-client", .{});
 
-    const wpe_mod = b.createModule(.{
-        .root_source_file = b.path("wpe.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    wpe_mod.link_libc = true;
-    wpe_mod.linkSystemLibrary("wayland-client", .{});
-
     const blackbox_mod = b.createModule(.{
         .root_source_file = b.path("tests/blackbox.zig"),
         .target = target,
         .optimize = optimize,
     });
     blackbox_mod.addImport("state", state_mod);
-    blackbox_mod.addImport("wpe", wpe_mod);
     blackbox_mod.link_libc = true;
     blackbox_mod.linkSystemLibrary("wayland-client", .{});
 

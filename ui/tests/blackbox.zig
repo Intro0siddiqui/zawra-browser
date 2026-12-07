@@ -5,7 +5,7 @@
 const std = @import("std");
 const testing = std.testing;
 const state_mod = @import("state");
-const wpe = @import("wpe");
+const wpe = state_mod.wpe;
 
 const ShellState = state_mod.ShellState;
 const SearchEngine = state_mod.SearchEngine;

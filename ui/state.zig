@@ -1,5 +1,5 @@
 const std = @import("std");
-const wpe = @import("wpe.zig");
+pub const wpe = @import("wpe.zig");
 pub const storage_ffi = @import("state/storage_ffi.zig");
 pub const layout_mod = @import("state/layout.zig");
 pub const input_mod = @import("state/input.zig");

@@ -165,6 +165,7 @@ var wpe_display: ?*anyopaque = null;
 var web_context: ?*anyopaque = null;
 var owns_web_context: bool = false;
 var network_session: ?*anyopaque = null;
+var owns_network_session: bool = false;
 var ephemeral_network_session: ?*anyopaque = null;
 var download_started_handler_id: c_ulong = 0;
 var default_vp_x: i32 = 260;
@@ -972,8 +973,17 @@ fn onLoadChanged(
     }
     if (load_event == 3 and console_debug_enabled) {
         if (view) |v| {
-            if (syms.webkit_web_view_evaluate_javascript) |eval_js| {
-                eval_js(v, RELATED_DOM_DIAG_JS, -1, null, null, null, @ptrCast(&onRelatedDomDiagReady), null);
+            var is_youtube = false;
+            if (syms.webkit_web_view_get_uri) |get_uri_fn| {
+                if (get_uri_fn(v)) |u| {
+                    const u_slice = std.mem.span(u);
+                    is_youtube = std.mem.indexOf(u8, u_slice, "youtube.com") != null;
+                }
+            }
+            if (is_youtube) {
+                if (syms.webkit_web_view_evaluate_javascript) |eval_js| {
+                    eval_js(v, RELATED_DOM_DIAG_JS, -1, null, null, null, @ptrCast(&onRelatedDomDiagReady), null);
+                }
             }
         }
     }
@@ -1120,7 +1130,6 @@ pub fn init(
 
     errdefer {
         deinit();
-        syms = .{};
     }
 
     wl_display_handle = wl_display;
@@ -1131,7 +1140,11 @@ pub fn init(
     default_vp_y = y;
     default_vp_w = if (width > 0) @intCast(width) else 1;
     default_vp_h = if (height > 0) @intCast(height) else 1;
-    console_debug_enabled = std.c.getenv("ZAWRA_CONSOLE_DEBUG") != null;
+    console_debug_enabled = blk: {
+        const raw = std.c.getenv("ZAWRA_CONSOLE_DEBUG") orelse break :blk false;
+        const val = std.mem.span(raw);
+        break :blk val.len > 0 and !std.mem.eql(u8, val, "0");
+    };
 
     std.debug.print("[ZAWRA-WPE] Attached Wayland handles: disp={?*anyopaque}, surf={?*anyopaque}, subcomp={?*anyopaque}, comp={?*anyopaque}\n", .{ wl_display, wl_surface, wl_subcompositor, wl_compositor });
 
@@ -1194,11 +1207,24 @@ pub fn init(
     }
 
     // 5. Initialize shared NetworkSession (favicons + global download-started listener)
-    // Use ~/.zawra/profile/{data,cache} so NetworkProcess Landlock allows CacheStorage/HSTS writes.
+    // Use <profile>/{data,cache} so NetworkProcess Landlock allows CacheStorage/HSTS writes.
+    var data_path_buf: [600]u8 = undefined;
+    var cache_path_buf: [600]u8 = undefined;
     if (syms.webkit_network_session_new) |new_ns| {
-        attachNetworkSession(new_ns("/home/intro/.zawra/profile/data", "/home/intro/.zawra/profile/cache"));
-    } else if (syms.webkit_network_session_get_default) |get_def| {
-        attachNetworkSession(get_def());
+        const data_z = formatProfileSubpath(&data_path_buf, "data");
+        const cache_z = formatProfileSubpath(&cache_path_buf, "cache");
+        if (data_z != null and cache_z != null) {
+            makePath(data_z.?);
+            makePath(cache_z.?);
+            if (new_ns(data_z.?.ptr, cache_z.?.ptr)) |ns| {
+                attachNetworkSession(ns, true);
+            }
+        }
+    }
+    if (network_session == null) {
+        if (syms.webkit_network_session_get_default) |get_def| {
+            attachNetworkSession(get_def(), false);
+        }
     }
 
     initialized = true;
@@ -1228,10 +1254,52 @@ fn createMemoryPressureSettings(
     return settings;
 }
 
-fn attachNetworkSession(maybe_session: ?*anyopaque) void {
+fn makePath(path: []const u8) void {
+    var buf: [600:0]u8 = undefined;
+    if (path.len == 0 or path.len >= buf.len) return;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    var i: usize = 1;
+    while (i < path.len) : (i += 1) {
+        if (buf[i] == '/') {
+            buf[i] = 0;
+            _ = std.c.mkdir(&buf, 0o755);
+            buf[i] = '/';
+        }
+    }
+    _ = std.c.mkdir(&buf, 0o755);
+}
+
+fn resolveProfileDir(out_buf: []u8) []const u8 {
+    if (std.c.getenv("ZAWRA_PROFILE")) |p_ptr| {
+        const p = std.mem.span(p_ptr);
+        if (p.len > 0) {
+            return std.fmt.bufPrint(out_buf, "{s}", .{p}) catch "/tmp/zawra-profile";
+        }
+    }
+    if (std.c.getenv("HOME")) |h_ptr| {
+        const h = std.mem.span(h_ptr);
+        if (h.len > 0) {
+            return std.fmt.bufPrint(out_buf, "{s}/.zawra/profile", .{h}) catch "/tmp/zawra-profile";
+        }
+    }
+    return std.fmt.bufPrint(out_buf, "/tmp/zawra-profile", .{}) catch "/tmp/zawra-profile";
+}
+
+fn formatProfileSubpath(out_buf: []u8, subpath: []const u8) ?[:0]const u8 {
+    var profile_buf: [512]u8 = undefined;
+    var profile_dir = resolveProfileDir(&profile_buf);
+    while (profile_dir.len > 1 and profile_dir[profile_dir.len - 1] == '/') {
+        profile_dir = profile_dir[0 .. profile_dir.len - 1];
+    }
+    return std.fmt.bufPrintZ(out_buf, "{s}/{s}", .{ profile_dir, subpath }) catch null;
+}
+
+fn attachNetworkSession(maybe_session: ?*anyopaque, owned: bool) void {
     if (network_session != null) return;
     const ns = maybe_session orelse return;
     network_session = ns;
+    owns_network_session = owned;
     if (syms.webkit_website_data_manager_set_favicons_enabled) |set_fav| {
         if (syms.webkit_network_session_get_website_data_manager) |get_wdm| {
             if (get_wdm(ns)) |wdm| {
@@ -1242,7 +1310,12 @@ fn attachNetworkSession(maybe_session: ?*anyopaque) void {
     if (syms.webkit_network_session_get_cookie_manager) |get_cm| {
         if (syms.webkit_cookie_manager_set_persistent_storage) |set_storage| {
             if (get_cm(ns)) |cm| {
-                set_storage(cm, "/home/intro/.zawra/profile/cookies.txt", 0);
+                var cookies_buf: [600]u8 = undefined;
+                if (formatProfileSubpath(&cookies_buf, "cookies.txt")) |cookies_z| {
+                    var profile_buf: [512]u8 = undefined;
+                    makePath(resolveProfileDir(&profile_buf));
+                    set_storage(cm, cookies_z.ptr, 0);
+                }
             }
         }
     }
@@ -1271,7 +1344,12 @@ fn getOrCreateEphemeralSession() ?*anyopaque {
     if (syms.webkit_network_session_get_cookie_manager) |get_cm| {
         if (syms.webkit_cookie_manager_set_persistent_storage) |set_storage| {
             if (get_cm(ns)) |cm| {
-                set_storage(cm, "/home/intro/.zawra/profile/cookies.txt", 0);
+                var cookies_buf: [600]u8 = undefined;
+                if (formatProfileSubpath(&cookies_buf, "cookies.txt")) |cookies_z| {
+                    var profile_buf: [512]u8 = undefined;
+                    makePath(resolveProfileDir(&profile_buf));
+                    set_storage(cm, cookies_z.ptr, 0);
+                }
             }
         }
     }
@@ -1307,8 +1385,8 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
     }
 
     const view_type = view_type_fn();
-    const eph_session: ?*anyopaque = if (is_private) getOrCreateEphemeralSession() else null;
-    const created_view = if (eph_session) |ns| blk: {
+    const target_session: ?*anyopaque = if (is_private) getOrCreateEphemeralSession() else network_session;
+    const created_view = if (target_session) |ns| blk: {
         if (web_context) |ctx| {
             break :blk g_object_new_fn(
                 view_type,
@@ -1367,7 +1445,7 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
 
     if (!is_private and network_session == null) {
         if (syms.webkit_web_view_get_network_session) |get_ns| {
-            attachNetworkSession(get_ns(wv));
+            attachNetworkSession(get_ns(wv), false);
         }
     }
 
@@ -1548,13 +1626,15 @@ fn addCookieToWebKit(
     is_secure: c_int,
     is_http_only: c_int,
 ) callconv(.c) void {
-    const get_session = syms.webkit_network_session_get_default orelse return;
     const get_cm = syms.webkit_network_session_get_cookie_manager orelse return;
     const add_cookie = syms.webkit_cookie_manager_add_cookie orelse return;
     const cookie_new = syms.soup_cookie_new orelse return;
     const cookie_free = syms.soup_cookie_free orelse return;
 
-    const session = get_session() orelse return;
+    const session = network_session orelse blk: {
+        const get_session = syms.webkit_network_session_get_default orelse return;
+        break :blk get_session() orelse return;
+    };
     const manager = get_cm(session) orelse return;
     const cookie = cookie_new(name, value, domain, path, max_age) orelse return;
     if (syms.soup_cookie_set_secure) |set_sec| set_sec(cookie, is_secure);
@@ -1571,7 +1651,17 @@ pub fn deinit() void {
             break;
         }
     }
-    if (!initialized and !has_any_tab and wpe_display == null and web_context == null and ephemeral_network_session == null) {
+    if (!initialized and !has_any_tab and wpe_display == null and web_context == null and network_session == null and ephemeral_network_session == null) {
+        wl_display_handle = null;
+        wl_compositor_handle = null;
+        wl_subcompositor_handle = null;
+        parent_surface_handle = null;
+        owns_web_context = false;
+        owns_network_session = false;
+        download_started_handler_id = 0;
+        console_debug_enabled = false;
+        portal.bindSymbols(null);
+        syms = .{};
         return;
     }
 
@@ -1594,10 +1684,15 @@ pub fn deinit() void {
         }
     }
 
-    // 3. Unref shared WebKitWebContext (if owned) and WPEDisplayWayland while wl_display is still alive
+    // 3. Unref shared WebKitNetworkSession/WebKitWebContext (if owned) and WPEDisplayWayland while wl_display is still alive
     if (syms.g_object_unref) |unref_fn| {
         if (ephemeral_network_session) |ens| {
             unref_fn(ens);
+        }
+        if (owns_network_session) {
+            if (network_session) |ns| {
+                unref_fn(ns);
+            }
         }
         if (owns_web_context) {
             if (web_context) |ctx| {
@@ -1625,6 +1720,7 @@ pub fn deinit() void {
     web_context = null;
     owns_web_context = false;
     network_session = null;
+    owns_network_session = false;
     ephemeral_network_session = null;
     download_started_handler_id = 0;
     initialized = false;

@@ -61,6 +61,10 @@
 #define MSG_NOSIGNAL 0
 #endif
 
+#ifndef MSG_CMSG_CLOEXEC
+#define MSG_CMSG_CLOEXEC 0
+#endif
+
 // Although it's available on Darwin, SOCK_SEQPACKET seems to work differently
 // than in traditional Unix so fallback to DGRAM on that platform.
 #if defined(SOCK_SEQPACKET) && !OS(DARWIN)
@@ -108,8 +112,10 @@ struct IpcPacketFrameHeader {
     uint32_t attachmentCount { 0 };
     uint32_t bodySize { 0 };
     uint32_t checksum { 0 };
+    uint32_t reserved { 0 };
 };
 #pragma pack(pop)
+static_assert(sizeof(IpcPacketFrameHeader) % alignof(uint64_t) == 0, "IpcPacketFrameHeader must be 8-byte aligned for zero-copy Decoder::create");
 
 #if USE(GLIB)
 struct HajrSource {
@@ -148,7 +154,7 @@ static GSourceFuncs s_hajrSourceFuncs = {
     hajrSourcePrepare,
     hajrSourceCheck,
     hajrSourceDispatch,
-    nullptr, nullptr, nullptr
+    nullptr, nullptr, nullptr,
 };
 #endif
 
@@ -521,7 +527,7 @@ void Connection::readyReadHandler()
 
                 ssize_t recvResult = -1;
                 while (true) {
-                    recvResult = recvmsg(m_fdTransferFd, &msg, MSG_NOSIGNAL);
+                    recvResult = recvmsg(m_fdTransferFd, &msg, MSG_NOSIGNAL | MSG_CMSG_CLOEXEC);
                     if (recvResult >= 0)
                         break;
                     if (errno == EINTR)
@@ -542,9 +548,22 @@ void Connection::readyReadHandler()
                 if (recvResult <= 0) {
                     fprintf(stderr, "[ZAWRA] readyReadHandler - SCM_RIGHTS recvmsg failed: res=%zd errno=%d\n", recvResult, errno);
                     attachmentFail = true;
+                } else if (msg.msg_flags & MSG_CTRUNC) {
+                    fprintf(stderr, "[ZAWRA] readyReadHandler - SCM_RIGHTS control message truncated (MSG_CTRUNC)\n");
+                    for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+                        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS && cmsg->cmsg_len >= CMSG_LEN(0)) {
+                            size_t numFds = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                            int* rawFds = reinterpret_cast<int*>(CMSG_DATA(cmsg));
+                            for (size_t f = 0; f < numFds; ++f) {
+                                if (rawFds[f] >= 0)
+                                    close(rawFds[f]);
+                            }
+                        }
+                    }
+                    attachmentFail = true;
                 } else {
                     struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
-                    if (!cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
+                    if (!cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS || cmsg->cmsg_len < CMSG_LEN(0)) {
                         fprintf(stderr, "[ZAWRA] readyReadHandler - SCM_RIGHTS cmsg missing or wrong type\n");
                         attachmentFail = true;
                     } else {
@@ -875,6 +894,7 @@ bool Connection::sendOutputMessage(UnixMessage&& outputMessage)
             attachmentCount,
             inlineBodySize,
             checksum,
+            0,
         };
 
         size_t totalPayloadSize = sizeof(IpcPacketFrameHeader) + (attachmentCount * sizeof(int32_t)) + inlineBodySize;

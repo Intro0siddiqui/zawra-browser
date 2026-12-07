@@ -337,7 +337,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                     WTFLogAlways("NetworkDataTaskZNet: [ZAWRA-SIEVE] Blocked %s (type=%s, method=%s, source=%s)",
                         sieveUrl.data(), sieveReqType, sieveMethod.data(), sieveSourceUrl.data());
                 m_state.store(State::Completed);
-                RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, blockedUrl = url]() mutable {
+                RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, blockedUrl = url.isolatedCopy()]() mutable {
                     if (protectedTask->isCancelled())
                         return;
                     protectedTask->setCompleted();
@@ -370,7 +370,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                     WTFLogAlways("NetworkDataTaskZNet: [ZAWRA-SIEVE] Redirected %s -> %s (%zu bytes)",
                         sieveUrl.data(), mimeStr.utf8().data(), bodyStr.size());
                 m_state.store(State::Completed);
-                RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, redirUrl = url, mimeStr = WTF::move(mimeStr), bodyStr = WTF::move(bodyStr)]() mutable {
+                RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, redirUrl = url.isolatedCopy(), mimeStr = WTF::move(mimeStr).isolatedCopy(), bodyStr = WTF::move(bodyStr)]() mutable {
                     if (protectedTask->isCancelled())
                         return;
                     ResourceResponse resp;
@@ -448,12 +448,12 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                                 }
                             } else {
                                 WTFLogAlways("NetworkDataTaskZNet: FAILED to read EncodedFileData path=%s", fileData.filename.utf8().data());
-                                RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, path = fileData.filename] {
+                                RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, path = fileData.filename.isolatedCopy()] {
                                     if (protectedTask->isCancelled())
                                         return;
                                     protectedTask->setCompleted();
                                     if (RefPtr client = protectedTask->client())
-                                        client->didCompleteWithError(ResourceError(String(), -1, protectedTask->firstRequest().url(), makeString("Failed to read upload file: "_s, path)));
+                                        client->didCompleteWithError(ResourceError("z-net"_s, -1, protectedTask->firstRequest().url(), makeString("Failed to read upload file: "_s, path)));
                                 });
                                 m_state.store(State::Completed);
                                 bodyError = true;
@@ -461,12 +461,12 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                         },
                         [&](const WebCore::FormDataElement::EncodedBlobData& blobData) {
                             WTFLogAlways("NetworkDataTaskZNet: FAILED unresolved Blob in upload body url=%s", blobData.url.string().utf8().data());
-                            RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, blobUrl = blobData.url.string()] {
+                            RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, blobUrl = blobData.url.string().isolatedCopy()] {
                                 if (protectedTask->isCancelled())
                                     return;
                                 protectedTask->setCompleted();
                                 if (RefPtr client = protectedTask->client())
-                                    client->didCompleteWithError(ResourceError(String(), -1, protectedTask->firstRequest().url(), makeString("Unresolved upload blob: "_s, blobUrl)));
+                                    client->didCompleteWithError(ResourceError("z-net"_s, -1, protectedTask->firstRequest().url(), makeString("Unresolved upload blob: "_s, blobUrl)));
                             });
                             m_state.store(State::Completed);
                             bodyError = true;
@@ -496,7 +496,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             auto ctx = rawCtx->shared_from_this();
 
             auto response = WTF::makeUnique<ResourceResponse>();
-            response->setURL(URL { ctx->task->firstRequest().url() });
+            response->setURL(ctx->task->firstRequest().url().isolatedCopy());
             response->setHTTPStatusCode(status);
             if (reason)
                 response->setHTTPStatusText(String::fromLatin1(reason));
@@ -504,6 +504,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
 
             long long expectedLength = -1;
             String contentType;
+            Vector<String> setCookieHeaders;
 
             for (size_t i = 0; i < headerCount; ++i) {
                 if (names && values && names[i] && values[i]) {
@@ -514,7 +515,8 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                     else if (equalLettersIgnoringASCIICase(key, "content-length"_s)) {
                         if (auto len = parseContentLength(val))
                             expectedLength = static_cast<long long>(*len);
-                    }
+                    } else if (equalLettersIgnoringASCIICase(key, "set-cookie"_s))
+                        setCookieHeaders.append(val.isolatedCopy());
                     response->addHTTPHeaderField(WTF::move(key), WTF::move(val));
                 }
             }
@@ -537,7 +539,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             String location = response->httpHeaderField(HTTPHeaderName::Location);
             bool isRedirect = (status >= 300 && status < 400 && !location.isEmpty());
 
-            RunLoop::mainSingleton().dispatch([ctx, response = WTF::move(response), isRedirect, location = WTF::move(location)]() mutable {
+            RunLoop::mainSingleton().dispatch([ctx, response = WTF::move(response), isRedirect, location = WTF::move(location).isolatedCopy(), setCookieHeaders = WTF::move(setCookieHeaders)]() mutable {
                 if (ctx->cancelled.load() || ctx->task->isCancelled()) {
                     if (isRedirect)
                         ctx->redirectRejected = true;
@@ -548,34 +550,25 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                 }
 
                 // Two-way cookie sync: synchronize any Set-Cookie headers into WebKit's NetworkStorageSession
-                if (auto* session = ctx->task->networkSession()) {
-                    if (auto* storageSession = session->networkStorageSession()) {
-                        GUri* origin = g_uri_parse(response->url().string().utf8().data(), static_cast<GUriFlags>(SOUP_HTTP_URI_FLAGS), nullptr);
-                        for (auto& header : response->httpHeaderFields()) {
-                            if (equalLettersIgnoringASCIICase(header.key, "set-cookie"_s)) {
-                                if (origin) {
-                                    if (SoupCookie* soupCookie = soup_cookie_parse(header.value.utf8().data(), origin)) {
-                                        storageSession->setCookie(WebCore::Cookie { soupCookie });
+                if (!setCookieHeaders.isEmpty()
+                    && ctx->task->m_storedCredentialsPolicy == WebCore::StoredCredentialsPolicy::Use
+                    && ctx->task->firstRequest().allowCookies()) {
+                    if (auto* session = ctx->task->networkSession()) {
+                        if (auto* storageSession = session->networkStorageSession()) {
+                            if (GUri* origin = g_uri_parse(response->url().string().utf8().data(), static_cast<GUriFlags>(SOUP_HTTP_URI_FLAGS), nullptr)) {
+                                Vector<WebCore::Cookie> cookies;
+                                cookies.reserveInitialCapacity(setCookieHeaders.size());
+                                for (const auto& raw : setCookieHeaders) {
+                                    if (SoupCookie* soupCookie = soup_cookie_parse(raw.utf8().data(), origin)) {
+                                        cookies.append(WebCore::Cookie { soupCookie });
                                         soup_cookie_free(soupCookie);
-                                        continue;
                                     }
                                 }
-                                storageSession->setCookiesFromDOM(
-                                    ctx->task->firstRequest().firstPartyForCookies(),
-                                    SameSiteInfo(),
-                                    response->url(),
-                                    std::nullopt,
-                                    std::nullopt,
-                                    ApplyTrackingPrevention::No,
-                                    RequiresScriptTrackingPrivacy::No,
-                                    header.value,
-                                    ShouldRelaxThirdPartyCookieBlocking::No,
-                                    IsKnownCrossSiteTracker::No
-                                );
+                                g_uri_unref(origin);
+                                if (!cookies.isEmpty())
+                                    storageSession->setCookies(cookies, response->url(), ctx->task->firstRequest().firstPartyForCookies());
                             }
                         }
-                        if (origin)
-                            g_uri_unref(origin);
                     }
                 }
 

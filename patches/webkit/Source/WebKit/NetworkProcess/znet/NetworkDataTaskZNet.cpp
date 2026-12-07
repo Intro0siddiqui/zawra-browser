@@ -4,7 +4,9 @@
 #include "AuthenticationManager.h"
 #include "NetworkLoadParameters.h"
 #include "NetworkSession.h"
+#include <WebCore/Cookie.h>
 #include <WebCore/CookieJar.h>
+#include <libsoup/soup.h>
 #include <WebCore/FormData.h>
 #include <WebCore/HTTPHeaderNames.h>
 #include <WebCore/HTTPParsers.h>
@@ -548,8 +550,16 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                 // Two-way cookie sync: synchronize any Set-Cookie headers into WebKit's NetworkStorageSession
                 if (auto* session = ctx->task->networkSession()) {
                     if (auto* storageSession = session->networkStorageSession()) {
+                        GUri* origin = g_uri_parse(response->url().string().utf8().data(), static_cast<GUriFlags>(SOUP_HTTP_URI_FLAGS), nullptr);
                         for (auto& header : response->httpHeaderFields()) {
                             if (equalLettersIgnoringASCIICase(header.key, "set-cookie"_s)) {
+                                if (origin) {
+                                    if (SoupCookie* soupCookie = soup_cookie_parse(header.value.utf8().data(), origin)) {
+                                        storageSession->setCookie(WebCore::Cookie { soupCookie });
+                                        soup_cookie_free(soupCookie);
+                                        continue;
+                                    }
+                                }
                                 storageSession->setCookiesFromDOM(
                                     ctx->task->firstRequest().firstPartyForCookies(),
                                     SameSiteInfo(),
@@ -564,6 +574,8 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                                 );
                             }
                         }
+                        if (origin)
+                            g_uri_unref(origin);
                     }
                 }
 

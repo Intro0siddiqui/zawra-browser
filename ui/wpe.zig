@@ -1341,18 +1341,6 @@ fn getOrCreateEphemeralSession() ?*anyopaque {
             }
         }
     }
-    if (syms.webkit_network_session_get_cookie_manager) |get_cm| {
-        if (syms.webkit_cookie_manager_set_persistent_storage) |set_storage| {
-            if (get_cm(ns)) |cm| {
-                var cookies_buf: [600]u8 = undefined;
-                if (formatProfileSubpath(&cookies_buf, "cookies.txt")) |cookies_z| {
-                    var profile_buf: [512]u8 = undefined;
-                    makePath(resolveProfileDir(&profile_buf));
-                    set_storage(cm, cookies_z.ptr, 0);
-                }
-            }
-        }
-    }
     ephemeral_network_session = ns;
     std.debug.print("[ZAWRA-WPE] Created lazy ephemeral WebKitNetworkSession (256MB memory pressure)\n", .{});
     return ns;

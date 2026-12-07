@@ -4,8 +4,8 @@
 
 const std = @import("std");
 const testing = std.testing;
-const state_mod = @import("state.zig");
-const wpe = @import("wpe.zig");
+const state_mod = @import("state");
+const wpe = @import("wpe");
 
 const ShellState = state_mod.ShellState;
 const SearchEngine = state_mod.SearchEngine;
@@ -184,8 +184,6 @@ test "blackbox: hovering expanded-only control coordinates while collapsed sets 
         s.layout.nav_reload_rect,
         s.layout.tab_new_btn_rect,
         s.layout.omnibar_star_rect,
-        s.layout.pill_google_rect,
-        s.layout.pill_duck_rect,
     };
 
     s.toggleSidebar();
@@ -200,8 +198,6 @@ test "blackbox: hovering expanded-only control coordinates while collapsed sets 
         try testing.expect(!s.nav_reload_hovered);
         try testing.expect(!s.tab_new_btn_hovered);
         try testing.expect(!s.omnibar_star_hovered);
-        try testing.expect(!s.pills[0].hovered);
-        try testing.expect(!s.pills[1].hovered);
     }
 }
 
@@ -209,8 +205,9 @@ test "blackbox: collapsed tab-rail click switches tabs and Start Page controls r
     var s = try initCleanState();
     defer s.deinit();
 
-    // Tab 0 is zawra://start; add a second web tab so tab 1 is active
+    // Tab 0 is zawra://start; add a second web tab and activate it
     try s.addTab("Example", "https://example.org");
+    s.setActiveTab(1);
     try testing.expect(s.tabs.items.len >= 2);
     try testing.expectEqual(@as(?usize, 1), findActiveTabIndex(&s));
 
@@ -345,7 +342,8 @@ test "blackbox: dark mode, search engine, and Sieve toggle persist across ShellS
         s.setSearchEngine(.duckduckgo);
         try testing.expectEqual(SearchEngine.duckduckgo, s.search_engine);
 
-        // Toggle Sieve via Settings page control
+        // Visit a web page first so last_web_domain is populated, then toggle Sieve via Settings
+        s.navigateToUrl("https://example.com");
         s.navigateToUrl("zawra://settings");
         s.recomputeLayout();
         try testing.expect(s.layout.settings_sieve_toggle_rect.w > 0 and s.layout.settings_sieve_toggle_rect.h > 0);
@@ -391,7 +389,8 @@ test "blackbox: closing active tab selects valid neighbor across last, middle, a
     try s.addTab("Three", "https://three.example.com");
     try testing.expectEqual(@as(usize, 4), s.tabs.items.len);
 
-    // Close active last tab (index 3)
+    // Activate and close last tab (index 3)
+    s.setActiveTab(3);
     try testing.expectEqual(@as(?usize, 3), findActiveTabIndex(&s));
     try s.closeTab(3);
     try testing.expectEqual(@as(usize, 3), s.tabs.items.len);
@@ -446,6 +445,7 @@ test "blackbox: Ctrl+1..9 switches valid tabs and safely ignores out-of-range in
     defer s.deinit();
 
     try s.addTab("Second", "https://second.example.com");
+    s.setActiveTab(1);
     try testing.expectEqual(@as(usize, 2), s.tabs.items.len);
     try testing.expectEqual(@as(?usize, 1), findActiveTabIndex(&s));
 

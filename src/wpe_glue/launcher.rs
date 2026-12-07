@@ -55,12 +55,30 @@ pub fn resolve_wpe_environment() -> Option<PathBuf> {
     if let Ok(env_path) = std::env::var("WPE_PATH") {
         let p = PathBuf::from(&env_path);
         if p.is_file() {
-            unsafe { std::env::set_var("ZAWRA_WPE_LIB_PATH", p.to_string_lossy().as_ref()); }
+            unsafe {
+                std::env::set_var("ZAWRA_WPE_LIB_PATH", p.to_string_lossy().as_ref());
+                if std::env::var_os("ZAWRA_WEBKIT_BUILD_DIR").is_none() {
+                    if let Some(build_dir) = p.parent().and_then(|lib_dir| lib_dir.parent()) {
+                        if !build_dir.as_os_str().is_empty() {
+                            std::env::set_var("ZAWRA_WEBKIT_BUILD_DIR", build_dir.to_string_lossy().as_ref());
+                        }
+                    }
+                }
+            }
             return Some(p);
         } else if p.is_dir() {
             let candidate = p.join(WPE_LIB_NAME);
             if candidate.is_file() {
-                unsafe { std::env::set_var("ZAWRA_WPE_LIB_PATH", candidate.to_string_lossy().as_ref()); }
+                unsafe {
+                    std::env::set_var("ZAWRA_WPE_LIB_PATH", candidate.to_string_lossy().as_ref());
+                    if std::env::var_os("ZAWRA_WEBKIT_BUILD_DIR").is_none() {
+                        if let Some(build_dir) = p.parent() {
+                            if !build_dir.as_os_str().is_empty() {
+                                std::env::set_var("ZAWRA_WEBKIT_BUILD_DIR", build_dir.to_string_lossy().as_ref());
+                            }
+                        }
+                    }
+                }
                 return Some(candidate);
             }
         }
@@ -77,7 +95,9 @@ pub fn resolve_wpe_environment() -> Option<PathBuf> {
                     unsafe {
                         std::env::set_var("WEBKIT_EXEC_PATH", candidate_bin.to_string_lossy().as_ref());
                         std::env::set_var("WEBKIT_INJECTED_BUNDLE_PATH", dir.join("webkit/build/lib").to_string_lossy().as_ref());
-                        std::env::set_var("ZAWRA_WEBKIT_BUILD_DIR", dir.join("webkit/build").to_string_lossy().as_ref());
+                        if std::env::var_os("ZAWRA_WEBKIT_BUILD_DIR").is_none() {
+                            std::env::set_var("ZAWRA_WEBKIT_BUILD_DIR", dir.join("webkit/build").to_string_lossy().as_ref());
+                        }
                         std::env::set_var("ZAWRA_WPE_LIB_PATH", candidate_lib.to_string_lossy().as_ref());
                     }
                 }
@@ -91,7 +111,9 @@ pub fn resolve_wpe_environment() -> Option<PathBuf> {
                     unsafe {
                         std::env::set_var("WEBKIT_EXEC_PATH", candidate_bin2.to_string_lossy().as_ref());
                         std::env::set_var("WEBKIT_INJECTED_BUNDLE_PATH", dir.join("lib").to_string_lossy().as_ref());
-                        std::env::set_var("ZAWRA_WEBKIT_BUILD_DIR", dir.to_string_lossy().as_ref());
+                        if std::env::var_os("ZAWRA_WEBKIT_BUILD_DIR").is_none() {
+                            std::env::set_var("ZAWRA_WEBKIT_BUILD_DIR", dir.to_string_lossy().as_ref());
+                        }
                         std::env::set_var("ZAWRA_WPE_LIB_PATH", candidate_lib2.to_string_lossy().as_ref());
                     }
                 }

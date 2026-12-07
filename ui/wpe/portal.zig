@@ -15,7 +15,7 @@ pub const G_DBUS_CALL_FLAGS_NONE: u32 = 0;
 pub const G_DBUS_TIMEOUT_DEFAULT: c_int = -1;
 
 pub const FileChooserPortalCtx = struct {
-    syms: *const WpeSymbols,
+    syms: WpeSymbols,
     conn: ?*anyopaque = null,
     request: ?*anyopaque = null,
     sub_id: u32 = 0,
@@ -98,7 +98,7 @@ fn cancelAndUnrefFileChooser(syms: *const WpeSymbols, request: ?*anyopaque) void
 }
 
 fn finishFileChooserCtx(ctx: *FileChooserPortalCtx, cancel_if_pending: bool) void {
-    const syms = ctx.syms;
+    const syms = &ctx.syms;
     if (!ctx.completed) {
         ctx.completed = true;
         if (ctx.sub_id != 0) {
@@ -248,7 +248,7 @@ fn onPortalFileChooserResponse(
     var selected = false;
     if (ctx.request) |req| {
         if (parameters) |params| {
-            selected = selectFilesFromPortalResponse(ctx.syms, req, params);
+            selected = selectFilesFromPortalResponse(&ctx.syms, req, params);
         }
     }
     finishFileChooserCtx(ctx, !selected);
@@ -261,7 +261,7 @@ fn onPortalOpenFileReply(
 ) callconv(.c) void {
     const raw_ctx = user_data orelse return;
     const ctx: *FileChooserPortalCtx = @ptrCast(@alignCast(raw_ctx));
-    const syms = ctx.syms;
+    const syms = &ctx.syms;
     ctx.call_finished = true;
 
     const conn = source_object orelse ctx.conn;
@@ -455,7 +455,7 @@ pub fn onRunFileChooser(
         return 1;
     };
     ctx.* = .{
-        .syms = syms,
+        .syms = syms.*,
         .conn = conn,
         .request = req,
         .sub_id = 0,

@@ -84,6 +84,40 @@ pub fn build(b: *std.Build) void {
     });
     unit_tests.root_module.linkSystemLibrary("vulkan", .{});
     const run_unit_tests = b.addRunArtifact(unit_tests);
+
+    // Black-box UI & portal specification tests
+    const state_mod = b.createModule(.{
+        .root_source_file = b.path("state.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    state_mod.link_libc = true;
+    state_mod.linkSystemLibrary("wayland-client", .{});
+
+    const wpe_mod = b.createModule(.{
+        .root_source_file = b.path("wpe.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    wpe_mod.link_libc = true;
+    wpe_mod.linkSystemLibrary("wayland-client", .{});
+
+    const blackbox_mod = b.createModule(.{
+        .root_source_file = b.path("tests/blackbox.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    blackbox_mod.addImport("state", state_mod);
+    blackbox_mod.addImport("wpe", wpe_mod);
+    blackbox_mod.link_libc = true;
+    blackbox_mod.linkSystemLibrary("wayland-client", .{});
+
+    const blackbox_tests = b.addTest(.{
+        .root_module = blackbox_mod,
+    });
+    const run_blackbox_tests = b.addRunArtifact(blackbox_tests);
+
     const test_step = b.step("test", "Run UI unit tests");
     test_step.dependOn(&run_unit_tests.step);
+    test_step.dependOn(&run_blackbox_tests.step);
 }

@@ -1,0 +1,472 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Zawra Browser — Portable Linux x86_64 Release Packager
+#
+# Packages a self-contained tarball (zawra-linux-x86_64.tar.gz) bundling the
+# zawra binary, WebKit WPE helper processes, resources, project shared libs,
+# and host runtime dependencies (including glibc and ld-linux-x86-64.so.2) so
+# normal and --headless runs work across Linux distributions (including older
+# glibc targets such as Debian 12 / glibc 2.36).
+# ==============================================================================
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+OUT_TARBALL="${ROOT_DIR}/zawra-linux-x86_64.tar.gz"
+WEBKIT_DIR="${ZAWRA_WEBKIT_BUILD_DIR:-}"
+ZAWRA_BIN=""
+BUNDLE_NAME="zawra-linux-x86_64"
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [OPTIONS]
+
+Package a portable Linux x86_64 release bundle for Zawra Browser.
+
+Options:
+  --out <tarball>       Output .tar.gz path (default: ./zawra-linux-x86_64.tar.gz)
+  --webkit-dir <dir>    WebKit WPE build directory (default: \$ZAWRA_WEBKIT_BUILD_DIR
+                        or auto-detected from repo/workspace)
+  --bin <path>          Path to zawra binary (default: target/release/zawra)
+  -h, --help            Show this help message and exit
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --out)
+            [[ $# -ge 2 ]] || { echo "Error: --out requires a path argument" >&2; exit 1; }
+            OUT_TARBALL="$2"
+            shift 2
+            ;;
+        --out=*)
+            OUT_TARBALL="${1#*=}"
+            shift
+            ;;
+        --webkit-dir)
+            [[ $# -ge 2 ]] || { echo "Error: --webkit-dir requires a directory argument" >&2; exit 1; }
+            WEBKIT_DIR="$2"
+            shift 2
+            ;;
+        --webkit-dir=*)
+            WEBKIT_DIR="${1#*=}"
+            shift
+            ;;
+        --bin)
+            [[ $# -ge 2 ]] || { echo "Error: --bin requires a path argument" >&2; exit 1; }
+            ZAWRA_BIN="$2"
+            shift 2
+            ;;
+        --bin=*)
+            ZAWRA_BIN="${1#*=}"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Error: unknown argument: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+# Resolve relative --out path against caller's working directory
+if [[ "${OUT_TARBALL}" != /* ]]; then
+    OUT_TARBALL="$(pwd)/${OUT_TARBALL}"
+fi
+
+# ------------------------------------------------------------------------------
+# 1. Locate zawra binary
+# ------------------------------------------------------------------------------
+if [[ -z "${ZAWRA_BIN}" ]]; then
+    if [[ -x "${ROOT_DIR}/target/release/zawra" ]]; then
+        ZAWRA_BIN="${ROOT_DIR}/target/release/zawra"
+    elif [[ -x "${ROOT_DIR}/target/debug/zawra" ]]; then
+        ZAWRA_BIN="${ROOT_DIR}/target/debug/zawra"
+        echo "Warning: target/release/zawra not found; using debug build ${ZAWRA_BIN}" >&2
+    else
+        echo "Error: zawra binary not found at ${ROOT_DIR}/target/release/zawra" >&2
+        echo "Build it first with: ./tools/build.sh" >&2
+        exit 1
+    fi
+elif [[ ! -x "${ZAWRA_BIN}" ]]; then
+    echo "Error: specified --bin is not an executable file: ${ZAWRA_BIN}" >&2
+    exit 1
+fi
+
+# ------------------------------------------------------------------------------
+# 2. Auto-detect WebKit WPE build directory
+# ------------------------------------------------------------------------------
+detect_webkit_dir() {
+    local candidates=()
+
+    if [[ -n "${WEBKIT_DIR}" ]]; then
+        candidates+=("${WEBKIT_DIR}")
+    fi
+    if [[ -n "${WPE_PATH:-}" ]]; then
+        if [[ -f "${WPE_PATH}" ]]; then
+            candidates+=("$(dirname "$(dirname "${WPE_PATH}")")")
+        elif [[ -d "${WPE_PATH}" ]]; then
+            candidates+=("$(dirname "${WPE_PATH}")" "${WPE_PATH}")
+        fi
+    fi
+
+    candidates+=(
+        "${ROOT_DIR}/webkit/build"
+        "/home/intro/spectre-enviroment/browser/zawra-browser/webkit/build"
+        "/home/intro/spectre-enviroment/browser/zawra-browser-znet-e2e/webkit/build"
+    )
+
+    local dir
+    for dir in "${candidates[@]}"; do
+        [[ -n "${dir}" ]] || continue
+        if [[ -d "${dir}/lib" ]] && compgen -G "${dir}/lib/libWPEWebKit-2.0.so*" >/dev/null 2>&1; then
+            printf '%s\n' "${dir}"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+if [[ -n "${WEBKIT_DIR}" ]]; then
+    if [[ ! -d "${WEBKIT_DIR}" ]]; then
+        echo "Error: specified --webkit-dir does not exist: ${WEBKIT_DIR}" >&2
+        exit 1
+    fi
+    WEBKIT_DIR="$(cd "${WEBKIT_DIR}" && pwd)"
+else
+    if ! WEBKIT_DIR="$(detect_webkit_dir)"; then
+        echo "Error: could not locate WebKit WPE build directory containing lib/libWPEWebKit-2.0.so*" >&2
+        echo "Set ZAWRA_WEBKIT_BUILD_DIR or pass --webkit-dir <dir>." >&2
+        exit 1
+    fi
+fi
+
+echo "==> Packaging Zawra Browser portable Linux x86_64 release"
+echo "    Binary:     ${ZAWRA_BIN}"
+echo "    WebKit dir: ${WEBKIT_DIR}"
+echo "    Output:     ${OUT_TARBALL}"
+
+# ------------------------------------------------------------------------------
+# 3. Create staging layout
+# ------------------------------------------------------------------------------
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/zawra-release.XXXXXX")"
+cleanup() {
+    rm -rf "${TMP_ROOT}"
+}
+trap cleanup EXIT
+
+STAGE_DIR="${TMP_ROOT}/${BUNDLE_NAME}"
+BIN_DIR="${STAGE_DIR}/bin"
+LIB_DIR="${STAGE_DIR}/lib"
+mkdir -p "${BIN_DIR}" "${LIB_DIR}"
+
+# Track copied real library files and BFS queue of host ELF paths for ldd
+declare -A COPIED_REAL_LIBS=()
+declare -A SCANNED_ELFS=()
+declare -a LDD_QUEUE=()
+
+# Copy a shared library into lib/, preserving SONAME/symlink without duplicating
+# large target binaries (e.g. libWPEWebKit-2.0.so -> libWPEWebKit-2.0.so.2.x.y).
+copy_lib_entry() {
+    local src_path="$1"
+    local link_name="${2:-$(basename "${src_path}")}"
+
+    [[ -e "${src_path}" ]] || return 0
+
+    local real_path real_base
+    real_path="$(readlink -f "${src_path}")"
+    [[ -f "${real_path}" ]] || return 0
+    real_base="$(basename "${real_path}")"
+
+    if [[ -z "${COPIED_REAL_LIBS["${real_base}"]+x}" ]]; then
+        cp -f "${real_path}" "${LIB_DIR}/${real_base}"
+        chmod u+rw,go+r "${LIB_DIR}/${real_base}"
+        COPIED_REAL_LIBS["${real_base}"]=1
+        LDD_QUEUE+=("${real_path}")
+    fi
+
+    if [[ "${link_name}" != "${real_base}" ]]; then
+        ln -sfn "${real_base}" "${LIB_DIR}/${link_name}"
+    fi
+}
+
+# Write a POSIX /bin/sh trampoline for WebKit helper binaries so child processes
+# spawned via WEBKIT_EXEC_PATH also run under the bundled dynamic loader + glibc.
+install_helper_binary() {
+    local src_bin="$1"
+    local name
+    name="$(basename "${src_bin}")"
+
+    cp -fL "${src_bin}" "${BIN_DIR}/.${name}.bin"
+    chmod 0755 "${BIN_DIR}/.${name}.bin"
+    LDD_QUEUE+=("$(readlink -f "${src_bin}")")
+
+    cat > "${BIN_DIR}/${name}" <<EOF
+#!/bin/sh
+set -eu
+SCRIPT_DIR="\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)"
+BUNDLE_DIR="\$(dirname -- "\${SCRIPT_DIR}")"
+LOADER="\${BUNDLE_DIR}/lib/ld-linux-x86-64.so.2"
+if [ -x "\${LOADER}" ] && [ "\${ZAWRA_USE_HOST_LOADER:-0}" != "1" ]; then
+    LIB_PATH="\${BUNDLE_DIR}/lib\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
+    exec "\${LOADER}" --library-path "\${LIB_PATH}" "\${SCRIPT_DIR}/.${name}.bin" "\$@"
+else
+    export LD_LIBRARY_PATH="\${BUNDLE_DIR}/lib\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
+    exec "\${SCRIPT_DIR}/.${name}.bin" "\$@"
+fi
+EOF
+    chmod 0755 "${BIN_DIR}/${name}"
+}
+
+# ------------------------------------------------------------------------------
+# 4. Stage binaries and resources into bin/
+# ------------------------------------------------------------------------------
+echo "==> Staging binaries and resources..."
+cp -fL "${ZAWRA_BIN}" "${BIN_DIR}/zawra"
+chmod 0755 "${BIN_DIR}/zawra"
+LDD_QUEUE+=("$(readlink -f "${ZAWRA_BIN}")")
+
+# Stage any Zig UI binaries if present
+if [[ -d "${ROOT_DIR}/ui/zig-out/bin" ]]; then
+    for ui_bin in "${ROOT_DIR}/ui/zig-out/bin/"*; do
+        [[ -f "${ui_bin}" && -x "${ui_bin}" ]] || continue
+        cp -fL "${ui_bin}" "${BIN_DIR}/$(basename "${ui_bin}")"
+        chmod 0755 "${BIN_DIR}/$(basename "${ui_bin}")"
+        LDD_QUEUE+=("$(readlink -f "${ui_bin}")")
+    done
+fi
+
+# Stage WebKit helper processes if present
+for helper in WPENetworkProcess WPEWebProcess WPEGPUProcess; do
+    if [[ -x "${WEBKIT_DIR}/bin/${helper}" ]]; then
+        install_helper_binary "${WEBKIT_DIR}/bin/${helper}"
+        echo "    + bin/${helper}"
+    else
+        echo "    - bin/${helper} (not present in ${WEBKIT_DIR}/bin, skipping)"
+    fi
+done
+
+# Stage resources/ into bin/resources/
+if [[ -d "${ROOT_DIR}/resources" ]]; then
+    mkdir -p "${BIN_DIR}/resources"
+    cp -a "${ROOT_DIR}/resources/." "${BIN_DIR}/resources/"
+fi
+if [[ -d "${WEBKIT_DIR}/bin/resources" ]]; then
+    mkdir -p "${BIN_DIR}/resources"
+    cp -a "${WEBKIT_DIR}/bin/resources/." "${BIN_DIR}/resources/"
+elif [[ -d "${WEBKIT_DIR}/resources" ]]; then
+    mkdir -p "${BIN_DIR}/resources"
+    cp -a "${WEBKIT_DIR}/resources/." "${BIN_DIR}/resources/"
+fi
+
+# ------------------------------------------------------------------------------
+# 5. Stage WebKit and Zawra shared libraries into lib/
+# ------------------------------------------------------------------------------
+echo "==> Staging WebKit and project shared libraries..."
+
+# WebKit WPE core libraries & injected bundle
+shopt -s nullglob
+for lib_pattern in \
+    "${WEBKIT_DIR}/lib/libWPEWebKit-2.0.so"* \
+    "${WEBKIT_DIR}/lib/libWPEInjectedBundle.so"* \
+    "${WEBKIT_DIR}/lib/libWPEBackend-fdo"*.so* \
+    "${WEBKIT_DIR}/lib/libJavaScriptCore"*.so* \
+    "${WEBKIT_DIR}/lib/libWTF"*.so*
+do
+    [[ -e "${lib_pattern}" ]] || continue
+    copy_lib_entry "${lib_pattern}"
+done
+
+# Project-built shared libraries (hajr_ffi, zgraphics)
+for proj_lib_dir in \
+    "${ROOT_DIR}/dependencies/hajr/zig-out/lib" \
+    "${ROOT_DIR}/dependencies/z-graphics/zig-out/lib" \
+    "${ROOT_DIR}/ui/zig-out/lib" \
+    "${WEBKIT_DIR}/lib"
+do
+    [[ -d "${proj_lib_dir}" ]] || continue
+    for lib_file in \
+        "${proj_lib_dir}/libhajr_ffi.so"* \
+        "${proj_lib_dir}/libzgraphics.so"* \
+        "${proj_lib_dir}/libz-graphics.so"*
+    do
+        [[ -e "${lib_file}" ]] || continue
+        copy_lib_entry "${lib_file}"
+    done
+done
+shopt -u nullglob
+
+# Ensure canonical unversioned libWPEWebKit-2.0.so symlink exists for dlopen / launcher.rs
+if [[ ! -e "${LIB_DIR}/libWPEWebKit-2.0.so" ]]; then
+    first_wpe="$(find "${LIB_DIR}" -maxdepth 1 -name 'libWPEWebKit-2.0.so.*' | sort | head -n 1 || true)"
+    if [[ -n "${first_wpe}" ]]; then
+        ln -sfn "$(basename "${first_wpe}")" "${LIB_DIR}/libWPEWebKit-2.0.so"
+    fi
+fi
+
+# ------------------------------------------------------------------------------
+# 6. Collect all shared library dependencies via ldd (including glibc & loader)
+# ------------------------------------------------------------------------------
+echo "==> Resolving shared library dependencies via ldd..."
+
+RESOLVE_LD_PATH="${WEBKIT_DIR}/lib"
+for extra_dir in \
+    "${ROOT_DIR}/dependencies/hajr/zig-out/lib" \
+    "${ROOT_DIR}/dependencies/z-graphics/zig-out/lib" \
+    "${ROOT_DIR}/ui/zig-out/lib"
+do
+    if [[ -d "${extra_dir}" ]]; then
+        RESOLVE_LD_PATH="${RESOLVE_LD_PATH}:${extra_dir}"
+    fi
+done
+if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then
+    RESOLVE_LD_PATH="${RESOLVE_LD_PATH}:${LD_LIBRARY_PATH}"
+fi
+
+collect_ldd_deps() {
+    local target="$1"
+    local line soname resolved_path
+
+    # Ignore non-ELF files
+    if ! LC_ALL=C head -c 4 "${target}" 2>/dev/null | grep -aq $'\x7fELF'; then
+        return 0
+    fi
+
+    while IFS= read -r line; do
+        # Skip kernel vDSO
+        case "${line}" in
+            *linux-vdso.so*|*linux-gate.so*)
+                continue
+                ;;
+        esac
+
+        if [[ "${line}" == *" => not found"* ]]; then
+            soname="$(awk '{print $1}' <<< "${line}")"
+            echo "Warning: unresolved shared library '${soname}' for $(basename "${target}")" >&2
+            continue
+        fi
+
+        if [[ "${line}" == *" => "* ]]; then
+            soname="$(awk '{print $1}' <<< "${line}")"
+            resolved_path="$(awk '{print $3}' <<< "${line}")"
+            if [[ -n "${resolved_path}" && -e "${resolved_path}" ]]; then
+                copy_lib_entry "${resolved_path}" "$(basename "${soname}")"
+            fi
+        else
+            # Handles dynamic loader entries such as: /lib64/ld-linux-x86-64.so.2 (0x...)
+            resolved_path="$(awk '{print $1}' <<< "${line}")"
+            if [[ "${resolved_path}" == /* && -e "${resolved_path}" ]]; then
+                copy_lib_entry "${resolved_path}" "$(basename "${resolved_path}")"
+            fi
+        fi
+    done < <(LD_LIBRARY_PATH="${RESOLVE_LD_PATH}" ldd "${target}" 2>/dev/null || true)
+}
+
+# Breadth-first traversal over original host ELF paths (safe even if /tmp is noexec)
+idx=0
+while [[ ${idx} -lt ${#LDD_QUEUE[@]} ]]; do
+    target="${LDD_QUEUE[${idx}]}"
+    idx=$((idx + 1))
+    if [[ -n "${SCANNED_ELFS["${target}"]+x}" ]]; then
+        continue
+    fi
+    SCANNED_ELFS["${target}"]=1
+    collect_ldd_deps "${target}"
+done
+
+# Ensure dynamic loader ld-linux-x86-64.so.2 is staged and executable
+if [[ ! -e "${LIB_DIR}/ld-linux-x86-64.so.2" ]]; then
+    for loader_candidate in \
+        /lib64/ld-linux-x86-64.so.2 \
+        /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 \
+        /usr/lib64/ld-linux-x86-64.so.2 \
+        /usr/lib/ld-linux-x86-64.so.2
+    do
+        if [[ -e "${loader_candidate}" ]]; then
+            copy_lib_entry "${loader_candidate}" "ld-linux-x86-64.so.2"
+            break
+        fi
+    done
+fi
+
+if [[ -e "${LIB_DIR}/ld-linux-x86-64.so.2" ]]; then
+    chmod 0755 "$(readlink -f "${LIB_DIR}/ld-linux-x86-64.so.2")"
+else
+    echo "Error: failed to locate host dynamic loader ld-linux-x86-64.so.2" >&2
+    exit 1
+fi
+
+if [[ ! -e "${LIB_DIR}/libc.so.6" ]]; then
+    echo "Error: failed to bundle libc.so.6 from host runtime dependencies" >&2
+    exit 1
+fi
+
+# Bundle NSS helper libraries if present alongside host libc (for glibc DNS/hosts dlopen)
+for nss_dir in /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /lib64 /usr/lib64 /usr/lib; do
+    [[ -d "${nss_dir}" ]] || continue
+    for nss_lib in libnss_files.so.2 libnss_dns.so.2 libresolv.so.2; do
+        if [[ -e "${nss_dir}/${nss_lib}" && ! -e "${LIB_DIR}/${nss_lib}" ]]; then
+            copy_lib_entry "${nss_dir}/${nss_lib}" "${nss_lib}"
+        fi
+    done
+done
+
+# ------------------------------------------------------------------------------
+# 7. Generate portable launcher wrapper (run-zawra.sh)
+# ------------------------------------------------------------------------------
+echo "==> Generating run-zawra.sh launcher..."
+cat > "${STAGE_DIR}/run-zawra.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+export ZAWRA_WEBKIT_BUILD_DIR="${BUNDLE_DIR}"
+export WPE_PATH="${BUNDLE_DIR}/lib"
+export ZAWRA_WPE_LIB_PATH="${BUNDLE_DIR}/lib/libWPEWebKit-2.0.so"
+export WEBKIT_EXEC_PATH="${BUNDLE_DIR}/bin"
+export WEBKIT_INJECTED_BUNDLE_PATH="${BUNDLE_DIR}/lib"
+
+LOADER="${BUNDLE_DIR}/lib/ld-linux-x86-64.so.2"
+LIB_PATH="${BUNDLE_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+if [[ -x "${LOADER}" && "${ZAWRA_USE_HOST_LOADER:-0}" != "1" ]]; then
+    exec "${LOADER}" --library-path "${LIB_PATH}" "${BUNDLE_DIR}/bin/zawra" "$@"
+else
+    export LD_LIBRARY_PATH="${LIB_PATH}"
+    exec "${BUNDLE_DIR}/bin/zawra" "$@"
+fi
+EOF
+chmod 0755 "${STAGE_DIR}/run-zawra.sh"
+
+# ------------------------------------------------------------------------------
+# 8. Pack tarball and print summary
+# ------------------------------------------------------------------------------
+echo "==> Packing ${OUT_TARBALL}..."
+mkdir -p "$(dirname "${OUT_TARBALL}")"
+tar -C "${TMP_ROOT}" -czf "${OUT_TARBALL}" "${BUNDLE_NAME}"
+
+TARBALL_SIZE="$(du -h "${OUT_TARBALL}" | awk '{print $1}')"
+UNPACKED_SIZE="$(du -sh "${STAGE_DIR}" | awk '{print $1}')"
+LIB_COUNT="$(find "${LIB_DIR}" -maxdepth 1 \( -type f -o -type l \) | wc -l | awk '{print $1}')"
+OUT_BASENAME="$(basename "${OUT_TARBALL}")"
+
+echo ""
+echo "=== Release bundle created ==="
+echo "  Tarball:        ${OUT_TARBALL}"
+echo "  Compressed:     ${TARBALL_SIZE}"
+echo "  Unpacked:       ${UNPACKED_SIZE}"
+echo "  Bundled libs:   ${LIB_COUNT}"
+echo ""
+echo "Quick test:"
+echo "  tar -xzf ${OUT_BASENAME} && ./${BUNDLE_NAME}/run-zawra.sh --headless https://example.com"
+echo ""
+echo "Quick GitHub release upload:"
+echo "  gh release create v0.1.0 \"${OUT_TARBALL}\" --title \"Zawra Browser Linux x86_64\" --notes \"Portable Linux x86_64 release bundle (glibc + WPE WebKit self-contained).\""

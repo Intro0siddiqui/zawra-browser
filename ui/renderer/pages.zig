@@ -96,10 +96,24 @@ pub fn renderHistoryPage(r: anytype, state: *const state_mod.ShellState) void {
             0.9,
         );
         r.drawText(widgets.clampText(item.url, 70), irect.x + 40.0, irect.y + 28.0, Color.accent_amber, 0.75);
-        r.drawText("Recent", irect.x + irect.w - 92.0, irect.y + 18.0, Color.text_muted, 0.75);
+        var time_buf: [24]u8 = undefined;
+        const time_label = formatRelativeTime(&time_buf, item.visit_time);
+        r.drawText(time_label, irect.x + irect.w - 92.0, irect.y + 18.0, Color.text_muted, 0.75);
 
         widgets.drawButton(r, state.layout.history_page_item_delete_rects[i], "x", false, .{ .radius = 4.0 });
     }
+}
+
+fn formatRelativeTime(buf: *[24]u8, visit_time: u64) []const u8 {
+    if (visit_time == 0) return "Recent";
+    var ts: std.posix.timespec = .{ .sec = 0, .nsec = 0 };
+    if (std.posix.system.clock_gettime(.REALTIME, &ts) != 0) return "Recent";
+    const now: u64 = @intCast(@max(@as(i64, 0), ts.sec));
+    const diff: u64 = if (now > visit_time) now - visit_time else 0;
+    if (diff < 60) return "just now";
+    if (diff < 3600) return std.fmt.bufPrint(buf, "{d}m ago", .{diff / 60}) catch "Recent";
+    if (diff < 86400) return std.fmt.bufPrint(buf, "{d}h ago", .{diff / 3600}) catch "Recent";
+    return std.fmt.bufPrint(buf, "{d}d ago", .{diff / 86400}) catch "Recent";
 }
 
 /// Renders `zawra://bookmarks`.

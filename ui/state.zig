@@ -871,7 +871,7 @@ pub const ShellState = struct {
     pub fn deleteHistoryItem(self: *ShellState, idx: usize) void {
         if (idx >= self.history_items.items.len) return;
         const url = self.history_items.items[idx].url;
-        var buf: [256]u8 = undefined;
+        var buf: [2048]u8 = undefined;
         const n = @min(url.len, buf.len - 1);
         @memcpy(buf[0..n], url[0..n]);
         buf[n] = 0;

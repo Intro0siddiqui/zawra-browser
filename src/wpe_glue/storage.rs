@@ -1175,7 +1175,10 @@ pub unsafe extern "C" fn Zawra_History_Delete_Url(url: *const c_char) -> i32 {
     let url_str = unsafe { CStr::from_ptr(url) }.to_string_lossy();
     flush_history_worker();
     if let Some(db) = GLOBAL_DB.get() {
-        let _ = db.history().delete_url(&url_str);
+        let deleted = db.history().delete_url(&url_str).unwrap_or(0);
+        if deleted == 0 && url_str.len() >= 255 {
+            let _ = db.history().wipe_domain(&url_str);
+        }
     }
     NS_OK
 }

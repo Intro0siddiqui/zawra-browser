@@ -173,6 +173,7 @@ var default_vp_y: i32 = 0;
 var default_vp_w: u32 = 1020;
 var default_vp_h: u32 = 800;
 var initialized: bool = false;
+var is_headless_mode: bool = false;
 var console_debug_enabled: bool = false;
 
 fn findTabView(tab_id: u32) ?*TabWebView {
@@ -734,6 +735,7 @@ fn recordHistoryTimed(url: [*:0]const u8, title: [*:0]const u8) void {
 }
 
 fn detachSurfaceBuffer(surface_ptr: ?*anyopaque) void {
+    if (is_headless_mode) return;
     if (surface_ptr) |cs| {
         const wl_surf: *wayland.wl_surface = @ptrCast(@alignCast(cs));
         wayland.wl_surface_attach(wl_surf, null, 0, 0);
@@ -742,6 +744,7 @@ fn detachSurfaceBuffer(surface_ptr: ?*anyopaque) void {
 }
 
 fn applyEmptyInputRegionForSurface(surface_ptr: ?*anyopaque) void {
+    if (is_headless_mode) return;
     const comp_ptr = wl_compositor_handle orelse return;
     const cs_ptr = surface_ptr orelse return;
     const wl_comp: *wayland.wl_compositor = @ptrCast(@alignCast(comp_ptr));
@@ -759,44 +762,48 @@ fn showTabView(tv: *TabWebView) void {
         if (syms.wpe_view_focus_in) |f| f(view);
     }
 
-    if (tv.toplevel) |top| {
-        if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| f(top, tv.last_x, tv.last_y);
-    }
-    if (tv.subsurface) |sub| {
-        const wl_sub: *wayland.wl_subsurface = @ptrCast(@alignCast(sub));
-        wayland.wl_subsurface_set_desync(wl_sub);
-        wayland.wl_subsurface_set_position(wl_sub, tv.last_x, tv.last_y);
+    if (!is_headless_mode) {
+        if (tv.toplevel) |top| {
+            if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| f(top, tv.last_x, tv.last_y);
+        }
+        if (tv.subsurface) |sub| {
+            const wl_sub: *wayland.wl_subsurface = @ptrCast(@alignCast(sub));
+            wayland.wl_subsurface_set_desync(wl_sub);
+            wayland.wl_subsurface_set_position(wl_sub, tv.last_x, tv.last_y);
+            if (parent_surface_handle) |ps| {
+                const wl_parent: *wayland.wl_surface = @ptrCast(@alignCast(ps));
+                wayland.wl_subsurface_place_above(wl_sub, wl_parent);
+            }
+        }
         if (parent_surface_handle) |ps| {
             const wl_parent: *wayland.wl_surface = @ptrCast(@alignCast(ps));
-            wayland.wl_subsurface_place_above(wl_sub, wl_parent);
+            wayland.wl_surface_commit(wl_parent);
         }
-    }
-    if (parent_surface_handle) |ps| {
-        const wl_parent: *wayland.wl_surface = @ptrCast(@alignCast(ps));
-        wayland.wl_surface_commit(wl_parent);
-    }
 
-    applyEmptyInputRegionForSurface(tv.child_surface);
+        applyEmptyInputRegionForSurface(tv.child_surface);
+    }
 
     // Nudge WPEViewWayland cached dimensions (w - 1 -> w) to force a fresh DMA-BUF commit
-    // after unmap + null buffer detach in hideTabView().
+    // after unmap + null buffer detach in hideTabView(). In headless mode, apply final size directly.
     const target_w: u32 = if (tv.last_w > 0) tv.last_w else default_vp_w;
     const target_h: u32 = if (tv.last_h > 0) tv.last_h else default_vp_h;
     if (target_w > 0 and target_h > 0) {
         const max_dim: u32 = @intCast(std.math.maxInt(c_int));
         const clamped_w: u32 = @min(target_w, max_dim);
         const clamped_h: u32 = @min(target_h, max_dim);
-        const nudge_w: c_int = if (clamped_w > 1)
-            @intCast(clamped_w - 1)
-        else
-            @intCast(@min(clamped_w + 1, max_dim));
         const final_w: c_int = @intCast(clamped_w);
         const final_h: c_int = @intCast(clamped_h);
-        if (tv.toplevel) |top| {
-            if (syms.wpe_toplevel_resize) |resize_top| resize_top(top, nudge_w, final_h);
-        }
-        if (tv.wpe_view) |view| {
-            if (syms.wpe_view_resized) |resized_view| resized_view(view, nudge_w, final_h);
+        if (!is_headless_mode) {
+            const nudge_w: c_int = if (clamped_w > 1)
+                @intCast(clamped_w - 1)
+            else
+                @intCast(@min(clamped_w + 1, max_dim));
+            if (tv.toplevel) |top| {
+                if (syms.wpe_toplevel_resize) |resize_top| resize_top(top, nudge_w, final_h);
+            }
+            if (tv.wpe_view) |view| {
+                if (syms.wpe_view_resized) |resized_view| resized_view(view, nudge_w, final_h);
+            }
         }
         if (tv.toplevel) |top| {
             if (syms.wpe_toplevel_resize) |resize_top| resize_top(top, final_w, final_h);
@@ -814,12 +821,14 @@ fn hideTabView(tv: *TabWebView) void {
         if (syms.wpe_view_focus_out) |f| f(view);
         if (syms.wpe_view_set_visible) |f| f(view, 0);
     }
-    if (tv.subsurface) |sub| {
-        if (parent_surface_handle) |ps| {
-            const wl_sub: *wayland.wl_subsurface = @ptrCast(@alignCast(sub));
-            const wl_parent: *wayland.wl_surface = @ptrCast(@alignCast(ps));
-            wayland.wl_subsurface_place_below(wl_sub, wl_parent);
-            wayland.wl_surface_commit(wl_parent);
+    if (!is_headless_mode) {
+        if (tv.subsurface) |sub| {
+            if (parent_surface_handle) |ps| {
+                const wl_sub: *wayland.wl_subsurface = @ptrCast(@alignCast(sub));
+                const wl_parent: *wayland.wl_surface = @ptrCast(@alignCast(ps));
+                wayland.wl_subsurface_place_below(wl_sub, wl_parent);
+                wayland.wl_surface_commit(wl_parent);
+            }
         }
     }
     tv.visible = false;
@@ -1146,22 +1155,31 @@ pub fn init(
         break :blk val.len > 0 and !std.mem.eql(u8, val, "0");
     };
 
-    std.debug.print("[ZAWRA-WPE] Attached Wayland handles: disp={?*anyopaque}, surf={?*anyopaque}, subcomp={?*anyopaque}, comp={?*anyopaque}\n", .{ wl_display, wl_surface, wl_subcompositor, wl_compositor });
+    is_headless_mode = (wl_display == null);
 
-    // 1. Configure parent surface for subsurface attachment
-    // Sole-reader contract: once WPEDisplayWayland connects to wl_display, its GLib GSource
-    // becomes the sole reader/dispatcher on wl_display; callers must not call ZG_PollEvents.
-    if (syms.wpe_display_wayland_set_custom_wl_display) |f| f(wl_display);
-    if (syms.wpe_toplevel_wayland_set_parent_surface) |f| f(wl_surface, wl_subcompositor, x, y);
+    if (is_headless_mode) {
+        std.debug.print("[ZAWRA-WPE] Initializing WPEPlatform headless display ({}x{})\n", .{ default_vp_w, default_vp_h });
+        const display_new_fn = syms.wpe_display_headless_new orelse return error.MissingSymbol;
+        const display = display_new_fn() orelse return error.DisplayCreateFailed;
+        wpe_display = display;
+    } else {
+        std.debug.print("[ZAWRA-WPE] Attached Wayland handles: disp={?*anyopaque}, surf={?*anyopaque}, subcomp={?*anyopaque}, comp={?*anyopaque}\n", .{ wl_display, wl_surface, wl_subcompositor, wl_compositor });
 
-    // 2. Initialize Wayland WPE display
-    const display_new_fn = syms.wpe_display_wayland_new orelse return error.MissingSymbol;
-    const display = display_new_fn() orelse return error.DisplayCreateFailed;
-    wpe_display = display;
+        // 1. Configure parent surface for subsurface attachment
+        // Sole-reader contract: once WPEDisplayWayland connects to wl_display, its GLib GSource
+        // becomes the sole reader/dispatcher on wl_display; callers must not call ZG_PollEvents.
+        if (syms.wpe_display_wayland_set_custom_wl_display) |f| f(wl_display);
+        if (syms.wpe_toplevel_wayland_set_parent_surface) |f| f(wl_surface, wl_subcompositor, x, y);
+
+        // 2. Initialize Wayland WPE display
+        const display_new_fn = syms.wpe_display_wayland_new orelse return error.MissingSymbol;
+        const display = display_new_fn() orelse return error.DisplayCreateFailed;
+        wpe_display = display;
+    }
 
     if (syms.wpe_display_connect) |connect_fn| {
         var err: ?*anyopaque = null;
-        if (connect_fn(display, &err) == 0) {
+        if (connect_fn(wpe_display, &err) == 0) {
             std.debug.print("[ZAWRA-WPE] wpe_display_connect failed\n", .{});
             return error.DisplayConnectFailed;
         }
@@ -1368,8 +1386,10 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
     const view_type_fn = syms.webkit_web_view_get_type orelse return error.MissingSymbol;
     const g_object_new_fn = syms.g_object_new orelse return error.MissingSymbol;
 
-    if (syms.wpe_toplevel_wayland_set_parent_surface) |set_parent| {
-        set_parent(parent_surface_handle, wl_subcompositor_handle, vp_x, vp_y);
+    if (!is_headless_mode) {
+        if (syms.wpe_toplevel_wayland_set_parent_surface) |set_parent| {
+            set_parent(parent_surface_handle, wl_subcompositor_handle, vp_x, vp_y);
+        }
     }
 
     const view_type = view_type_fn();
@@ -1446,27 +1466,37 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
         tab_wpe_view = f(wv);
     }
     if (syms.wpe_view_get_toplevel) |f| {
-        tab_toplevel = f(tab_wpe_view);
+        if (tab_wpe_view) |v| tab_toplevel = f(v);
     }
-    if (syms.wpe_toplevel_wayland_get_wl_subsurface) |f| {
-        if (tab_toplevel) |top| tab_subsurface = f(top);
-    }
-    if (syms.wpe_toplevel_wayland_get_wl_surface) |f| {
-        if (tab_toplevel) |top| tab_child_surface = f(top);
+    if (!is_headless_mode) {
+        if (syms.wpe_toplevel_wayland_get_wl_subsurface) |f| {
+            if (tab_toplevel) |top| tab_subsurface = f(top);
+        }
+        if (syms.wpe_toplevel_wayland_get_wl_surface) |f| {
+            if (tab_toplevel) |top| tab_child_surface = f(top);
+        }
     }
 
     const safe_w: u32 = if (vp_w > 0) vp_w else 1;
     const safe_h: u32 = if (vp_h > 0) vp_h else 1;
 
     if (tab_toplevel) |top| {
-        if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| f(top, vp_x, vp_y);
+        if (!is_headless_mode) {
+            if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| f(top, vp_x, vp_y);
+        }
         if (syms.wpe_toplevel_resize) |f| f(top, @intCast(safe_w), @intCast(safe_h));
     }
-    if (tab_subsurface) |sub| {
-        const wl_sub: *wayland.wl_subsurface = @ptrCast(@alignCast(sub));
-        wayland.wl_subsurface_set_desync(wl_sub);
+    if (is_headless_mode) {
+        if (tab_wpe_view) |v| {
+            if (syms.wpe_view_resized) |resized_view| resized_view(v, @intCast(safe_w), @intCast(safe_h));
+        }
+    } else {
+        if (tab_subsurface) |sub| {
+            const wl_sub: *wayland.wl_subsurface = @ptrCast(@alignCast(sub));
+            wayland.wl_subsurface_set_desync(wl_sub);
+        }
+        applyEmptyInputRegionForSurface(tab_child_surface);
     }
-    applyEmptyInputRegionForSurface(tab_child_surface);
 
     // Keep newly created tab view detached & hidden until explicitly activated
     if (tab_wpe_view) |v| {
@@ -1584,13 +1614,31 @@ pub fn setActiveTab(tab_id: u32, show_subsurface: bool, vp_x: i32, vp_y: i32, vp
         const target_h: u32 = if (vp_h > 0) vp_h else default_vp_h;
         if (tv.toplevel) |top| {
             if (tv.last_x != vp_x or tv.last_y != vp_y) {
-                if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| f(top, vp_x, vp_y);
+                if (!is_headless_mode) {
+                    if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| f(top, vp_x, vp_y);
+                }
                 tv.last_x = vp_x;
                 tv.last_y = vp_y;
             }
             if (tv.last_w != target_w or tv.last_h != target_h) {
                 if (syms.wpe_toplevel_resize) |f| f(top, @intCast(target_w), @intCast(target_h));
-                applyEmptyInputRegionForSurface(tv.child_surface);
+                if (is_headless_mode) {
+                    if (tv.wpe_view) |v| {
+                        if (syms.wpe_view_resized) |resized_view| resized_view(v, @intCast(target_w), @intCast(target_h));
+                    }
+                } else {
+                    applyEmptyInputRegionForSurface(tv.child_surface);
+                }
+                tv.last_w = target_w;
+                tv.last_h = target_h;
+            }
+        } else if (is_headless_mode) {
+            tv.last_x = vp_x;
+            tv.last_y = vp_y;
+            if (tv.last_w != target_w or tv.last_h != target_h) {
+                if (tv.wpe_view) |v| {
+                    if (syms.wpe_view_resized) |resized_view| resized_view(v, @intCast(target_w), @intCast(target_h));
+                }
                 tv.last_w = target_w;
                 tv.last_h = target_h;
             }
@@ -1647,6 +1695,7 @@ pub fn deinit() void {
         owns_web_context = false;
         owns_network_session = false;
         download_started_handler_id = 0;
+        is_headless_mode = false;
         console_debug_enabled = false;
         portal.bindSymbols(null);
         syms = .{};
@@ -1712,6 +1761,7 @@ pub fn deinit() void {
     ephemeral_network_session = null;
     download_started_handler_id = 0;
     initialized = false;
+    is_headless_mode = false;
     console_debug_enabled = false;
     portal.bindSymbols(null);
     syms = .{};
@@ -1734,6 +1784,7 @@ pub fn pumpEventsSingle() c_int {
 }
 
 pub fn detachSubsurfaceBuffer() void {
+    if (is_headless_mode) return;
     if (findActiveTabView()) |tv| {
         detachSurfaceBuffer(tv.child_surface);
     }
@@ -2076,9 +2127,17 @@ pub fn resize(width: u32, height: u32) void {
     default_vp_w = safe_w;
     default_vp_h = safe_h;
     const tv = findActiveTabView() orelse return;
-    const top = tv.toplevel orelse return;
-    if (syms.wpe_toplevel_resize) |f| {
-        f(top, @intCast(safe_w), @intCast(safe_h));
+    if (tv.toplevel) |top| {
+        if (syms.wpe_toplevel_resize) |f| {
+            f(top, @intCast(safe_w), @intCast(safe_h));
+        }
+    }
+    if (is_headless_mode) {
+        if (tv.wpe_view) |v| {
+            if (syms.wpe_view_resized) |resized_view| {
+                resized_view(v, @intCast(safe_w), @intCast(safe_h));
+            }
+        }
     }
     tv.last_w = safe_w;
     tv.last_h = safe_h;
@@ -2099,12 +2158,13 @@ pub fn setSubsurfacePosition(x: i32, y: i32) void {
     default_vp_x = x;
     default_vp_y = y;
     const tv = findActiveTabView() orelse return;
+    tv.last_x = x;
+    tv.last_y = y;
+    if (is_headless_mode) return;
     const top = tv.toplevel orelse return;
     if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| {
         f(top, x, y);
     }
-    tv.last_x = x;
-    tv.last_y = y;
 }
 
 pub fn setSubsurfaceVisible(visible: bool) void {

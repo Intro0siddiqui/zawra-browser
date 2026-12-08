@@ -417,6 +417,22 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             };
             wpe.setActiveTab(first_tab.id, !initial_is_internal, sub_x, sub_y, safe_w, safe_h);
         }
+    } else {
+        const vp_w: i32 = if (width > 0) @intCast(width) else 1;
+        const vp_h: i32 = if (height > 0) @intCast(height) else 1;
+        std.debug.print("[ZAWRA-SHELL] Initializing WebKit Headless WPEPlatform ({}x{})...\n", .{ vp_w, vp_h });
+        wpe.init(null, null, null, null, 0, 0, vp_w, vp_h) catch |err| {
+            std.debug.print("[ZAWRA-SHELL] WPE headless init failed: {}\n", .{err});
+        };
+        wpe.setDarkMode(shell_state.web_dark_mode);
+        if (shell_state.getActiveTabConst()) |first_tab| {
+            const safe_w: u32 = if (width > 0) width else 1;
+            const safe_h: u32 = if (height > 0) height else 1;
+            wpe.createTabView(first_tab.id, 0, 0, safe_w, safe_h) catch |err| {
+                std.debug.print("[ZAWRA-SHELL] Initial headless createTabView({d}) failed: {}\n", .{ first_tab.id, err });
+            };
+            wpe.setActiveTab(first_tab.id, !initial_is_internal, 0, 0, safe_w, safe_h);
+        }
     }
 
     if (target_url) |url| {

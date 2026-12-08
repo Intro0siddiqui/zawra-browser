@@ -21,6 +21,7 @@ pub const WpeSymbols = struct {
     wpe_toplevel_wayland_get_wl_subsurface: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
     wpe_toplevel_wayland_get_wl_surface: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
     wpe_display_wayland_new: ?*const fn () callconv(.c) ?*anyopaque = null,
+    wpe_display_headless_new: ?*const fn () callconv(.c) ?*anyopaque = null,
     wpe_display_connect: ?*const fn (?*anyopaque, ?*?*anyopaque) callconv(.c) c_int = null,
     wpe_display_get_settings: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
     wpe_settings_set_boolean: ?*const fn (?*anyopaque, [*:0]const u8, c_int, u32, ?*?*anyopaque) callconv(.c) c_int = null,
@@ -206,6 +207,7 @@ test "WpeSymbols comptime reflection and loadSymbols/fillMissingSymbols compile 
 
     const empty: WpeSymbols = .{};
     try std.testing.expect(empty.wpe_display_wayland_new == null);
+    try std.testing.expect(empty.wpe_display_headless_new == null);
     try std.testing.expect(empty.g_dbus_connection_call_finish == null);
     try std.testing.expect(empty.webkit_web_view_evaluate_javascript == null);
     try std.testing.expect(empty.webkit_web_view_evaluate_javascript_finish == null);

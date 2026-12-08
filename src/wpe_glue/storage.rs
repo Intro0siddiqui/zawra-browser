@@ -1176,7 +1176,9 @@ pub unsafe extern "C" fn Zawra_History_Delete_Url(url: *const c_char) -> i32 {
     flush_history_worker();
     if let Some(db) = GLOBAL_DB.get() {
         let deleted = db.history().delete_url(&url_str).unwrap_or(0);
-        if deleted == 0 && url_str.len() >= 255 {
+        // 4-byte UTF-8 sequences at byte 253 in Zawra_GetRecentHistoryEntries
+        // truncate url_end to 253 bytes, so trigger the fallback at >= 253.
+        if deleted == 0 && url_str.len() >= 253 {
             let _ = db.history().wipe_domain(&url_str);
         }
     }

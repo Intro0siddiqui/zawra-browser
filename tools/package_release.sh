@@ -165,35 +165,63 @@ trap cleanup EXIT
 STAGE_DIR="${TMP_ROOT}/${BUNDLE_NAME}"
 BIN_DIR="${STAGE_DIR}/bin"
 LIB_DIR="${STAGE_DIR}/lib"
-mkdir -p "${BIN_DIR}" "${LIB_DIR}"
+GLIBC_DIR="${LIB_DIR}/glibc"
+mkdir -p "${BIN_DIR}" "${LIB_DIR}" "${GLIBC_DIR}"
 
 # Track copied real library files and BFS queue of host ELF paths for ldd
 declare -A COPIED_REAL_LIBS=()
 declare -A SCANNED_ELFS=()
 declare -a LDD_QUEUE=()
 
-# Copy a shared library into lib/, preserving SONAME/symlink without duplicating
-# large target binaries (e.g. libWPEWebKit-2.0.so -> libWPEWebKit-2.0.so.2.x.y).
+# Isolate glibc and the dynamic loader into lib/glibc/ so host-loader mode
+# (ZAWRA_USE_HOST_LOADER=1) never loads the bundled libc.so.6 via LD_LIBRARY_PATH.
+is_glibc_lib() {
+    case "$1" in
+        ld-linux-x86-64.so.2|ld-linux-x86-64.so.*|ld-*.so|\
+        libc.so.6|libc-*.so|\
+        libm.so.6|libm-*.so|\
+        libpthread.so.0|libpthread-*.so|\
+        libdl.so.2|libdl-*.so|\
+        librt.so.1|librt-*.so|\
+        libresolv.so.2|libresolv-*.so|\
+        libnss_*.so*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# Copy a shared library into lib/ (or lib/glibc/ for glibc/loader libs),
+# preserving SONAME/symlink without duplicating large target binaries
+# (e.g. libWPEWebKit-2.0.so -> libWPEWebKit-2.0.so.2.x.y).
 copy_lib_entry() {
     local src_path="$1"
     local link_name="${2:-$(basename "${src_path}")}"
 
     [[ -e "${src_path}" ]] || return 0
 
-    local real_path real_base
+    local real_path real_base dest_dir
     real_path="$(readlink -f "${src_path}")"
     [[ -f "${real_path}" ]] || return 0
     real_base="$(basename "${real_path}")"
 
-    if [[ -z "${COPIED_REAL_LIBS["${real_base}"]+x}" ]]; then
-        cp -f "${real_path}" "${LIB_DIR}/${real_base}"
-        chmod u+rw,go+r "${LIB_DIR}/${real_base}"
-        COPIED_REAL_LIBS["${real_base}"]=1
+    if is_glibc_lib "${link_name}" || is_glibc_lib "${real_base}"; then
+        dest_dir="${GLIBC_DIR}"
+    else
+        dest_dir="${LIB_DIR}"
+    fi
+
+    if [[ -z "${COPIED_REAL_LIBS["${dest_dir}/${real_base}"]+x}" ]]; then
+        cp -f "${real_path}" "${dest_dir}/${real_base}"
+        chmod u+rw,go+r "${dest_dir}/${real_base}"
+        COPIED_REAL_LIBS["${dest_dir}/${real_base}"]=1
         LDD_QUEUE+=("${real_path}")
     fi
 
     if [[ "${link_name}" != "${real_base}" ]]; then
-        ln -sfn "${real_base}" "${LIB_DIR}/${link_name}"
+        ln -sfn "${real_base}" "${dest_dir}/${link_name}"
     fi
 }
 
@@ -213,9 +241,9 @@ install_helper_binary() {
 set -eu
 SCRIPT_DIR="\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)"
 BUNDLE_DIR="\$(dirname -- "\${SCRIPT_DIR}")"
-LOADER="\${BUNDLE_DIR}/lib/ld-linux-x86-64.so.2"
+LOADER="\${BUNDLE_DIR}/lib/glibc/ld-linux-x86-64.so.2"
 if [ -x "\${LOADER}" ] && [ "\${ZAWRA_USE_HOST_LOADER:-0}" != "1" ]; then
-    LIB_PATH="\${BUNDLE_DIR}/lib\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
+    LIB_PATH="\${BUNDLE_DIR}/lib:\${BUNDLE_DIR}/lib/glibc\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
     exec "\${LOADER}" --library-path "\${LIB_PATH}" "\${SCRIPT_DIR}/.${name}.bin" "\$@"
 else
     export LD_LIBRARY_PATH="\${BUNDLE_DIR}/lib\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
@@ -382,7 +410,7 @@ while [[ ${idx} -lt ${#LDD_QUEUE[@]} ]]; do
 done
 
 # Ensure dynamic loader ld-linux-x86-64.so.2 is staged and executable
-if [[ ! -e "${LIB_DIR}/ld-linux-x86-64.so.2" ]]; then
+if [[ ! -e "${GLIBC_DIR}/ld-linux-x86-64.so.2" ]]; then
     for loader_candidate in \
         /lib64/ld-linux-x86-64.so.2 \
         /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 \
@@ -396,14 +424,14 @@ if [[ ! -e "${LIB_DIR}/ld-linux-x86-64.so.2" ]]; then
     done
 fi
 
-if [[ -e "${LIB_DIR}/ld-linux-x86-64.so.2" ]]; then
-    chmod 0755 "$(readlink -f "${LIB_DIR}/ld-linux-x86-64.so.2")"
+if [[ -e "${GLIBC_DIR}/ld-linux-x86-64.so.2" ]]; then
+    chmod 0755 "$(readlink -f "${GLIBC_DIR}/ld-linux-x86-64.so.2")"
 else
     echo "Error: failed to locate host dynamic loader ld-linux-x86-64.so.2" >&2
     exit 1
 fi
 
-if [[ ! -e "${LIB_DIR}/libc.so.6" ]]; then
+if [[ ! -e "${GLIBC_DIR}/libc.so.6" ]]; then
     echo "Error: failed to bundle libc.so.6 from host runtime dependencies" >&2
     exit 1
 fi
@@ -412,7 +440,7 @@ fi
 for nss_dir in /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /lib64 /usr/lib64 /usr/lib; do
     [[ -d "${nss_dir}" ]] || continue
     for nss_lib in libnss_files.so.2 libnss_dns.so.2 libresolv.so.2; do
-        if [[ -e "${nss_dir}/${nss_lib}" && ! -e "${LIB_DIR}/${nss_lib}" ]]; then
+        if [[ -e "${nss_dir}/${nss_lib}" && ! -e "${GLIBC_DIR}/${nss_lib}" ]]; then
             copy_lib_entry "${nss_dir}/${nss_lib}" "${nss_lib}"
         fi
     done
@@ -434,13 +462,13 @@ export ZAWRA_WPE_LIB_PATH="${BUNDLE_DIR}/lib/libWPEWebKit-2.0.so"
 export WEBKIT_EXEC_PATH="${BUNDLE_DIR}/bin"
 export WEBKIT_INJECTED_BUNDLE_PATH="${BUNDLE_DIR}/lib"
 
-LOADER="${BUNDLE_DIR}/lib/ld-linux-x86-64.so.2"
-LIB_PATH="${BUNDLE_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+LOADER="${BUNDLE_DIR}/lib/glibc/ld-linux-x86-64.so.2"
 
 if [[ -x "${LOADER}" && "${ZAWRA_USE_HOST_LOADER:-0}" != "1" ]]; then
+    LIB_PATH="${BUNDLE_DIR}/lib:${BUNDLE_DIR}/lib/glibc${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
     exec "${LOADER}" --library-path "${LIB_PATH}" "${BUNDLE_DIR}/bin/zawra" "$@"
 else
-    export LD_LIBRARY_PATH="${LIB_PATH}"
+    export LD_LIBRARY_PATH="${BUNDLE_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
     exec "${BUNDLE_DIR}/bin/zawra" "$@"
 fi
 EOF
@@ -455,7 +483,7 @@ tar -C "${TMP_ROOT}" -czf "${OUT_TARBALL}" "${BUNDLE_NAME}"
 
 TARBALL_SIZE="$(du -h "${OUT_TARBALL}" | awk '{print $1}')"
 UNPACKED_SIZE="$(du -sh "${STAGE_DIR}" | awk '{print $1}')"
-LIB_COUNT="$(find "${LIB_DIR}" -maxdepth 1 \( -type f -o -type l \) | wc -l | awk '{print $1}')"
+LIB_COUNT="$(find "${LIB_DIR}" -maxdepth 2 \( -type f -o -type l \) | wc -l | awk '{print $1}')"
 OUT_BASENAME="$(basename "${OUT_TARBALL}")"
 
 echo ""

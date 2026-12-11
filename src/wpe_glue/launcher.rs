@@ -3,9 +3,8 @@
 //! Responsibilities:
 //!  1. Locate WPE binaries and libraries (`WEBKIT_EXEC_PATH`, `WEBKIT_INJECTED_BUNDLE_PATH`, `ZAWRA_WPE_LIB_PATH`).
 //!  2. Call `Zawra_Init_Subsystems(profile_path)` — boots z-net + BrowserDB.
-//!  3. Call `Zawra_Register_Protocols()` — overrides WPE's networking handlers.
-//!  4. Spawn sandboxed child compartments via `hajr`.
-//!  5. Perform graceful subsystem shutdown on exit.
+//!  3. Spawn sandboxed child compartments via `hajr`.
+//!  4. Perform graceful subsystem shutdown on exit.
 
 use std::ffi::{c_char, c_int, CString};
 use std::path::PathBuf;
@@ -15,7 +14,6 @@ const NS_ERROR_FAILURE: i32 = -0x7fff_ffff; // 0x80004005
 
 unsafe extern "C" {
     fn Z_Init_Subsystems(profile_path: *const c_char) -> i32;
-    fn Z_Register_Protocols() -> i32;
     fn Z_Shutdown_Subsystems();
     fn hajr_spawn_compartment(
         path: *const c_char,
@@ -184,11 +182,6 @@ pub fn bootstrap_zawra(profile_path: &str) -> bool {
     if ret != NS_OK {
         eprintln!("[zawra-launcher] Zawra_Init_Subsystems failed: {:#010x}", ret as u32);
         return false;
-    }
-
-    let proto_ret = unsafe { Z_Register_Protocols() };
-    if proto_ret != NS_OK {
-        eprintln!("[zawra-launcher] Zawra_Register_Protocols non-zero: {:#010x}", proto_ret as u32);
     }
 
     true

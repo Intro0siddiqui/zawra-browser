@@ -5,7 +5,28 @@ unsafe extern "C" {
     fn hajr_trace_set_process_kind(kind: u8);
 }
 
+fn print_usage() {
+    println!("Zawra Browser");
+    println!();
+    println!("USAGE:");
+    println!("    zawra [OPTIONS] [URL]");
+    println!();
+    println!("OPTIONS:");
+    println!("    -h, --help                     Print this help message and exit");
+    println!("    --headless                     Run without a Wayland window (WPE headless mode)");
+    println!("    --smoke                        Run a 10-frame smoke test and exit");
+    println!("    --frames=<N>                   Exit after N frame loop iterations");
+    println!("    --width=<W>                    Initial viewport width (default: 1280)");
+    println!("    --height=<H>                   Initial viewport height (default: 800)");
+    println!("    --import-cookies <brave|firefox>  Import cookies before startup");
+}
+
 fn main() {
+    if std::env::args().skip(1).any(|arg| arg == "--help" || arg == "-h") {
+        print_usage();
+        std::process::exit(0);
+    }
+
     unsafe {
         hajr_trace_set_process_kind(1); // 1 = UIProcess
     }

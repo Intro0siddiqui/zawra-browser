@@ -424,14 +424,16 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         const vp_h: i32 = if (height > 0) @intCast(height) else 1;
         std.debug.print("[ZAWRA-SHELL] Initializing WebKit Headless WPEPlatform ({}x{})...\n", .{ vp_w, vp_h });
         wpe.init(null, null, null, null, 0, 0, vp_w, vp_h) catch |err| {
-            std.debug.print("[ZAWRA-SHELL] WPE headless init failed: {}\n", .{err});
+            std.debug.print("[ZAWRA-SHELL] FATAL: Headless mode requires WPE WebKit, but WPE headless init failed ({}) — exiting.\n", .{err});
+            return err;
         };
         wpe.setDarkMode(shell_state.web_dark_mode);
         if (shell_state.getActiveTabConst()) |first_tab| {
             const safe_w: u32 = if (width > 0) width else 1;
             const safe_h: u32 = if (height > 0) height else 1;
             wpe.createTabView(first_tab.id, 0, 0, safe_w, safe_h) catch |err| {
-                std.debug.print("[ZAWRA-SHELL] Initial headless createTabView({d}) failed: {}\n", .{ first_tab.id, err });
+                std.debug.print("[ZAWRA-SHELL] FATAL: Headless mode failed to create initial tab view ({d}): {} — exiting.\n", .{ first_tab.id, err });
+                return err;
             };
             wpe.setActiveTab(first_tab.id, !initial_is_internal, 0, 0, safe_w, safe_h);
         }
@@ -455,6 +457,8 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     var telemetry = LoopTelemetry.init(getMonotonicNs());
 
     while (!is_limited or frame_count < limit) : (frame_count += 1) {
+        const frame_start_ns = getMonotonicNs();
+
         // 1. Pump GLib & WebKit event loop directly on Thread 1
         const pump_start_ns = getMonotonicNs();
         wpe.pumpEvents();
@@ -524,12 +528,11 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
 
         if (is_limited and frame_count + 1 >= limit) break;
 
-        // In interactive mode sleep / pump up to ~16ms (~60fps)
+        // In interactive mode sleep / pump for the remainder of the ~16ms (~60fps) frame budget
         if (!is_limited) {
-            const start_ns = getMonotonicNs();
             const frame_budget_ns: i64 = 16 * 1000 * 1000;
             while (true) {
-                const elapsed = getMonotonicNs() - start_ns;
+                const elapsed = getMonotonicNs() - frame_start_ns;
                 if (elapsed >= frame_budget_ns) break;
                 if (wpe.pumpEventsSingle() == 0) {
                     const req = std.os.linux.timespec{ .sec = 0, .nsec = 1 * 1000 * 1000 };

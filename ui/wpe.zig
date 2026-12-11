@@ -1804,8 +1804,16 @@ pub fn applySieveForUrl(url: []const u8) void {
     applySieveForUrlOnView(view, url);
 }
 
+fn isEnvVarTruthy(name: [*:0]const u8) bool {
+    const raw = std.c.getenv(name) orelse return false;
+    const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    return std.mem.eql(u8, trimmed, "1") or
+        std.ascii.eqlIgnoreCase(trimmed, "true") or
+        std.ascii.eqlIgnoreCase(trimmed, "yes");
+}
+
 fn applySieveForUrlOnView(view: *anyopaque, url: []const u8) void {
-    if (std.c.getenv("ZAWRA_DISABLE_SIEVE") != null) {
+    if (isEnvVarTruthy("ZAWRA_DISABLE_SIEVE")) {
         return;
     }
     if (url.len == 0 or std.mem.startsWith(u8, url, "zawra://") or std.mem.startsWith(u8, url, "about:")) {

@@ -103,6 +103,7 @@ fn main() {
     if hajr_lib.exists() {
         println!("cargo:rustc-link-search=native={}", hajr_lib.display());
         println!("cargo:rustc-link-lib=dylib=hajr_ffi");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib");
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", hajr_lib.display());
     }
 
@@ -122,8 +123,6 @@ fn main() {
         if target_os == "linux" {
             println!("cargo:rustc-link-lib=dylib=vulkan");
             println!("cargo:rustc-link-lib=dylib=wayland-client");
-            println!("cargo:rustc-link-lib=dylib=glib-2.0");
-            println!("cargo:rustc-link-lib=dylib=X11");
             println!("cargo:rustc-link-lib=dylib=m");
         }
     }

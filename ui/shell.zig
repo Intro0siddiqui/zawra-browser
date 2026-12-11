@@ -546,12 +546,32 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     std.debug.print("[ZAWRA-SHELL] Frame loop finished after {} frames.\n", .{frame_count});
 }
 
+fn printShellUsage() void {
+    const usage =
+        \\Zawra Browser UI Shell
+        \\
+        \\USAGE:
+        \\    zawra [OPTIONS] [URL]
+        \\
+        \\OPTIONS:
+        \\    -h, --help         Print this help message and exit
+        \\    --headless         Run without a Wayland window (WPE headless mode)
+        \\    --smoke            Run a 10-frame smoke test and exit
+        \\    --frames=<N>       Exit after N frame loop iterations
+        \\    --width=<W>        Initial viewport width (default: 1280)
+        \\    --height=<H>       Initial viewport height (default: 800)
+        \\
+    ;
+    _ = std.c.write(1, usage.ptr, usage.len);
+}
+
 pub export fn Zawra_UI_Run(argc: c_int, argv: ?[*]const ?[*:0]const u8) c_int {
     var width: u32 = 1280;
     var height: u32 = 800;
     var headless: bool = false;
     var max_frames: ?usize = null;
     var target_url: ?[]const u8 = null;
+    var seen_double_dash: bool = false;
 
     if (argv) |args| {
         var i: usize = 1;
@@ -559,7 +579,14 @@ pub export fn Zawra_UI_Run(argc: c_int, argv: ?[*]const ?[*:0]const u8) c_int {
         while (i < count) : (i += 1) {
             if (args[i]) |arg_ptr| {
                 const arg = std.mem.span(arg_ptr);
-                if (std.mem.eql(u8, arg, "--headless")) {
+                if (seen_double_dash) {
+                    target_url = arg;
+                } else if (std.mem.eql(u8, arg, "--")) {
+                    seen_double_dash = true;
+                } else if (target_url == null and (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help"))) {
+                    printShellUsage();
+                    return 0;
+                } else if (std.mem.eql(u8, arg, "--headless")) {
                     headless = true;
                 } else if (std.mem.eql(u8, arg, "--smoke")) {
                     max_frames = 10;
@@ -569,7 +596,10 @@ pub export fn Zawra_UI_Run(argc: c_int, argv: ?[*]const ?[*:0]const u8) c_int {
                     width = std.fmt.parseInt(u32, arg[8..], 10) catch 1280;
                 } else if (std.mem.startsWith(u8, arg, "--height=")) {
                     height = std.fmt.parseInt(u32, arg[9..], 10) catch 800;
-                } else if (!std.mem.startsWith(u8, arg, "--")) {
+                } else if (std.mem.startsWith(u8, arg, "-")) {
+                    std.debug.print("[ZAWRA-SHELL] Unknown option: {s}\n", .{arg});
+                    return 1;
+                } else {
                     target_url = arg;
                 }
             }
@@ -599,10 +629,20 @@ pub fn runShellFromArgs(init: std.process.Init.Minimal) !void {
     var max_frames: ?usize = null;
     var target_url_buf: [2048]u8 = undefined;
     var target_url: ?[]const u8 = null;
+    var seen_double_dash: bool = false;
 
     _ = args.next(); // skip exe name
     while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--headless")) {
+        if (seen_double_dash) {
+            const copy_len = @min(arg.len, target_url_buf.len);
+            @memcpy(target_url_buf[0..copy_len], arg[0..copy_len]);
+            target_url = target_url_buf[0..copy_len];
+        } else if (std.mem.eql(u8, arg, "--")) {
+            seen_double_dash = true;
+        } else if (target_url == null and (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help"))) {
+            printShellUsage();
+            return;
+        } else if (std.mem.eql(u8, arg, "--headless")) {
             headless = true;
         } else if (std.mem.eql(u8, arg, "--smoke")) {
             max_frames = 10;
@@ -612,7 +652,10 @@ pub fn runShellFromArgs(init: std.process.Init.Minimal) !void {
             width = try std.fmt.parseInt(u32, arg[8..], 10);
         } else if (std.mem.startsWith(u8, arg, "--height=")) {
             height = try std.fmt.parseInt(u32, arg[9..], 10);
-        } else if (!std.mem.startsWith(u8, arg, "--")) {
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            std.debug.print("[ZAWRA-SHELL] Unknown option: {s}\n", .{arg});
+            return error.UnknownOption;
+        } else {
             const copy_len = @min(arg.len, target_url_buf.len);
             @memcpy(target_url_buf[0..copy_len], arg[0..copy_len]);
             target_url = target_url_buf[0..copy_len];

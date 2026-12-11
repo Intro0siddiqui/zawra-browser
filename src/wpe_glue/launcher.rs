@@ -10,7 +10,7 @@ use std::ffi::{c_char, c_int, CString};
 use std::path::PathBuf;
 
 const NS_OK: i32 = 0;
-const NS_ERROR_FAILURE: i32 = -0x7fff_ffff; // 0x80004005
+const NS_ERROR_FAILURE: i32 = 0x8000_4005u32 as i32;
 
 unsafe extern "C" {
     fn Z_Init_Subsystems(profile_path: *const c_char) -> i32;

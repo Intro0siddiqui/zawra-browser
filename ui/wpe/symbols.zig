@@ -149,6 +149,7 @@ pub const WpeSymbols = struct {
     g_filename_from_uri: ?*const fn ([*:0]const u8, ?*?[*:0]u8, ?*?*GError) callconv(.c) ?[*:0]u8 = null,
     g_free: ?*const fn (?*anyopaque) callconv(.c) void = null,
     g_error_free: ?*const fn (?*GError) callconv(.c) void = null,
+    g_main_context_iteration: ?*const fn (?*anyopaque, c_int) callconv(.c) c_int = null,
     g_bus_get_sync: ?*const fn (c_int, ?*anyopaque, ?*?*GError) callconv(.c) ?*anyopaque = null,
     g_dbus_connection_get_unique_name: ?*const fn (?*anyopaque) callconv(.c) ?[*:0]const u8 = null,
     g_dbus_connection_signal_subscribe: ?*const fn (?*anyopaque, ?[*:0]const u8, ?[*:0]const u8, ?[*:0]const u8, ?[*:0]const u8, ?[*:0]const u8, u32, ?*const anyopaque, ?*anyopaque, ?*const anyopaque) callconv(.c) u32 = null,

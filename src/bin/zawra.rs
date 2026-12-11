@@ -22,9 +22,60 @@ fn print_usage() {
 }
 
 fn main() {
-    if std::env::args().skip(1).any(|arg| arg == "--help" || arg == "-h") {
-        print_usage();
-        std::process::exit(0);
+    let raw_args: Vec<String> = std::env::args().collect();
+    let mut filtered_args: Vec<String> = Vec::with_capacity(raw_args.len());
+    let mut import_cookies: Option<String> = None;
+    if let Some(exe) = raw_args.first() {
+        filtered_args.push(exe.clone());
+    }
+
+    let mut i = 1;
+    let mut seen_double_dash = false;
+    let mut seen_positional = false;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if seen_double_dash {
+            filtered_args.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            seen_double_dash = true;
+            filtered_args.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if !seen_positional && (arg == "--help" || arg == "-h") {
+            print_usage();
+            std::process::exit(0);
+        }
+        if arg == "--import-cookies" {
+            match raw_args.get(i + 1) {
+                Some(src) if !src.is_empty() => {
+                    import_cookies = Some(src.clone());
+                    i += 2;
+                    continue;
+                }
+                _ => {
+                    eprintln!("[zawra] Error: --import-cookies requires a browser argument (e.g. brave or firefox)");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(src) = arg.strip_prefix("--import-cookies=") {
+            if src.is_empty() {
+                eprintln!("[zawra] Error: --import-cookies requires a browser argument (e.g. brave or firefox)");
+                std::process::exit(1);
+            }
+            import_cookies = Some(src.to_string());
+            i += 1;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            seen_positional = true;
+        }
+        filtered_args.push(arg.clone());
+        i += 1;
     }
 
     unsafe {
@@ -63,24 +114,8 @@ fn main() {
         eprintln!("[zawra] Discovered WPE library: {}", wpe_lib.display());
     }
 
-    // Parse --import-cookies brave|firefox and pass to UI/WPE startup
-    let mut raw_args: Vec<String> = std::env::args().collect();
-    let mut filtered_args: Vec<String> = Vec::with_capacity(raw_args.len());
-    let mut i = 0;
-    while i < raw_args.len() {
-        if raw_args[i] == "--import-cookies" {
-            if let Some(src) = raw_args.get(i + 1) {
-                unsafe { std::env::set_var("ZAWRA_IMPORT_COOKIES", src) };
-                i += 2;
-                continue;
-            }
-        } else if let Some(src) = raw_args[i].strip_prefix("--import-cookies=") {
-            unsafe { std::env::set_var("ZAWRA_IMPORT_COOKIES", src) };
-            i += 1;
-            continue;
-        }
-        filtered_args.push(std::mem::take(&mut raw_args[i]));
-        i += 1;
+    if let Some(src) = import_cookies {
+        unsafe { std::env::set_var("ZAWRA_IMPORT_COOKIES", src) };
     }
 
     // Run the native Vulkan UI Shell on the main thread (Wayland requirement)

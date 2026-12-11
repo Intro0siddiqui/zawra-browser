@@ -30,7 +30,6 @@ pub fn build(b: *std.Build) void {
         .flags = &.{},
     });
     zg_mod.linkSystemLibrary("wayland-client", .{});
-    zg_mod.linkSystemLibrary("X11", .{});
 
     // Shaders for z-graphics
     const zg_shaders_gen = b.addWriteFiles();

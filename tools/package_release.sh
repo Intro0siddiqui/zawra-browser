@@ -305,8 +305,13 @@ for lib_pattern in \
     "${WEBKIT_DIR}/lib/libWPEWebKit-2.0.so"* \
     "${WEBKIT_DIR}/lib/libWPEInjectedBundle.so"* \
     "${WEBKIT_DIR}/lib/libWPEBackend-fdo"*.so* \
+    "${WEBKIT_DIR}/lib/libWPEPlatform"*.so* \
+    "${WEBKIT_DIR}/lib/libwpe-"*.so* \
     "${WEBKIT_DIR}/lib/libJavaScriptCore"*.so* \
-    "${WEBKIT_DIR}/lib/libWTF"*.so*
+    "${WEBKIT_DIR}/lib/libWTF"*.so* \
+    "${WEBKIT_DIR}/lib/libglib-2.0.so.0"* \
+    "${WEBKIT_DIR}/lib/libgobject-2.0.so.0"* \
+    "${WEBKIT_DIR}/lib/libgio-2.0.so.0"*
 do
     [[ -e "${lib_pattern}" ]] || continue
     copy_lib_entry "${lib_pattern}"
@@ -393,7 +398,8 @@ collect_ldd_deps() {
 
         if [[ "${line}" == *" => not found"* ]]; then
             soname="$(trim_whitespace "${line%% => not found*}")"
-            echo "Warning: unresolved shared library '${soname}' for $(basename "${target}")" >&2
+            echo "Error: unresolved shared library '${soname}' for $(basename "${target}")" >&2
+            LDD_MISSING_COUNT=$((LDD_MISSING_COUNT + 1))
             continue
         fi
 
@@ -415,6 +421,7 @@ collect_ldd_deps() {
 }
 
 LDD_QUEUE_IDX=0
+LDD_MISSING_COUNT=0
 drain_ldd_queue() {
     local target
     while [[ ${LDD_QUEUE_IDX} -lt ${#LDD_QUEUE[@]} ]]; do
@@ -470,6 +477,44 @@ done
 
 # Resolve transitive dependencies of the fallback loader and dlopen'd NSS libraries
 drain_ldd_queue
+
+if [[ ${LDD_MISSING_COUNT} -gt 0 ]]; then
+    echo "Error: ${LDD_MISSING_COUNT} unresolved shared library dependency(ies) encountered during ldd traversal." >&2
+    exit 1
+fi
+
+# Verify libhajr_ffi.so is staged if bin/zawra has DT_NEEDED for it
+zawra_needs_hajr=0
+if command -v readelf >/dev/null 2>&1; then
+    if readelf -d "${BIN_DIR}/zawra" 2>/dev/null | grep -qE '\(NEEDED\).*\[libhajr_ffi\.so(\.[0-9]+)*\]'; then
+        zawra_needs_hajr=1
+    fi
+elif LD_LIBRARY_PATH="${RESOLVE_LD_PATH}" ldd "${BIN_DIR}/zawra" 2>/dev/null | grep -q 'libhajr_ffi\.so'; then
+    zawra_needs_hajr=1
+fi
+if [[ ${zawra_needs_hajr} -eq 1 && ! -e "${LIB_DIR}/libhajr_ffi.so" ]]; then
+    echo "Error: bin/zawra requires libhajr_ffi.so (DT_NEEDED), but ${LIB_DIR}/libhajr_ffi.so is missing." >&2
+    exit 1
+fi
+
+# Patch RPATH on bundled binaries and shared libraries so packaged releases resolve $ORIGIN libs cleanly
+if command -v patchelf >/dev/null 2>&1; then
+    echo "==> Patching RPATH on bundled ELF binaries and shared libraries..."
+    patchelf --set-rpath '$ORIGIN/../lib' "${BIN_DIR}/zawra"
+    shopt -s nullglob dotglob
+    for helper_bin in "${BIN_DIR}"/.*.bin; do
+        [[ -f "${helper_bin}" && ! -L "${helper_bin}" ]] || continue
+        patchelf --set-rpath '$ORIGIN/../lib' "${helper_bin}"
+    done
+    shopt -u dotglob
+    for bundled_lib in "${LIB_DIR}"/*.so*; do
+        [[ -f "${bundled_lib}" && ! -L "${bundled_lib}" ]] || continue
+        if LC_ALL=C head -c 4 "${bundled_lib}" 2>/dev/null | grep -aq $'\x7fELF'; then
+            patchelf --set-rpath '$ORIGIN' "${bundled_lib}"
+        fi
+    done
+    shopt -u nullglob
+fi
 
 # ------------------------------------------------------------------------------
 # 7. Generate portable launcher wrapper (run-zawra.sh)

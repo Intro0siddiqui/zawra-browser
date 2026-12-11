@@ -11,16 +11,16 @@
 ### 1. Storage & Database Subsystem (100% SQLite Elimination)
 - **100% SQLite Elimination Across WebKit**: `find_package(SQLite3)` disabled in [OptionsWPE.cmake](file:///home/intro/spectre-enviroment/browser/zawra-browser/patches/webkit/Source/cmake/OptionsWPE.cmake#L23). Zero SQLite symbols remain in WebCore.
 - **LocalStorage Replacement**: `SQLiteStorageArea` replaced with `BrowserDBStorageArea` using `ls:` key prefix in [storage.rs:602-690](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L602-L690).
-- **Cookies Subsystem**: Intercepted in `NetworkStorageSessionSoup.cpp`; 6 cookie paths routed to BrowserDB (`cookie:` prefix) in [storage.rs:434-585](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L434-L585).
+- **Cookies Subsystem**: Intercepted in `NetworkStorageSessionSoup.cpp`; 6 cookie paths routed to ZawraDB (`cookie:` prefix) in [storage.rs:434-585](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L434-L585).
 - **Navigation History & Bookmarks**: `recordHistory()` wired in `PageClientImpl`; keyboard shortcuts Ctrl+D, Ctrl+Shift+D, and Ctrl+B wired in [storage.rs:374-433, 772-840](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L374-L433).
 - **Cache API & HTTP NetworkCache**: `NetworkCacheStorage.cpp` routed through `ZawraCacheBridge` (`0xCA` binary store) in [storage.rs:222-286](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L222-L286).
 - **IndexedDB Blob Store**: Implemented via `Z_Storage_PutBlob`, `Z_Storage_GetBlob`, `Z_Storage_DeleteBlob` in [storage.rs:287-336](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L287-L336).
 - **IndexedDB Key-Value / Cursor Store**: Full key-value scanning and cursor navigation via `Z_IDBStore_Put`, `Z_IDBStore_Get`, `Z_IDBStore_Delete`, `Z_IDBStore_ScanPrefix`, `Z_IDBStore_ScanPrefix_Dynamic`, and `Z_IDBStore_Clear` in [storage.rs:949-1135](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L949-L1135).
-- **WebSQL Decoupling**: Replaced by `ZWebSQLBridge` backed by BrowserDB (`websql:` prefix) in [storage.rs:1136-1187](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L1136-L1187).
-- **ApplicationCache Replacement**: Replaced by `ZAppCacheBridge` backed by BrowserDB (`ac:` prefix) in [storage.rs:1188-1244](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L1188-L1244).
-- **ITP (ResourceLoadStatistics)**: `ZITPBridge` backed by BrowserDB (`itp:stats:` prefix) in [storage.rs:1290-1360](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L1290-L1360).
-- **PCM (PrivateClickMeasurement)**: `ZPCMBridge` backed by BrowserDB (`pcm:` prefix) in [storage.rs:1245-1289](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L1245-L1289).
-- **Push Subscriptions & Service Worker Registrations**: `ZPushBridge` and `ZSWRegBridge` backed by BrowserDB in [storage.rs:1361-1447](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L1361-L1447).
+- **WebSQL Decoupling**: Replaced by `ZWebSQLBridge` backed by ZawraDB (`websql:` prefix) in [storage.rs:1136-1187](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L1136-L1187).
+- **ApplicationCache Replacement**: Replaced by `ZAppCacheBridge` backed by ZawraDB (`ac:` prefix) in [storage.rs:1188-1244](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L1188-L1244).
+- **ITP (ResourceLoadStatistics)**: `ZITPBridge` backed by ZawraDB (`itp:stats:` prefix) in [storage.rs:1290-1360](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L1290-L1360).
+- **PCM (PrivateClickMeasurement)**: `ZPCMBridge` backed by ZawraDB (`pcm:` prefix) in [storage.rs:1245-1289](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L1245-L1289).
+- **Push Subscriptions & Service Worker Registrations**: `ZPushBridge` and `ZSWRegBridge` backed by ZawraDB in [storage.rs:1361-1447](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L1361-L1447).
 - **Double-Buffered Memtable (16 Shards)**: `pub frozen: [Mutex<Option<MemTable>>; 16]` implemented in [lsm_tree.rs:1116](file:///home/intro/spectre-enviroment/browser/zawra-browser/dependencies/Browser-db/bindings/src/core/lsm_tree.rs#L1116) with lock-free swap, dedicated background flush worker, deferred WAL truncation, and Option A `sync_all()` durability.
 
 ### 2. Networking & Native Shield Subsystem
@@ -40,7 +40,7 @@
 - **Thread Creation Safety**: Delegated to Hajr agnostic threading in [threading.rs:25-35](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/threading.rs#L25-L35).
 - **Comprehensive Safety Documentation**: Added 138 `// SAFETY:` annotations across `wpe_glue` modules.
 - **Dynamic WPE Library Discovery**: Multi-directory candidate search in [launcher.rs:121-215](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/launcher.rs#L121-L215).
-- **Subsystem Teardown**: `Zawra_Shutdown_Subsystems()` flushes BrowserDB and terminates z-net poll threads in [init.rs:154-170](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/init.rs#L154-L170).
+- **Subsystem Teardown**: `Zawra_Shutdown_Subsystems()` flushes ZawraDB and terminates z-net poll threads in [init.rs:154-170](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/init.rs#L154-L170).
 - **Purged Debug Prints**: Purged all 12 `[ZAWRA-DEBUG]` `fprintf` calls from WebKit patches.
 
 ### 4. UI Shell & Graphics Hardening

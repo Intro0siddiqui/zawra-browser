@@ -70,7 +70,7 @@ Zawra Browser has verified **71 completed items (74.0%)**, **9 partial/in-progre
 - **Status:** 18 Completed, 1 Partial, 1 Remaining.
 - **Completed Capabilities:**
   - 100% SQLite elimination across WebKit; `find_package(SQLite3)` disabled in `OptionsWPE.cmake`.
-  - All 11 storage consumers decoupled and routed to BrowserDB: LocalStorage (`ls:`), Cookies (`cookie:`), History/Bookmarks (`hist:`), Cache API / NetworkCache (`0xCA`), IndexedDB blobs and cursors (`idb:`), WebSQL (`websql:`), AppCache (`ac:`), ITP (`itp:stats:`), PCM (`pcm:`), Push subscriptions (`push:sub:`), and SW registrations (`swreg:`).
+  - All 11 storage consumers decoupled and routed to ZawraDB: LocalStorage (`ls:`), Cookies (`cookie:`), History/Bookmarks (`hist:`), Cache API / NetworkCache (`0xCA`), IndexedDB blobs and cursors (`idb:`), WebSQL (`websql:`), AppCache (`ac:`), ITP (`itp:stats:`), PCM (`pcm:`), Push subscriptions (`push:sub:`), and SW registrations (`swreg:`).
   - Double-Buffered Memtable in `dependencies/Browser-db/bindings/src/core/lsm_tree.rs`: 16 frozen buffer shards (`[Mutex<Option<MemTable>>; 16]`), lock-free swap, dedicated background flush worker, deferred WAL truncation, and Option A durability (`file.sync_all()?`).
 - **Partial Items:** Zero-copy JSC external ArrayBuffer bridge (`src/wpe_glue/zero_copy_bridge.rs` implemented; `src/zero_copy.rs` mock pending).
 - **Remaining Items:** Automated online hot snapshotting and engine recovery.
@@ -121,7 +121,7 @@ Zawra Browser has verified **71 completed items (74.0%)**, **9 partial/in-progre
   - Debug statement cleanup: all 12 `[ZAWRA-DEBUG]` `fprintf` calls removed.
   - Panic vulnerability fixes: `CString::new` on NUL (`launcher.rs:305`), `duration_since(UNIX_EPOCH)` (`storage.rs:414`), `GLOBAL_DB.get()` (`storage.rs:33, 99`), `global_engine()` safe initialization (`networking.rs:124-140`), thread creation panic fixed (`threading.rs:25-35`).
   - 138 `// SAFETY:` annotations added across `wpe_glue`.
-  - Subsystem teardown: `Zawra_Shutdown_Subsystems()` flushes BrowserDB and terminates poll threads (`init.rs:154-170`).
+  - Subsystem teardown: `Zawra_Shutdown_Subsystems()` flushes ZawraDB and terminates poll threads (`init.rs:154-170`).
   - Dynamic WPE library candidate search across system paths (`launcher.rs:121-215`).
   - Hardware-accelerated cryptographic primitives via `ring` (AES-GCM, SHA-256/512).
   - `NetworkStorageSessionSoup.cpp` upstream release asserts reconciled (removed from active tree).

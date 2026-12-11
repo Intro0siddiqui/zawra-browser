@@ -545,6 +545,7 @@ pub const ShellState = struct {
     nav_reload_hovered: bool = false,
     collapse_btn_hovered: bool = false,
     sidebar_collapsed: bool = false,
+    headless: bool = false,
     can_go_back: bool = false,
     can_go_forward: bool = false,
 

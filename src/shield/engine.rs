@@ -61,6 +61,26 @@ pub type ZawraSieve = ZawraShield;
 /// Global singleton instance of Zawra Sieve.
 static GLOBAL_SHIELD: OnceLock<ZawraShield> = OnceLock::new();
 
+/// Cached result of checking `ZAWRA_DISABLE_SIEVE` in the current process environment.
+static SIEVE_DISABLED_BY_ENV: OnceLock<bool> = OnceLock::new();
+
+fn parse_env_truthy(val: &str) -> bool {
+    let trimmed = val.trim();
+    trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+}
+
+/// Returns `true` when `ZAWRA_DISABLE_SIEVE` is set to a truthy value
+/// (`"1"`, `"true"`, `"yes"`, case-insensitive). Cached once per process via `OnceLock<bool>`.
+pub fn is_sieve_disabled_by_env() -> bool {
+    *SIEVE_DISABLED_BY_ENV.get_or_init(|| {
+        std::env::var("ZAWRA_DISABLE_SIEVE")
+            .map(|v| parse_env_truthy(&v))
+            .unwrap_or(false)
+    })
+}
+
 /// Built-in default filter rules covering major ad exchanges, trackers, telemetry,
 /// YouTube ad endpoints, YouTube `json-prune` / `set-constant` scriptlets, and cosmetic hiding.
 pub const DEFAULT_FILTER_RULES: &str = r#"
@@ -851,6 +871,9 @@ unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 /// via `Zawra_Sieve_FreeString`.
 #[unsafe(no_mangle)]
 pub extern "C" fn Zawra_Sieve_GetCosmeticCss(url: *const c_char) -> *mut c_char {
+    if is_sieve_disabled_by_env() {
+        return ptr::null_mut();
+    }
     let Some(url_str) = (unsafe { cstr_to_str(url) }) else {
         return ptr::null_mut();
     };
@@ -871,6 +894,9 @@ pub extern "C" fn Zawra_Sieve_GetCosmeticCss(url: *const c_char) -> *mut c_char 
 /// via `Zawra_Sieve_FreeString`.
 #[unsafe(no_mangle)]
 pub extern "C" fn Zawra_Sieve_GetInjectedScript(url: *const c_char) -> *mut c_char {
+    if is_sieve_disabled_by_env() {
+        return ptr::null_mut();
+    }
     let Some(url_str) = (unsafe { cstr_to_str(url) }) else {
         return ptr::null_mut();
     };
@@ -902,6 +928,9 @@ pub extern "C" fn Zawra_Sieve_CheckRequest(
     request_type: *const c_char,
     http_method: *const c_char,
 ) -> i32 {
+    if is_sieve_disabled_by_env() {
+        return 0;
+    }
     let Some(url_str) = (unsafe { cstr_to_str(url) }) else {
         return 0;
     };
@@ -934,6 +963,9 @@ pub extern "C" fn Zawra_Sieve_GetRedirectPayload(
     request_type: *const c_char,
     http_method: *const c_char,
 ) -> *mut c_char {
+    if is_sieve_disabled_by_env() {
+        return ptr::null_mut();
+    }
     let Some(url_str) = (unsafe { cstr_to_str(url) }) else {
         return ptr::null_mut();
     };
@@ -1410,5 +1442,15 @@ example.com###ad-banner
 
         assert!(Zawra_Sieve_GetTotalRequests() > total_before);
         assert!(Zawra_Sieve_GetBlockedCount() > blocked_before);
+    }
+
+    #[test]
+    fn test_parse_env_truthy() {
+        for truthy in ["1", "true", "TRUE", "True", "yes", "YES", "Yes", " 1 ", "\ttrue\n"] {
+            assert!(parse_env_truthy(truthy), "Expected `{truthy}` to be truthy");
+        }
+        for falsy in ["", "   ", "0", "false", "FALSE", "no", "NO", "off", "2", "truthy"] {
+            assert!(!parse_env_truthy(falsy), "Expected `{falsy}` to be falsy");
+        }
     }
 }

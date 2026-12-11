@@ -46,8 +46,8 @@ pub fn recomputeLayout(self: anytype) void {
     const w: f32 = @floatFromInt(self.window_width);
     const h: f32 = @floatFromInt(self.window_height);
 
-    // Sidebar width is fixed at 260px matching official mockup
-    const sidebar_w: f32 = if (self.sidebar_collapsed) 36.0 else 260.0;
+    // Sidebar width is fixed at 260px matching official mockup (0px in headless mode)
+    const sidebar_w: f32 = if (self.headless) 0.0 else if (self.sidebar_collapsed) 36.0 else 260.0;
     self.layout.sidebar_rect = Rect{ .x = 0, .y = 0, .w = sidebar_w, .h = h };
     self.layout.viewport_rect = Rect{ .x = sidebar_w, .y = 0, .w = w - sidebar_w, .h = h };
 

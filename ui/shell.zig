@@ -366,6 +366,8 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
 
     var shell_state = try state_mod.ShellState.init(allocator, width, height);
     defer shell_state.deinit();
+    shell_state.headless = headless;
+    shell_state.recomputeLayout();
 
     var ui_renderer = try renderer_mod.UIRenderer.init(allocator, surface);
     defer ui_renderer.deinit();

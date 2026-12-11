@@ -19,16 +19,20 @@ echo "    Target:     ${TARGET}"
 echo "    Build Mode: ${BUILD_MODE}"
 
 # 1. Ensure target binary exists
-BIN_PATH="${REPO_ROOT}/target/${TARGET}/${BUILD_MODE}/zawra-browser"
+BIN_PATH="${REPO_ROOT}/target/${TARGET}/${BUILD_MODE}/zawra"
 if [[ ! -f "${BIN_PATH}" ]]; then
     # Fallback to default cargo target directory
-    BIN_PATH="${REPO_ROOT}/target/${BUILD_MODE}/zawra-browser"
+    BIN_PATH="${REPO_ROOT}/target/${BUILD_MODE}/zawra"
 fi
 
 if [[ ! -f "${BIN_PATH}" ]]; then
     echo "==> Building ${APP_NAME} binary via cargo..."
-    cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --target "${TARGET}" $([[ "${BUILD_MODE}" == "release" ]] && echo "--release")
-    BIN_PATH="${REPO_ROOT}/target/${TARGET}/${BUILD_MODE}/zawra-browser"
+    CARGO_ARGS=(build --manifest-path "${REPO_ROOT}/Cargo.toml" --bin zawra --target "${TARGET}")
+    if [[ "${BUILD_MODE}" == "release" ]]; then
+        CARGO_ARGS+=(--release)
+    fi
+    cargo "${CARGO_ARGS[@]}"
+    BIN_PATH="${REPO_ROOT}/target/${TARGET}/${BUILD_MODE}/zawra"
 fi
 
 # 2. Create bundle directory layout
@@ -42,8 +46,8 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}" "${FRAMEWORKS_DIR}"
 
 # 3. Copy executable
 echo "==> Installing binary into bundle..."
-cp "${BIN_PATH}" "${MACOS_DIR}/zawra-browser"
-chmod +x "${MACOS_DIR}/zawra-browser"
+cp "${BIN_PATH}" "${MACOS_DIR}/zawra"
+chmod +x "${MACOS_DIR}/zawra"
 
 # 4. Copy Info.plist and PkgInfo
 echo "==> Installing bundle metadata..."

@@ -358,9 +358,25 @@ if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then
     RESOLVE_LD_PATH="${RESOLVE_LD_PATH}:${LD_LIBRARY_PATH}"
 fi
 
+trim_whitespace() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "${s}"
+}
+
+strip_ldd_addr() {
+    local s
+    s="$(trim_whitespace "$1")"
+    if [[ "${s}" =~ ^(.*)[[:space:]]+\(0x[0-9a-fA-F]+\)$ ]]; then
+        s="$(trim_whitespace "${BASH_REMATCH[1]}")"
+    fi
+    printf '%s' "${s}"
+}
+
 collect_ldd_deps() {
     local target="$1"
-    local line soname resolved_path
+    local line soname rhs resolved_path
 
     # Ignore non-ELF files
     if ! LC_ALL=C head -c 4 "${target}" 2>/dev/null | grep -aq $'\x7fELF'; then
@@ -376,20 +392,21 @@ collect_ldd_deps() {
         esac
 
         if [[ "${line}" == *" => not found"* ]]; then
-            soname="$(awk '{print $1}' <<< "${line}")"
+            soname="$(trim_whitespace "${line%% => not found*}")"
             echo "Warning: unresolved shared library '${soname}' for $(basename "${target}")" >&2
             continue
         fi
 
         if [[ "${line}" == *" => "* ]]; then
-            soname="$(awk '{print $1}' <<< "${line}")"
-            resolved_path="$(awk '{print $3}' <<< "${line}")"
+            soname="$(trim_whitespace "${line%% => *}")"
+            rhs="${line#* => }"
+            resolved_path="$(strip_ldd_addr "${rhs}")"
             if [[ -n "${resolved_path}" && -e "${resolved_path}" ]]; then
                 copy_lib_entry "${resolved_path}" "$(basename "${soname}")"
             fi
         else
             # Handles dynamic loader entries such as: /lib64/ld-linux-x86-64.so.2 (0x...)
-            resolved_path="$(awk '{print $1}' <<< "${line}")"
+            resolved_path="$(strip_ldd_addr "${line}")"
             if [[ "${resolved_path}" == /* && -e "${resolved_path}" ]]; then
                 copy_lib_entry "${resolved_path}" "$(basename "${resolved_path}")"
             fi
@@ -397,17 +414,22 @@ collect_ldd_deps() {
     done < <(LD_LIBRARY_PATH="${RESOLVE_LD_PATH}" ldd "${target}" 2>/dev/null || true)
 }
 
+LDD_QUEUE_IDX=0
+drain_ldd_queue() {
+    local target
+    while [[ ${LDD_QUEUE_IDX} -lt ${#LDD_QUEUE[@]} ]]; do
+        target="${LDD_QUEUE[${LDD_QUEUE_IDX}]}"
+        LDD_QUEUE_IDX=$((LDD_QUEUE_IDX + 1))
+        if [[ -n "${SCANNED_ELFS["${target}"]+x}" ]]; then
+            continue
+        fi
+        SCANNED_ELFS["${target}"]=1
+        collect_ldd_deps "${target}"
+    done
+}
+
 # Breadth-first traversal over original host ELF paths (safe even if /tmp is noexec)
-idx=0
-while [[ ${idx} -lt ${#LDD_QUEUE[@]} ]]; do
-    target="${LDD_QUEUE[${idx}]}"
-    idx=$((idx + 1))
-    if [[ -n "${SCANNED_ELFS["${target}"]+x}" ]]; then
-        continue
-    fi
-    SCANNED_ELFS["${target}"]=1
-    collect_ldd_deps "${target}"
-done
+drain_ldd_queue
 
 # Ensure dynamic loader ld-linux-x86-64.so.2 is staged and executable
 if [[ ! -e "${GLIBC_DIR}/ld-linux-x86-64.so.2" ]]; then
@@ -445,6 +467,9 @@ for nss_dir in /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /lib64 /usr/lib64
         fi
     done
 done
+
+# Resolve transitive dependencies of the fallback loader and dlopen'd NSS libraries
+drain_ldd_queue
 
 # ------------------------------------------------------------------------------
 # 7. Generate portable launcher wrapper (run-zawra.sh)

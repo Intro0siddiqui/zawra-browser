@@ -19,13 +19,13 @@ pub const GError = symbols.GError;
 pub const sanitizeDbusUniqueName = portal.sanitizeDbusUniqueName;
 pub const percentDecodeFileUri = portal.percentDecodeFileUri;
 
-extern "c" fn g_main_context_iteration(context: ?*anyopaque, may_block: c_int) callconv(.c) c_int;
-
-fn mock_g_main_context_iteration(_: ?*anyopaque, _: c_int) callconv(.c) c_int {
+fn gMainContextIteration(context: ?*anyopaque, may_block: c_int) c_int {
+    if (builtin.is_test) return 0;
+    if (syms.g_main_context_iteration) |f| {
+        return f(context, may_block);
+    }
     return 0;
 }
-
-const g_main_context_iteration_fn = if (builtin.is_test) mock_g_main_context_iteration else g_main_context_iteration;
 
 extern "c" fn Zawra_History_Record(url: [*:0]const u8, title: [*:0]const u8) callconv(.c) i32;
 
@@ -1743,7 +1743,7 @@ pub fn deinit() void {
 
     var i: usize = 0;
     while (i < 16) : (i += 1) {
-        if (g_main_context_iteration_fn(null, 0) == 0) break;
+        if (gMainContextIteration(null, 0) == 0) break;
     }
 
     global_web_view = null;
@@ -1771,7 +1771,7 @@ pub fn pumpEvents() void {
     const start_ns = getMonotonicNs();
     const max_budget_ns: i64 = 5_000_000;
     var budget: usize = 0;
-    while (g_main_context_iteration_fn(null, 0) != 0) {
+    while (gMainContextIteration(null, 0) != 0) {
         budget += 1;
         if (budget >= 256) break;
         if (getMonotonicNs() - start_ns >= max_budget_ns) break;
@@ -1780,7 +1780,7 @@ pub fn pumpEvents() void {
 }
 
 pub fn pumpEventsSingle() c_int {
-    return g_main_context_iteration_fn(null, 0);
+    return gMainContextIteration(null, 0);
 }
 
 pub fn detachSubsurfaceBuffer() void {

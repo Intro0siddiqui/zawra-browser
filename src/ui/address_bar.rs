@@ -112,15 +112,29 @@ impl Default for AddressBar {
 /// - If it looks like a URL (contains `.` and no spaces, or starts with a
 ///   scheme) → prepend `https://` if no scheme present.
 /// - Otherwise → treat as a search query and format as a DuckDuckGo URL.
+fn has_preserved_scheme(input: &str) -> bool {
+    const SCHEMES: &[&str] = &[
+        "http://",
+        "https://",
+        "file://",
+        "data:",
+        "about:",
+        "blob:",
+        "view-source:",
+        "zawra:",
+    ];
+    SCHEMES.iter().any(|scheme| {
+        input
+            .get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+    })
+}
+
 pub fn normalise_url(input: &str) -> String {
     let trimmed = input.trim();
 
     // Already has a scheme
-    if trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("file://")
-        || trimmed.starts_with("zawra://")
-    {
+    if has_preserved_scheme(trimmed) {
         return trimmed.to_string();
     }
 
@@ -150,6 +164,26 @@ mod tests {
     fn test_normalise_url_scheme_passthrough() {
         assert_eq!(normalise_url("https://example.com"), "https://example.com");
         assert_eq!(normalise_url("http://example.com"), "http://example.com");
+        assert_eq!(normalise_url("file:///tmp/index.html"), "file:///tmp/index.html");
+        assert_eq!(
+            normalise_url("data:text/html,<h1>Hello</h1>"),
+            "data:text/html,<h1>Hello</h1>"
+        );
+        assert_eq!(
+            normalise_url("DATA:text/plain,hello world"),
+            "DATA:text/plain,hello world"
+        );
+        assert_eq!(normalise_url("about:blank"), "about:blank");
+        assert_eq!(
+            normalise_url("blob:https://example.com/1234"),
+            "blob:https://example.com/1234"
+        );
+        assert_eq!(
+            normalise_url("view-source:https://example.com"),
+            "view-source:https://example.com"
+        );
+        assert_eq!(normalise_url("zawra:settings"), "zawra:settings");
+        assert_eq!(normalise_url("zawra://start"), "zawra://start");
     }
 
     #[test]

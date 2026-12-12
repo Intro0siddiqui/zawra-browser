@@ -27,10 +27,28 @@ unsafe extern "C" {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 fn resolve_profile_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("ZAWRA_PROFILE_DIR") {
+        if !p.is_empty() {
+            let path = PathBuf::from(p);
+            std::fs::create_dir_all(&path).ok();
+            return path;
+        }
+    }
+
     if let Ok(p) = std::env::var("ZAWRA_PROFILE") {
-        let path = PathBuf::from(p);
-        std::fs::create_dir_all(&path).ok();
-        return path;
+        if !p.is_empty() {
+            let path = PathBuf::from(p);
+            std::fs::create_dir_all(&path).ok();
+            return path;
+        }
+    }
+
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            let path = PathBuf::from(home).join(".zawra").join("profile");
+            std::fs::create_dir_all(&path).ok();
+            return path;
+        }
     }
 
     if let Some(mut home) = dirs::home_dir() {
@@ -40,7 +58,7 @@ fn resolve_profile_dir() -> PathBuf {
         return home;
     }
 
-    let fallback = PathBuf::from("./zawra_profile");
+    let fallback = PathBuf::from("/tmp/zawra-profile");
     std::fs::create_dir_all(&fallback).ok();
     fallback
 }

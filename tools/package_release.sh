@@ -240,13 +240,18 @@ install_helper_binary() {
 #!/bin/sh
 set -eu
 SCRIPT_DIR="\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)"
-BUNDLE_DIR="\$(dirname -- "\${SCRIPT_DIR}")"
-LOADER="\${BUNDLE_DIR}/lib/glibc/ld-linux-x86-64.so.2"
+DIR="\$(dirname -- "\${SCRIPT_DIR}")"
+LOADER="\${DIR}/lib/ld-linux-x86-64.so.2"
+if [ ! -x "\${LOADER}" ]; then
+    LOADER="\${DIR}/lib/glibc/ld-linux-x86-64.so.2"
+fi
+export WEBKIT_EXEC_PATH="\${WEBKIT_EXEC_PATH:-\${DIR}/bin}"
+export WEBKIT_INJECTED_BUNDLE_PATH="\${WEBKIT_INJECTED_BUNDLE_PATH:-\${DIR}/lib}"
 if [ -x "\${LOADER}" ] && [ "\${ZAWRA_USE_HOST_LOADER:-0}" != "1" ]; then
-    LIB_PATH="\${BUNDLE_DIR}/lib:\${BUNDLE_DIR}/lib/glibc\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
+    LIB_PATH="\${DIR}/lib:\${DIR}/lib/glibc\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
     exec "\${LOADER}" --library-path "\${LIB_PATH}" "\${SCRIPT_DIR}/.${name}.bin" "\$@"
 else
-    export LD_LIBRARY_PATH="\${BUNDLE_DIR}/lib\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
+    export LD_LIBRARY_PATH="\${DIR}/lib\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
     exec "\${SCRIPT_DIR}/.${name}.bin" "\$@"
 fi
 EOF
@@ -304,6 +309,7 @@ shopt -s nullglob
 for lib_pattern in \
     "${WEBKIT_DIR}/lib/libWPEWebKit-2.0.so"* \
     "${WEBKIT_DIR}/lib/libWPEInjectedBundle.so"* \
+    "${WEBKIT_DIR}/lib/wpe-webkit-2.0/injected-bundle/libWPEInjectedBundle.so"* \
     "${WEBKIT_DIR}/lib/libWPEBackend-fdo"*.so* \
     "${WEBKIT_DIR}/lib/libWPEPlatform"*.so* \
     "${WEBKIT_DIR}/lib/libwpe-"*.so* \
@@ -317,8 +323,10 @@ do
     copy_lib_entry "${lib_pattern}"
 done
 
-# Project-built shared libraries (hajr_ffi, zgraphics)
+# Project-built shared libraries (hajr_ffi, zgraphics, browserdb)
 for proj_lib_dir in \
+    "${ROOT_DIR}/target/release" \
+    "${ROOT_DIR}/target/debug" \
     "${ROOT_DIR}/dependencies/hajr/zig-out/lib" \
     "${ROOT_DIR}/dependencies/z-graphics/zig-out/lib" \
     "${ROOT_DIR}/ui/zig-out/lib" \
@@ -326,6 +334,7 @@ for proj_lib_dir in \
 do
     [[ -d "${proj_lib_dir}" ]] || continue
     for lib_file in \
+        "${proj_lib_dir}/libbrowserdb.so"* \
         "${proj_lib_dir}/libhajr_ffi.so"* \
         "${proj_lib_dir}/libzgraphics.so"* \
         "${proj_lib_dir}/libz-graphics.so"*
@@ -351,6 +360,8 @@ echo "==> Resolving shared library dependencies via ldd..."
 
 RESOLVE_LD_PATH="${WEBKIT_DIR}/lib"
 for extra_dir in \
+    "${ROOT_DIR}/target/release" \
+    "${ROOT_DIR}/target/debug" \
     "${ROOT_DIR}/dependencies/hajr/zig-out/lib" \
     "${ROOT_DIR}/dependencies/z-graphics/zig-out/lib" \
     "${ROOT_DIR}/ui/zig-out/lib"
@@ -455,6 +466,9 @@ fi
 
 if [[ -e "${GLIBC_DIR}/ld-linux-x86-64.so.2" ]]; then
     chmod 0755 "$(readlink -f "${GLIBC_DIR}/ld-linux-x86-64.so.2")"
+    # Expose ld-linux-x86-64.so.2 at lib/ld-linux-x86-64.so.2 while keeping libc.so.6
+    # isolated in lib/glibc/ so ZAWRA_USE_HOST_LOADER=1 remains safe.
+    ln -sfn "glibc/ld-linux-x86-64.so.2" "${LIB_DIR}/ld-linux-x86-64.so.2"
 else
     echo "Error: failed to locate host dynamic loader ld-linux-x86-64.so.2" >&2
     exit 1
@@ -497,6 +511,31 @@ if [[ ${zawra_needs_hajr} -eq 1 && ! -e "${LIB_DIR}/libhajr_ffi.so" ]]; then
     exit 1
 fi
 
+# Verify libWPEInjectedBundle.so is staged into lib/ for WPEWebProcess
+if [[ ! -e "${LIB_DIR}/libWPEInjectedBundle.so" ]]; then
+    echo "Error: libWPEInjectedBundle.so is missing from ${LIB_DIR} (expected in ${WEBKIT_DIR}/lib/libWPEInjectedBundle.so)." >&2
+    exit 1
+fi
+
+# Verify libbrowserdb.so is staged if libWPEWebKit-2.0.so or bin/zawra has DT_NEEDED for it
+needs_browserdb=0
+for check_elf in "${BIN_DIR}/zawra" "${LIB_DIR}/libWPEWebKit-2.0.so"; do
+    [[ -e "${check_elf}" ]] || continue
+    if command -v readelf >/dev/null 2>&1; then
+        if readelf -d "${check_elf}" 2>/dev/null | grep -qE '\(NEEDED\).*\[libbrowserdb\.so(\.[0-9]+)*\]'; then
+            needs_browserdb=1
+            break
+        fi
+    elif LD_LIBRARY_PATH="${RESOLVE_LD_PATH}" ldd "${check_elf}" 2>/dev/null | grep -q 'libbrowserdb\.so'; then
+        needs_browserdb=1
+        break
+    fi
+done
+if [[ ${needs_browserdb} -eq 1 && ! -e "${LIB_DIR}/libbrowserdb.so" ]]; then
+    echo "Error: libbrowserdb.so is required (DT_NEEDED), but ${LIB_DIR}/libbrowserdb.so is missing." >&2
+    exit 1
+fi
+
 # Patch RPATH on bundled binaries and shared libraries so packaged releases resolve $ORIGIN libs cleanly
 if command -v patchelf >/dev/null 2>&1; then
     echo "==> Patching RPATH on bundled ELF binaries and shared libraries..."
@@ -531,8 +570,13 @@ export WPE_PATH="${BUNDLE_DIR}/lib"
 export ZAWRA_WPE_LIB_PATH="${BUNDLE_DIR}/lib/libWPEWebKit-2.0.so"
 export WEBKIT_EXEC_PATH="${BUNDLE_DIR}/bin"
 export WEBKIT_INJECTED_BUNDLE_PATH="${BUNDLE_DIR}/lib"
+export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
+export WEBKIT_SKIA_ENABLE_CPU_RENDERING="${WEBKIT_SKIA_ENABLE_CPU_RENDERING:-1}"
 
-LOADER="${BUNDLE_DIR}/lib/glibc/ld-linux-x86-64.so.2"
+LOADER="${BUNDLE_DIR}/lib/ld-linux-x86-64.so.2"
+if [[ ! -x "${LOADER}" ]]; then
+    LOADER="${BUNDLE_DIR}/lib/glibc/ld-linux-x86-64.so.2"
+fi
 
 if [[ -x "${LOADER}" && "${ZAWRA_USE_HOST_LOADER:-0}" != "1" ]]; then
     LIB_PATH="${BUNDLE_DIR}/lib:${BUNDLE_DIR}/lib/glibc${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"

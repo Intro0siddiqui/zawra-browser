@@ -19,16 +19,100 @@ use crate::wpe_glue::storage::{Z_Storage_Flush, Z_Storage_Init};
 const NS_OK: i32 = 0;
 const NS_ERROR_FAILURE: i32 = -2147467259i32;
 
+/// Resolve the default Zawra profile directory consistently across UIProcess,
+/// NetworkProcess, WebProcess, and GPUProcess:
+///   1. `ZAWRA_PROFILE_DIR` (if set and non-empty)
+///   2. `ZAWRA_PROFILE` (if set and non-empty; legacy/UIProcess alias)
+///   3. Platform default (`$HOME/.zawra/profile` on Linux/Unix)
+///   4. `/tmp/zawra-profile` fallback only if `HOME` is unset/empty
+fn resolve_default_profile_dir() -> String {
+    if let Ok(p) = std::env::var("ZAWRA_PROFILE_DIR") {
+        if !p.is_empty() {
+            std::fs::create_dir_all(&p).ok();
+            return p;
+        }
+    }
+    if let Ok(p) = std::env::var("ZAWRA_PROFILE") {
+        if !p.is_empty() {
+            std::fs::create_dir_all(&p).ok();
+            return p;
+        }
+    }
+    if let Ok(p) = std::env::var("ZAWRA_ANDROID_DATA_DIR") {
+        if !p.is_empty() {
+            let dir = PathBuf::from(p).join("profile");
+            std::fs::create_dir_all(&dir).ok();
+            return dir.to_string_lossy().into_owned();
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let android_dir = PathBuf::from("/data/data/com.zawra.browser/files/profile");
+        if std::fs::create_dir_all(&android_dir).is_ok() {
+            return android_dir.to_string_lossy().into_owned();
+        }
+        let fallback = PathBuf::from("/data/local/tmp/zawra_profile");
+        std::fs::create_dir_all(&fallback).ok();
+        return fallback.to_string_lossy().into_owned();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                let mac_dir = PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Zawra")
+                    .join("profile");
+                std::fs::create_dir_all(&mac_dir).ok();
+                return mac_dir.to_string_lossy().into_owned();
+            }
+        }
+        let fallback = PathBuf::from("/tmp/zawra-profile");
+        std::fs::create_dir_all(&fallback).ok();
+        return fallback.to_string_lossy().into_owned();
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                let dir = PathBuf::from(home).join(".zawra").join("profile");
+                std::fs::create_dir_all(&dir).ok();
+                return dir.to_string_lossy().into_owned();
+            }
+        }
+        let fallback = PathBuf::from("/tmp/zawra-profile");
+        std::fs::create_dir_all(&fallback).ok();
+        fallback.to_string_lossy().into_owned()
+    }
+}
+
 /// Initialise both the `z-net` engine and `BrowserDB`.
 ///
-/// `profile_path` – NUL-terminated UTF-8 path to the WPE profile directory.
+/// `profile_path` – NUL-terminated UTF-8 path to the WPE profile directory (or NULL/empty
+/// to resolve via `ZAWRA_PROFILE_DIR` / `ZAWRA_PROFILE` / `$HOME/.zawra/profile`).
 /// Returns `NS_OK` (0) on success, `NS_ERROR_FAILURE` on any error.
 ///
 /// # Safety
-/// `profile_path` must be a valid, NUL-terminated UTF-8 string that remains
+/// `profile_path` must be null or a valid, NUL-terminated UTF-8 string that remains
 /// valid for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_Init_Subsystems(profile_path: *const c_char) -> i32 {
+    // Default WPE WebKit runtime to Skia CPU rendering without EGL/DMA-BUF unless overridden.
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        unsafe {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+    }
+    if std::env::var_os("WEBKIT_SKIA_ENABLE_CPU_RENDERING").is_none() {
+        unsafe {
+            std::env::set_var("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1");
+        }
+    }
+
     // Ensure WEBKIT_INJECTED_BUNDLE_PATH is populated so WPEWebProcess finds libWPEInjectedBundle.so
     if std::env::var_os("WEBKIT_INJECTED_BUNDLE_PATH").is_none() {
         #[cfg(target_os = "android")]
@@ -83,44 +167,14 @@ pub unsafe extern "C" fn Z_Init_Subsystems(profile_path: *const c_char) -> i32 {
 
     // ── 1. Resolve DB path ──────────────────────────────────────────────────
     let profile_str = if profile_path.is_null() {
-        if let Ok(p) = std::env::var("ZAWRA_PROFILE") {
-            p
-        } else if let Ok(p) = std::env::var("ZAWRA_ANDROID_DATA_DIR") {
-            PathBuf::from(p).join("profile").to_string_lossy().into_owned()
-        } else {
-            #[cfg(target_os = "android")]
-            {
-                let android_dir = PathBuf::from("/data/data/com.zawra.browser/files/profile");
-                if std::fs::create_dir_all(&android_dir).is_ok() {
-                    android_dir.to_string_lossy().into_owned()
-                } else {
-                    let fallback = PathBuf::from("/data/local/tmp/zawra_profile");
-                    std::fs::create_dir_all(&fallback).ok();
-                    fallback.to_string_lossy().into_owned()
-                }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                if let Ok(home) = std::env::var("HOME") {
-                    let mac_dir = PathBuf::from(home)
-                        .join("Library")
-                        .join("Application Support")
-                        .join("Zawra")
-                        .join("profile");
-                    std::fs::create_dir_all(&mac_dir).ok();
-                    mac_dir.to_string_lossy().into_owned()
-                } else {
-                    "./zawra_profile".to_string()
-                }
-            }
-            #[cfg(not(any(target_os = "android", target_os = "macos")))]
-            {
-                "./zawra_profile".to_string()
-            }
-        }
+        resolve_default_profile_dir()
     } else {
         match unsafe { CStr::from_ptr(profile_path).to_str() } {
-            Ok(s) => s.to_string(),
+            Ok(s) if !s.is_empty() => {
+                std::fs::create_dir_all(s).ok();
+                s.to_string()
+            }
+            Ok(_) => resolve_default_profile_dir(),
             Err(e) => {
                 eprintln!("[zawra-init] Invalid UTF-8 sequence in profile_path: {}", e);
                 return NS_ERROR_FAILURE;

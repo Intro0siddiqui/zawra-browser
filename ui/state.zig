@@ -1080,16 +1080,30 @@ pub const ShellState = struct {
         return false;
     }
 
+    fn hasPreservedUrlScheme(input: []const u8) bool {
+        const schemes = [_][]const u8{
+            "http://",
+            "https://",
+            "file://",
+            "data:",
+            "about:",
+            "blob:",
+            "view-source:",
+            "zawra:",
+        };
+        for (schemes) |scheme| {
+            if (input.len >= scheme.len and std.ascii.eqlIgnoreCase(input[0..scheme.len], scheme)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     pub fn normaliseSearchOrUrl(buf: *[512]u8, input: []const u8, engine: SearchEngine) []const u8 {
         const trimmed = std.mem.trim(u8, input, " \t\r\n");
         if (trimmed.len == 0) return "";
 
-        if (std.mem.startsWith(u8, trimmed, "http://") or
-            std.mem.startsWith(u8, trimmed, "https://") or
-            std.mem.startsWith(u8, trimmed, "file://") or
-            std.mem.startsWith(u8, trimmed, "zawra://") or
-            std.mem.startsWith(u8, trimmed, "about:"))
-        {
+        if (hasPreservedUrlScheme(trimmed)) {
             const copy_len = @min(trimmed.len, buf.len);
             @memcpy(buf[0..copy_len], trimmed[0..copy_len]);
             return buf[0..copy_len];
@@ -2032,6 +2046,30 @@ test "normaliseSearchOrUrl routes bare file extensions to search while keeping d
     try std.testing.expectEqualStrings(
         "https://example.com/logo.png",
         ShellState.normaliseSearchOrUrl(&buf, "example.com/logo.png", .google),
+    );
+    try std.testing.expectEqualStrings(
+        "data:text/html,<h1>Hello</h1>",
+        ShellState.normaliseSearchOrUrl(&buf, "data:text/html,<h1>Hello</h1>", .google),
+    );
+    try std.testing.expectEqualStrings(
+        "data:text/plain;charset=utf-8,hello world",
+        ShellState.normaliseSearchOrUrl(&buf, "data:text/plain;charset=utf-8,hello world", .google),
+    );
+    try std.testing.expectEqualStrings(
+        "DATA:text/html,<h1>Case</h1>",
+        ShellState.normaliseSearchOrUrl(&buf, "DATA:text/html,<h1>Case</h1>", .google),
+    );
+    try std.testing.expectEqualStrings(
+        "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000",
+        ShellState.normaliseSearchOrUrl(&buf, "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000", .google),
+    );
+    try std.testing.expectEqualStrings(
+        "view-source:https://example.com",
+        ShellState.normaliseSearchOrUrl(&buf, "view-source:https://example.com", .google),
+    );
+    try std.testing.expectEqualStrings(
+        "zawra:settings",
+        ShellState.normaliseSearchOrUrl(&buf, "zawra:settings", .google),
     );
 }
 

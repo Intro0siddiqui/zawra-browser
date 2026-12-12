@@ -1,0 +1,71 @@
+diff --git a/Source/WebCore/Sources.txt b/Source/WebCore/Sources.txt
+index 1f5d7b8..8d01601 100644
+--- a/Source/WebCore/Sources.txt
++++ b/Source/WebCore/Sources.txt
+@@ -4119,8 +4119,6 @@ JSDataCue.cpp
+ JSDataTransfer.cpp
+ JSDataTransferItem.cpp
+ JSDataTransferItemList.cpp
+-JSDatabase.cpp
+-JSDatabaseCallback.cpp
+ JSDecompressionStream.cpp
+ JSDecompressionStreamDecoder.cpp
+ JSDedicatedWorkerGlobalScope.cpp
+@@ -4890,14 +4888,6 @@ JSRsaOaepParams.cpp
+ JSRsaOtherPrimesInfo.cpp
+ JSRsaPssParams.cpp
+ JSRunningStatus.cpp
+-JSSQLError.cpp
+-JSSQLResultSet.cpp
+-JSSQLResultSetRowList.cpp
+-JSSQLStatementCallback.cpp
+-JSSQLStatementErrorCallback.cpp
+-JSSQLTransaction.cpp
+-JSSQLTransactionCallback.cpp
+-JSSQLTransactionErrorCallback.cpp
+ JSSVGAElement.cpp
+ JSSVGAngle.cpp
+ JSSVGAnimateElement.cpp
+diff --git a/Source/WebCore/loader/FrameLoader.cpp b/Source/WebCore/loader/FrameLoader.cpp
+index 5433d27..9f6954c 100644
+--- a/Source/WebCore/loader/FrameLoader.cpp
++++ b/Source/WebCore/loader/FrameLoader.cpp
+@@ -52,7 +52,6 @@
+ #include "CrossOriginEmbedderPolicy.h"
+ #include "DNS.h"
+ #include "DOMWrapperWorld.h"
+-#include "DatabaseManager.h"
+ #include "DiagnosticLoggingClient.h"
+ #include "DiagnosticLoggingKeys.h"
+ #include "DiagnosticLoggingResultType.h"
+@@ -624,9 +623,6 @@ void FrameLoader::stopLoading(UnloadEventPolicy unloadEventPolicy)
+     }
+ 
+     if (RefPtr document = frame->document()) {
+-        // FIXME: Should the DatabaseManager watch for something like ActiveDOMObject::stop() rather than being special-cased here?
+-        DatabaseManager::singleton().stopDatabases(*document, nullptr);
+-
+         if (document->settings().navigationAPIEnabled() && !m_doNotAbortNavigationAPI && unloadEventPolicy != UnloadEventPolicy::UnloadAndPageHide) {
+             RefPtr window = frame->document()->window();
+             protect(window->navigation())->abortOngoingNavigationIfNeeded();
+diff --git a/Source/WebKit/WebProcess/WebPage/WebPage.cpp b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+index e3b4288..ecd1a08 100644
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+@@ -206,7 +206,6 @@
+ #include <WebCore/DOMPasteAccess.h>
+ #include <WebCore/DOMWrapperWorld.h>
+ #include <WebCore/DataTransfer.h>
+-#include <WebCore/DatabaseManager.h>
+ #include <WebCore/DeprecatedGlobalSettings.h>
+ #include <WebCore/DisplayListRecorderImpl.h>
+ #include <WebCore/Document.h>
+@@ -5301,8 +5300,6 @@ void WebPage::updatePreferences(const WebPreferencesStore& store)
+ #endif
+     settings.setPitchCorrectionAlgorithm(static_cast<MediaPlayerEnums::PitchCorrectionAlgorithm>(store.getUInt32ValueForKey(WebPreferencesKey::pitchCorrectionAlgorithmKey())));
+ 
+-    DatabaseManager::singleton().setIsAvailable(store.getBoolValueForKey(WebPreferencesKey::databasesEnabledKey()));
+-
+     m_tabToLinks = store.getBoolValueForKey(WebPreferencesKey::tabsToLinksKey());
+ 
+     bool isAppNapEnabled = store.getBoolValueForKey(WebPreferencesKey::pageVisibilityBasedProcessSuppressionEnabledKey());

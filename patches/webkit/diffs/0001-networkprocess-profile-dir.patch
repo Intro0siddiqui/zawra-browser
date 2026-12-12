@@ -1,0 +1,36 @@
+diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.cpp b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
+index a850d40..40058d1 100644
+--- a/Source/WebKit/NetworkProcess/NetworkProcess.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
+@@ -27,6 +27,9 @@
+ #include "config.h"
+ #include "NetworkProcess.h"
+ 
++#include <cstdlib>
++#include <string>
++
+ extern "C" {
+     int32_t Z_Storage_Init(const char* profile_path);
+ }
+@@ -334,8 +337,19 @@ void NetworkProcess::initializeNetworkProcess(NetworkProcessCreationParameters&&
+     WebCore::NetworkStorageSession::permitProcessToUseCookieAPI(true);
+     platformInitializeNetworkProcess(parameters);
+ 
+-    const char* profilePath = "/tmp/zawra-profile";
+-    Z_Storage_Init(profilePath);
++    std::string profileDir;
++    if (const char* envProfileDir = std::getenv("ZAWRA_PROFILE_DIR"); envProfileDir && envProfileDir[0] != '\0')
++        profileDir = envProfileDir;
++    else if (const char* envProfile = std::getenv("ZAWRA_PROFILE"); envProfile && envProfile[0] != '\0')
++        profileDir = envProfile;
++    else if (const char* home = std::getenv("HOME"); home && home[0] != '\0')
++        profileDir = std::string(home) + "/.zawra/profile";
++    else
++        profileDir = "/tmp/zawra-profile";
++    while (profileDir.size() > 1 && profileDir.back() == '/')
++        profileDir.pop_back();
++    std::string dbPath = (profileDir == "/") ? "/zawra_db" : (profileDir + "/zawra_db");
++    Z_Storage_Init(dbPath.c_str());
+ 
+     WTF::Thread::setCurrentThreadIsUserInitiated();
+     WebCore::initializeCommonAtomStrings();

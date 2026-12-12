@@ -5,6 +5,43 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC_DIR="$ROOT_DIR/webkit/source"
 BUILD_DIR="$ROOT_DIR/webkit/build"
 
+# Sync updated WebSQL-free ScriptExecutionContext headers/sources into webkit/source if changed
+for rel in \
+    Source/WebCore/dom/ScriptExecutionContext.h \
+    Source/WebCore/dom/ScriptExecutionContext.cpp; do
+    if [ -f "$ROOT_DIR/patches/webkit/$rel" ] && [ -d "$SRC_DIR" ]; then
+        if ! cmp -s "$ROOT_DIR/patches/webkit/$rel" "$SRC_DIR/$rel" 2>/dev/null; then
+            cp "$ROOT_DIR/patches/webkit/$rel" "$SRC_DIR/$rel"
+        fi
+    fi
+done
+
+# Idempotently apply incremental WebKit diffs from patches/webkit/diffs/*.patch
+if [ -d "$ROOT_DIR/patches/webkit/diffs" ] && [ -d "$SRC_DIR" ]; then
+    for patch_file in "$ROOT_DIR"/patches/webkit/diffs/*.patch; do
+        [ -e "$patch_file" ] || continue
+        if patch -d "$SRC_DIR" -p1 -R --dry-run --silent < "$patch_file" >/dev/null 2>&1; then
+            echo "[configure_webkit] Patch already applied: $(basename "$patch_file")"
+        elif patch -d "$SRC_DIR" -p1 --forward --dry-run --silent < "$patch_file" >/dev/null 2>&1; then
+            echo "[configure_webkit] Applying patch: $(basename "$patch_file")"
+            patch -d "$SRC_DIR" -p1 --forward < "$patch_file"
+        else
+            echo "[configure_webkit] ERROR: Patch failed dry-run against $SRC_DIR: $(basename "$patch_file")" >&2
+            exit 1
+        fi
+    done
+fi
+
+# Clean any orphaned WebSQL headers or generated bindings left in DerivedSources from earlier builds
+DERIVED_WEBCORE="$BUILD_DIR/WebCore/DerivedSources"
+if [ -d "$DERIVED_WEBCORE" ]; then
+    for hdr in "$SRC_DIR"/Source/WebCore/Modules/webdatabase/*.h; do
+        [ -e "$hdr" ] || continue
+        rm -f "$DERIVED_WEBCORE/$(basename "$hdr")"
+    done
+    rm -f "$DERIVED_WEBCORE"/JS{Database,DatabaseCallback,SQLError,SQLResultSet,SQLResultSetRowList,SQLStatementCallback,SQLStatementErrorCallback,SQLTransaction,SQLTransactionCallback,SQLTransactionErrorCallback}.{h,cpp,dep}
+fi
+
 # Default to OFF for fast incremental C++ edits; override with ENABLE_UNIFIED_BUILDS=ON for clean one-shot builds.
 UNIFIED="${ENABLE_UNIFIED_BUILDS:-OFF}"
 

@@ -478,6 +478,13 @@ test "blackbox: normaliseSearchOrUrl preserves full https, http, and zawra URLs"
     const full_urls = [_][]const u8{
         "https://example.com/path?q=1#section",
         "http://localhost:8080/health",
+        "file:///tmp/index.html",
+        "data:text/html,<h1>Hello</h1>",
+        "data:text/plain;charset=utf-8,hello world",
+        "about:blank",
+        "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000",
+        "view-source:https://example.com",
+        "zawra:start",
         "zawra://start",
         "zawra://settings",
         "zawra://history",

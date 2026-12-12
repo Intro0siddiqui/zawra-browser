@@ -456,13 +456,18 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     var current_vp_h: u32 = @intFromFloat(shell_state.layout.viewport_rect.h);
     var telemetry = LoopTelemetry.init(getMonotonicNs());
 
-    while (!is_limited or frame_count < limit) : (frame_count += 1) {
+    while (!is_limited or frame_count < limit) {
         const frame_start_ns = getMonotonicNs();
 
         // 1. Pump GLib & WebKit event loop directly on Thread 1
         const pump_start_ns = getMonotonicNs();
         wpe.pumpEvents();
         telemetry.recordPump(getMonotonicNs() - pump_start_ns);
+
+        if (headless and !is_limited and wpe.hasWebProcessCrashed()) {
+            std.debug.print("[ZAWRA-SHELL] Headless WPEWebProcess crashed; stopping frame loop.\n", .{});
+            break;
+        }
 
         // 2. Poll Wayland window events (only if WPE is not initialized)
         // Once WPE is initialized, WPEDisplayWayland's GSource is the sole reader/dispatcher on wl_display
@@ -523,10 +528,11 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             telemetry.recordRender(getMonotonicNs() - render_start_ns);
         }
 
+        frame_count += 1;
         telemetry.loop_frames += 1;
         telemetry.maybeReport(getMonotonicNs());
 
-        if (is_limited and frame_count + 1 >= limit) break;
+        if (is_limited and frame_count >= limit) break;
 
         // In interactive mode sleep / pump for the remainder of the ~16ms (~60fps) frame budget
         if (!is_limited) {
@@ -544,6 +550,16 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
 
     shell_state.saveSession();
     std.debug.print("[ZAWRA-SHELL] Frame loop finished after {} frames.\n", .{frame_count});
+    if (headless and wpe.hasWebProcessCrashed()) {
+        const reason_code: i64 = if (wpe.getLastWebProcessTerminationReason()) |r| r else -1;
+        const sig_code: i64 = if (wpe.getLastSupervisorSignal()) |s| s else -1;
+        const exit_code: i64 = if (wpe.getLastSupervisorExitCode()) |c| c else -1;
+        std.debug.print(
+            "[ZAWRA-SHELL] ERROR: WPEWebProcess terminated abnormally during headless run (crashes={d}, reason={d}, signal={d}, exit_code={d}); exiting with error.\n",
+            .{ wpe.getWebProcessCrashCount(), reason_code, sig_code, exit_code },
+        );
+        return error.WebProcessCrashed;
+    }
 }
 
 fn printShellUsage() void {

@@ -175,6 +175,11 @@ var default_vp_h: u32 = 800;
 var initialized: bool = false;
 var is_headless_mode: bool = false;
 var console_debug_enabled: bool = false;
+var web_process_crashed: bool = false;
+var web_process_crash_count: u32 = 0;
+var last_web_process_termination_reason: ?c_int = null;
+var last_supervisor_signal: ?u32 = null;
+var last_supervisor_exit_code: ?u32 = null;
 
 fn findTabView(tab_id: u32) ?*TabWebView {
     if (tab_id == 0) return null;
@@ -214,6 +219,34 @@ pub fn isInitialized() bool {
 
 pub fn getActiveTabId() u32 {
     return active_tab_id;
+}
+
+pub fn hasWebProcessCrashed() bool {
+    return web_process_crashed;
+}
+
+pub fn getWebProcessCrashCount() u32 {
+    return web_process_crash_count;
+}
+
+pub fn getLastWebProcessTerminationReason() ?c_int {
+    return last_web_process_termination_reason;
+}
+
+pub fn getLastSupervisorSignal() ?u32 {
+    return last_supervisor_signal;
+}
+
+pub fn getLastSupervisorExitCode() ?u32 {
+    return last_supervisor_exit_code;
+}
+
+pub fn resetWebProcessCrashState() void {
+    web_process_crashed = false;
+    web_process_crash_count = 0;
+    last_web_process_termination_reason = null;
+    last_supervisor_signal = null;
+    last_supervisor_exit_code = null;
 }
 
 fn openWpeLibrary() !std.DynLib {
@@ -275,6 +308,10 @@ fn onWebProcessTerminated(
         return;
     }
 
+    web_process_crashed = true;
+    web_process_crash_count +|= 1;
+    last_web_process_termination_reason = reason;
+
     const reason_str: []const u8 = switch (reason) {
         0 => "WEBKIT_WEB_PROCESS_CRASHED (Abnormal signal, abort, or GPF)",
         1 => "WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT (OOM)",
@@ -325,6 +362,9 @@ pub fn checkSupervisorStatus() void {
         if (@as(isize, @bitCast(n)) == @sizeOf(ExitPacket)) {
             if (std.posix.W.IFSIGNALED(packet.status)) {
                 const sig = @intFromEnum(std.posix.W.TERMSIG(packet.status));
+                web_process_crashed = true;
+                web_process_crash_count +|= 1;
+                last_supervisor_signal = @intCast(sig);
                 const sig_name: []const u8 = switch (sig) {
                     31 => "SIGSYS (Seccomp policy denial)",
                     11 => "SIGSEGV (Segmentation fault)",
@@ -348,6 +388,9 @@ pub fn checkSupervisorStatus() void {
             } else if (std.posix.W.IFEXITED(packet.status)) {
                 const code = std.posix.W.EXITSTATUS(packet.status);
                 if (code != 0) {
+                    web_process_crashed = true;
+                    web_process_crash_count +|= 1;
+                    last_supervisor_exit_code = @intCast(code);
                     std.debug.print("[HAJR-SUPERVISOR] WPEWebProcess exited with error code {d}\n", .{code});
                     var reason_buf: [128]u8 = undefined;
                     const reason = std.fmt.bufPrint(&reason_buf, "Exited with code {d}", .{code}) catch "Non-zero exit";
@@ -1155,6 +1198,7 @@ pub fn init(
         break :blk val.len > 0 and !std.mem.eql(u8, val, "0");
     };
 
+    resetWebProcessCrashState();
     is_headless_mode = (wl_display == null);
 
     if (is_headless_mode) {
@@ -1697,6 +1741,7 @@ pub fn deinit() void {
         download_started_handler_id = 0;
         is_headless_mode = false;
         console_debug_enabled = false;
+        resetWebProcessCrashState();
         portal.bindSymbols(null);
         syms = .{};
         return;
@@ -1763,6 +1808,7 @@ pub fn deinit() void {
     initialized = false;
     is_headless_mode = false;
     console_debug_enabled = false;
+    resetWebProcessCrashState();
     portal.bindSymbols(null);
     syms = .{};
 }
@@ -2533,6 +2579,32 @@ test "sanitizeFilename strips path separators and traversal" {
     try std.testing.expectEqualStrings("archive.tar.gz", sanitizeFilename("/tmp/dir/archive.tar.gz", &buf));
     try std.testing.expectEqualStrings("download", sanitizeFilename("../../..", &buf));
     try std.testing.expectEqualStrings("download", sanitizeFilename("", &buf));
+}
+
+test "web process termination tracking ignores API termination and records crashes" {
+    resetWebProcessCrashState();
+    defer resetWebProcessCrashState();
+
+    try std.testing.expect(!hasWebProcessCrashed());
+    try std.testing.expectEqual(@as(u32, 0), getWebProcessCrashCount());
+
+    // Reason 2 = WEBKIT_WEB_PROCESS_TERMINATED_BY_API (benign)
+    onWebProcessTerminated(null, 2, null);
+    try std.testing.expect(!hasWebProcessCrashed());
+    try std.testing.expectEqual(@as(u32, 0), getWebProcessCrashCount());
+    try std.testing.expectEqual(@as(?c_int, null), getLastWebProcessTerminationReason());
+
+    // Reason 0 = WEBKIT_WEB_PROCESS_CRASHED
+    onWebProcessTerminated(null, 0, @ptrFromInt(1));
+    try std.testing.expect(hasWebProcessCrashed());
+    try std.testing.expectEqual(@as(u32, 1), getWebProcessCrashCount());
+    try std.testing.expectEqual(@as(?c_int, 0), getLastWebProcessTerminationReason());
+
+    // Reason 1 = WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT
+    onWebProcessTerminated(null, 1, @ptrFromInt(2));
+    try std.testing.expect(hasWebProcessCrashed());
+    try std.testing.expectEqual(@as(u32, 2), getWebProcessCrashCount());
+    try std.testing.expectEqual(@as(?c_int, 1), getLastWebProcessTerminationReason());
 }
 
 test {

@@ -96,7 +96,8 @@ extern "C" void hajr_trace_set_process_kind(uint8_t);
 int WebProcessMain(int argc, char** argv)
 {
     hajr_trace_set_process_kind(2);
-    Z_Init_Subsystems("/tmp/zawra-profile");
+    // Resolve profile directory via ZAWRA_PROFILE_DIR / ZAWRA_PROFILE / $HOME/.zawra/profile (fallback /tmp/zawra-profile)
+    Z_Init_Subsystems(nullptr);
     return AuxiliaryProcessMain<WebProcessMainWPE>(argc, argv);
 }
 

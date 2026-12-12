@@ -68,7 +68,8 @@ int NetworkProcessMain(int argc, char** argv)
 {
     hajr_trace_set_process_kind(3);
     fprintf(stderr, "[NETCONN-MAIN] NetworkProcessMain ENTER argc=%d pid=%d tid=%d\n", argc, (int)getpid(), (int)syscall(SYS_gettid));
-    Z_Init_Subsystems("/tmp/zawra-profile");
+    // Resolve profile directory via ZAWRA_PROFILE_DIR / ZAWRA_PROFILE / $HOME/.zawra/profile (fallback /tmp/zawra-profile)
+    Z_Init_Subsystems(nullptr);
     fprintf(stderr, "[NETCONN-MAIN] NetworkProcessMain Zawra_Init_Subsystems done pid=%d tid=%d\n", (int)getpid(), (int)syscall(SYS_gettid));
     Z_Register_Protocols();
     fprintf(stderr, "[NETCONN-MAIN] NetworkProcessMain Zawra_Register_Protocols done pid=%d tid=%d\n", (int)getpid(), (int)syscall(SYS_gettid));

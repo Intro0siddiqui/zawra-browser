@@ -53,7 +53,8 @@ int GPUProcessMain(int argc, char** argv)
 {
     hajr_trace_set_process_kind(4);
     hajr_seal_process(HAJR_GPU_PROCESS);
-    Z_Init_Subsystems("/tmp/zawra-profile");
+    // Resolve profile directory via ZAWRA_PROFILE_DIR / ZAWRA_PROFILE / $HOME/.zawra/profile (fallback /tmp/zawra-profile)
+    Z_Init_Subsystems(nullptr);
 #if ENABLE(GPU_PROCESS) && (PLATFORM(GTK) || PLATFORM(WPE))
     return AuxiliaryProcessMain<GPUProcessMainGLib>(argc, argv);
 #else

@@ -81,6 +81,7 @@ private:
     IDBError getAllRecordsForIndex(const IDBGetAllRecordsData&, IDBGetAllResult&);
     IDBError scanObjectStoreRecords(uint64_t objectStoreIdentifier, const IDBKeyRangeData&, Vector<std::tuple<IDBKeyData, IDBKeyData, ThreadSafeDataBuffer>>&);
     IDBError scanIndexRecords(uint64_t objectStoreIdentifier, uint64_t indexIdentifier, const IDBKeyRangeData&, Vector<std::tuple<IDBKeyData, IDBKeyData, ThreadSafeDataBuffer>>&);
+    IDBError deleteIndexEntriesForPrimaryKeyRange(const IDBResourceIdentifier& transactionIdentifier, uint64_t objectStoreIdentifier, const IDBKeyRangeData& primaryKeyRange);
     IDBError getObjectStoreValue(uint64_t objectStoreIdentifier, const IDBKeyData& primaryKey, ThreadSafeDataBuffer& outBuffer);
 
     void persistDatabaseMeta();

@@ -82,14 +82,20 @@ Expected<String, StorageError> BrowserDBStorageArea::getItem(const String& key)
 
     if (m_cache) {
         auto iterator = m_cache->find(key);
-        if (iterator == m_cache->end())
-            return makeUnexpected(StorageError::ItemNotFound);
-
-        if (auto* valueString = std::get_if<String>(&iterator->value)) {
-            if (valueString->isNull())
-                return makeUnexpected(StorageError::ItemNotFound);
-            return *valueString;
+        if (iterator != m_cache->end()) {
+            if (auto* valueString = std::get_if<String>(&iterator->value)) {
+                if (valueString->isNull())
+                    return makeUnexpected(StorageError::ItemNotFound);
+                return *valueString;
+            }
         }
+        // Cache miss: m_cache may have been engaged empty by allItems()
+        // (e.g. hydration raced a partially-visible DB) — fall through to
+        // the database instead of poisoning the lookup with ItemNotFound.
+        auto dbValue = getItemFromDatabase(key);
+        if (dbValue.has_value())
+            updateCacheIfNeeded(key, dbValue.value());
+        return dbValue;
     }
 
     return getItemFromDatabase(key);
@@ -189,6 +195,9 @@ Expected<void, StorageError> BrowserDBStorageArea::clear(IPC::Connection::Unique
 
 void BrowserDBStorageArea::commitTransactionIfNecessary()
 {
+    // The NetworkProcess never flushes on exit, and the UIProcess shutdown
+    // flush truncates the shared WAL — flush write SSTs now, while alive.
+    WebCore::ZSB::flushStorage();
 }
 
 void BrowserDBStorageArea::handleLowMemoryWarning()

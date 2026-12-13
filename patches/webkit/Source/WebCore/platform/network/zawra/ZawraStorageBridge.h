@@ -20,6 +20,7 @@ public:
     static HashMap<String, String> getAllData(uint64_t originHashHi, uint64_t originHashLo);
     static void removeData(uint64_t originHashHi, uint64_t originHashLo, const String& key);
     static void clearData(uint64_t originHashHi, uint64_t originHashLo);
+    static void flushStorage();
     static void addBookmark(const URL& url, const String& title, const String& folder = String());
     static void removeBookmark(const URL& url);
     static String getBookmarks();

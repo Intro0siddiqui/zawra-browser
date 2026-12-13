@@ -68,6 +68,7 @@ list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
 
     platform/text/enchant/TextCheckerEnchant.h
     platform/network/zawra/ZawraStorageBridge.h
+    platform/network/zawra/Z_IDBStore.h
 )
 
 set(WebCore_USER_AGENT_SCRIPTS_DEPENDENCIES ${WEBCORE_DIR}/platform/wpe/RenderThemeWPE.cpp)

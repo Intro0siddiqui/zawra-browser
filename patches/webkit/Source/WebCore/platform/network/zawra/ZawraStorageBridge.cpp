@@ -1,5 +1,7 @@
 #include "config.h"
 #include "ZawraStorageBridge.h"
+#include <cstring>
+#include <span>
 // ZSB = ZawraStorageBridge
 #include <wtf/text/CString.h>
 #include <wtf/DateMath.h>
@@ -12,6 +14,7 @@ extern "C" {
     int32_t Z_LocalStorage_GetAll(uint64_t origin_hash_hi, uint64_t origin_hash_lo, char* out_buf, size_t out_buf_len);
     int32_t Z_LocalStorage_Delete(uint64_t hi, uint64_t lo, const char* key);
     int32_t Z_LocalStorage_Clear(uint64_t hi, uint64_t lo);
+    int32_t Z_Storage_Flush();
 
     void Z_Hash_String(const char* input, uint64_t* out_hi, uint64_t* out_lo);
     int32_t Z_Cookie_Put(uint64_t hi, uint64_t lo, const char* name, const char* value, const char* path, const char* domain, uint64_t expiry, uint8_t flags);
@@ -186,13 +189,34 @@ HashMap<String, String> ZSB::getAllData(uint64_t originHashHi, uint64_t originHa
     HashMap<String, String> items;
     char buf[131072];
     if (Z_LocalStorage_GetAll(originHashHi, originHashLo, buf, sizeof(buf)) == 0) {
-        String allData = String::fromUTF8(buf);
-        auto lines = allData.split('\n');
-        for (auto& line : lines) {
-            auto kv = line.split('|');
-            if (kv.size() >= 2) {
-                items.add(kv[0], kv[1]);
-            }
+        // Binary format: u32le total_len, then (u32le klen, key, u32le vlen, value)*
+        uint32_t totalLen = 0;
+        std::memcpy(&totalLen, buf, sizeof(totalLen));
+        const uint8_t* data = reinterpret_cast<const uint8_t*>(buf + sizeof(uint32_t));
+        size_t remaining = std::min<size_t>(totalLen, sizeof(buf) - sizeof(uint32_t));
+        auto readU32 = [&]() -> std::optional<uint32_t> {
+            if (remaining < 4)
+                return std::nullopt;
+            uint32_t v = 0;
+            std::memcpy(&v, data, 4);
+            data += 4;
+            remaining -= 4;
+            return v;
+        };
+        while (remaining > 0) {
+            auto klen = readU32();
+            if (!klen || *klen > remaining)
+                break;
+            String key = String::fromUTF8(std::span { data, static_cast<size_t>(*klen) });
+            data += *klen;
+            remaining -= *klen;
+            auto vlen = readU32();
+            if (!vlen || *vlen > remaining)
+                break;
+            String value = String::fromUTF8(std::span { data, static_cast<size_t>(*vlen) });
+            data += *vlen;
+            remaining -= *vlen;
+            items.add(WTF::move(key), WTF::move(value));
         }
     }
     return items;
@@ -206,6 +230,11 @@ void ZSB::removeData(uint64_t originHashHi, uint64_t originHashLo, const String&
 void ZSB::clearData(uint64_t originHashHi, uint64_t originHashLo)
 {
     Z_LocalStorage_Clear(originHashHi, originHashLo);
+}
+
+void ZSB::flushStorage()
+{
+    Z_Storage_Flush();
 }
 
 } // namespace WebCore

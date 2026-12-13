@@ -534,8 +534,11 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
 
         if (is_limited and frame_count >= limit) break;
 
-        // In interactive mode sleep / pump for the remainder of the ~16ms (~60fps) frame budget
-        if (!is_limited) {
+        // Pace the loop to ~16ms (~60fps): interactive mode always, and
+        // headless limited runs too — without vsync the headless loop would
+        // otherwise busy-spin (100k+ fps) and exit before the WebProcess
+        // finishes startup/page load, making --frames meaningless.
+        if (!is_limited or headless) {
             const frame_budget_ns: i64 = 16 * 1000 * 1000;
             while (true) {
                 const elapsed = getMonotonicNs() - frame_start_ns;

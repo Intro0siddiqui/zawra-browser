@@ -83,8 +83,14 @@ private:
     IDBError scanIndexRecords(uint64_t objectStoreIdentifier, uint64_t indexIdentifier, const IDBKeyRangeData&, Vector<std::tuple<IDBKeyData, IDBKeyData, ThreadSafeDataBuffer>>&);
     IDBError getObjectStoreValue(uint64_t objectStoreIdentifier, const IDBKeyData& primaryKey, ThreadSafeDataBuffer& outBuffer);
 
+    void persistDatabaseMeta();
+
     IDBDatabaseIdentifier m_identifier;
     uint64_t m_databaseID { 0 };
+    uint64_t m_maxObjectStoreID { 0 };
+    uint64_t m_maxIndexID { 0 };
+    HashMap<IDBResourceIdentifier, uint64_t> m_pendingVersionChange;
+    HashMap<IDBResourceIdentifier, bool> m_writeTransactions;
     std::unique_ptr<IDBDatabaseInfo> m_databaseInfo;
     HashMap<IDBObjectStoreIdentifier, IDBObjectStoreInfo> m_objectStoreInfoCache;
     HashMap<IDBResourceIdentifier, std::unique_ptr<ZCursorState>> m_cursors;

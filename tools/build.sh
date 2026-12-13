@@ -29,7 +29,9 @@ else
     (cd "$ROOT_DIR/ui" && zig build -Doptimize=ReleaseFast)
 
     echo "=== Building zawra (Cargo release) ==="
-    (cd "$ROOT_DIR" && cargo build --release --bin zawra)
+    # NOTE: must build the lib target too — libWPEWebKit links
+    # target/release/libzawra_browser.a, which --bin-only builds don't refresh.
+    (cd "$ROOT_DIR" && cargo build --release)
 fi
 
 # Auto-clean Cargo target/ if it exceeds 6 GB (6442450944 bytes)

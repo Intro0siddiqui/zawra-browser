@@ -829,30 +829,54 @@ pub unsafe extern "C" fn Z_Cookie_DeleteAll() -> i32 {
 // localStorage / sessionStorage
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-/// Get all localStorage items for an origin, serialized as "key|value\n" lines.
+/// Get all localStorage items for an origin.
+///
+/// Wire format (binary, length-prefixed — keys/values may contain '|', '\n', NUL):
+///   u32le total_len, then entries of (u32le key_len, key, u32le value_len, value).
+/// Entries that do not fit entirely are omitted.
 ///
 /// # Safety
 /// `out_buf` must be valid and `out_buf_len` must be its capacity.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_LocalStorage_GetAll(
-    _origin_hash_hi: u64,
-    _origin_hash_lo: u64,
+    origin_hash_hi: u64,
+    origin_hash_lo: u64,
     out_buf:        *mut c_char,
     out_buf_len:    usize,
 ) -> i32 {
-    if out_buf.is_null() || out_buf_len == 0 { return NS_ERROR_INVALID_ARG; }
-    match db!().localstore().get_by_origin(0) {
+    if out_buf.is_null() || out_buf_len < 4 { return NS_ERROR_INVALID_ARG; }
+    let origin_hash = ((origin_hash_hi as u128) << 64) | origin_hash_lo as u128;
+    match db!().localstore().get_by_origin(origin_hash) {
         Err(_) => NS_ERROR_FAILURE,
         Ok(entries) => {
-            let mut combined = String::new();
+            let capacity = out_buf_len - 4;
+            let mut payload: Vec<u8> = Vec::new();
             for e in entries {
-                combined.push_str(&format!("{}|{}\n", e.key, e.value));
+                let klen = e.key.len();
+                let vlen = e.value.len();
+                if payload.len() + 4 + klen + 4 + vlen > capacity {
+                    break;
+                }
+                payload.extend_from_slice(&(klen as u32).to_le_bytes());
+                payload.extend_from_slice(e.key.as_bytes());
+                payload.extend_from_slice(&(vlen as u32).to_le_bytes());
+                payload.extend_from_slice(e.value.as_bytes());
             }
-            let bytes = combined.as_bytes();
-            let copy_len = bytes.len().min(out_buf_len - 1);
             unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, copy_len);
-                *out_buf.add(copy_len) = 0;
+                let total = payload.len() as u32;
+                std::ptr::copy_nonoverlapping(
+                    total.to_le_bytes().as_ptr() as *const c_char,
+                    out_buf,
+                    4,
+                );
+                std::ptr::copy_nonoverlapping(
+                    payload.as_ptr() as *const c_char,
+                    out_buf.add(4),
+                    payload.len(),
+                );
+                if out_buf_len > 4 + payload.len() {
+                    *out_buf.add(4 + payload.len()) = 0;
+                }
             }
             NS_OK
         }

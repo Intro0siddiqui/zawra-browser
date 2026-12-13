@@ -63,6 +63,11 @@ Ref<NetworkDataTask> NetworkDataTask::create(NetworkSession& session, NetworkDat
         if (parameters.request.url().protocolIsData())
             return NetworkDataTaskDataURL::create(session, client, parameters);
 #if USE(SOUP)
+        // z-net is HTTP/HTTPS-only. Delegate file:// (and any other
+        // non-HTTP-family scheme) to the stock Soup task, which serves
+        // local files via GFile and fails other schemes as InvalidURL.
+        if (!parameters.request.url().protocolIsInHTTPFamily())
+            return NetworkDataTaskSoup::create(session, client, parameters);
         return NetworkDataTaskZNet::create(session, client, parameters);
 #endif
 #if USE(CURL)

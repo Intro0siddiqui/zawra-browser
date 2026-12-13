@@ -1034,6 +1034,59 @@ pub unsafe extern "C" fn Z_LocalStorage_Get(
     }
 }
 
+/// Read a localStorage item into a heap-allocated buffer (no size cap).
+///
+/// Length-based: the key is `key_len` bytes (may contain embedded NUL).
+/// On success (`NS_OK`, including for a legitimately empty value) sets
+/// `*out_ptr`/`*out_len` to a heap-allocated buffer of the raw UTF-8 value
+/// bytes (null/0 when empty). Free with `Z_Free_Buffer`.
+/// `NS_ERROR_NOT_FOUND` distinguishes a missing key from an empty value.
+///
+/// # Safety
+/// `key` must point to `key_len` bytes (null only if `key_len == 0`);
+/// `out_ptr` and `out_len` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Z_LocalStorage_Get_Dynamic(
+    origin_hash_hi: u64,
+    origin_hash_lo: u64,
+    key:            *const c_char,
+    key_len:        usize,
+    out_ptr:        *mut *mut c_char,
+    out_len:        *mut usize,
+) -> i32 {
+    if (key_len > 0 && key.is_null()) || out_ptr.is_null() || out_len.is_null() {
+        return NS_ERROR_INVALID_ARG;
+    }
+    unsafe {
+        *out_ptr = std::ptr::null_mut();
+        *out_len = 0;
+    }
+    let origin_hash = ((origin_hash_hi as u128) << 64) | (origin_hash_lo as u128);
+    let key_bytes: &[u8] = if key_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(key as *const u8, key_len) }
+    };
+    let key_str = String::from_utf8_lossy(key_bytes).into_owned();
+
+    match db!().localstore().get(origin_hash, &key_str) {
+        Err(_) => NS_ERROR_FAILURE,
+        Ok(None) => NS_ERROR_NOT_FOUND,
+        Ok(Some(entry)) => {
+            let bytes = entry.value.into_bytes();
+            if !bytes.is_empty() {
+                let mut boxed = bytes.into_boxed_slice();
+                unsafe {
+                    *out_len = boxed.len();
+                    *out_ptr = boxed.as_mut_ptr() as *mut c_char;
+                }
+                std::mem::forget(boxed);
+            }
+            NS_OK
+        }
+    }
+}
+
 /// Delete a localStorage item. Length-based key (may contain embedded NUL).
 ///
 /// # Safety
@@ -1607,19 +1660,26 @@ pub unsafe extern "C" fn Z_IDBStore_ScanPrefix_Dynamic(
     }
 }
 
-/// List all registered IndexedDB databases.
+/// List registered IndexedDB databases for a specific ClientOrigin.
 ///
-/// Scans the binarystore prefix `zawra_idb_registry:` — keys are
-/// `prefix + topOriginDbId + "|" + clientOriginDbId + "|" + dbName`
-/// and values are the database version as u64le (see `Z_IDBStore`).
+/// Scans the exact binarystore prefix
+/// `zawra_idb_registry:<topOrigin>|<clientOrigin>|` so only databases
+/// belonging to the calling ClientOrigin are returned, and strips that
+/// exact prefix so database names containing `|` are preserved intact.
+/// Values are the database version as u64le (see `Z_IDBStore`).
 /// Returns a heap-allocated buffer of repeated
 /// `(u32le name_len, name, u64le version)` tuples via `*out_ptr`/`*out_len`
 /// (null/0 when no databases are registered). Free with `Z_Free_Buffer`.
 ///
 /// # Safety
-/// `out_ptr` and `out_len` must be valid non-null pointers.
+/// `top_origin` and `client_origin` must point to valid byte slices of the
+/// given lengths; `out_ptr` and `out_len` must be valid non-null pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_IDB_ListDatabases(
+    top_origin: *const u8,
+    top_origin_len: usize,
+    client_origin: *const u8,
+    client_origin_len: usize,
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
@@ -1630,20 +1690,27 @@ pub unsafe extern "C" fn Z_IDB_ListDatabases(
         *out_ptr = std::ptr::null_mut();
         *out_len = 0;
     }
-    let prefix = b"zawra_idb_registry:";
-    match db!().binarystore().scan_prefix(prefix) {
+    if top_origin.is_null() || top_origin_len == 0 || client_origin.is_null() || client_origin_len == 0 {
+        return NS_ERROR_INVALID_ARG;
+    }
+    let top_slice = unsafe { std::slice::from_raw_parts(top_origin, top_origin_len) };
+    let client_slice = unsafe { std::slice::from_raw_parts(client_origin, client_origin_len) };
+    let base_prefix = b"zawra_idb_registry:";
+    let mut prefix = Vec::with_capacity(base_prefix.len() + top_slice.len() + 1 + client_slice.len() + 1);
+    prefix.extend_from_slice(base_prefix);
+    prefix.extend_from_slice(top_slice);
+    prefix.push(b'|');
+    prefix.extend_from_slice(client_slice);
+    prefix.push(b'|');
+
+    match db!().binarystore().scan_prefix(&prefix) {
         Err(_) => NS_ERROR_FAILURE,
         Ok(entries) => {
             let mut buf: Vec<u8> = Vec::new();
             for (key, value) in &entries {
-                let Some(rest) = key.strip_prefix(prefix) else {
+                let Some(name) = key.strip_prefix(prefix.as_slice()) else {
                     continue;
                 };
-                // Name follows the last '|' (top|client|name fields).
-                let Some(sep) = rest.iter().rposition(|&b| b == b'|') else {
-                    continue;
-                };
-                let name = &rest[sep + 1..];
                 let version = if value.len() >= 8 {
                     u64::from_le_bytes(value[..8].try_into().unwrap())
                 } else {
@@ -2743,6 +2810,49 @@ pub unsafe extern "C" fn Z_SWReg_GetAll(
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), result_buf, len);
                 *result_written = len as u32;
             }
+            NS_OK
+        }
+    }
+}
+
+/// Retrieve all service worker registrations into a heap-allocated buffer
+/// (no size cap). Free with `Z_Free_Buffer`.
+///
+/// # Safety
+/// `out_ptr` and `out_len` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Z_SWReg_GetAll_Dynamic(
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if out_ptr.is_null() || out_len.is_null() {
+        return NS_ERROR_INVALID_ARG;
+    }
+    unsafe {
+        *out_ptr = std::ptr::null_mut();
+        *out_len = 0;
+    }
+    match db!().localstore().query()
+        .filter(|e| e.key.starts_with("swreg:"))
+        .execute() {
+        Err(_) => NS_ERROR_FAILURE,
+        Ok(entries) => {
+            let mut items: Vec<String> = Vec::new();
+            for entry in &entries {
+                if let Some(decoded) = decode_base64(entry.value.as_bytes()) {
+                    if let Ok(s) = std::str::from_utf8(&decoded) {
+                        items.push(format!("\"{}\"", s));
+                    }
+                }
+            }
+            let json = format!("[{}]", items.join(","));
+            let bytes = json.into_bytes();
+            let mut boxed = bytes.into_boxed_slice();
+            unsafe {
+                *out_len = boxed.len();
+                *out_ptr = boxed.as_mut_ptr();
+            }
+            std::mem::forget(boxed);
             NS_OK
         }
     }

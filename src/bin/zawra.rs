@@ -88,13 +88,14 @@ fn main() {
     eprintln!("║       Zawra Browser — Starting       ║");
     eprintln!("╚══════════════════════════════════════╝");
 
-    // Resolve profile directory
-    let profile = std::env::var("ZAWRA_PROFILE").unwrap_or_else(|_| {
-        let mut home = dirs::home_dir().unwrap_or_default();
-        home.push(".zawra/profile");
-        std::fs::create_dir_all(&home).ok();
-        home.to_string_lossy().into_owned()
-    });
+    // Resolve profile directory (honors ZAWRA_PROFILE_DIR / ZAWRA_PROFILE / $HOME,
+    // absolutized so UIProcess and auxiliary processes agree on the BrowserDB path).
+    // Export under both names: auxiliary processes may only inherit one of them.
+    let profile = launcher::resolve_profile_dir().to_string_lossy().into_owned();
+    unsafe {
+        std::env::set_var("ZAWRA_PROFILE_DIR", &profile);
+        std::env::set_var("ZAWRA_PROFILE", &profile);
+    }
 
     eprintln!("[zawra] Profile: {}", profile);
 

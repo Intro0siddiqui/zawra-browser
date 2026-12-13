@@ -26,10 +26,20 @@ unsafe extern "C" {
 // Path Resolution
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-fn resolve_profile_dir() -> PathBuf {
+fn absolutize_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(path),
+        Err(_) => path,
+    }
+}
+
+pub fn resolve_profile_dir() -> PathBuf {
     if let Ok(p) = std::env::var("ZAWRA_PROFILE_DIR") {
         if !p.is_empty() {
-            let path = PathBuf::from(p);
+            let path = absolutize_path(PathBuf::from(p));
             std::fs::create_dir_all(&path).ok();
             return path;
         }
@@ -37,7 +47,7 @@ fn resolve_profile_dir() -> PathBuf {
 
     if let Ok(p) = std::env::var("ZAWRA_PROFILE") {
         if !p.is_empty() {
-            let path = PathBuf::from(p);
+            let path = absolutize_path(PathBuf::from(p));
             std::fs::create_dir_all(&path).ok();
             return path;
         }

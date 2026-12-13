@@ -1332,12 +1332,27 @@ fn makePath(path: []const u8) void {
     _ = std.c.mkdir(&buf, 0o755);
 }
 
+fn absolutizeProfilePath(out_buf: []u8, p: []const u8) []const u8 {
+    if (p.len > 0 and p[0] == '/')
+        return std.fmt.bufPrint(out_buf, "{s}", .{p}) catch "/tmp/zawra-profile";
+    var cwd_buf: [256]u8 = undefined;
+    if (std.c.getcwd(&cwd_buf, cwd_buf.len)) |cwd_ptr| {
+        var cwd_len: usize = 0;
+        while (cwd_len < cwd_buf.len and cwd_ptr[cwd_len] != 0) cwd_len += 1;
+        const cwd = cwd_ptr[0..cwd_len];
+        return std.fmt.bufPrint(out_buf, "{s}/{s}", .{ cwd, p }) catch "/tmp/zawra-profile";
+    }
+    return std.fmt.bufPrint(out_buf, "{s}", .{p}) catch "/tmp/zawra-profile";
+}
+
 fn resolveProfileDir(out_buf: []u8) []const u8 {
+    if (std.c.getenv("ZAWRA_PROFILE_DIR")) |p_ptr| {
+        const p = std.mem.span(p_ptr);
+        if (p.len > 0) return absolutizeProfilePath(out_buf, p);
+    }
     if (std.c.getenv("ZAWRA_PROFILE")) |p_ptr| {
         const p = std.mem.span(p_ptr);
-        if (p.len > 0) {
-            return std.fmt.bufPrint(out_buf, "{s}", .{p}) catch "/tmp/zawra-profile";
-        }
+        if (p.len > 0) return absolutizeProfilePath(out_buf, p);
     }
     if (std.c.getenv("HOME")) |h_ptr| {
         const h = std.mem.span(h_ptr);

@@ -573,6 +573,18 @@ export WEBKIT_INJECTED_BUNDLE_PATH="${BUNDLE_DIR}/lib"
 export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
 export WEBKIT_SKIA_ENABLE_CPU_RENDERING="${WEBKIT_SKIA_ENABLE_CPU_RENDERING:-1}"
 
+# Unify BrowserDB profile path across UIProcess/auxiliary processes (absolute only)
+if [[ -z "${ZAWRA_PROFILE_DIR:-}" && -n "${HOME:-}" ]]; then
+    export ZAWRA_PROFILE_DIR="${HOME}/.zawra/profile"
+fi
+if [[ -n "${ZAWRA_PROFILE_DIR:-}" && "${ZAWRA_PROFILE_DIR}" != /* ]]; then
+    ZAWRA_PROFILE_DIR="${PWD}/${ZAWRA_PROFILE_DIR}"
+    export ZAWRA_PROFILE_DIR
+fi
+if [[ -n "${ZAWRA_PROFILE_DIR:-}" ]]; then
+    export ZAWRA_PROFILE="${ZAWRA_PROFILE_DIR}"
+fi
+
 LOADER="${BUNDLE_DIR}/lib/ld-linux-x86-64.so.2"
 if [[ ! -x "${LOADER}" ]]; then
     LOADER="${BUNDLE_DIR}/lib/glibc/ld-linux-x86-64.so.2"

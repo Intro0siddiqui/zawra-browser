@@ -464,7 +464,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         wpe.pumpEvents();
         telemetry.recordPump(getMonotonicNs() - pump_start_ns);
 
-        if (headless and !is_limited and wpe.hasWebProcessCrashed()) {
+        if (headless and wpe.hasWebProcessCrashed()) {
             std.debug.print("[ZAWRA-SHELL] Headless WPEWebProcess crashed; stopping frame loop.\n", .{});
             break;
         }
@@ -545,6 +545,18 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
                     _ = std.os.linux.nanosleep(&req, null);
                 }
             }
+        }
+    }
+
+    // Limited (smoke/frames) headless runs can finish the frame budget before the
+    // supervisor callback for a WebProcess crash is pumped; grace-poll briefly so
+    // a crash landing right at loop exit is not masked by a clean exit code.
+    if (headless and is_limited) {
+        const grace_deadline_ns = getMonotonicNs() + 1_000_000_000;
+        while (getMonotonicNs() < grace_deadline_ns and !wpe.hasWebProcessCrashed()) {
+            wpe.pumpEvents();
+            const req = std.os.linux.timespec{ .sec = 0, .nsec = 10 * 1000 * 1000 };
+            _ = std.os.linux.nanosleep(&req, null);
         }
     }
 

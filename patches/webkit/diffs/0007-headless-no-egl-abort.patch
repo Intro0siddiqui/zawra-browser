@@ -1,0 +1,43 @@
+diff --git a/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp b/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
+--- a/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
++++ b/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
+@@ -188,6 +188,11 @@
+     }
+ #endif
+ 
++    if (!ProcessCapabilities::canUseAcceleratedBuffers()) {
++        WTFLogAlways("Could not create EGL display: no supported platform available. Continuing without an EGL display (CPU rendering enabled).");
++        return;
++    }
++
+     WTFLogAlways("Could not create EGL display: no supported platform available. Aborting...");
+     CRASH();
+ }
+diff --git a/Source/WebKit/GPUProcess/glib/GPUProcessGLib.cpp b/Source/WebKit/GPUProcess/glib/GPUProcessGLib.cpp
+--- a/Source/WebKit/GPUProcess/glib/GPUProcessGLib.cpp
++++ b/Source/WebKit/GPUProcess/glib/GPUProcessGLib.cpp
+@@ -31,6 +31,8 @@
+ #include "GPUConnectionToWebProcess.h"
+ #include "GPUProcessCreationParameters.h"
+ #include <glib.h>
++#include <cstdlib>
++#include <cstring>
+ #if ENABLE(WEBGL)
+ #include "RemoteGraphicsContextGL.h"
+ #include "StreamConnectionWorkQueue.h"
+@@ -61,6 +63,15 @@
+ #endif
+     if (auto display = WebCore::PlatformDisplaySurfaceless::create()) {
+         WebCore::PlatformDisplay::setSharedDisplay(WTF::move(display));
++        return;
++    }
++
++    const char* enableCPURendering = getenv("WEBKIT_SKIA_ENABLE_CPU_RENDERING");
++    IGNORE_CLANG_WARNINGS_BEGIN("unsafe-buffer-usage-in-libc-call")
++    bool cpuRenderingEnabled = enableCPURendering && strcmp(enableCPURendering, "0");
++    IGNORE_CLANG_WARNINGS_END
++    if (cpuRenderingEnabled) {
++        WTFLogAlways("Could not create EGL display for GPU process: no supported platform available. Continuing without an EGL display (CPU rendering enabled).");
+         return;
+     }
+ 

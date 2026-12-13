@@ -1,0 +1,158 @@
+diff --git a/Source/WebCore/platform/graphics/PlatformDisplay.h b/Source/WebCore/platform/graphics/PlatformDisplay.h
+--- a/Source/WebCore/platform/graphics/PlatformDisplay.h
++++ b/Source/WebCore/platform/graphics/PlatformDisplay.h
+@@ -92,7 +92,7 @@
+     WEBCORE_EXPORT GLContext* sharingGLContext();
+     void clearGLContexts();
+     EGLDisplay eglDisplay() const;
+-    GLDisplay& glDisplay() const { return m_eglDisplay.get(); }
++    GLDisplay& glDisplay() const { return *m_eglDisplay.get(); }
+     bool eglCheckVersion(int major, int minor) const;
+ 
+     const GLDisplay::Extensions& eglExtensions() const;
+@@ -129,8 +129,9 @@
+ 
+ protected:
+     explicit PlatformDisplay(Ref<GLDisplay>&&);
++    PlatformDisplay();
+ 
+-    const Ref<GLDisplay> m_eglDisplay;
++    const RefPtr<GLDisplay> m_eglDisplay;
+     std::unique_ptr<GLContext> m_sharingGLContext;
+ 
+ #if ENABLE(WEBGL) && !PLATFORM(WIN)
+diff --git a/Source/WebCore/platform/graphics/PlatformDisplay.cpp b/Source/WebCore/platform/graphics/PlatformDisplay.cpp
+--- a/Source/WebCore/platform/graphics/PlatformDisplay.cpp
++++ b/Source/WebCore/platform/graphics/PlatformDisplay.cpp
+@@ -28,6 +28,7 @@
+ 
+ #include "BitmapTexturePool.h"
+ #include "GLContext.h"
++#include "ProcessCapabilities.h"
+ #include <wtf/MainThread.h>
+ #include <wtf/TZoneMallocInlines.h>
+ 
+@@ -64,8 +65,28 @@
+     s_sharedDisplay = display.release();
+ }
+ 
++namespace {
++// Fallback display used when CPU rendering is requested (accelerated buffers
++// disabled) but no EGL display could be created (e.g. GPU-less hosts without
++// EGL ICDs). Reports Type::Surfaceless with no underlying GLDisplay so callers
++// probing the shared display degrade to software rendering instead of aborting.
++class PlatformDisplayFallback final : public PlatformDisplay {
++public:
++    PlatformDisplayFallback()
++        : PlatformDisplay()
++    {
++    }
++    Type type() const override { return Type::Surfaceless; }
++};
++
++} // namespace
++
+ PlatformDisplay& PlatformDisplay::sharedDisplay()
+ {
++    if (!s_sharedDisplay && !ProcessCapabilities::canUseAcceleratedBuffers()) {
++        static PlatformDisplayFallback* fallback = new PlatformDisplayFallback();
++        return *fallback;
++    }
+     RELEASE_ASSERT(s_sharedDisplay);
+     return *s_sharedDisplay;
+ }
+@@ -97,6 +118,10 @@
+ {
+ }
+ 
++PlatformDisplay::PlatformDisplay()
++{
++}
++
+ PlatformDisplay::~PlatformDisplay() = default;
+ 
+ void PlatformDisplay::terminateEGLDisplay()
+@@ -104,11 +129,14 @@
+ #if ENABLE(VIDEO) && USE(GSTREAMER_GL)
+     m_gstGLDisplay = nullptr;
+ #endif
+-    m_eglDisplay->terminate();
++    if (m_eglDisplay)
++        m_eglDisplay->terminate();
+ }
+ 
+ GLContext* PlatformDisplay::sharingGLContext()
+ {
++    if (!m_eglDisplay)
++        return nullptr;
+     if (!m_sharingGLContext)
+         m_sharingGLContext = GLContext::createSharing(*this);
+     return m_sharingGLContext.get();
+@@ -127,32 +155,40 @@
+ 
+ EGLDisplay PlatformDisplay::eglDisplay() const
+ {
+-    return m_eglDisplay->eglDisplay();
++    return m_eglDisplay ? m_eglDisplay->eglDisplay() : EGL_NO_DISPLAY;
+ }
+ 
+ bool PlatformDisplay::eglCheckVersion(int major, int minor) const
+ {
+-    return m_eglDisplay->checkVersion(major, minor);
++    return m_eglDisplay && m_eglDisplay->checkVersion(major, minor);
+ }
+ 
+ const GLDisplay::Extensions& PlatformDisplay::eglExtensions() const
+ {
++    if (!m_eglDisplay) {
++        static const GLDisplay::Extensions empty;
++        return empty;
++    }
+     return m_eglDisplay->extensions();
+ }
+ 
+ EGLImage PlatformDisplay::createEGLImage(EGLContext context, EGLenum target, EGLClientBuffer clientBuffer, const Vector<EGLAttrib>& attributes) const
+ {
+-    return m_eglDisplay->createImage(context, target, clientBuffer, attributes);
++    return m_eglDisplay ? m_eglDisplay->createImage(context, target, clientBuffer, attributes) : nullptr;
+ }
+ 
+ bool PlatformDisplay::destroyEGLImage(EGLImage image) const
+ {
+-    return m_eglDisplay->destroyImage(image);
++    return m_eglDisplay && m_eglDisplay->destroyImage(image);
+ }
+ 
+ #if USE(GBM) || OS(ANDROID)
+ const Vector<GLDisplay::BufferFormat>& PlatformDisplay::bufferFormats()
+ {
++    if (!m_eglDisplay) {
++        static const Vector<GLDisplay::BufferFormat> empty;
++        return empty;
++    }
+     return m_eglDisplay->bufferFormats();
+ }
+ #endif // USE(GBM) || OS(ANDROID)
+@@ -160,6 +196,10 @@
+ #if USE(GBM) && USE(GSTREAMER)
+ const Vector<GLDisplay::BufferFormat>& PlatformDisplay::bufferFormatsForVideo()
+ {
++    if (!m_eglDisplay) {
++        static const Vector<GLDisplay::BufferFormat> empty;
++        return empty;
++    }
+     return m_eglDisplay->bufferFormatsForVideo();
+ }
+ #endif // USE(GBM) && USE(GSTREAMER)
+diff --git a/Source/WebCore/platform/graphics/skia/PlatformDisplaySkia.cpp b/Source/WebCore/platform/graphics/skia/PlatformDisplaySkia.cpp
+--- a/Source/WebCore/platform/graphics/skia/PlatformDisplaySkia.cpp
++++ b/Source/WebCore/platform/graphics/skia/PlatformDisplaySkia.cpp
+@@ -369,6 +369,8 @@
+ 
+ GLContext* PlatformDisplay::skiaGLContext()
+ {
++    if (!m_eglDisplay)
++        return nullptr;
+ #if PLATFORM(GTK) || PLATFORM(WPE) || (PLATFORM(PLAYSTATION) && !USE(COORDINATED_GRAPHICS))
+     if (!s_skiaGLContext) {
+         s_skiaGLContext = SkiaGLContext::create(*this);

@@ -1,0 +1,26 @@
+diff --git a/Source/WebCore/platform/graphics/egl/GLContext.cpp b/Source/WebCore/platform/graphics/egl/GLContext.cpp
+--- a/Source/WebCore/platform/graphics/egl/GLContext.cpp
++++ b/Source/WebCore/platform/graphics/egl/GLContext.cpp
+@@ -298,16 +298,22 @@
+ 
+ std::unique_ptr<GLContext> GLContext::create(PlatformDisplay& platformDisplay, GLNativeWindowType window)
+ {
++    if (platformDisplay.eglDisplay() == EGL_NO_DISPLAY)
++        return nullptr;
+     return GLContext::create(platformDisplay.glDisplay(), targetForPlatformDisplay(platformDisplay), platformDisplay.sharingGLContext(), window);
+ }
+ 
+ std::unique_ptr<GLContext> GLContext::createOffscreen(PlatformDisplay& platformDisplay)
+ {
++    if (platformDisplay.eglDisplay() == EGL_NO_DISPLAY)
++        return nullptr;
+     return GLContext::create(platformDisplay.glDisplay(), targetForPlatformDisplay(platformDisplay), platformDisplay.sharingGLContext());
+ }
+ 
+ std::unique_ptr<GLContext> GLContext::createSharing(PlatformDisplay& platformDisplay)
+ {
++    if (platformDisplay.eglDisplay() == EGL_NO_DISPLAY)
++        return nullptr;
+     return GLContext::create(platformDisplay.glDisplay(), targetForPlatformDisplay(platformDisplay));
+ }
+ 

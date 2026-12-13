@@ -25,17 +25,30 @@ const NS_ERROR_FAILURE: i32 = -2147467259i32;
 ///   2. `ZAWRA_PROFILE` (if set and non-empty; legacy/UIProcess alias)
 ///   3. Platform default (`$HOME/.zawra/profile` on Linux/Unix)
 ///   4. `/tmp/zawra-profile` fallback only if `HOME` is unset/empty
+fn absolutize_profile_path(p: &str) -> String {
+    let path = PathBuf::from(p);
+    if path.is_absolute() {
+        return p.to_string();
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(path).to_string_lossy().into_owned(),
+        Err(_) => p.to_string(),
+    }
+}
+
 fn resolve_default_profile_dir() -> String {
     if let Ok(p) = std::env::var("ZAWRA_PROFILE_DIR") {
         if !p.is_empty() {
-            std::fs::create_dir_all(&p).ok();
-            return p;
+            let path = absolutize_profile_path(&p);
+            std::fs::create_dir_all(&path).ok();
+            return path;
         }
     }
     if let Ok(p) = std::env::var("ZAWRA_PROFILE") {
         if !p.is_empty() {
-            std::fs::create_dir_all(&p).ok();
-            return p;
+            let path = absolutize_profile_path(&p);
+            std::fs::create_dir_all(&path).ok();
+            return path;
         }
     }
     if let Ok(p) = std::env::var("ZAWRA_ANDROID_DATA_DIR") {
@@ -181,6 +194,9 @@ pub unsafe extern "C" fn Z_Init_Subsystems(profile_path: *const c_char) -> i32 {
             }
         }
     };
+
+    std::env::set_var("ZAWRA_PROFILE_DIR", &profile_str);
+    std::env::set_var("ZAWRA_PROFILE", &profile_str);
 
     let db_path: PathBuf = PathBuf::from(&profile_str).join("zawra_db");
     let db_path_str = match db_path.to_str() {

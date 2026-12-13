@@ -188,6 +188,11 @@ void WebProcess::initializePlatformDisplayIfNeeded() const
     }
 #endif
 
+    if (!ProcessCapabilities::canUseAcceleratedBuffers()) {
+        WTFLogAlways("Could not create EGL display: no supported platform available. Continuing without an EGL display (CPU rendering enabled).");
+        return;
+    }
+
     WTFLogAlways("Could not create EGL display: no supported platform available. Aborting...");
     CRASH();
 }

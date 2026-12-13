@@ -913,6 +913,33 @@ IDBError Z_IDBStore::overwriteRecord(const IDBResourceIdentifier& transactionIde
     writeU64(fullKey, objectStoreInfo.identifier().toRawValue());
     fullKey.append(keySpan);
 
+    // Unique secondary indexes: another record holding the same index key
+    // is a ConstraintError. Stock backing stores enforce this here and
+    // UniqueIDBDatabase relies on overwriteRecord returning the error.
+    // Checked before any writes so a violation leaves no partial record.
+    for (auto& entry : indexKeys) {
+        auto indexIt = objectStoreInfo.indexMap().find(entry.key);
+        if (indexIt == objectStoreInfo.indexMap().end() || !indexIt->value.unique())
+            continue;
+
+        auto keysToCheck = entry.value.multiEntry();
+        if (keysToCheck.isEmpty()) {
+            auto oneKey = entry.value.asOneKey();
+            if (!oneKey.isNull())
+                keysToCheck.append(oneKey);
+        }
+
+        for (auto& ik : keysToCheck) {
+            Vector<std::tuple<IDBKeyData, IDBKeyData, ThreadSafeDataBuffer>> existing;
+            if (!scanIndexRecords(objectStoreInfo.identifier().toRawValue(), entry.key.toRawValue(), IDBKeyRangeData(ik), existing).isNull())
+                continue;
+            for (auto& rec : existing) {
+                if (std::get<1>(rec) != keyData)
+                    return IDBError { ConstraintError, "Unique index constraint violated"_s };
+            }
+        }
+    }
+
     Vector<uint8_t> val;
     const auto* dataPtr = value.data().data();
     if (dataPtr) {
@@ -1591,6 +1618,18 @@ IDBError Z_IDBStore::updateIndexRecordsWithIndexKey(const IDBResourceIdentifier&
     }
 
     for (auto& ik : keys) {
+        // Unique-index backfill during createIndex over existing records:
+        // a duplicate index key from another record fails the operation.
+        if (indexInfo.unique()) {
+            Vector<std::tuple<IDBKeyData, IDBKeyData, ThreadSafeDataBuffer>> existing;
+            if (scanIndexRecords(indexInfo.objectStoreIdentifier().toRawValue(), indexInfo.identifier().toRawValue(), IDBKeyRangeData(ik), existing).isNull()) {
+                for (auto& rec : existing) {
+                    if (std::get<1>(rec) != key)
+                        return IDBError { ConstraintError, "Unique index constraint violated"_s };
+                }
+            }
+        }
+
         auto idxKeyBuf = serializeIDBKeyData(ik);
         if (!idxKeyBuf)
             continue;

@@ -885,19 +885,37 @@ pub unsafe extern "C" fn Z_LocalStorage_GetAll(
 
 /// Write a localStorage item.
 ///
+/// Length-based (not NUL-terminated): keys/values may contain embedded
+/// NUL (U+0000), which is valid UTF-8 and preserved by `from_utf8_lossy`.
+///
 /// # Safety
-/// `key` and `value` must be valid NUL-terminated strings.
+/// `key` must point to `key_len` bytes and `value` to `value_len` bytes
+/// (a null pointer is allowed only when the corresponding length is 0).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_LocalStorage_Put(
     origin_hash_hi: u64,
     origin_hash_lo: u64,
     key:            *const c_char,
+    key_len:        usize,
     value:          *const c_char,
+    value_len:      usize,
 ) -> i32 {
-    if key.is_null() || value.is_null() { return NS_ERROR_INVALID_ARG; }
+    if (key_len > 0 && key.is_null()) || (value_len > 0 && value.is_null()) {
+        return NS_ERROR_INVALID_ARG;
+    }
     let origin_hash = ((origin_hash_hi as u128) << 64) | (origin_hash_lo as u128);
-    let key_str = unsafe { CStr::from_ptr(key).to_string_lossy().into_owned() };
-    let value_str = unsafe { CStr::from_ptr(value).to_string_lossy().into_owned() };
+    let key_bytes: &[u8] = if key_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(key as *const u8, key_len) }
+    };
+    let value_bytes: &[u8] = if value_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(value as *const u8, value_len) }
+    };
+    let key_str = String::from_utf8_lossy(key_bytes).into_owned();
+    let value_str = String::from_utf8_lossy(value_bytes).into_owned();
 
 
     let entry = LocalStoreEntry {
@@ -911,24 +929,40 @@ pub unsafe extern "C" fn Z_LocalStorage_Put(
     }
 }
 
-/// Read a localStorage item, copying the NUL-terminated value into `out_buf`.
+/// Read a localStorage item, copying the value bytes into `out_buf`.
+///
+/// Length-based: the key is `key_len` bytes (may contain embedded NUL).
+/// On success (`NS_OK`, including for a legitimately empty value) writes
+/// the value bytes to `out_buf`, NUL-terminates after them when space
+/// allows, and sets `*out_len_used` to the number of bytes written.
+/// `NS_ERROR_NOT_FOUND` distinguishes a missing key from an empty value.
 ///
 /// # Safety
-/// `key`, `out_buf` must be valid; `out_buf_len` must be its capacity.
+/// `key` must point to `key_len` bytes (null only if `key_len == 0`);
+/// `out_buf`/`out_len_used` must be valid; `out_buf_len` is its capacity.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_LocalStorage_Get(
     origin_hash_hi: u64,
     origin_hash_lo: u64,
     key:            *const c_char,
+    key_len:        usize,
     out_buf:        *mut c_char,
     out_buf_len:    usize,
+    out_len_used:   *mut usize,
 ) -> i32 {
-    if key.is_null() || out_buf.is_null() || out_buf_len == 0 {
+    if (key_len > 0 && key.is_null()) || out_buf.is_null() || out_buf_len == 0 {
         return NS_ERROR_INVALID_ARG;
     }
+    if !out_len_used.is_null() {
+        unsafe { *out_len_used = 0 };
+    }
     let origin_hash = ((origin_hash_hi as u128) << 64) | (origin_hash_lo as u128);
-    let key_str = unsafe { CStr::from_ptr(key).to_string_lossy().into_owned() };
-
+    let key_bytes: &[u8] = if key_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(key as *const u8, key_len) }
+    };
+    let key_str = String::from_utf8_lossy(key_bytes).into_owned();
 
     match db!().localstore().get(origin_hash, &key_str) {
         Err(_) => NS_ERROR_FAILURE,
@@ -943,20 +977,34 @@ pub unsafe extern "C" fn Z_LocalStorage_Get(
                     copy_len,
                 );
                 *out_buf.add(copy_len) = 0;
+                if !out_len_used.is_null() {
+                    *out_len_used = copy_len;
+                }
             }
             NS_OK
         }
     }
 }
+
+/// Delete a localStorage item. Length-based key (may contain embedded NUL).
+///
+/// # Safety
+/// `key` must point to `key_len` bytes (null only if `key_len == 0`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_LocalStorage_Delete(
     origin_hash_hi: u64,
     origin_hash_lo: u64,
     key:            *const c_char,
+    key_len:        usize,
 ) -> i32 {
-    if key.is_null() { return NS_ERROR_INVALID_ARG; }
+    if key_len > 0 && key.is_null() { return NS_ERROR_INVALID_ARG; }
     let origin_hash = ((origin_hash_hi as u128) << 64) | (origin_hash_lo as u128);
-    let key_str = unsafe { CStr::from_ptr(key).to_string_lossy().into_owned() };
+    let key_bytes: &[u8] = if key_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(key as *const u8, key_len) }
+    };
+    let key_str = String::from_utf8_lossy(key_bytes).into_owned();
 
     match db!().localstore().remove(origin_hash, &key_str) {
         Ok(_) => NS_OK,

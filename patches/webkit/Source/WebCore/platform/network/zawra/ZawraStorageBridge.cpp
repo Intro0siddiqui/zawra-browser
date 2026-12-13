@@ -9,10 +9,11 @@
 #include <wtf/ASCIICType.h>
 
 extern "C" {
-    int32_t Z_LocalStorage_Put(uint64_t hi, uint64_t lo, const char* key, const char* value);
-    int32_t Z_LocalStorage_Get(uint64_t hi, uint64_t lo, const char* key, char* out_buf, size_t out_buf_len);
+    // Length-based: keys/values may contain embedded NUL (U+0000).
+    int32_t Z_LocalStorage_Put(uint64_t hi, uint64_t lo, const char* key, size_t key_len, const char* value, size_t value_len);
+    int32_t Z_LocalStorage_Get(uint64_t hi, uint64_t lo, const char* key, size_t key_len, char* out_buf, size_t out_buf_len, size_t* out_len_used);
     int32_t Z_LocalStorage_GetAll(uint64_t origin_hash_hi, uint64_t origin_hash_lo, char* out_buf, size_t out_buf_len);
-    int32_t Z_LocalStorage_Delete(uint64_t hi, uint64_t lo, const char* key);
+    int32_t Z_LocalStorage_Delete(uint64_t hi, uint64_t lo, const char* key, size_t key_len);
     int32_t Z_LocalStorage_Clear(uint64_t hi, uint64_t lo);
     int32_t Z_Storage_Flush();
 
@@ -173,14 +174,21 @@ void ZSB::incrementHistoryVisit(const URL& url)
 void ZSB::storeDataWithTTL(uint64_t originHashHi, uint64_t originHashLo, const String& key, const String& value, uint64_t ttl)
 {
     (void)ttl;
-    Z_LocalStorage_Put(originHashHi, originHashLo, key.utf8().data(), value.utf8().data());
+    auto keyUtf8 = key.utf8();
+    auto valueUtf8 = value.utf8();
+    Z_LocalStorage_Put(originHashHi, originHashLo, keyUtf8.data(), keyUtf8.length(), valueUtf8.data(), valueUtf8.length());
 }
 
 String ZSB::getData(uint64_t originHashHi, uint64_t originHashLo, const String& key)
 {
+    auto keyUtf8 = key.utf8();
     char buf[131072];
-    if (Z_LocalStorage_Get(originHashHi, originHashLo, key.utf8().data(), buf, sizeof(buf)) == 0)
-        return String::fromUTF8(buf);
+    size_t usedLen = 0;
+    // NS_OK (0) signals found — including a legitimately empty value
+    // (usedLen == 0, buf is non-null so the span yields an empty,
+    // non-null String); any other return means not found (null String).
+    if (Z_LocalStorage_Get(originHashHi, originHashLo, keyUtf8.data(), keyUtf8.length(), buf, sizeof(buf), &usedLen) == 0)
+        return String::fromUTF8(std::span { buf, usedLen });
     return String();
 }
 
@@ -224,7 +232,8 @@ HashMap<String, String> ZSB::getAllData(uint64_t originHashHi, uint64_t originHa
 
 void ZSB::removeData(uint64_t originHashHi, uint64_t originHashLo, const String& key)
 {
-    Z_LocalStorage_Delete(originHashHi, originHashLo, key.utf8().data());
+    auto keyUtf8 = key.utf8();
+    Z_LocalStorage_Delete(originHashHi, originHashLo, keyUtf8.data(), keyUtf8.length());
 }
 
 void ZSB::clearData(uint64_t originHashHi, uint64_t originHashLo)

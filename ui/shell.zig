@@ -356,6 +356,10 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     // 3. ZG_DestroyWindow(win) runs last (destroys Wayland window/wl_display)
     const window = if (!headless) zgraphics.ZG_CreateWindow(width, height) else null;
     defer if (window) |win| zgraphics.ZG_DestroyWindow(win);
+    // z-graphics falls back to a headless surface (window == null) when no
+    // display is available even without --headless; gate pacing/crash checks
+    // on the actual window state so such limited runs are not unpaced.
+    const effective_headless = headless or window == null;
 
     const surface = zgraphics.ZG_CreateSurface(window, width, height) orelse {
         std.debug.print("[ZAWRA-SHELL] ERROR: Failed to create graphics surface\n", .{});
@@ -464,7 +468,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         wpe.pumpEvents();
         telemetry.recordPump(getMonotonicNs() - pump_start_ns);
 
-        if (headless and wpe.hasWebProcessCrashed()) {
+        if (effective_headless and wpe.hasWebProcessCrashed()) {
             std.debug.print("[ZAWRA-SHELL] Headless WPEWebProcess crashed; stopping frame loop.\n", .{});
             break;
         }
@@ -538,7 +542,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         // headless limited runs too — without vsync the headless loop would
         // otherwise busy-spin (100k+ fps) and exit before the WebProcess
         // finishes startup/page load, making --frames meaningless.
-        if (!is_limited or headless) {
+        if (!is_limited or effective_headless) {
             const frame_budget_ns: i64 = 16 * 1000 * 1000;
             while (true) {
                 const elapsed = getMonotonicNs() - frame_start_ns;
@@ -554,7 +558,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     // Limited (smoke/frames) headless runs can finish the frame budget before the
     // supervisor callback for a WebProcess crash is pumped; grace-poll briefly so
     // a crash landing right at loop exit is not masked by a clean exit code.
-    if (headless and is_limited) {
+    if (effective_headless and is_limited) {
         const grace_deadline_ns = getMonotonicNs() + 1_000_000_000;
         while (getMonotonicNs() < grace_deadline_ns and !wpe.hasWebProcessCrashed()) {
             wpe.pumpEvents();
@@ -565,7 +569,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
 
     shell_state.saveSession();
     std.debug.print("[ZAWRA-SHELL] Frame loop finished after {} frames.\n", .{frame_count});
-    if (headless and wpe.hasWebProcessCrashed()) {
+    if (effective_headless and wpe.hasWebProcessCrashed()) {
         const reason_code: i64 = if (wpe.getLastWebProcessTerminationReason()) |r| r else -1;
         const sig_code: i64 = if (wpe.getLastSupervisorSignal()) |s| s else -1;
         const exit_code: i64 = if (wpe.getLastSupervisorExitCode()) |c| c else -1;

@@ -1366,12 +1366,18 @@ IDBError Z_IDBStore::openCursor(const IDBResourceIdentifier&, const IDBCursorInf
 
     bool isForward = info.cursorDirection() == IndexedDB::CursorDirection::Next || info.cursorDirection() == IndexedDB::CursorDirection::Nextunique;
 
+    // Keep records in ascending (key, primaryKey) order for every direction
+    // (the scan helpers already return them sorted that way; sort again with
+    // the primary-key tie-break so equal index keys keep a stable order).
+    // Direction is expressed only by the starting index below and by
+    // iterateCursor() stepping the index up (forward) or down (reverse).
+    // Reversing the array here as well would double-reverse a 'prev' cursor:
+    // it would start at the smallest key and iterate ascending.
     std::sort(records.begin(), records.end(), [](const auto& a, const auto& b) {
-        return std::get<0>(a) < std::get<0>(b);
+        if (std::get<0>(a) != std::get<0>(b))
+            return std::get<0>(a) < std::get<0>(b);
+        return std::get<1>(a) < std::get<1>(b);
     });
-
-    if (!isForward)
-        std::reverse(records.begin(), records.end());
 
     buildCursorRecords(records, cursorState->keys, cursorState->primaryKeys, cursorState->values);
 
@@ -1424,54 +1430,72 @@ IDBError Z_IDBStore::iterateCursor(const IDBResourceIdentifier&, const IDBResour
 
     uint64_t advanceCount = data.count ? data.count : 1;
 
-    auto advanceOne = [&]() -> bool {
-        for (uint64_t step = 0; step < advanceCount; ++step) {
-            if (isForward)
-                ++cursor.currentIndex;
-            else
-                --cursor.currentIndex;
+    // Records are stored ascending by (key, primaryKey). One step moves the
+    // index in the travel direction; for unique cursors it then keeps moving
+    // while the landed key duplicates the already-visited neighbour (the
+    // previous index forward, the next index in reverse), so a step always
+    // lands on the first record of the next distinct key in that direction.
+    auto stepOne = [&]() -> bool {
+        if (isForward)
+            ++cursor.currentIndex;
+        else
+            --cursor.currentIndex;
+
+        if (cursor.currentIndex < 0 || cursor.currentIndex >= static_cast<int64_t>(cursor.keys.size())) {
+            cursor.done = true;
+            return false;
+        }
+
+        if (isUnique) {
+            while (cursor.currentIndex >= 0 && cursor.currentIndex < static_cast<int64_t>(cursor.keys.size())) {
+                bool duplicate = false;
+                if (isForward && cursor.currentIndex > 0)
+                    duplicate = cursor.keys[cursor.currentIndex] == cursor.keys[cursor.currentIndex - 1];
+                else if (!isForward && cursor.currentIndex + 1 < static_cast<int64_t>(cursor.keys.size()))
+                    duplicate = cursor.keys[cursor.currentIndex] == cursor.keys[cursor.currentIndex + 1];
+
+                if (!duplicate)
+                    break;
+
+                if (isForward)
+                    ++cursor.currentIndex;
+                else
+                    --cursor.currentIndex;
+            }
 
             if (cursor.currentIndex < 0 || cursor.currentIndex >= static_cast<int64_t>(cursor.keys.size())) {
                 cursor.done = true;
                 return false;
             }
-
-            if (isUnique) {
-                while (cursor.currentIndex >= 0 && cursor.currentIndex < static_cast<int64_t>(cursor.keys.size())) {
-                    bool duplicate = false;
-                    if (isForward && cursor.currentIndex > 0)
-                        duplicate = cursor.keys[cursor.currentIndex] == cursor.keys[cursor.currentIndex - 1];
-                    else if (!isForward && cursor.currentIndex + 1 < static_cast<int64_t>(cursor.keys.size()))
-                        duplicate = cursor.keys[cursor.currentIndex] == cursor.keys[cursor.currentIndex + 1];
-
-                    if (!duplicate)
-                        break;
-
-                    if (isForward)
-                        ++cursor.currentIndex;
-                    else
-                        --cursor.currentIndex;
-                }
-
-                if (cursor.currentIndex < 0 || cursor.currentIndex >= static_cast<int64_t>(cursor.keys.size())) {
-                    cursor.done = true;
-                    return false;
-                }
-            }
         }
         return true;
     };
 
-    if (!advanceOne())
-        return IDBError { };
+    auto advanceOne = [&]() -> bool {
+        for (uint64_t step = 0; step < advanceCount; ++step) {
+            if (!stepOne())
+                return false;
+        }
+        return true;
+    };
 
+    if (!advanceOne()) {
+        outResult = IDBGetResult();
+        return IDBError { };
+    }
+
+    // Key seeks step one record at a time (not advanceCount): the client
+    // never supplies both a key and a count (continue(key)/continuePrimaryKey
+    // pass count 0), and stepping by count here could jump past the target.
+    // cmp is sign() of (current key vs target key), so forward seeks land on
+    // the first key >= target and reverse seeks on the first key <= target.
     if (!data.keyData.isNull()) {
         while (!cursor.done) {
             auto cmp = cursor.keys[cursor.currentIndex] <=> data.keyData;
             if ((isForward && cmp >= 0) || (!isForward && cmp <= 0))
                 break;
 
-            if (!advanceOne())
+            if (!stepOne())
                 break;
         }
     }
@@ -1485,7 +1509,7 @@ IDBError Z_IDBStore::iterateCursor(const IDBResourceIdentifier&, const IDBResour
             if ((isForward && cmp >= 0) || (!isForward && cmp <= 0))
                 break;
 
-            if (!advanceOne())
+            if (!stepOne())
                 break;
         }
     }

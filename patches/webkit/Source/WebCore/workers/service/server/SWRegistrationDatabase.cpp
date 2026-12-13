@@ -229,6 +229,25 @@ static std::optional<Vector<uint8_t>> hexDecode(const String& hex)
     return bytes;
 }
 
+static String hexEncodeUTF8(const String& value)
+{
+    auto utf8 = value.utf8();
+    return hexEncode(std::span { reinterpret_cast<const uint8_t*>(utf8.data()), utf8.length() });
+}
+
+static std::optional<String> hexDecodeUTF8(const String& hex)
+{
+    auto bytes = hexDecode(hex);
+    if (!bytes)
+        return std::nullopt;
+    if (bytes->isEmpty())
+        return emptyString();
+    auto decoded = String::fromUTF8(bytes->span());
+    if (decoded.isNull())
+        return std::nullopt;
+    return decoded;
+}
+
 template<typename T>
 static String encodePersistenceHex(const T& value)
 {
@@ -510,28 +529,38 @@ std::optional<Vector<ServiceWorkerContextData>> SWRegistrationDatabase::importRe
 #endif
 
     // Retrieve registrations stored via BrowserDB bridge.
-    // Z_SWReg_GetAll returns a JSON array of record strings with no escaping
-    // (record fields never contain '"' or '\'). Pipe-separated record format:
-    //   key | protocolHostAndPort | scopePath | scriptURL | workerType
-    //   | updateViaCache | lastUpdateCheckTime | hex(referrerPolicy)
-    //   | hex(contentSecurityPolicy) | hex(crossOriginEmbedderPolicy)
-    //   | hex(certificateInfo) | hex(navigationPreloadState)
+    // Z_SWReg_GetAll_Dynamic returns a heap-allocated JSON array of record
+    // strings with no escaping (URL/key fields are hex-encoded so '|', '"',
+    // and '\' cannot corrupt framing). Pipe-separated record format:
+    //   hex(key) | hex(protocolHostAndPort) | hex(scopePath) | hex(scriptURL)
+    //   | workerType | updateViaCache | lastUpdateCheckTime
+    //   | hex(referrerPolicy) | hex(contentSecurityPolicy)
+    //   | hex(crossOriginEmbedderPolicy) | hex(certificateInfo)
+    //   | hex(navigationPreloadState)
     //   | hex(scriptResourceMap without sources) | hex(routes)
+    // Legacy unencoded URL/key fields are accepted on read for compatibility.
     // Records written before the extended format have only the first five
     // fields; missing fields fall back to defaults.
     Vector<ServiceWorkerContextData> registrations;
     {
-        uint8_t bridgeBuf[65536];
-        uint32_t bridgeWritten = 0;
-        int bridgeResult = ZSWRegBridge::getAll(bridgeBuf, sizeof(bridgeBuf), &bridgeWritten);
+        uint8_t* bridgeBuf = nullptr;
+        size_t bridgeLen = 0;
+        int bridgeResult = ZSWRegBridge::getAllDynamic(&bridgeBuf, &bridgeLen);
         if (bridgeResult != 0) {
-            RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: BrowserDB bridge getAll failed (%d)", bridgeResult);
+            if (bridgeBuf)
+                ZSWRegBridge::freeBuffer(bridgeBuf, bridgeLen);
+            RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: BrowserDB bridge getAllDynamic failed (%d)", bridgeResult);
             return std::nullopt;
         }
-        if (bridgeWritten >= sizeof(bridgeBuf))
-            RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: BrowserDB bridge data may be truncated at %u bytes", bridgeWritten);
 
-        auto bridgeString = String::fromUTF8(std::span<const char> { reinterpret_cast<const char*>(bridgeBuf), bridgeWritten });
+        String bridgeString;
+        if (bridgeBuf && bridgeLen)
+            bridgeString = String::fromUTF8(std::span<const char> { reinterpret_cast<const char*>(bridgeBuf), bridgeLen });
+        else
+            bridgeString = "[]"_s;
+        if (bridgeBuf)
+            ZSWRegBridge::freeBuffer(bridgeBuf, bridgeLen);
+
         if (bridgeString.isNull()) {
             RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: BrowserDB bridge data is not valid UTF-8");
             return std::nullopt;
@@ -572,15 +601,22 @@ std::optional<Vector<ServiceWorkerContextData>> SWRegistrationDatabase::importRe
                 continue;
             }
 
-            auto key = ServiceWorkerRegistrationKey::fromDatabaseKey(fields[0]);
+            auto decodeField = [](const String& field) -> String {
+                if (auto decoded = hexDecodeUTF8(field))
+                    return *decoded;
+                return field;
+            };
+
+            auto keyField = decodeField(fields[0]);
+            auto key = ServiceWorkerRegistrationKey::fromDatabaseKey(keyField);
             if (!key) {
-                RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: failed to decode registration key '%s'", fields[0].utf8().data());
+                RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: failed to decode registration key '%s'", keyField.utf8().data());
                 continue;
             }
 
-            auto originURL = URL { fields[1] };
-            auto scopeURL = URL { originURL, fields[2] };
-            auto scriptURL = URL { fields[3] };
+            auto originURL = URL { decodeField(fields[1]) };
+            auto scopeURL = URL { originURL, decodeField(fields[2]) };
+            auto scriptURL = URL { decodeField(fields[3]) };
             auto workerTypeValue = parseInteger<int>(StringView { fields[4] });
             if (!originURL.isValid() || !scopeURL.isValid() || !scriptURL.isValid() || !workerTypeValue || (*workerTypeValue != 0 && *workerTypeValue != 1)) {
                 RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: invalid registration record '%s'", recordString.utf8().data());
@@ -588,8 +624,8 @@ std::optional<Vector<ServiceWorkerContextData>> SWRegistrationDatabase::importRe
             }
             auto workerType = static_cast<WorkerType>(*workerTypeValue);
 
-            if (key->topOrigin() != SecurityOriginData::fromURL(scopeURL)) {
-                RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: inconsistent registration in record '%s'", recordString.utf8().data());
+            if (key->scope() != scopeURL) {
+                RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: inconsistent registration scope in record '%s'", recordString.utf8().data());
                 continue;
             }
 
@@ -710,10 +746,10 @@ std::optional<Vector<ServiceWorkerScripts>> SWRegistrationDatabase::updateRegist
         scriptStorage().clear(registration);
 #endif
 
-    // Delete registrations via BrowserDB bridge
+    // Delete registrations via BrowserDB bridge (keyed by toDatabaseKey())
     for (auto& registration : registrationsToDelete) {
-        auto scopeStr = registration.scope().string().utf8();
-        ZSWRegBridge::deleteRegistration(reinterpret_cast<const uint8_t*>(scopeStr.data()), scopeStr.length());
+        auto dbKeyStr = registration.toDatabaseKey().utf8();
+        ZSWRegBridge::deleteRegistration(reinterpret_cast<const uint8_t*>(dbKeyStr.data()), dbKeyStr.length());
         scriptStorage().clear(registration);
     }
 
@@ -761,19 +797,18 @@ std::optional<Vector<ServiceWorkerScripts>> SWRegistrationDatabase::updateRegist
 #endif
 
     // Store registrations via BrowserDB bridge. Pipe-separated record format;
-    // fields after workerType are hex-encoded Persistence blobs (see
-    // importRegistrations() for the full layout). Bridge keys and values must
-    // not contain '"' or '\', which holds for URLs and hex digits.
+    // URL/key fields are hex-encoded UTF-8 and fields after workerType are
+    // hex-encoded Persistence blobs (see importRegistrations() for full layout).
     for (auto&& data : registrationsToUpdate) {
-        auto scopeStr = data.registration.scopeURL.string().utf8();
+        auto dbKeyStr = data.registration.key.toDatabaseKey().utf8();
         StringBuilder storeBuilder;
-        storeBuilder.append(data.registration.key.toDatabaseKey());
+        storeBuilder.append(hexEncodeUTF8(data.registration.key.toDatabaseKey()));
         storeBuilder.append('|');
-        storeBuilder.append(data.registration.scopeURL.protocolHostAndPort());
+        storeBuilder.append(hexEncodeUTF8(data.registration.scopeURL.protocolHostAndPort()));
         storeBuilder.append('|');
-        storeBuilder.append(data.registration.scopeURL.path().toString());
+        storeBuilder.append(hexEncodeUTF8(data.registration.scopeURL.path().toString()));
         storeBuilder.append('|');
-        storeBuilder.append(data.scriptURL.string());
+        storeBuilder.append(hexEncodeUTF8(data.scriptURL.string()));
         storeBuilder.append('|');
         storeBuilder.append(String::number(static_cast<int>(data.workerType)));
         storeBuilder.append('|');
@@ -795,9 +830,13 @@ std::optional<Vector<ServiceWorkerScripts>> SWRegistrationDatabase::updateRegist
         storeBuilder.append('|');
         storeBuilder.append(encodePersistenceHex(data.routes));
         auto storeData = storeBuilder.toString().utf8();
-        ZSWRegBridge::storeRegistration(
-            reinterpret_cast<const uint8_t*>(scopeStr.data()), scopeStr.length(),
+        int storeResult = ZSWRegBridge::storeRegistration(
+            reinterpret_cast<const uint8_t*>(dbKeyStr.data()), dbKeyStr.length(),
             reinterpret_cast<const uint8_t*>(storeData.data()), storeData.length());
+        if (storeResult != 0) {
+            RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::updateRegistrations: BrowserDB bridge storeRegistration failed (%d)", storeResult);
+            return std::nullopt;
+        }
     }
 
     for (auto& registrationKey : registrationsToDelete)

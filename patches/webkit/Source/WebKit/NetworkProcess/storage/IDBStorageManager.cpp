@@ -43,8 +43,9 @@
 
 extern "C" {
 // BrowserDB-backed IndexedDB registry enumeration (see Z_IDBStore).
-// Buffer format: repeated (u32le name_len, name, u64le version).
-int32_t Z_IDB_ListDatabases(uint8_t** out_ptr, size_t* out_len);
+// Filtered to exact topOrigin|clientOrigin prefix; buffer format:
+// repeated (u32le name_len, name, u64le version).
+int32_t Z_IDB_ListDatabases(const uint8_t* top_origin, size_t top_origin_len, const uint8_t* client_origin, size_t client_origin_len, uint8_t** out_ptr, size_t* out_len);
 void Z_Free_Buffer(uint8_t* ptr, size_t len);
 }
 
@@ -296,34 +297,67 @@ Vector<WebCore::IDBDatabaseNameAndVersion> IDBStorageManager::getAllDatabaseName
         }
     }
 
-    // Enumerate persisted databases from the BrowserDB registry
-    // ("zawra_idb_registry:" keys written by Z_IDBStore). The SQLite
-    // on-disk enumeration is inert under the zero-SQLite policy, and
-    // the FFI result is origin/directory-agnostic: m_path is not used
-    // to filter it (all registered databases are returned).
-    // Buffer format: repeated (u32le name_len, name, u64le version).
-    uint8_t* buf = nullptr;
-    size_t bufLen = 0;
-    if (Z_IDB_ListDatabases(&buf, &bufLen) == 0 && buf) {
-        const uint8_t* data = buf;
-        const uint8_t* const end = buf + bufLen;
-        while (end - data >= 4 + 8) {
-            uint32_t nameLen = 0;
-            std::memcpy(&nameLen, data, sizeof(nameLen));
-            data += sizeof(nameLen);
-            if (nameLen > static_cast<size_t>(end - data) - 8)
-                break;
-            String name = String::fromUTF8(std::span { data, static_cast<size_t>(nameLen) });
-            data += nameLen;
-            uint64_t version = 0;
-            std::memcpy(&version, data, sizeof(version));
-            data += sizeof(version);
-
-            if (name.isNull() || !seenNames.add(name).isNewEntry)
-                continue;
-            result.append(WebCore::IDBDatabaseNameAndVersion { WTF::move(name), version });
+    // Enumerate persisted databases for this ClientOrigin from the BrowserDB
+    // registry ("zawra_idb_registry:<topOrigin>|<clientOrigin>|" keys written
+    // by Z_IDBStore). Derive topOrigin and clientOrigin database identifiers
+    // from m_path (layout: <root>/v1/<topId> for first-party or
+    // <root>/v1/<topId>/<clientId> for third-party), falling back to an open
+    // database's identifier when present. Never enumerate cross-origin.
+    String topOriginId;
+    String clientOriginId;
+    if (!m_path.isEmpty()) {
+        Vector<String> pathParts;
+        for (auto part : m_path.split('/')) {
+            if (!part.isEmpty())
+                pathParts.append(part);
         }
-        Z_Free_Buffer(buf, bufLen);
+        if (!pathParts.isEmpty()) {
+            const auto& lastPart = pathParts.last();
+            if (WebCore::SecurityOriginData::fromDatabaseIdentifier(lastPart)) {
+                clientOriginId = lastPart;
+                if (pathParts.size() >= 2 && WebCore::SecurityOriginData::fromDatabaseIdentifier(pathParts[pathParts.size() - 2]))
+                    topOriginId = pathParts[pathParts.size() - 2];
+                else
+                    topOriginId = lastPart;
+            }
+        }
+    }
+    if ((topOriginId.isEmpty() || clientOriginId.isEmpty()) && !m_databases.isEmpty()) {
+        const auto& origin = m_databases.begin()->key.origin();
+        topOriginId = origin.topOrigin.databaseIdentifier();
+        clientOriginId = origin.clientOrigin.databaseIdentifier();
+    }
+
+    // Buffer format: repeated (u32le name_len, name, u64le version).
+    if (!m_path.isEmpty() && !topOriginId.isEmpty() && !clientOriginId.isEmpty()) {
+        auto topUtf8 = topOriginId.utf8();
+        auto clientUtf8 = clientOriginId.utf8();
+        uint8_t* buf = nullptr;
+        size_t bufLen = 0;
+        if (Z_IDB_ListDatabases(
+                reinterpret_cast<const uint8_t*>(topUtf8.data()), topUtf8.length(),
+                reinterpret_cast<const uint8_t*>(clientUtf8.data()), clientUtf8.length(),
+                &buf, &bufLen) == 0 && buf) {
+            const uint8_t* data = buf;
+            const uint8_t* const end = buf + bufLen;
+            while (end - data >= 4 + 8) {
+                uint32_t nameLen = 0;
+                std::memcpy(&nameLen, data, sizeof(nameLen));
+                data += sizeof(nameLen);
+                if (nameLen > static_cast<size_t>(end - data) - 8)
+                    break;
+                String name = String::fromUTF8(std::span { data, static_cast<size_t>(nameLen) });
+                data += nameLen;
+                uint64_t version = 0;
+                std::memcpy(&version, data, sizeof(version));
+                data += sizeof(version);
+
+                if (name.isNull() || !seenNames.add(name).isNewEntry)
+                    continue;
+                result.append(WebCore::IDBDatabaseNameAndVersion { WTF::move(name), version });
+            }
+            Z_Free_Buffer(buf, bufLen);
+        }
     }
 
     return result;

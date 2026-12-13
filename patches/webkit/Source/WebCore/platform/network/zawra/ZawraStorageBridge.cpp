@@ -12,6 +12,7 @@ extern "C" {
     // Length-based: keys/values may contain embedded NUL (U+0000).
     int32_t Z_LocalStorage_Put(uint64_t hi, uint64_t lo, const char* key, size_t key_len, const char* value, size_t value_len);
     int32_t Z_LocalStorage_Get(uint64_t hi, uint64_t lo, const char* key, size_t key_len, char* out_buf, size_t out_buf_len, size_t* out_len_used);
+    int32_t Z_LocalStorage_Get_Dynamic(uint64_t hi, uint64_t lo, const char* key, size_t key_len, char** out_ptr, size_t* out_len);
     int32_t Z_LocalStorage_GetAll_Dynamic(uint64_t origin_hash_hi, uint64_t origin_hash_lo, char** out_ptr, size_t* out_len);
     void Z_Free_Buffer(uint8_t* ptr, size_t len);
     int32_t Z_LocalStorage_Delete(uint64_t hi, uint64_t lo, const char* key, size_t key_len);
@@ -183,13 +184,24 @@ void ZSB::storeDataWithTTL(uint64_t originHashHi, uint64_t originHashLo, const S
 String ZSB::getData(uint64_t originHashHi, uint64_t originHashLo, const String& key)
 {
     auto keyUtf8 = key.utf8();
-    char buf[131072];
-    size_t usedLen = 0;
+    char* buf = nullptr;
+    size_t bufLen = 0;
     // NS_OK (0) signals found — including a legitimately empty value
-    // (usedLen == 0, buf is non-null so the span yields an empty,
-    // non-null String); any other return means not found (null String).
-    if (Z_LocalStorage_Get(originHashHi, originHashLo, keyUtf8.data(), keyUtf8.length(), buf, sizeof(buf), &usedLen) == 0)
-        return String::fromUTF8(std::span { buf, usedLen });
+    // (buf == nullptr, bufLen == 0 -> emptyString(), non-null); any other
+    // return means not found (null String). Dynamically allocated so values
+    // larger than 128 KiB are not truncated.
+    if (Z_LocalStorage_Get_Dynamic(originHashHi, originHashLo, keyUtf8.data(), keyUtf8.length(), &buf, &bufLen) == 0) {
+        if (!buf || !bufLen) {
+            if (buf)
+                Z_Free_Buffer(reinterpret_cast<uint8_t*>(buf), bufLen);
+            return emptyString();
+        }
+        String result = String::fromUTF8(std::span { buf, bufLen });
+        Z_Free_Buffer(reinterpret_cast<uint8_t*>(buf), bufLen);
+        return result;
+    }
+    if (buf)
+        Z_Free_Buffer(reinterpret_cast<uint8_t*>(buf), bufLen);
     return String();
 }
 

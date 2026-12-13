@@ -883,6 +883,54 @@ pub unsafe extern "C" fn Z_LocalStorage_GetAll(
     }
 }
 
+/// Get all localStorage items for an origin (dynamically allocated).
+///
+/// Same wire format as `Z_LocalStorage_GetAll` —
+///   u32le total_len, then entries of (u32le key_len, key, u32le value_len, value)
+/// — but returned in a heap-allocated buffer via `*out_ptr`/`*out_len`
+/// with no size cap, so origins larger than a fixed caller buffer are
+/// not silently truncated. Free with `Z_Free_Buffer`.
+///
+/// # Safety
+/// `out_ptr` and `out_len` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Z_LocalStorage_GetAll_Dynamic(
+    origin_hash_hi: u64,
+    origin_hash_lo: u64,
+    out_ptr:        *mut *mut c_char,
+    out_len:        *mut usize,
+) -> i32 {
+    if out_ptr.is_null() || out_len.is_null() { return NS_ERROR_INVALID_ARG; }
+    unsafe {
+        *out_ptr = std::ptr::null_mut();
+        *out_len = 0;
+    }
+    let origin_hash = ((origin_hash_hi as u128) << 64) | (origin_hash_lo as u128);
+    match db!().localstore().get_by_origin(origin_hash) {
+        Err(_) => NS_ERROR_FAILURE,
+        Ok(entries) => {
+            let mut payload: Vec<u8> = Vec::new();
+            for e in entries {
+                payload.extend_from_slice(&(e.key.len() as u32).to_le_bytes());
+                payload.extend_from_slice(e.key.as_bytes());
+                payload.extend_from_slice(&(e.value.len() as u32).to_le_bytes());
+                payload.extend_from_slice(e.value.as_bytes());
+            }
+            let total = payload.len() as u32;
+            let mut buf: Vec<u8> = Vec::with_capacity(4 + payload.len());
+            buf.extend_from_slice(&total.to_le_bytes());
+            buf.extend_from_slice(&payload);
+            let mut boxed = buf.into_boxed_slice();
+            unsafe {
+                *out_len = boxed.len();
+                *out_ptr = boxed.as_mut_ptr() as *mut c_char;
+            }
+            std::mem::forget(boxed);
+            NS_OK
+        }
+    }
+}
+
 /// Write a localStorage item.
 ///
 /// Length-based (not NUL-terminated): keys/values may contain embedded
@@ -1547,6 +1595,66 @@ pub unsafe extern "C" fn Z_IDBStore_ScanPrefix_Dynamic(
                 buf.extend_from_slice(key);
                 buf.extend_from_slice(&val_len_32.to_le_bytes());
                 buf.extend_from_slice(value);
+            }
+            let mut boxed = buf.into_boxed_slice();
+            unsafe {
+                *out_ptr = boxed.as_mut_ptr();
+                *out_len = boxed.len();
+            }
+            std::mem::forget(boxed);
+            NS_OK
+        }
+    }
+}
+
+/// List all registered IndexedDB databases.
+///
+/// Scans the binarystore prefix `zawra_idb_registry:` — keys are
+/// `prefix + topOriginDbId + "|" + clientOriginDbId + "|" + dbName`
+/// and values are the database version as u64le (see `Z_IDBStore`).
+/// Returns a heap-allocated buffer of repeated
+/// `(u32le name_len, name, u64le version)` tuples via `*out_ptr`/`*out_len`
+/// (null/0 when no databases are registered). Free with `Z_Free_Buffer`.
+///
+/// # Safety
+/// `out_ptr` and `out_len` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Z_IDB_ListDatabases(
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if out_ptr.is_null() || out_len.is_null() {
+        return NS_ERROR_INVALID_ARG;
+    }
+    unsafe {
+        *out_ptr = std::ptr::null_mut();
+        *out_len = 0;
+    }
+    let prefix = b"zawra_idb_registry:";
+    match db!().binarystore().scan_prefix(prefix) {
+        Err(_) => NS_ERROR_FAILURE,
+        Ok(entries) => {
+            let mut buf: Vec<u8> = Vec::new();
+            for (key, value) in &entries {
+                let Some(rest) = key.strip_prefix(prefix) else {
+                    continue;
+                };
+                // Name follows the last '|' (top|client|name fields).
+                let Some(sep) = rest.iter().rposition(|&b| b == b'|') else {
+                    continue;
+                };
+                let name = &rest[sep + 1..];
+                let version = if value.len() >= 8 {
+                    u64::from_le_bytes(value[..8].try_into().unwrap())
+                } else {
+                    0
+                };
+                buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                buf.extend_from_slice(name);
+                buf.extend_from_slice(&version.to_le_bytes());
+            }
+            if buf.is_empty() {
+                return NS_OK;
             }
             let mut boxed = buf.into_boxed_slice();
             unsafe {

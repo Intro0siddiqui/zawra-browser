@@ -195,8 +195,13 @@ pub unsafe extern "C" fn Z_Init_Subsystems(profile_path: *const c_char) -> i32 {
         }
     };
 
-    std::env::set_var("ZAWRA_PROFILE_DIR", &profile_str);
-    std::env::set_var("ZAWRA_PROFILE", &profile_str);
+    // NOTE: ZAWRA_PROFILE_DIR / ZAWRA_PROFILE are owned by the process
+    // launchers (UIProcess main in src/bin/zawra.rs and the bundle
+    // launcher template in tools/package_release.sh), which export both
+    // before spawning auxiliary processes that inherit them. Do not
+    // set_var here: mutating the environment is UB once other threads
+    // are running, and Z_Init_Subsystems may run in already-threaded
+    // contexts (auxiliary processes inherit the exported values).
 
     let db_path: PathBuf = PathBuf::from(&profile_str).join("zawra_db");
     let db_path_str = match db_path.to_str() {

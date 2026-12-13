@@ -12,7 +12,8 @@ extern "C" {
     // Length-based: keys/values may contain embedded NUL (U+0000).
     int32_t Z_LocalStorage_Put(uint64_t hi, uint64_t lo, const char* key, size_t key_len, const char* value, size_t value_len);
     int32_t Z_LocalStorage_Get(uint64_t hi, uint64_t lo, const char* key, size_t key_len, char* out_buf, size_t out_buf_len, size_t* out_len_used);
-    int32_t Z_LocalStorage_GetAll(uint64_t origin_hash_hi, uint64_t origin_hash_lo, char* out_buf, size_t out_buf_len);
+    int32_t Z_LocalStorage_GetAll_Dynamic(uint64_t origin_hash_hi, uint64_t origin_hash_lo, char** out_ptr, size_t* out_len);
+    void Z_Free_Buffer(uint8_t* ptr, size_t len);
     int32_t Z_LocalStorage_Delete(uint64_t hi, uint64_t lo, const char* key, size_t key_len);
     int32_t Z_LocalStorage_Clear(uint64_t hi, uint64_t lo);
     int32_t Z_Storage_Flush();
@@ -195,13 +196,14 @@ String ZSB::getData(uint64_t originHashHi, uint64_t originHashLo, const String& 
 HashMap<String, String> ZSB::getAllData(uint64_t originHashHi, uint64_t originHashLo)
 {
     HashMap<String, String> items;
-    char buf[131072];
-    if (Z_LocalStorage_GetAll(originHashHi, originHashLo, buf, sizeof(buf)) == 0) {
+    char* buf = nullptr;
+    size_t bufLen = 0;
+    if (Z_LocalStorage_GetAll_Dynamic(originHashHi, originHashLo, &buf, &bufLen) == 0 && buf && bufLen >= sizeof(uint32_t)) {
         // Binary format: u32le total_len, then (u32le klen, key, u32le vlen, value)*
         uint32_t totalLen = 0;
         std::memcpy(&totalLen, buf, sizeof(totalLen));
         const uint8_t* data = reinterpret_cast<const uint8_t*>(buf + sizeof(uint32_t));
-        size_t remaining = std::min<size_t>(totalLen, sizeof(buf) - sizeof(uint32_t));
+        size_t remaining = std::min<size_t>(totalLen, bufLen - sizeof(uint32_t));
         auto readU32 = [&]() -> std::optional<uint32_t> {
             if (remaining < 4)
                 return std::nullopt;
@@ -227,6 +229,8 @@ HashMap<String, String> ZSB::getAllData(uint64_t originHashHi, uint64_t originHa
             items.add(WTF::move(key), WTF::move(value));
         }
     }
+    if (buf)
+        Z_Free_Buffer(reinterpret_cast<uint8_t*>(buf), bufLen);
     return items;
 }
 

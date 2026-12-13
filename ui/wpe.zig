@@ -1335,7 +1335,7 @@ fn makePath(path: []const u8) void {
 fn absolutizeProfilePath(out_buf: []u8, p: []const u8) []const u8 {
     if (p.len > 0 and p[0] == '/')
         return std.fmt.bufPrint(out_buf, "{s}", .{p}) catch "/tmp/zawra-profile";
-    var cwd_buf: [256]u8 = undefined;
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (std.c.getcwd(&cwd_buf, cwd_buf.len)) |cwd_ptr| {
         var cwd_len: usize = 0;
         while (cwd_len < cwd_buf.len and cwd_ptr[cwd_len] != 0) cwd_len += 1;

@@ -36,7 +36,17 @@
 #include <WebCore/SQLiteMemoryIDBBackingStore.h>
 #include <WebCore/Z_IDBStore.h>
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <span>
 #include <wtf/TZoneMalloc.h>
+
+extern "C" {
+// BrowserDB-backed IndexedDB registry enumeration (see Z_IDBStore).
+// Buffer format: repeated (u32le name_len, name, u64le version).
+int32_t Z_IDB_ListDatabases(uint8_t** out_ptr, size_t* out_len);
+void Z_Free_Buffer(uint8_t* ptr, size_t len);
+}
 
 namespace WebKit {
 
@@ -278,25 +288,42 @@ void IDBStorageManager::deleteDatabase(WebCore::IDBServer::IDBConnectionToClient
 Vector<WebCore::IDBDatabaseNameAndVersion> IDBStorageManager::getAllDatabaseNamesAndVersions()
 {
     Vector<WebCore::IDBDatabaseNameAndVersion> result;
-    HashSet<String> visitedDatabasePaths;
+    HashSet<String> seenNames;
     for (auto& database : m_databases.values()) {
-        auto path = database->filePath();
-        if (!path.isEmpty())
-            visitedDatabasePaths.add(path);
-
-        if (auto nameAndVersion = database->nameAndVersion())
-            result.append(WTF::move(*nameAndVersion));
+        if (auto nameAndVersion = database->nameAndVersion()) {
+            if (seenNames.add(nameAndVersion->name).isNewEntry)
+                result.append(WTF::move(*nameAndVersion));
+        }
     }
 
-    auto databaseIdentifiers = FileSystem::listDirectory(m_path);
-    for (auto identifier : databaseIdentifiers) {
-        auto databaseDirectory = FileSystem::pathByAppendingComponent(m_path, identifier);
-        auto databasePath = WebCore::IDBServer::SQLiteIDBBackingStore::fullDatabasePathForDirectory(databaseDirectory);
-        if (visitedDatabasePaths.contains(databasePath))
-            continue;
+    // Enumerate persisted databases from the BrowserDB registry
+    // ("zawra_idb_registry:" keys written by Z_IDBStore). The SQLite
+    // on-disk enumeration is inert under the zero-SQLite policy, and
+    // the FFI result is origin/directory-agnostic: m_path is not used
+    // to filter it (all registered databases are returned).
+    // Buffer format: repeated (u32le name_len, name, u64le version).
+    uint8_t* buf = nullptr;
+    size_t bufLen = 0;
+    if (Z_IDB_ListDatabases(&buf, &bufLen) == 0 && buf) {
+        const uint8_t* data = buf;
+        const uint8_t* const end = buf + bufLen;
+        while (end - data >= 4 + 8) {
+            uint32_t nameLen = 0;
+            std::memcpy(&nameLen, data, sizeof(nameLen));
+            data += sizeof(nameLen);
+            if (nameLen > static_cast<size_t>(end - data) - 8)
+                break;
+            String name = String::fromUTF8(std::span { data, static_cast<size_t>(nameLen) });
+            data += nameLen;
+            uint64_t version = 0;
+            std::memcpy(&version, data, sizeof(version));
+            data += sizeof(version);
 
-        if (auto nameAndVersion = WebCore::IDBServer::SQLiteIDBBackingStore::databaseNameAndVersionFromFile(databasePath))
-            result.append(WTF::move(*nameAndVersion));
+            if (name.isNull() || !seenNames.add(name).isNewEntry)
+                continue;
+            result.append(WebCore::IDBDatabaseNameAndVersion { WTF::move(name), version });
+        }
+        Z_Free_Buffer(buf, bufLen);
     }
 
     return result;

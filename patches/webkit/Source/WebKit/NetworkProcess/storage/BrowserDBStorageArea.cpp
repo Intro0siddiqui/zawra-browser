@@ -178,8 +178,9 @@ Expected<void, StorageError> BrowserDBStorageArea::clear(IPC::Connection::Unique
 {
     ASSERT(!isMainRunLoop());
 
-    if (m_cache && m_cache->isEmpty())
-        return makeUnexpected(StorageError::ItemNotFound);
+    // Note: an engaged-but-empty cache does not imply an empty database
+    // (the cache can be engaged empty by allItems() before hydration),
+    // so always clear the database below instead of short-circuiting.
 
     if (m_cache) {
         m_cache->clear();

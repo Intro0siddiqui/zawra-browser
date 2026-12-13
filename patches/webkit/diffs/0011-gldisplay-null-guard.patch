@@ -1,0 +1,24 @@
+--- a/Source/WebCore/platform/graphics/PlatformDisplay.h
++++ b/Source/WebCore/platform/graphics/PlatformDisplay.h
+@@ -26,6 +26,7 @@
+ #pragma once
+ 
+ #include "GLDisplay.h"
++#include <wtf/Assertions.h>
+ #include <wtf/Noncopyable.h>
+ #include <wtf/TZoneMalloc.h>
+ #include <wtf/TypeCasts.h>
+@@ -92,7 +93,12 @@
+     WEBCORE_EXPORT GLContext* sharingGLContext();
+     void clearGLContexts();
+     EGLDisplay eglDisplay() const;
+-    GLDisplay& glDisplay() const { return *m_eglDisplay.get(); }
++    GLDisplay& glDisplay() const
++    {
++        RELEASE_ASSERT(m_eglDisplay);
++        return *m_eglDisplay.get();
++    }
++    bool hasGLDisplay() const { return m_eglDisplay != nullptr; }
+     bool eglCheckVersion(int major, int minor) const;
+ 
+     const GLDisplay::Extensions& eglExtensions() const;

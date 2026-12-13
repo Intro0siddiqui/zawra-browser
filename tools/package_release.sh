@@ -247,6 +247,9 @@ if [ ! -x "\${LOADER}" ]; then
 fi
 export WEBKIT_EXEC_PATH="\${WEBKIT_EXEC_PATH:-\${DIR}/bin}"
 export WEBKIT_INJECTED_BUNDLE_PATH="\${WEBKIT_INJECTED_BUNDLE_PATH:-\${DIR}/lib}"
+if [ -d "\${DIR}/share/icu" ]; then
+    export ICU_DATA="\${DIR}/share/icu"
+fi
 if [ -x "\${LOADER}" ] && [ "\${ZAWRA_USE_HOST_LOADER:-0}" != "1" ]; then
     LIB_PATH="\${DIR}/lib:\${DIR}/lib/glibc\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
     exec "\${LOADER}" --library-path "\${LIB_PATH}" "\${SCRIPT_DIR}/.${name}.bin" "\$@"
@@ -351,6 +354,25 @@ if [[ ! -e "${LIB_DIR}/libWPEWebKit-2.0.so" ]]; then
     if [[ -n "${first_wpe}" ]]; then
         ln -sfn "$(basename "${first_wpe}")" "${LIB_DIR}/libWPEWebKit-2.0.so"
     fi
+fi
+
+# ------------------------------------------------------------------------------
+# 5b. Stage ICU data files
+# ------------------------------------------------------------------------------
+# libicudata.so is a ~14 KB stub on hosts that use external data archives;
+# without a reachable icudt*.dat, JSC VM creation aborts (intlAvailableTimeZoneEntries)
+# on hosts without system ICU data. Bundle every host dat archive found.
+ICU_DIR="${STAGE_DIR}/share/icu"
+mkdir -p "${ICU_DIR}"
+icu_data_found=0
+for dat in /usr/share/icu/*/icudt*l.dat; do
+    [[ -f "${dat}" ]] || continue
+    cp -f "${dat}" "${ICU_DIR}/"
+    echo "    + share/icu/$(basename "${dat}")"
+    icu_data_found=1
+done
+if [[ "${icu_data_found}" -ne 1 ]]; then
+    echo "Warning: no ICU data files found in /usr/share/icu/*/icudt*l.dat; bundled ICU may fail on hosts without system ICU data" >&2
 fi
 
 # ------------------------------------------------------------------------------
@@ -570,6 +592,9 @@ export WPE_PATH="${BUNDLE_DIR}/lib"
 export ZAWRA_WPE_LIB_PATH="${BUNDLE_DIR}/lib/libWPEWebKit-2.0.so"
 export WEBKIT_EXEC_PATH="${BUNDLE_DIR}/bin"
 export WEBKIT_INJECTED_BUNDLE_PATH="${BUNDLE_DIR}/lib"
+if [[ -d "${BUNDLE_DIR}/share/icu" ]]; then
+    export ICU_DATA="${BUNDLE_DIR}/share/icu"
+fi
 export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
 export WEBKIT_SKIA_ENABLE_CPU_RENDERING="${WEBKIT_SKIA_ENABLE_CPU_RENDERING:-1}"
 

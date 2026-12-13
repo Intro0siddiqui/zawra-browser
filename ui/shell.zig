@@ -359,7 +359,12 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     // z-graphics falls back to a headless surface (window == null) when no
     // display is available even without --headless; gate pacing/crash checks
     // on the actual window state so such limited runs are not unpaced.
-    const effective_headless = headless or window == null;
+    // A non-null window with a null Wayland display handle is headless too:
+    // wpe.init derives is_headless_mode from wl_display == null, so
+    // auto-headless (no --headless flag) must take the identical headless
+    // path as explicit --headless whenever wl_display is unavailable.
+    const wl_display_probe = if (window) |win| zgraphics.ZG_GetWaylandDisplay(win) else null;
+    const effective_headless = headless or window == null or wl_display_probe == null;
 
     const surface = zgraphics.ZG_CreateSurface(window, width, height) orelse {
         std.debug.print("[ZAWRA-SHELL] ERROR: Failed to create graphics surface\n", .{});
@@ -370,7 +375,10 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
 
     var shell_state = try state_mod.ShellState.init(allocator, width, height);
     defer shell_state.deinit();
-    shell_state.headless = headless;
+    // Layout reads shell_state.headless (sidebar width / viewport rect),
+    // so it must track the effective mode, not just the CLI flag:
+    // auto-headless runs get the same (0,0,W,H) viewport as --headless.
+    shell_state.headless = effective_headless;
     shell_state.recomputeLayout();
 
     var ui_renderer = try renderer_mod.UIRenderer.init(allocator, surface);
@@ -402,7 +410,8 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     const sub_x: i32 = 260;
     const sub_y: i32 = 0;
 
-    if (window) |win| {
+    if (window != null and wl_display_probe != null) {
+        const win = window.?;
         const wl_disp = zgraphics.ZG_GetWaylandDisplay(win);
         const wl_surf = zgraphics.ZG_GetWaylandSurface(win);
         const wl_subcomp = zgraphics.ZG_GetWaylandSubcompositor(win);

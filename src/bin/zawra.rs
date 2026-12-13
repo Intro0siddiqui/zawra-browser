@@ -1,6 +1,7 @@
 //! Zawra Browser — Main Entry Point
 
 unsafe extern "C" {
+    fn Zawra_UI_PrewarmFontconfigCache();
     fn Zawra_UI_Run(argc: std::ffi::c_int, argv: *const *const std::ffi::c_char) -> std::ffi::c_int;
     fn hajr_trace_set_process_kind(kind: u8);
 }
@@ -98,6 +99,12 @@ fn main() {
     }
 
     eprintln!("[zawra] Profile: {}", profile);
+
+    // Pre-warm the WebProcess-private Fontconfig cache while single-threaded
+    // (before bootstrap_zawra spawns worker threads, as setenv/unsetenv are not thread-safe).
+    unsafe {
+        Zawra_UI_PrewarmFontconfigCache();
+    }
 
     // Bootstrap z-net + BrowserDB
     if !launcher::bootstrap_zawra(&profile) {

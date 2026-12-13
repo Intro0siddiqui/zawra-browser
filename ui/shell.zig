@@ -354,7 +354,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     // 1. wpe.deinit() runs first (unmaps/unrefs WPE WebView & display while surface/wl_display are alive)
     // 2. ZG_DestroySurface(surface) runs second (destroys Vulkan surface/swapchain before window)
     // 3. ZG_DestroyWindow(win) runs last (destroys Wayland window/wl_display)
-    const window = if (!headless) zgraphics.ZG_CreateWindow(width, height) else null;
+    var window = if (!headless) zgraphics.ZG_CreateWindow(width, height) else null;
     defer if (window) |win| zgraphics.ZG_DestroyWindow(win);
     // z-graphics falls back to a headless surface (window == null) when no
     // display is available even without --headless; gate pacing/crash checks
@@ -365,6 +365,12 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     // path as explicit --headless whenever wl_display is unavailable.
     const wl_display_probe = if (window) |win| zgraphics.ZG_GetWaylandDisplay(win) else null;
     const effective_headless = headless or window == null or wl_display_probe == null;
+    if (effective_headless) {
+        if (window) |win| {
+            zgraphics.ZG_DestroyWindow(win);
+            window = null;
+        }
+    }
 
     const surface = zgraphics.ZG_CreateSurface(window, width, height) orelse {
         std.debug.print("[ZAWRA-SHELL] ERROR: Failed to create graphics surface\n", .{});
@@ -484,25 +490,27 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
 
         // 2. Poll Wayland window events (only if WPE is not initialized)
         // Once WPE is initialized, WPEDisplayWayland's GSource is the sole reader/dispatcher on wl_display
-        if (window) |win| {
-            const wl_start_ns = getMonotonicNs();
-            if (!wpe.isInitialized()) {
-                zgraphics.ZG_PollEvents(win);
-            } else {
-                zgraphics.ZG_Flush(win);
-            }
-            if (zgraphics.ZG_ShouldClose(win)) {
-                std.debug.print("[ZAWRA-SHELL] Close requested by compositor (xdg_toplevel::close); exiting cleanly.\n", .{});
-                break;
-            }
-            telemetry.recordWl(getMonotonicNs() - wl_start_ns);
-            var new_w: u32 = 0;
-            var new_h: u32 = 0;
-            if (zgraphics.ZG_CheckWindowResize(win, &new_w, &new_h)) {
-                if (new_w > 0 and new_h > 0 and (new_w != shell_state.window_width or new_h != shell_state.window_height)) {
-                    shell_state.setWindowSize(new_w, new_h);
-                    zgraphics.ZG_RecreateSwapchain(surface, new_w, new_h);
-                    std.debug.print("[ZAWRA-SHELL] Window resized to {}x{}\n", .{ new_w, new_h });
+        if (!effective_headless) {
+            if (window) |win| {
+                const wl_start_ns = getMonotonicNs();
+                if (!wpe.isInitialized()) {
+                    zgraphics.ZG_PollEvents(win);
+                } else {
+                    zgraphics.ZG_Flush(win);
+                }
+                if (zgraphics.ZG_ShouldClose(win)) {
+                    std.debug.print("[ZAWRA-SHELL] Close requested by compositor (xdg_toplevel::close); exiting cleanly.\n", .{});
+                    break;
+                }
+                telemetry.recordWl(getMonotonicNs() - wl_start_ns);
+                var new_w: u32 = 0;
+                var new_h: u32 = 0;
+                if (zgraphics.ZG_CheckWindowResize(win, &new_w, &new_h)) {
+                    if (new_w > 0 and new_h > 0 and (new_w != shell_state.window_width or new_h != shell_state.window_height)) {
+                        shell_state.setWindowSize(new_w, new_h);
+                        zgraphics.ZG_RecreateSwapchain(surface, new_w, new_h);
+                        std.debug.print("[ZAWRA-SHELL] Window resized to {}x{}\n", .{ new_w, new_h });
+                    }
                 }
             }
         }
@@ -611,6 +619,10 @@ fn printShellUsage() void {
         \\
     ;
     _ = std.c.write(1, usage.ptr, usage.len);
+}
+
+pub export fn Zawra_UI_PrewarmFontconfigCache() void {
+    wpe.prewarmWebProcessFontconfigCache();
 }
 
 pub export fn Zawra_UI_Run(argc: c_int, argv: ?[*]const ?[*:0]const u8) c_int {

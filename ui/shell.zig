@@ -532,6 +532,10 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             telemetry.recordRender(getMonotonicNs() - render_start_ns);
         }
 
+        // Internal pages (zawra://*, about:blank) bypass WebKit load-changed,
+        // so emit their [PERF-NAV] here, on the first frame shown.
+        shell_state.flushPendingInternalNavPerf();
+
         frame_count += 1;
         telemetry.loop_frames += 1;
         telemetry.maybeReport(getMonotonicNs());

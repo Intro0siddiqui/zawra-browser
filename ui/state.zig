@@ -118,6 +118,12 @@ pub fn isInternalPage(url: []const u8) bool {
     return false;
 }
 
+fn getMonotonicNs() i64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.syscall2(.clock_gettime, 1, @intFromPtr(&ts));
+    return @as(i64, ts.sec) * 1_000_000_000 + ts.nsec;
+}
+
 pub const FocusTarget = enum {
     none,
     omnibar,
@@ -546,6 +552,11 @@ pub const ShellState = struct {
     collapse_btn_hovered: bool = false,
     sidebar_collapsed: bool = false,
     headless: bool = false,
+    // Pending PERF-NAV for an internal-page navigation (bypasses WebKit
+    // load-changed); flushed by the shell loop on the first frame shown.
+    pending_internal_nav_url_buf: [512]u8 = [_]u8{0} ** 512,
+    pending_internal_nav_url_len: usize = 0,
+    pending_internal_nav_t0_ns: i64 = 0,
     can_go_back: bool = false,
     can_go_forward: bool = false,
 
@@ -1187,6 +1198,13 @@ pub const ShellState = struct {
         const active_is_private = if (self.getActiveTabConst()) |tab| tab.is_private else false;
 
         if (is_internal) {
+            // Internal pages (zawra://*, about:blank) never reach WebKit
+            // load-changed, so no [PERF-NAV] fires. Record the start here;
+            // the shell loop emits it on the first frame the page is shown.
+            const copy_len = @min(url.len, self.pending_internal_nav_url_buf.len);
+            @memcpy(self.pending_internal_nav_url_buf[0..copy_len], url[0..copy_len]);
+            self.pending_internal_nav_url_len = copy_len;
+            self.pending_internal_nav_t0_ns = getMonotonicNs();
             wpe.setSubsurfaceVisible(false);
             wpe.detachSubsurfaceBuffer();
             if (is_hist) {
@@ -1197,6 +1215,10 @@ pub const ShellState = struct {
                 self.refreshSettingsState();
             }
         } else {
+            // Real navigation supersedes any unflushed internal one; WebKit
+            // load-changed will emit its own [PERF-NAV] (no double-emit).
+            self.pending_internal_nav_t0_ns = 0;
+            self.pending_internal_nav_url_len = 0;
             self.recordLastWebDomain(url);
             if (!active_is_private) {
                 var c_url: [512:0]u8 = undefined;
@@ -1233,6 +1255,30 @@ pub const ShellState = struct {
     pub fn syncNavState(self: *ShellState) void {
         self.can_go_back = wpe.canGoBack();
         self.can_go_forward = wpe.canGoForward();
+    }
+
+    /// Emit the pending internal-navigation [PERF-NAV] line (same format as
+    /// ui/wpe.zig onLoadChanged) once, when the shell has shown the page.
+    /// Called every frame by the shell loop; no-op when nothing is pending
+    /// or the active tab no longer shows the pending internal URL.
+    pub fn flushPendingInternalNavPerf(self: *ShellState) void {
+        if (self.pending_internal_nav_t0_ns == 0 or self.pending_internal_nav_url_len == 0) return;
+        const url = self.pending_internal_nav_url_buf[0..self.pending_internal_nav_url_len];
+        const active_url = if (self.getActiveTabConst()) |tab| tab.getUrl() else "";
+        if (!std.mem.eql(u8, active_url, url) or !isInternalPage(active_url)) {
+            self.pending_internal_nav_t0_ns = 0;
+            self.pending_internal_nav_url_len = 0;
+            return;
+        }
+        const elapsed_ms = @as(f64, @floatFromInt(@max(0, getMonotonicNs() - self.pending_internal_nav_t0_ns))) / 1_000_000.0;
+        // Floor at 0.1ms so finished>0 in the %.1f output, matching a
+        // WebKit FINISHED line even for a sub-0.05ms synchronous show.
+        const shown_ms = @max(elapsed_ms, 0.1);
+        self.pending_internal_nav_t0_ns = 0;
+        self.pending_internal_nav_url_len = 0;
+        std.debug.print("[PERF-NAV] {s} | started={d:.1}ms committed={d:.1}ms finished={d:.1}ms\n", .{
+            url, 0.0, shown_ms, shown_ms,
+        });
     }
 
     pub fn getLastWebDomain(self: *const ShellState) []const u8 {
@@ -1853,6 +1899,30 @@ test "isInternalPage classification" {
     try std.testing.expect(!isInternalPage("https://example.com"));
     try std.testing.expect(!isInternalPage("http://localhost:8080"));
     try std.testing.expect(!isInternalPage("file:///home/user/test.html"));
+}
+
+test "internal navigation queues a one-shot PERF-NAV flush, external clears it" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    state.navigateToUrl("zawra://settings");
+    try std.testing.expect(state.pending_internal_nav_t0_ns != 0);
+    try std.testing.expectEqualStrings("zawra://settings", state.pending_internal_nav_url_buf[0..state.pending_internal_nav_url_len]);
+
+    state.flushPendingInternalNavPerf();
+    try std.testing.expectEqual(@as(i64, 0), state.pending_internal_nav_t0_ns);
+    state.flushPendingInternalNavPerf(); // second flush is a no-op (no double-emit)
+    try std.testing.expectEqual(@as(i64, 0), state.pending_internal_nav_t0_ns);
+
+    state.navigateToUrl("about:blank");
+    try std.testing.expectEqualStrings("about:blank", state.pending_internal_nav_url_buf[0..state.pending_internal_nav_url_len]);
+
+    // A real navigation supersedes the pending internal one; WebKit emits
+    // its own [PERF-NAV] for it via load-changed.
+    state.navigateToUrl("https://example.com");
+    try std.testing.expectEqual(@as(i64, 0), state.pending_internal_nav_t0_ns);
+    try std.testing.expectEqual(@as(usize, 0), state.pending_internal_nav_url_len);
 }
 
 test "history page navigation and persistent record" {

@@ -79,6 +79,76 @@ static Vector<uint8_t> idbRegistryKey(const IDBDatabaseIdentifier& identifier)
     return key;
 }
 
+// Per-transaction undo journal, keyed by (backing store instance,
+// transaction identifier). The header for this overlay must match the stock
+// IDBBackingStore layout, so the journal cannot be a member; it lives in
+// this translation unit instead and is keyed by `this`, which is removed in
+// the destructor and in deleteBackingStore(). An entry records the value a
+// key held before its transaction first touched it (std::nullopt = the key
+// did not exist), in first-touch order; abortTransaction() replays in
+// reverse. Entries are created lazily on the first journaled write for a
+// transaction, so methods reached without beginTransaction() still journal.
+struct Z_IDBJournalEntry {
+    Vector<uint8_t> key;
+    std::optional<Vector<uint8_t>> priorValue;
+};
+
+static HashMap<const Z_IDBStore*, HashMap<IDBResourceIdentifier, Vector<Z_IDBJournalEntry>>> s_idbTransactionJournals;
+
+static Vector<Z_IDBJournalEntry>& journalForTransaction(const Z_IDBStore* store, const IDBResourceIdentifier& transactionIdentifier)
+{
+    auto& journals = s_idbTransactionJournals.ensure(store, [] { return HashMap<IDBResourceIdentifier, Vector<Z_IDBJournalEntry>>(); }).iterator->value;
+    return journals.ensure(transactionIdentifier, [] { return Vector<Z_IDBJournalEntry>(); }).iterator->value;
+}
+
+static Vector<Z_IDBJournalEntry> takeTransactionJournal(const Z_IDBStore* store, const IDBResourceIdentifier& transactionIdentifier)
+{
+    auto it = s_idbTransactionJournals.find(store);
+    if (it == s_idbTransactionJournals.end())
+        return { };
+    auto journal = it->value.take(transactionIdentifier);
+    if (it->value.isEmpty())
+        s_idbTransactionJournals.remove(store);
+    return journal;
+}
+
+static void journalPriorValue(const Z_IDBStore* store, const IDBResourceIdentifier& transactionIdentifier, std::span<const uint8_t> keySpan)
+{
+    auto& journal = journalForTransaction(store, transactionIdentifier);
+    for (auto& entry : journal) {
+        if (entry.key.size() == keySpan.size() && std::equal(entry.key.begin(), entry.key.end(), keySpan.begin()))
+            return;
+    }
+
+    Z_IDBJournalEntry entry;
+    entry.key.append(keySpan);
+
+    uint8_t* outPtr = nullptr;
+    size_t outLen = 0;
+    if (Z_IDBStore_Get(keySpan.data(), keySpan.size(), &outPtr, &outLen) == 0) {
+        Vector<uint8_t> priorValue;
+        if (outPtr && outLen)
+            priorValue.append(std::span<const uint8_t> { outPtr, outLen });
+        entry.priorValue = WTF::move(priorValue);
+    }
+    if (outPtr)
+        Z_Free_Buffer(outPtr, outLen);
+
+    journal.append(WTF::move(entry));
+}
+
+static void journaledPut(const Z_IDBStore* store, const IDBResourceIdentifier& transactionIdentifier, std::span<const uint8_t> keySpan, std::span<const uint8_t> valueSpan)
+{
+    journalPriorValue(store, transactionIdentifier, keySpan);
+    Z_IDBStore_Put(keySpan.data(), keySpan.size(), valueSpan.data(), valueSpan.size());
+}
+
+static void journaledDelete(const Z_IDBStore* store, const IDBResourceIdentifier& transactionIdentifier, std::span<const uint8_t> keySpan)
+{
+    journalPriorValue(store, transactionIdentifier, keySpan);
+    Z_IDBStore_Delete(keySpan.data(), keySpan.size());
+}
+
 void Z_IDBStore::writeU64(Vector<uint8_t>& buf, uint64_t val)
 {
     for (int i = 0; i < 8; ++i) {
@@ -164,7 +234,10 @@ Z_IDBStore::Z_IDBStore(const IDBDatabaseIdentifier& identifier)
 {
 }
 
-Z_IDBStore::~Z_IDBStore() = default;
+Z_IDBStore::~Z_IDBStore()
+{
+    s_idbTransactionJournals.remove(this);
+}
 
 IDBError Z_IDBStore::getOrEstablishDatabaseInfo(IDBDatabaseInfo& info)
 {
@@ -343,14 +416,44 @@ IDBError Z_IDBStore::beginTransaction(const IDBTransactionInfo& info)
 IDBError Z_IDBStore::abortTransaction(const IDBResourceIdentifier& transactionIdentifier)
 {
     LOG(IndexedDB, "Z_IDBStore::abortTransaction");
+    // Roll back every journaled write in reverse first-touch order: restore
+    // the prior value, or delete the key if it did not exist before this
+    // transaction. Direct FFI calls are intentional here -- going through
+    // journaledPut/journaledDelete would journal the rollback itself.
+    auto journal = takeTransactionJournal(this, transactionIdentifier);
+    bool hadJournal = !journal.isEmpty();
+    for (size_t i = journal.size(); i > 0; --i) {
+        auto& entry = journal[i - 1];
+        if (entry.priorValue)
+            Z_IDBStore_Put(entry.key.span().data(), entry.key.size(), entry.priorValue->span().data(), entry.priorValue->size());
+        else
+            Z_IDBStore_Delete(entry.key.span().data(), entry.key.size());
+    }
     m_pendingVersionChange.remove(transactionIdentifier);
     m_writeTransactions.remove(transactionIdentifier);
+    if (hadJournal) {
+        Z_Storage_Flush();
+        if (m_databaseInfo) {
+            // The in-memory database info is not journaled (object stores /
+            // indexes added or removed above still exist there). Rebuild it
+            // from the rolled-back keys so the next getOrEstablishDatabaseInfo
+            // reflects the pre-transaction schema instead of cached state.
+            m_databaseInfo = nullptr;
+            m_objectStoreInfoCache.clear();
+            m_maxObjectStoreID = 0;
+            m_maxIndexID = 0;
+            IDBDatabaseInfo reloadedInfo;
+            (void)getOrEstablishDatabaseInfo(reloadedInfo);
+        }
+    }
     return IDBError { };
 }
 
 IDBError Z_IDBStore::commitTransaction(const IDBResourceIdentifier& transactionIdentifier)
 {
     LOG(IndexedDB, "Z_IDBStore::commitTransaction");
+    // Discard the undo journal; the writes it recorded are already applied.
+    bool hadJournal = !takeTransactionJournal(this, transactionIdentifier).isEmpty();
     // Persist the new version on versionchange commit; UniqueIDBDatabase
     // only updates its own copy, so without this every reopen re-runs upgrade.
     uint64_t pendingVersion = m_pendingVersionChange.take(transactionIdentifier);
@@ -359,7 +462,7 @@ IDBError Z_IDBStore::commitTransaction(const IDBResourceIdentifier& transactionI
         persistDatabaseMeta();
     }
     bool wasWriteTransaction = m_writeTransactions.take(transactionIdentifier);
-    if (wasWriteTransaction || pendingVersion) {
+    if (wasWriteTransaction || pendingVersion || hadJournal) {
         // Durability: the NetworkProcess never flushes on exit (the
         // UIProcess flush truncates the shared WAL), so write SSTs now,
         // while this process is alive, before acknowledging the commit.
@@ -393,11 +496,11 @@ IDBError Z_IDBStore::createObjectStore(const IDBResourceIdentifier& transactionI
     val.append(static_cast<uint8_t>(info.autoIncrement() ? 1 : 0));
 
     auto key = makeKeyWithOS(0x02, info.identifier().toRawValue());
-    Z_IDBStore_Put(key.span().data(), key.size(), val.span().data(), val.size());
+    journaledPut(this, transactionIdentifier, key.span(), val.span());
 
     auto genKey = makeKeyWithOS(0x07, info.identifier().toRawValue());
     auto genVal = packU64(0ULL);
-    Z_IDBStore_Put(genKey.span().data(), genKey.size(), genVal.span().data(), genVal.size());
+    journaledPut(this, transactionIdentifier, genKey.span(), genVal.span());
 
     m_databaseInfo->addExistingObjectStore(info);
     m_objectStoreInfoCache.set(info.identifier(), info);
@@ -406,7 +509,7 @@ IDBError Z_IDBStore::createObjectStore(const IDBResourceIdentifier& transactionI
     return IDBError { };
 }
 
-IDBError Z_IDBStore::deleteObjectStore(const IDBResourceIdentifier&, IDBObjectStoreIdentifier objectStoreIdentifier)
+IDBError Z_IDBStore::deleteObjectStore(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier)
 {
     LOG(IndexedDB, "Z_IDBStore::deleteObjectStore - %" PRIu64, objectStoreIdentifier.toRawValue());
 
@@ -417,10 +520,10 @@ IDBError Z_IDBStore::deleteObjectStore(const IDBResourceIdentifier&, IDBObjectSt
 
     uint64_t rawOSID = objectStoreIdentifier.toRawValue();
     auto metaKey = makeKeyWithOS(0x02, rawOSID);
-    Z_IDBStore_Delete(metaKey.span().data(), metaKey.size());
+    journaledDelete(this, transactionIdentifier, metaKey.span());
 
     auto genKey = makeKeyWithOS(0x07, rawOSID);
-    Z_IDBStore_Delete(genKey.span().data(), genKey.size());
+    journaledDelete(this, transactionIdentifier, genKey.span());
 
     auto recPrefix = makeKeyWithOS(0x03, rawOSID);
     uint8_t* recScanBuf = nullptr;
@@ -432,7 +535,7 @@ IDBError Z_IDBStore::deleteObjectStore(const IDBResourceIdentifier&, IDBObjectSt
             uint32_t klen = readU32(sdata, send);
             if (!klen || sdata + klen > send)
                 break;
-            Z_IDBStore_Delete(sdata, klen);
+            journaledDelete(this, transactionIdentifier, std::span<const uint8_t> { sdata, static_cast<size_t>(klen) });
             sdata += klen;
             if (sdata + 4 > send)
                 break;
@@ -454,7 +557,7 @@ IDBError Z_IDBStore::deleteObjectStore(const IDBResourceIdentifier&, IDBObjectSt
             uint32_t klen = readU32(sdata, send);
             if (!klen || sdata + klen > send)
                 break;
-            Z_IDBStore_Delete(sdata, klen);
+            journaledDelete(this, transactionIdentifier, std::span<const uint8_t> { sdata, static_cast<size_t>(klen) });
             sdata += klen;
             if (sdata + 4 > send)
                 break;
@@ -476,7 +579,7 @@ IDBError Z_IDBStore::deleteObjectStore(const IDBResourceIdentifier&, IDBObjectSt
             uint32_t klen = readU32(sdata, send);
             if (!klen || sdata + klen > send)
                 break;
-            Z_IDBStore_Delete(sdata, klen);
+            journaledDelete(this, transactionIdentifier, std::span<const uint8_t> { sdata, static_cast<size_t>(klen) });
             sdata += klen;
             if (sdata + 4 > send)
                 break;
@@ -494,7 +597,7 @@ IDBError Z_IDBStore::deleteObjectStore(const IDBResourceIdentifier&, IDBObjectSt
     return IDBError { };
 }
 
-IDBError Z_IDBStore::renameObjectStore(const IDBResourceIdentifier&, IDBObjectStoreIdentifier objectStoreIdentifier, const String& newName)
+IDBError Z_IDBStore::renameObjectStore(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, const String& newName)
 {
     LOG(IndexedDB, "Z_IDBStore::renameObjectStore - %" PRIu64, objectStoreIdentifier.toRawValue());
 
@@ -525,7 +628,7 @@ IDBError Z_IDBStore::renameObjectStore(const IDBResourceIdentifier&, IDBObjectSt
     }
     val.append(static_cast<uint8_t>(updatedInfo->autoIncrement() ? 1 : 0));
 
-    Z_IDBStore_Put(metaKey.span().data(), metaKey.size(), val.span().data(), val.size());
+    journaledPut(this, transactionIdentifier, metaKey.span(), val.span());
 
     auto it = m_objectStoreInfoCache.find(objectStoreIdentifier);
     if (it != m_objectStoreInfoCache.end()) {
@@ -535,7 +638,7 @@ IDBError Z_IDBStore::renameObjectStore(const IDBResourceIdentifier&, IDBObjectSt
     return IDBError { };
 }
 
-IDBError Z_IDBStore::clearObjectStore(const IDBResourceIdentifier&, IDBObjectStoreIdentifier objectStoreIdentifier)
+IDBError Z_IDBStore::clearObjectStore(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier)
 {
     LOG(IndexedDB, "Z_IDBStore::clearObjectStore - %" PRIu64, objectStoreIdentifier.toRawValue());
 
@@ -549,7 +652,7 @@ IDBError Z_IDBStore::clearObjectStore(const IDBResourceIdentifier&, IDBObjectSto
             uint32_t klen = readU32(sdata, send);
             if (!klen || sdata + klen > send)
                 break;
-            Z_IDBStore_Delete(sdata, klen);
+            journaledDelete(this, transactionIdentifier, std::span<const uint8_t> { sdata, static_cast<size_t>(klen) });
             sdata += klen;
             if (sdata + 4 > send)
                 break;
@@ -571,7 +674,7 @@ IDBError Z_IDBStore::clearObjectStore(const IDBResourceIdentifier&, IDBObjectSto
             uint32_t klen = readU32(sdata, send);
             if (!klen || sdata + klen > send)
                 break;
-            Z_IDBStore_Delete(sdata, klen);
+            journaledDelete(this, transactionIdentifier, std::span<const uint8_t> { sdata, static_cast<size_t>(klen) });
             sdata += klen;
             if (sdata + 4 > send)
                 break;
@@ -586,7 +689,7 @@ IDBError Z_IDBStore::clearObjectStore(const IDBResourceIdentifier&, IDBObjectSto
     return IDBError { };
 }
 
-IDBError Z_IDBStore::addIndex(const IDBResourceIdentifier&, const IDBIndexInfo& info)
+IDBError Z_IDBStore::addIndex(const IDBResourceIdentifier& transactionIdentifier, const IDBIndexInfo& info)
 {
     LOG(IndexedDB, "Z_IDBStore::addIndex");
 
@@ -614,7 +717,7 @@ IDBError Z_IDBStore::addIndex(const IDBResourceIdentifier&, const IDBIndexInfo& 
     val.append(static_cast<uint8_t>(info.multiEntry() ? 1 : 0));
 
     auto key = makeKeyWithOSAndIndex(0x04, info.objectStoreIdentifier().toRawValue(), info.identifier().toRawValue());
-    Z_IDBStore_Put(key.span().data(), key.size(), val.span().data(), val.size());
+    journaledPut(this, transactionIdentifier, key.span(), val.span());
 
     osInfo->addExistingIndex(info);
     m_databaseInfo->setMaxIndexID(info.identifier().toRawValue());
@@ -629,7 +732,7 @@ void Z_IDBStore::revertAddIndex(const IDBResourceIdentifier& transactionIdentifi
     deleteIndex(transactionIdentifier, objectStoreIdentifier, indexIdentifier);
 }
 
-IDBError Z_IDBStore::deleteIndex(const IDBResourceIdentifier&, IDBObjectStoreIdentifier objectStoreIdentifier, IDBIndexIdentifier indexIdentifier)
+IDBError Z_IDBStore::deleteIndex(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, IDBIndexIdentifier indexIdentifier)
 {
     LOG(IndexedDB, "Z_IDBStore::deleteIndex");
 
@@ -646,7 +749,7 @@ IDBError Z_IDBStore::deleteIndex(const IDBResourceIdentifier&, IDBObjectStoreIde
     uint64_t rawIdxID = indexIdentifier.toRawValue();
 
     auto metaKey = makeKeyWithOSAndIndex(0x04, rawOSID, rawIdxID);
-    Z_IDBStore_Delete(metaKey.span().data(), metaKey.size());
+    journaledDelete(this, transactionIdentifier, metaKey.span());
 
     auto idxRecPrefix = makeKeyWithOSAndIndex(0x05, rawOSID, rawIdxID);
     uint8_t* idxRecScanBuf = nullptr;
@@ -658,7 +761,7 @@ IDBError Z_IDBStore::deleteIndex(const IDBResourceIdentifier&, IDBObjectStoreIde
             uint32_t klen = readU32(sdata, send);
             if (!klen || sdata + klen > send)
                 break;
-            Z_IDBStore_Delete(sdata, klen);
+            journaledDelete(this, transactionIdentifier, std::span<const uint8_t> { sdata, static_cast<size_t>(klen) });
             sdata += klen;
             if (sdata + 4 > send)
                 break;
@@ -675,7 +778,7 @@ IDBError Z_IDBStore::deleteIndex(const IDBResourceIdentifier&, IDBObjectStoreIde
     return IDBError { };
 }
 
-IDBError Z_IDBStore::renameIndex(const IDBResourceIdentifier&, IDBObjectStoreIdentifier objectStoreIdentifier, IDBIndexIdentifier indexIdentifier, const String& newName)
+IDBError Z_IDBStore::renameIndex(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, IDBIndexIdentifier indexIdentifier, const String& newName)
 {
     LOG(IndexedDB, "Z_IDBStore::renameIndex");
 
@@ -708,7 +811,7 @@ IDBError Z_IDBStore::renameIndex(const IDBResourceIdentifier&, IDBObjectStoreIde
     val.append(static_cast<uint8_t>(idxInfo->multiEntry() ? 1 : 0));
 
     auto key = makeKeyWithOSAndIndex(0x04, objectStoreIdentifier.toRawValue(), indexIdentifier.toRawValue());
-    Z_IDBStore_Put(key.span().data(), key.size(), val.span().data(), val.size());
+    journaledPut(this, transactionIdentifier, key.span(), val.span());
 
     return IDBError { };
 }
@@ -742,7 +845,7 @@ IDBError Z_IDBStore::keyExistsInObjectStore(const IDBResourceIdentifier&, IDBObj
     return IDBError { };
 }
 
-IDBError Z_IDBStore::deleteRange(const IDBResourceIdentifier&, IDBObjectStoreIdentifier objectStoreIdentifier, const IDBKeyRangeData& range)
+IDBError Z_IDBStore::deleteRange(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, const IDBKeyRangeData& range)
 {
     LOG(IndexedDB, "Z_IDBStore::deleteRange");
 
@@ -771,16 +874,21 @@ IDBError Z_IDBStore::deleteRange(const IDBResourceIdentifier&, IDBObjectStoreIde
             break;
         sdata += vlen;
 
-        size_t keyDataOffset = 1 + 8;
+        // Stored record keys are (dbID u64, 0x03, osID u64, serialized key),
+        // so the IDB key starts after the full 17-byte prefix -- the same
+        // recPrefix.size() offset scanObjectStoreRecords() uses. The old
+        // 1 + 8 offset included the osID bytes in the serialized key, so
+        // deserialization never produced a key matching the range.
+        size_t keyDataOffset = recPrefix.size();
         size_t keyDataLen = klen > keyDataOffset ? klen - keyDataOffset : 0;
         if (keyDataLen > 0) {
             IDBKeyData storedKey;
             if (deserializeIDBKeyData(std::span { keyStart + keyDataOffset, static_cast<size_t>(keyDataLen) }, storedKey)) {
                 if (range.isExactlyOneKey()) {
                     if (storedKey == range.lowerKey)
-                        Z_IDBStore_Delete(keyStart, klen);
+                        journaledDelete(this, transactionIdentifier, std::span<const uint8_t> { keyStart, static_cast<size_t>(klen) });
                 } else if (range.containsKey(storedKey)) {
-                    Z_IDBStore_Delete(keyStart, klen);
+                    journaledDelete(this, transactionIdentifier, std::span<const uint8_t> { keyStart, static_cast<size_t>(klen) });
                 }
             }
         }
@@ -790,7 +898,7 @@ IDBError Z_IDBStore::deleteRange(const IDBResourceIdentifier&, IDBObjectStoreIde
     return IDBError { };
 }
 
-IDBError Z_IDBStore::overwriteRecord(const IDBResourceIdentifier&, const IDBObjectStoreInfo& objectStoreInfo, const IDBKeyData& keyData, const IndexIDToIndexKeyMap& indexKeys, const IDBValue& value)
+IDBError Z_IDBStore::overwriteRecord(const IDBResourceIdentifier& transactionIdentifier, const IDBObjectStoreInfo& objectStoreInfo, const IDBKeyData& keyData, const IndexIDToIndexKeyMap& indexKeys, const IDBValue& value)
 {
     LOG(IndexedDB, "Z_IDBStore::overwriteRecord");
 
@@ -814,7 +922,7 @@ IDBError Z_IDBStore::overwriteRecord(const IDBResourceIdentifier&, const IDBObje
         writeU32(val, 0);
     }
 
-    Z_IDBStore_Put(fullKey.span().data(), fullKey.size(), val.span().data(), val.size());
+    journaledPut(this, transactionIdentifier, fullKey.span(), val.span());
 
     for (auto& entry : indexKeys) {
         uint64_t indexID = entry.key.toRawValue();
@@ -855,7 +963,7 @@ IDBError Z_IDBStore::overwriteRecord(const IDBResourceIdentifier&, const IDBObje
             writeU32(idxVal, pkSpan.size());
             idxVal.append(pkSpan);
 
-            Z_IDBStore_Put(idxFullKey.span().data(), idxFullKey.size(), idxVal.span().data(), idxVal.size());
+            journaledPut(this, transactionIdentifier, idxFullKey.span(), idxVal.span());
         }
     }
 
@@ -1017,7 +1125,7 @@ IDBError Z_IDBStore::getCount(const IDBResourceIdentifier&, IDBObjectStoreIdenti
     return IDBError { };
 }
 
-IDBError Z_IDBStore::generateKeyNumber(const IDBResourceIdentifier&, IDBObjectStoreIdentifier objectStoreIdentifier, uint64_t& keyNumber)
+IDBError Z_IDBStore::generateKeyNumber(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, uint64_t& keyNumber)
 {
     LOG(IndexedDB, "Z_IDBStore::generateKeyNumber");
 
@@ -1042,12 +1150,12 @@ IDBError Z_IDBStore::generateKeyNumber(const IDBResourceIdentifier&, IDBObjectSt
     }
 
     auto newVal = packU64(keyNumber);
-    Z_IDBStore_Put(genKey.span().data(), genKey.size(), newVal.span().data(), newVal.size());
+    journaledPut(this, transactionIdentifier, genKey.span(), newVal.span());
 
     return IDBError { };
 }
 
-IDBError Z_IDBStore::revertGeneratedKeyNumber(const IDBResourceIdentifier&, IDBObjectStoreIdentifier objectStoreIdentifier, uint64_t keyNumber)
+IDBError Z_IDBStore::revertGeneratedKeyNumber(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, uint64_t keyNumber)
 {
     LOG(IndexedDB, "Z_IDBStore::revertGeneratedKeyNumber");
 
@@ -1056,12 +1164,12 @@ IDBError Z_IDBStore::revertGeneratedKeyNumber(const IDBResourceIdentifier&, IDBO
 
     auto genKey = makeKeyWithOS(0x07, objectStoreIdentifier.toRawValue());
     auto newVal = packU64(keyNumber - 1);
-    Z_IDBStore_Put(genKey.span().data(), genKey.size(), newVal.span().data(), newVal.size());
+    journaledPut(this, transactionIdentifier, genKey.span(), newVal.span());
 
     return IDBError { };
 }
 
-IDBError Z_IDBStore::maybeUpdateKeyGeneratorNumber(const IDBResourceIdentifier&, IDBObjectStoreIdentifier objectStoreIdentifier, double newKeyNumber)
+IDBError Z_IDBStore::maybeUpdateKeyGeneratorNumber(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, double newKeyNumber)
 {
     LOG(IndexedDB, "Z_IDBStore::maybeUpdateKeyGeneratorNumber");
 
@@ -1084,7 +1192,7 @@ IDBError Z_IDBStore::maybeUpdateKeyGeneratorNumber(const IDBResourceIdentifier&,
 
     uint64_t newVal = std::min(static_cast<uint64_t>(newKeyNumber), maxGeneratorValue);
     auto val = packU64(newVal);
-    Z_IDBStore_Put(genKey.span().data(), genKey.size(), val.span().data(), val.size());
+    journaledPut(this, transactionIdentifier, genKey.span(), val.span());
 
     return IDBError { };
 }
@@ -1468,7 +1576,7 @@ IDBError Z_IDBStore::iterateCursor(const IDBResourceIdentifier&, const IDBResour
     return IDBError { };
 }
 
-IDBError Z_IDBStore::updateIndexRecordsWithIndexKey(const IDBResourceIdentifier&, const IDBIndexInfo& indexInfo, const IDBKeyData& key, const IndexKey& indexKey, std::optional<int64_t>)
+IDBError Z_IDBStore::updateIndexRecordsWithIndexKey(const IDBResourceIdentifier& transactionIdentifier, const IDBIndexInfo& indexInfo, const IDBKeyData& key, const IndexKey& indexKey, std::optional<int64_t>)
 {
     LOG(IndexedDB, "Z_IDBStore::updateIndexRecordsWithIndexKey");
 
@@ -1508,7 +1616,7 @@ IDBError Z_IDBStore::updateIndexRecordsWithIndexKey(const IDBResourceIdentifier&
         writeU32(idxVal, pkSpan.size());
         idxVal.append(pkSpan);
 
-        Z_IDBStore_Put(idxFullKey.span().data(), idxFullKey.size(), idxVal.span().data(), idxVal.size());
+        journaledPut(this, transactionIdentifier, idxFullKey.span(), idxVal.span());
     }
 
     return IDBError { };
@@ -1572,6 +1680,7 @@ void Z_IDBStore::deleteBackingStore()
     auto registryKey = idbRegistryKey(m_identifier);
     Z_IDBStore_Delete(registryKey.span().data(), registryKey.size());
     Z_Storage_Flush();
+    s_idbTransactionJournals.remove(this);
     m_pendingVersionChange.clear();
     m_writeTransactions.clear();
     m_cursors.clear();

@@ -1,0 +1,23 @@
+diff --git a/Source/WebKit/UIProcess/DisplayLinkProcessProxyClient.cpp b/Source/WebKit/UIProcess/DisplayLinkProcessProxyClient.cpp
+--- a/Source/WebKit/UIProcess/DisplayLinkProcessProxyClient.cpp
++++ b/Source/WebKit/UIProcess/DisplayLinkProcessProxyClient.cpp
+@@ -31,6 +31,7 @@
+ #include "EventDispatcherMessages.h"
+ #include "WebProcessMessages.h"
+ #include <wtf/TZoneMallocInlines.h>
++#include <wtf/Threading.h>
+ 
+ namespace WebKit {
+ 
+@@ -59,9 +60,9 @@
+         return;
+ 
+     if (wantsFullSpeedUpdates)
+-        connection->send(Messages::EventDispatcher::DisplayDidRefresh(displayID, displayUpdate, anyObserverWantsCallback), 0, { }, Thread::QOS::UserInteractive);
++        connection->send(Messages::EventDispatcher::DisplayDidRefresh(displayID, displayUpdate, anyObserverWantsCallback), 0, { }, WTF::Thread::QOS::UserInteractive);
+     else if (anyObserverWantsCallback)
+-        connection->send(Messages::WebProcess::DisplayDidRefresh(displayID, displayUpdate), 0, { }, Thread::QOS::UserInteractive);
++        connection->send(Messages::WebProcess::DisplayDidRefresh(displayID, displayUpdate), 0, { }, WTF::Thread::QOS::UserInteractive);
+ }
+ 
+ } // namespace WebKit

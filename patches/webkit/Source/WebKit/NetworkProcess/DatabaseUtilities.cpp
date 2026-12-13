@@ -28,6 +28,8 @@
 #include "config.h"
 #include "DatabaseUtilities.h"
 
+#include <wtf/Function.h>
+
 namespace WebKit {
 
 DatabaseUtilities::DatabaseUtilities(String&& storageFilePath)

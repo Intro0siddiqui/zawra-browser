@@ -48,7 +48,7 @@ UNIFIED="${ENABLE_UNIFIED_BUILDS:-OFF}"
 # Opt-in Vulkan backend (WPE WebKit 2.54 requires the volk CMake package when USE_VULKAN=ON).
 USE_VULKAN="${USE_VULKAN:-OFF}"
 
-# Build-safe non-EGL / non-GBM WPE WebKit 2.54.3 configuration:
+# Build-safe non-EGL / non-GBM WPE WebKit 2.54.4 configuration:
 # - USE_GBM=OFF, USE_LIBDRM=OFF, ENABLE_GPU_PROCESS=OFF, ENABLE_WPE_PLATFORM_DRM=OFF:
 #   Removes libgbm and libdrm linkage and disables the GBM-dependent GPU/DRM paths.
 # - ENABLE_WPE_LEGACY_API=OFF, ENABLE_WPE_QT_API=OFF:
@@ -59,6 +59,11 @@ USE_VULKAN="${USE_VULKAN:-OFF}"
 #   WEBKIT_SKIA_ENABLE_CPU_RENDERING=1 and WEBKIT_DISABLE_DMABUF_RENDERER=1).
 # - Note: USE_GSTREAMER_GL was removed upstream in WebKit 2.48+, and upstream WPE 2.54
 #   still requires Epoxy/USE_LIBEPOXY at compile time for GLDisplay.cpp / PlatformDisplay.cpp.
+# WebKitCommon.cmake only defines a compile job pool when WEBKIT_NINJA_COMPILE_MAX
+# is set at configure time; the CMAKE_JOB_POOL_* -D flags below are not sufficient
+# (they name a pool that build.ninja never defines). Respect caller overrides.
+export WEBKIT_NINJA_COMPILE_MAX="${WEBKIT_NINJA_COMPILE_MAX:-8}"
+export WEBKIT_NINJA_LINK_MAX="${WEBKIT_NINJA_LINK_MAX:-1}"
 cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja \
     -DPORT=WPE \
     -DCMAKE_BUILD_TYPE=Release \

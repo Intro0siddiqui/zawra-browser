@@ -40,6 +40,7 @@
 #include <WebCore/CrossOriginAccessControl.h>
 #include <WebCore/CrossOriginEmbedderPolicy.h>
 #include <WebCore/CrossOriginPreflightResultCache.h>
+#include <WebCore/HTTPParsers.h>
 #include <WebCore/HTTPStatusCodes.h>
 #include <WebCore/LegacySchemeRegistry.h>
 #include <WebCore/OriginAccessPatterns.h>
@@ -239,7 +240,7 @@ ResourceError NetworkLoadChecker::validateResponse(const ResourceRequest& reques
         hajr_trace_policy_event(reqId, 2 /* Ignore */, 1 /* InvalidHTTPHeaders */);
         WTFLogAlways("NetworkLoadChecker::validateResponse: containsInvalidHTTPHeaders TRUE for %s", request.url().string().utf8().data());
         for (auto& header : response.httpHeaderFields()) {
-            if (!isValidHTTPHeaderValue(header.value.trim(isASCIIWhitespaceWithoutFF<char16_t>)))
+            if (!WebCore::isValidHTTPHeaderValue(header.value.trim(isASCIIWhitespaceWithoutFF<char16_t>)))
                 WTFLogAlways("  -> Invalid header: key='%s', val='%s'", header.key.utf8().data(), header.value.utf8().data());
         }
         return badResponseHeadersError(request.url());

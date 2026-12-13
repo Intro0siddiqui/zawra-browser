@@ -1,0 +1,22 @@
+diff --git a/Source/WebCore/inspector/CommandLineAPIHost.cpp b/Source/WebCore/inspector/CommandLineAPIHost.cpp
+--- a/Source/WebCore/inspector/CommandLineAPIHost.cpp
++++ b/Source/WebCore/inspector/CommandLineAPIHost.cpp
+@@ -31,7 +31,6 @@
+ #include "config.h"
+ #include "CommandLineAPIHost.h"
+ 
+-#include "Database.h"
+ #include "Document.h"
+ #include "EventTarget.h"
+ #include "FrameInspectorController.h"
+diff --git a/Source/WebCore/inspector/CommandLineAPIHost.h b/Source/WebCore/inspector/CommandLineAPIHost.h
+--- a/Source/WebCore/inspector/CommandLineAPIHost.h
++++ b/Source/WebCore/inspector/CommandLineAPIHost.h
+@@ -42,7 +42,6 @@
+ 
+ namespace WebCore {
+ 
+-class Database;
+ class EventTarget;
+ class JSDOMGlobalObject;
+ class Storage;

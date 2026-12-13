@@ -62,7 +62,6 @@
 #include "WebsiteDataStoreParameters.h"
 #include <WebCore/CredentialStorage.h>
 #if ENABLE(WEBSQL)
-#include <WebCore/DatabaseTracker.h>
 #include <WebCore/OriginLock.h>
 #endif
 #include <WebCore/HTMLMediaElement.h>
@@ -540,10 +539,8 @@ void WebsiteDataStore::handleResolvedDirectoriesAsynchronously(const WebsiteData
     // Clear data of deprecated types.
     m_queue->dispatch([webSQLDirectory = crossThreadCopy(directories.webSQLDatabaseDirectory), directoriesToExclude = WTF::move(allCacheDirectories)]() {
 #if ENABLE(WEBSQL)
-        if (!webSQLDirectory.isEmpty()) {
-            WebCore::DatabaseTracker::trackerWithDatabasePath(webSQLDirectory)->deleteAllDatabasesImmediately();
+        if (!webSQLDirectory.isEmpty())
             FileSystem::deleteEmptyDirectory(webSQLDirectory);
-        }
 #endif
 
         for (auto& directory : directoriesToExclude)

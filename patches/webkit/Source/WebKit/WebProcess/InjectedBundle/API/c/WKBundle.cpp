@@ -43,9 +43,6 @@
 #include "WebFrame.h"
 #include "WebPage.h"
 #include "WebPageGroupProxy.h"
-#if ENABLE(WEBSQL)
-#include <WebCore/DatabaseTracker.h>
-#endif
 #include <WebCore/MemoryRelease.h>
 #include <WebCore/ResourceLoadObserver.h>
 #include <WebCore/ServiceWorkerThreadProxy.h>
@@ -142,12 +139,8 @@ void WKBundleReportException(JSContextRef context, JSValueRef exception)
     WebKit::InjectedBundle::reportException(context, exception);
 }
 
-void WKBundleSetDatabaseQuota(WKBundleRef bundleRef, uint64_t quota)
+void WKBundleSetDatabaseQuota(WKBundleRef, uint64_t)
 {
-#if ENABLE(WEBSQL)
-    // Historically, we've used the following (somewhat nonsensical) string for the databaseIdentifier of local files.
-    WebCore::DatabaseTracker::singleton().setQuota(*WebCore::SecurityOriginData::fromDatabaseIdentifier("file__0"_s), quota);
-#endif
 }
 
 void WKBundleReleaseMemory(WKBundleRef)

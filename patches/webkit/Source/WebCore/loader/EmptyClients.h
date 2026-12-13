@@ -137,8 +137,6 @@ class EmptyChromeClient : public ChromeClient {
 
     void print(LocalFrame&, const StringWithDirection&) final { }
 
-    void exceededDatabaseQuota(LocalFrame&, const String&, DatabaseDetails) final { }
-
     RefPtr<ColorChooser> createColorChooser(ColorChooserClient&, const Color&) final;
 
     RefPtr<DataListSuggestionPicker> createDataListSuggestionPicker(DataListSuggestionsClient&) final;

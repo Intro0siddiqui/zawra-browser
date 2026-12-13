@@ -87,9 +87,6 @@
 #include <WebCore/ContentRuleListMatchedRule.h>
 #include <WebCore/ContentRuleListResults.h>
 #include <WebCore/DataListSuggestionPicker.h>
-#if ENABLE(WEBSQL)
-#include <WebCore/DatabaseTracker.h>
-#endif
 #include <WebCore/DocumentFullscreen.h>
 #include <WebCore/DocumentLoader.h>
 #include <WebCore/DocumentPage.h>

@@ -29,7 +29,7 @@ cargo run --release -p zawra-setup
 
 ### 3. Build WPE WebKit
 ```bash
-# Configure (set ENABLE_UNIFIED_BUILDS=OFF for incremental C++ edits)
+# Configure (uses sccache + mold; set ENABLE_UNIFIED_BUILDS=OFF for incremental C++ edits)
 ./tools/configure_webkit.sh
 ninja -j8 -C webkit/build lib/libWPEWebKit-2.0.so
 ./thermal_build_control.sh
@@ -45,7 +45,7 @@ ninja -j8 -C webkit/build lib/libWPEWebKit-2.0.so
 
 ## ⚙️ Runtime & Environment
 
-*   **Display**: Runs on **River (Wayland)** with **kwm** and XWayland for X11 graphics.
+*   **Display**: Runs on **River (Wayland)** with **kwm**.
 *   **GUI / WM Testing (Void Linux Only)**: Only if working locally in Void Linux, read [tools/VOID_GUI_TESTING.md](tools/VOID_GUI_TESTING.md).
 *   **Hajr IPC Tracing**: Activated via `HAJR_TRACE_FILE` env var.
     ```bash

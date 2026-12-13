@@ -34,11 +34,13 @@
 #include <WebCore/SQLiteFileSystem.h>
 #include <WebCore/SQLiteIDBBackingStore.h>
 #include <WebCore/SQLiteMemoryIDBBackingStore.h>
+#include <WebCore/StorageUtilities.h>
 #include <WebCore/Z_IDBStore.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <wtf/FileSystem.h>
 #include <wtf/TZoneMalloc.h>
 
 extern "C" {
@@ -299,13 +301,29 @@ Vector<WebCore::IDBDatabaseNameAndVersion> IDBStorageManager::getAllDatabaseName
 
     // Enumerate persisted databases for this ClientOrigin from the BrowserDB
     // registry ("zawra_idb_registry:<topOrigin>|<clientOrigin>|" keys written
-    // by Z_IDBStore). Derive topOrigin and clientOrigin database identifiers
-    // from m_path (layout: <root>/v1/<topId> for first-party or
-    // <root>/v1/<topId>/<clientId> for third-party), falling back to an open
-    // database's identifier when present. Never enumerate cross-origin.
+    // by Z_IDBStore). Resolve topOrigin and clientOrigin database identifiers
+    // in order: (1) an already-open database's identifier, (2) the unified
+    // OriginStorageManager sibling "origin" file (<originDir>/origin next to
+    // <originDir>/IndexedDB), and (3) legacy <root>/v1/<topId>[/<clientId>]
+    // path-component parsing. Never enumerate cross-origin.
     String topOriginId;
     String clientOriginId;
-    if (!m_path.isEmpty()) {
+    if (!m_databases.isEmpty()) {
+        const auto& origin = m_databases.begin()->key.origin();
+        topOriginId = origin.topOrigin.databaseIdentifier();
+        clientOriginId = origin.clientOrigin.databaseIdentifier();
+    }
+    if ((topOriginId.isEmpty() || clientOriginId.isEmpty()) && !m_path.isEmpty()) {
+        auto originDirectory = FileSystem::parentPath(m_path);
+        if (!originDirectory.isEmpty()) {
+            auto originFile = FileSystem::pathByAppendingComponent(originDirectory, "origin"_s);
+            if (auto origin = WebCore::StorageUtilities::readOriginFromFile(originFile)) {
+                topOriginId = origin->topOrigin.databaseIdentifier();
+                clientOriginId = origin->clientOrigin.databaseIdentifier();
+            }
+        }
+    }
+    if ((topOriginId.isEmpty() || clientOriginId.isEmpty()) && !m_path.isEmpty()) {
         Vector<String> pathParts;
         for (auto part : m_path.split('/')) {
             if (!part.isEmpty())
@@ -321,11 +339,6 @@ Vector<WebCore::IDBDatabaseNameAndVersion> IDBStorageManager::getAllDatabaseName
                     topOriginId = lastPart;
             }
         }
-    }
-    if ((topOriginId.isEmpty() || clientOriginId.isEmpty()) && !m_databases.isEmpty()) {
-        const auto& origin = m_databases.begin()->key.origin();
-        topOriginId = origin.topOrigin.databaseIdentifier();
-        clientOriginId = origin.clientOrigin.databaseIdentifier();
     }
 
     // Buffer format: repeated (u32le name_len, name, u64le version).

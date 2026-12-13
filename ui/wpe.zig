@@ -862,7 +862,16 @@ fn showTabView(tv: *TabWebView) void {
 fn hideTabView(tv: *TabWebView) void {
     if (tv.wpe_view) |view| {
         if (syms.wpe_view_focus_out) |f| f(view);
-        if (syms.wpe_view_set_visible) |f| f(view, 0);
+        // Headless: keep the WPE view visible/mapped. WPEViewHeadless maps
+        // itself on toplevel assignment and drives its own frame timer from
+        // rendered buffers; unmapping it clears ActivityState::IsVisible,
+        // which suspends painting in the WebProcess and stalls the rendering
+        // updates that deliver ResizeObserver/IntersectionObserver callbacks.
+        // There is no Wayland subsurface to hide headless, so the zawra-level
+        // `visible` flag below is the only visibility bookkeeping needed.
+        if (!is_headless_mode) {
+            if (syms.wpe_view_set_visible) |f| f(view, 0);
+        }
     }
     if (!is_headless_mode) {
         if (tv.subsurface) |sub| {
@@ -1557,9 +1566,14 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
         applyEmptyInputRegionForSurface(tab_child_surface);
     }
 
-    // Keep newly created tab view detached & hidden until explicitly activated
-    if (tab_wpe_view) |v| {
-        if (syms.wpe_view_set_visible) |f| f(v, 0);
+    // Keep newly created tab view detached & hidden until explicitly activated.
+    // Headless: never hide the WPE view (see hideTabView) — WPEViewHeadless
+    // stays mapped from toplevel assignment so the page keeps
+    // ActivityState::IsVisible and rendering updates keep flowing.
+    if (!is_headless_mode) {
+        if (tab_wpe_view) |v| {
+            if (syms.wpe_view_set_visible) |f| f(v, 0);
+        }
     }
     detachSurfaceBuffer(tab_child_surface);
 

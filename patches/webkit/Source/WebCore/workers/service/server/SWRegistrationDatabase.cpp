@@ -45,6 +45,9 @@
 #include "WebCorePersistentCoders.h"
 #include "WorkerType.h"
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/dtoa.h>
+#include <wtf/text/StringBuilder.h>
+#include <wtf/text/StringToIntegerConversion.h>
 #include <wtf/persistence/PersistentCoders.h>
 #include <wtf/persistence/PersistentDecoder.h>
 
@@ -187,6 +190,64 @@ static MemoryCompactRobinHoodHashMap<URL, ServiceWorkerContextData::ImportedScri
         importedScripts.add(pair.key, ServiceWorkerContextData::ImportedScript { WTF::move(importedScript), WTF::move(pair.value.responseURL), WTF::move(pair.value.mimeType) });
     }
     return importedScripts;
+}
+
+static String hexEncode(std::span<const uint8_t> data)
+{
+    static constexpr ASCIILiteral hexDigits = "0123456789abcdef"_s;
+    StringBuilder builder;
+    builder.reserveCapacity(data.size() * 2);
+    for (auto byte : data) {
+        builder.append(hexDigits[byte >> 4]);
+        builder.append(hexDigits[byte & 0xF]);
+    }
+    return builder.toString();
+}
+
+static std::optional<Vector<uint8_t>> hexDecode(const String& hex)
+{
+    if (hex.length() % 2)
+        return std::nullopt;
+
+    auto nibble = [](UChar character) -> std::optional<uint8_t> {
+        if (character >= '0' && character <= '9')
+            return static_cast<uint8_t>(character - '0');
+        if (character >= 'a' && character <= 'f')
+            return static_cast<uint8_t>(character - 'a' + 10);
+        return std::nullopt;
+    };
+
+    Vector<uint8_t> bytes;
+    bytes.reserveInitialCapacity(hex.length() / 2);
+    for (size_t i = 0; i < hex.length(); i += 2) {
+        auto high = nibble(hex[i]);
+        auto low = nibble(hex[i + 1]);
+        if (!high || !low)
+            return std::nullopt;
+        bytes.append(static_cast<uint8_t>((*high << 4) | *low));
+    }
+    return bytes;
+}
+
+template<typename T>
+static String encodePersistenceHex(const T& value)
+{
+    WTF::Persistence::Encoder encoder;
+    encoder << value;
+    return hexEncode(encoder.span());
+}
+
+template<typename T>
+static std::optional<T> decodePersistenceHex(const String& hex)
+{
+    auto bytes = hexDecode(hex);
+    if (!bytes)
+        return std::nullopt;
+
+    WTF::Persistence::Decoder decoder(bytes->span());
+    std::optional<T> value;
+    decoder >> value;
+    return value;
 }
 
 #if 0
@@ -448,17 +509,186 @@ std::optional<Vector<ServiceWorkerContextData>> SWRegistrationDatabase::importRe
         RELEASE_LOG_ERROR(Storage, "SWRegistrationDatabase::importRegistrations failed on executing statement (%d) - %s", m_database->lastError(), m_database->lastErrorMsg());
 #endif
 
-    // Retrieve registrations stored via BrowserDB bridge
+    // Retrieve registrations stored via BrowserDB bridge.
+    // Z_SWReg_GetAll returns a JSON array of record strings with no escaping
+    // (record fields never contain '"' or '\'). Pipe-separated record format:
+    //   key | protocolHostAndPort | scopePath | scriptURL | workerType
+    //   | updateViaCache | lastUpdateCheckTime | hex(referrerPolicy)
+    //   | hex(contentSecurityPolicy) | hex(crossOriginEmbedderPolicy)
+    //   | hex(certificateInfo) | hex(navigationPreloadState)
+    //   | hex(scriptResourceMap without sources) | hex(routes)
+    // Records written before the extended format have only the first five
+    // fields; missing fields fall back to defaults.
     Vector<ServiceWorkerContextData> registrations;
     {
         uint8_t bridgeBuf[65536];
         uint32_t bridgeWritten = 0;
         int bridgeResult = ZSWRegBridge::getAll(bridgeBuf, sizeof(bridgeBuf), &bridgeWritten);
-        if (bridgeResult == 0 && bridgeWritten > 0) {
-            RELEASE_LOG(ServiceWorker, "SWRegistrationDatabase::importRegistrations: retrieved %u bytes from BrowserDB bridge", bridgeWritten);
+        if (bridgeResult != 0) {
+            RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: BrowserDB bridge getAll failed (%d)", bridgeResult);
+            return std::nullopt;
+        }
+        if (bridgeWritten >= sizeof(bridgeBuf))
+            RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: BrowserDB bridge data may be truncated at %u bytes", bridgeWritten);
+
+        auto bridgeString = String::fromUTF8(std::span<const char> { reinterpret_cast<const char*>(bridgeBuf), bridgeWritten });
+        if (bridgeString.isNull()) {
+            RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: BrowserDB bridge data is not valid UTF-8");
+            return std::nullopt;
+        }
+
+        // Extract the quoted record strings from the JSON array.
+        Vector<String> recordStrings;
+        {
+            bool inQuotes = false;
+            std::optional<size_t> recordStart;
+            for (size_t i = 0; i < bridgeString.length(); ++i) {
+                if (bridgeString[i] != '"')
+                    continue;
+                inQuotes = !inQuotes;
+                if (inQuotes)
+                    recordStart = i + 1;
+                else if (recordStart) {
+                    recordStrings.append(bridgeString.substring(*recordStart, i - *recordStart));
+                    recordStart = std::nullopt;
+                }
+            }
+        }
+
+        for (auto& recordString : recordStrings) {
+            Vector<String> fields;
+            size_t fieldStart = 0;
+            while (true) {
+                auto separator = recordString.find('|', fieldStart);
+                if (separator == notFound) {
+                    fields.append(recordString.substring(fieldStart));
+                    break;
+                }
+                fields.append(recordString.substring(fieldStart, separator - fieldStart));
+                fieldStart = separator + 1;
+            }
+            if (fields.size() < 5) {
+                RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: malformed registration record '%s'", recordString.utf8().data());
+                continue;
+            }
+
+            auto key = ServiceWorkerRegistrationKey::fromDatabaseKey(fields[0]);
+            if (!key) {
+                RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: failed to decode registration key '%s'", fields[0].utf8().data());
+                continue;
+            }
+
+            auto originURL = URL { fields[1] };
+            auto scopeURL = URL { originURL, fields[2] };
+            auto scriptURL = URL { fields[3] };
+            auto workerTypeValue = parseInteger<int>(StringView { fields[4] });
+            if (!originURL.isValid() || !scopeURL.isValid() || !scriptURL.isValid() || !workerTypeValue || (*workerTypeValue != 0 && *workerTypeValue != 1)) {
+                RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: invalid registration record '%s'", recordString.utf8().data());
+                continue;
+            }
+            auto workerType = static_cast<WorkerType>(*workerTypeValue);
+
+            if (key->topOrigin() != SecurityOriginData::fromURL(scopeURL)) {
+                RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: inconsistent registration in record '%s'", recordString.utf8().data());
+                continue;
+            }
+
+            auto updateViaCache = ServiceWorkerUpdateViaCache::Imports;
+            auto lastUpdateCheckTime = WallTime::now();
+            String referrerPolicy;
+            ContentSecurityPolicyResponseHeaders contentSecurityPolicy;
+            CrossOriginEmbedderPolicy crossOriginEmbedderPolicy;
+            CertificateInfo certificateInfo;
+            auto navigationPreloadState = NavigationPreloadState::defaultValue();
+            HashMap<URL, ImportedScriptAttributes> scriptResourceMapWithoutScripts;
+            Vector<ServiceWorkerRoute> routes;
+
+            if (fields.size() > 5) {
+                if (auto value = parseInteger<int>(StringView { fields[5] }); value && *value >= 0 && *value <= static_cast<int>(ServiceWorkerUpdateViaCache::None))
+                    updateViaCache = static_cast<ServiceWorkerUpdateViaCache>(*value);
+            }
+            if (fields.size() > 6) {
+                size_t parsedLength = 0;
+                double value = parseDouble(StringView { fields[6] }, parsedLength);
+                if (parsedLength == fields[6].length() && value > 0)
+                    lastUpdateCheckTime = WallTime::fromSecondsSinceEpoch(Seconds { value });
+            }
+            if (fields.size() > 7) {
+                auto decoded = decodePersistenceHex<String>(fields[7]);
+                if (!decoded) {
+                    RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: failed to decode referrerPolicy");
+                    continue;
+                }
+                referrerPolicy = WTF::move(*decoded);
+            }
+            if (fields.size() > 8) {
+                auto decoded = decodePersistenceHex<ContentSecurityPolicyResponseHeaders>(fields[8]);
+                if (!decoded) {
+                    RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: failed to decode contentSecurityPolicy");
+                    continue;
+                }
+                contentSecurityPolicy = WTF::move(*decoded);
+            }
+            if (fields.size() > 9) {
+                auto decoded = decodePersistenceHex<CrossOriginEmbedderPolicy>(fields[9]);
+                if (!decoded) {
+                    RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: failed to decode crossOriginEmbedderPolicy");
+                    continue;
+                }
+                crossOriginEmbedderPolicy = WTF::move(*decoded);
+            }
+            if (fields.size() > 10) {
+                auto decoded = decodePersistenceHex<CertificateInfo>(fields[10]);
+                if (!decoded) {
+                    RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: failed to decode certificateInfo");
+                    continue;
+                }
+                certificateInfo = WTF::move(*decoded);
+            }
+            if (fields.size() > 11) {
+                auto decoded = decodePersistenceHex<NavigationPreloadState>(fields[11]);
+                if (!decoded) {
+                    RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: failed to decode navigationPreloadState");
+                    continue;
+                }
+                navigationPreloadState = WTF::move(*decoded);
+            }
+            if (fields.size() > 12) {
+                auto decoded = decodePersistenceHex<HashMap<URL, ImportedScriptAttributes>>(fields[12]);
+                if (!decoded) {
+                    RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: failed to decode scriptResourceMap");
+                    continue;
+                }
+                scriptResourceMapWithoutScripts = WTF::move(*decoded);
+            }
+            if (fields.size() > 13) {
+                auto decoded = decodePersistenceHex<Vector<ServiceWorkerRoute>>(fields[13]);
+                if (!decoded) {
+                    RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: failed to decode routes");
+                    continue;
+                }
+                routes = WTF::move(*decoded);
+            }
+
+            auto script = scriptStorage().retrieve(*key, scriptURL);
+            if (!script) {
+                RELEASE_LOG_ERROR(ServiceWorker, "SWRegistrationDatabase::importRegistrations: failed to retrieve main script for %s from disk", scriptURL.string().utf8().data());
+                continue;
+            }
+
+            auto scriptResourceMap = populateScriptSourcesFromDisk(scriptStorage(), *key, WTF::move(scriptResourceMapWithoutScripts));
+
+            auto workerIdentifier = ServiceWorkerIdentifier::generate();
+            auto registrationIdentifier = ServiceWorkerRegistrationIdentifier::generate();
+            auto serviceWorkerData = ServiceWorkerData { workerIdentifier, registrationIdentifier, scriptURL, ServiceWorkerState::Activated, workerType };
+            auto registration = ServiceWorkerRegistrationData { WTF::move(*key), registrationIdentifier, WTF::move(scopeURL), updateViaCache, lastUpdateCheckTime, std::nullopt, std::nullopt, WTF::move(serviceWorkerData) };
+            auto contextData = ServiceWorkerContextData { std::nullopt, WTF::move(registration), workerIdentifier, WTF::move(script), WTF::move(certificateInfo), WTF::move(contentSecurityPolicy), WTF::move(crossOriginEmbedderPolicy), WTF::move(referrerPolicy), WTF::move(scriptURL), workerType, true, LastNavigationWasAppInitiated::Yes, WTF::move(scriptResourceMap), std::nullopt, WTF::move(navigationPreloadState), WTF::move(routes) };
+
+            registrations.append(WTF::move(contextData));
         }
     }
 
+    RELEASE_LOG(ServiceWorker, "SWRegistrationDatabase::importRegistrations: imported %zu registrations from BrowserDB bridge", registrations.size());
     return registrations;
 }
 
@@ -530,14 +760,41 @@ std::optional<Vector<ServiceWorkerScripts>> SWRegistrationDatabase::updateRegist
     RELEASE_LOG(ServiceWorker, "SWRegistrationDatabase::updateRegistrations added/updated %zu registrations and removed %zu registrations", registrationsToUpdate.size(), registrationsToDelete.size());
 #endif
 
-    // Store registrations via BrowserDB bridge
+    // Store registrations via BrowserDB bridge. Pipe-separated record format;
+    // fields after workerType are hex-encoded Persistence blobs (see
+    // importRegistrations() for the full layout). Bridge keys and values must
+    // not contain '"' or '\', which holds for URLs and hex digits.
     for (auto&& data : registrationsToUpdate) {
         auto scopeStr = data.registration.scopeURL.string().utf8();
-        auto storeData = makeString(data.registration.key.toDatabaseKey(), "|"_s,
-            data.registration.scopeURL.protocolHostAndPort(), "|"_s,
-            data.registration.scopeURL.path().toString(), "|"_s,
-            data.scriptURL.string(), "|"_s,
-            String::number(static_cast<int>(data.workerType))).utf8();
+        StringBuilder storeBuilder;
+        storeBuilder.append(data.registration.key.toDatabaseKey());
+        storeBuilder.append('|');
+        storeBuilder.append(data.registration.scopeURL.protocolHostAndPort());
+        storeBuilder.append('|');
+        storeBuilder.append(data.registration.scopeURL.path().toString());
+        storeBuilder.append('|');
+        storeBuilder.append(data.scriptURL.string());
+        storeBuilder.append('|');
+        storeBuilder.append(String::number(static_cast<int>(data.workerType)));
+        storeBuilder.append('|');
+        storeBuilder.append(String::number(static_cast<int>(data.registration.updateViaCache)));
+        storeBuilder.append('|');
+        storeBuilder.append(String::number(data.registration.lastUpdateTime.secondsSinceEpoch().value()));
+        storeBuilder.append('|');
+        storeBuilder.append(encodePersistenceHex(data.referrerPolicy));
+        storeBuilder.append('|');
+        storeBuilder.append(encodePersistenceHex(data.contentSecurityPolicy));
+        storeBuilder.append('|');
+        storeBuilder.append(encodePersistenceHex(data.crossOriginEmbedderPolicy));
+        storeBuilder.append('|');
+        storeBuilder.append(encodePersistenceHex(data.certificateInfo));
+        storeBuilder.append('|');
+        storeBuilder.append(encodePersistenceHex(data.navigationPreloadState));
+        storeBuilder.append('|');
+        storeBuilder.append(encodePersistenceHex(stripScriptSources(data.scriptResourceMap)));
+        storeBuilder.append('|');
+        storeBuilder.append(encodePersistenceHex(data.routes));
+        auto storeData = storeBuilder.toString().utf8();
         ZSWRegBridge::storeRegistration(
             reinterpret_cast<const uint8_t*>(scopeStr.data()), scopeStr.length(),
             reinterpret_cast<const uint8_t*>(storeData.data()), storeData.length());

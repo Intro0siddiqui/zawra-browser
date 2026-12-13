@@ -1,0 +1,37 @@
+diff --git a/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.cpp b/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.cpp
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.cpp
+@@ -1201,6 +1201,13 @@
+ GstElement* /* (transfer floating) */ createAutoAudioSink(const String& role)
+ {
+     auto* audioSink = makeGStreamerElement("autoaudiosink"_s);
++    if (!audioSink) {
++        // The autoaudiosink element is unavailable (e.g. gst-plugins-good is
++        // not installed). Return nullptr instead of connecting a signal to a
++        // null instance; callers already handle a missing audio sink.
++        GST_WARNING("Failed to create autoaudiosink element; continuing without an audio sink");
++        return nullptr;
++    }
+     g_signal_connect_data(audioSink, "child-added", G_CALLBACK(+[](GstChildProxy*, GObject* object, gchar*, gpointer userData) {
+         auto* role = reinterpret_cast<StringImpl*>(userData);
+         auto* objectClass = G_OBJECT_GET_CLASS(object);
+diff --git a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
+--- a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
+@@ -1659,9 +1659,14 @@
+ 
+     if (!audioSink)
+         audioSink = createPlatformAudioSink(role);
+-    RELEASE_ASSERT(audioSink);
+-    if (!audioSink)
++    if (!audioSink) {
++        // No audio sink element is available (e.g. the autoaudiosink plugin
++        // is not installed). Continue without one instead of crashing the
++        // WebProcess: m_audioSink stays null, playbin falls back to its
++        // default audio sink, or playback fails gracefully via a bus error.
++        GST_WARNING("Failed to create an audio sink element; continuing without an audio sink");
+         return nullptr;
++    }
+ 
+ #if ENABLE(WEB_AUDIO)
+     GstElement* audioSinkBin = gst_bin_new("audio-sink");

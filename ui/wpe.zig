@@ -1171,6 +1171,10 @@ pub fn init(
 ) !void {
     if (initialized) return;
 
+    // Move any cold Fontconfig build out of the WebProcess: pre-warm its
+    // private cache here, before display/webview creation spawns it.
+    prewarmWebProcessFontconfigCache();
+
     if (wpe_lib == null) {
         wpe_lib = try openWpeLibrary();
     }
@@ -1379,6 +1383,189 @@ fn formatProfileSubpath(out_buf: []u8, subpath: []const u8) ?[:0]const u8 {
         profile_dir = profile_dir[0 .. profile_dir.len - 1];
     }
     return std.fmt.bufPrintZ(out_buf, "{s}/{s}", .{ profile_dir, subpath }) catch null;
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+fn envValueNonEmpty(name: [*:0]const u8) bool {
+    const v = std.c.getenv(name) orelse return false;
+    return std.mem.span(v).len > 0;
+}
+
+/// Renderer-private cache root for the WebProcess, mirroring hajr's
+/// `resolveWebProcessCacheDir` precedence. The profile-based cases go
+/// through `resolveProfileDir` (the Rust launcher exports an absolutized
+/// `ZAWRA_PROFILE_DIR`/`ZAWRA_PROFILE`, so both sides agree); without a
+/// profile env or `$HOME`, fall back to `$XDG_CACHE_HOME/zawra-webprocess`
+/// (idempotent if already suffixed), then the shared /tmp fallback.
+fn resolveWebProcessCacheRoot(out_buf: []u8) []const u8 {
+    if (envValueNonEmpty("ZAWRA_PROFILE_DIR") or envValueNonEmpty("ZAWRA_PROFILE") or envValueNonEmpty("HOME")) {
+        var profile_buf: [1024]u8 = undefined;
+        const profile = resolveProfileDir(&profile_buf);
+        const trimmed = std.mem.trimEnd(u8, profile, "/");
+        return std.fmt.bufPrint(out_buf, "{s}/.zawra-webprocess-cache", .{trimmed}) catch "/tmp/zawra-profile/.zawra-webprocess-cache";
+    }
+    if (std.c.getenv("XDG_CACHE_HOME")) |x_ptr| {
+        const xdg = std.mem.span(x_ptr);
+        if (xdg.len > 0 and xdg[0] == '/') {
+            const trimmed = std.mem.trimEnd(u8, xdg, "/");
+            if (std.mem.endsWith(u8, trimmed, "/zawra-webprocess")) {
+                return std.fmt.bufPrint(out_buf, "{s}", .{trimmed}) catch "/tmp/zawra-profile/.zawra-webprocess-cache";
+            }
+            return std.fmt.bufPrint(out_buf, "{s}/zawra-webprocess", .{trimmed}) catch "/tmp/zawra-profile/.zawra-webprocess-cache";
+        }
+    }
+    return std.fmt.bufPrint(out_buf, "/tmp/zawra-profile/.zawra-webprocess-cache", .{}) catch "/tmp/zawra-profile/.zawra-webprocess-cache";
+}
+
+fn webProcessFontconfigCacheIsWarm(fontconfig_dir_z: [*:0]const u8) bool {
+    const dir = std.c.opendir(fontconfig_dir_z) orelse return false;
+    defer _ = std.c.closedir(dir);
+    while (std.c.readdir(dir)) |entry| {
+        var name_len: usize = 0;
+        while (name_len < entry.name.len and entry.name[name_len] != 0) name_len += 1;
+        if (std.mem.indexOf(u8, entry.name[0..name_len], ".cache-") != null) return true;
+    }
+    return false;
+}
+
+/// Copy *.cache-* files from a Fontconfig cachedir into the private dir.
+/// Used when FcInit read-hit a populated system cache (/var/cache) and
+/// therefore never wrote the private cache — the sealed WebProcess is
+/// Landlocked out of /var/cache and would rebuild it cold anyway.
+fn copyFontconfigCacheFiles(src_dir_z: [*:0]const u8, dst_dir_z: [*:0]const u8) usize {
+    const dir = std.c.opendir(src_dir_z) orelse return 0;
+    defer _ = std.c.closedir(dir);
+    var copied: usize = 0;
+    while (std.c.readdir(dir)) |entry| {
+        var name_len: usize = 0;
+        while (name_len < entry.name.len and entry.name[name_len] != 0) name_len += 1;
+        const name = entry.name[0..name_len];
+        if (std.mem.indexOf(u8, name, ".cache-") == null) continue;
+
+        var src_buf: [1400:0]u8 = undefined;
+        const src_path = std.fmt.bufPrintZ(&src_buf, "{s}/{s}", .{ std.mem.span(src_dir_z), name }) catch continue;
+        var dst_buf: [1400:0]u8 = undefined;
+        const dst_path = std.fmt.bufPrintZ(&dst_buf, "{s}/{s}", .{ std.mem.span(dst_dir_z), name }) catch continue;
+
+        const in_file = std.c.fopen(src_path.ptr, "rb") orelse continue;
+        defer _ = std.c.fclose(in_file);
+        const out_file = std.c.fopen(dst_path.ptr, "wb") orelse continue;
+        defer _ = std.c.fclose(out_file);
+        var io_buf: [16384]u8 = undefined;
+        while (true) {
+            const n = std.c.fread(&io_buf, 1, io_buf.len, in_file);
+            if (n == 0) break;
+            if (std.c.fwrite(&io_buf, 1, n, out_file) != n) break;
+        }
+        copied += 1;
+    }
+    return copied;
+}
+
+/// Build the WebProcess-private Fontconfig cache in the UIProcess when it
+/// is cold, so the WebProcess (spawned lazily on first load and sealed
+/// away from the shared font caches) does not pay the cold Fontconfig
+/// build on its main thread during first layout/paint, stalling the
+/// rendering updates that deliver rAF/ResizeObserver/IntersectionObserver
+/// callbacks. Best-effort: every failure logs one line and startup
+/// continues. Runs before any WPE display/webview creation, so there is
+/// no concurrent cache builder.
+pub fn prewarmWebProcessFontconfigCache() void {
+    var root_buf: [1024]u8 = undefined;
+    const root = resolveWebProcessCacheRoot(&root_buf);
+
+    var fc_dir_buf: [1200:0]u8 = undefined;
+    const fc_dir = std.fmt.bufPrintZ(&fc_dir_buf, "{s}/fontconfig", .{root}) catch {
+        std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: cache path too long\n", .{});
+        return;
+    };
+    if (webProcessFontconfigCacheIsWarm(fc_dir.ptr)) return;
+
+    var root_z_buf: [1024:0]u8 = undefined;
+    const root_z = std.fmt.bufPrintZ(&root_z_buf, "{s}", .{root}) catch {
+        std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: cache path too long\n", .{});
+        return;
+    };
+    makePath(root);
+    _ = std.c.chmod(root_z.ptr, 0o700);
+
+    // Save the previous XDG_CACHE_HOME by copy: setenv may realloc environ.
+    var prev_buf: [1024]u8 = undefined;
+    var prev_len: ?usize = null;
+    if (std.c.getenv("XDG_CACHE_HOME")) |prev_ptr| {
+        const prev = std.mem.span(prev_ptr);
+        if (prev.len >= prev_buf.len) {
+            std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: XDG_CACHE_HOME too long to save\n", .{});
+            return;
+        }
+        @memcpy(prev_buf[0..prev.len], prev);
+        prev_len = prev.len;
+    }
+
+    const t0_ns = getMonotonicNs();
+    if (setenv("XDG_CACHE_HOME", root_z.ptr, 1) != 0) {
+        std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: setenv XDG_CACHE_HOME failed\n", .{});
+        return;
+    }
+    defer {
+        if (prev_len) |plt| {
+            var prev_z_buf: [1024:0]u8 = undefined;
+            @memcpy(prev_z_buf[0..plt], prev_buf[0..plt]);
+            prev_z_buf[plt] = 0;
+            _ = setenv("XDG_CACHE_HOME", &prev_z_buf, 1);
+        } else {
+            _ = unsetenv("XDG_CACHE_HOME");
+        }
+    }
+
+    var fc_lib = std.DynLib.open("libfontconfig.so.1") catch {
+        std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: dlopen libfontconfig.so.1 failed\n", .{});
+        return;
+    };
+    defer fc_lib.close();
+
+    const FcInitFn = *const fn () callconv(.c) ?*anyopaque;
+    const FcFiniFn = *const fn () callconv(.c) void;
+    const fc_init = fc_lib.lookup(FcInitFn, "FcInitLoadConfigAndFonts") orelse {
+        std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: FcInitLoadConfigAndFonts not found\n", .{});
+        return;
+    };
+    const fc_fini = fc_lib.lookup(FcFiniFn, "FcFini");
+
+    const cfg = fc_init();
+    if (cfg == null) {
+        std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: FcInitLoadConfigAndFonts returned null\n", .{});
+        return;
+    }
+    if (fc_fini) |fini| fini();
+
+    const elapsed_ms: i64 = @divTrunc(@max(0, getMonotonicNs() - t0_ns), 1_000_000);
+    if (!webProcessFontconfigCacheIsWarm(fc_dir.ptr)) {
+        // FcInit read-hit a populated system cache and wrote nothing here.
+        // Copy an existing system/shared cache into the private dir instead.
+        makePath(fc_dir);
+        _ = copyFontconfigCacheFiles("/var/cache/fontconfig", fc_dir.ptr);
+        if (!webProcessFontconfigCacheIsWarm(fc_dir.ptr)) {
+            if (prev_len) |plt| {
+                var shared_buf: [1200:0]u8 = undefined;
+                if (std.fmt.bufPrintZ(&shared_buf, "{s}/fontconfig", .{prev_buf[0..plt]})) |shared| {
+                    _ = copyFontconfigCacheFiles(shared.ptr, fc_dir.ptr);
+                } else |_| {}
+            } else if (std.c.getenv("HOME")) |home_ptr| {
+                var shared_buf: [1200:0]u8 = undefined;
+                if (std.fmt.bufPrintZ(&shared_buf, "{s}/.cache/fontconfig", .{std.mem.span(home_ptr)})) |shared| {
+                    _ = copyFontconfigCacheFiles(shared.ptr, fc_dir.ptr);
+                } else |_| {}
+            }
+        }
+    }
+    if (!webProcessFontconfigCacheIsWarm(fc_dir.ptr)) {
+        std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: cache still cold after FcInit ({s})\n", .{root});
+        return;
+    }
+    std.debug.print("[ZAWRA-SHELL] WebProcess fontconfig cache prewarmed in {d}ms ({s})\n", .{ elapsed_ms, root });
 }
 
 fn attachNetworkSession(maybe_session: ?*anyopaque, owned: bool) void {

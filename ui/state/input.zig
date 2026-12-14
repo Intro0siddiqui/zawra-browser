@@ -1,5 +1,8 @@
 const std = @import("std");
 const wpe = @import("../wpe.zig");
+const state_mod = @import("../state.zig");
+
+const MAX_URL_LEN: usize = state_mod.MAX_URL_LEN;
 
 pub const HoverBinding = struct {
     hover_field: []const u8,
@@ -391,7 +394,7 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
         if (key == 28 or key == '\r' or key == '\n') {
             const raw_text = self.search_hud_input.getText();
             if (raw_text.len > 0) {
-                var norm_buf: [512]u8 = undefined;
+                var norm_buf: [MAX_URL_LEN]u8 = undefined;
                 const url = StateT.normaliseSearchOrUrl(&norm_buf, raw_text, self.search_engine);
                 self.search_hud_input.setText("");
                 self.navigateToUrl(url);
@@ -437,8 +440,9 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
         if (key == 28 or key == '\r' or key == '\n') {
             if (self.autocomplete_selected) |sel| {
                 if (sel < self.autocomplete_count) {
-                    var selected_buf: [256]u8 = undefined;
+                    var selected_buf: [MAX_URL_LEN]u8 = undefined;
                     const sel_url = self.autocomplete_items[sel].getUrl();
+                    if (sel_url.len > selected_buf.len) std.debug.print("[ZAWRA-URL] autocomplete selected URL: input {d} bytes exceeds capacity {d} bytes; truncating\n", .{ sel_url.len, selected_buf.len });
                     const copy_len = @min(sel_url.len, selected_buf.len);
                     @memcpy(selected_buf[0..copy_len], sel_url[0..copy_len]);
                     self.clearAutocomplete();
@@ -448,7 +452,7 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
             }
             const raw_text = self.omnibar.getText();
             if (raw_text.len > 0) {
-                var norm_buf: [512]u8 = undefined;
+                var norm_buf: [MAX_URL_LEN]u8 = undefined;
                 const url = StateT.normaliseSearchOrUrl(&norm_buf, raw_text, self.search_engine);
                 self.clearAutocomplete();
                 self.navigateToUrl(url);
@@ -510,7 +514,7 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
         if (key == 28 or key == '\r' or key == '\n') {
             const raw_text = self.history_search_input.getText();
             if (raw_text.len > 0) {
-                var norm_buf: [512]u8 = undefined;
+                var norm_buf: [MAX_URL_LEN]u8 = undefined;
                 const url = StateT.normaliseSearchOrUrl(&norm_buf, raw_text, self.search_engine);
                 self.history_search_input.setText("");
                 self.navigateToUrl(url);
@@ -772,8 +776,9 @@ pub fn handleMouseDown(self: anytype, mx: f32, my: f32) void {
         if (self.omnibar.focused and self.autocomplete_count > 0) {
             for (0..self.autocomplete_count) |i| {
                 if (self.layout.autocomplete_item_rects[i].contains(mx, my)) {
-                    var selected_buf: [256]u8 = undefined;
+                    var selected_buf: [MAX_URL_LEN]u8 = undefined;
                     const sel_url = self.autocomplete_items[i].getUrl();
+                    if (sel_url.len > selected_buf.len) std.debug.print("[ZAWRA-URL] autocomplete clicked URL: input {d} bytes exceeds capacity {d} bytes; truncating\n", .{ sel_url.len, selected_buf.len });
                     const copy_len = @min(sel_url.len, selected_buf.len);
                     @memcpy(selected_buf[0..copy_len], sel_url[0..copy_len]);
                     self.clearAutocomplete();

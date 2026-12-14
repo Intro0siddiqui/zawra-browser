@@ -18,6 +18,17 @@ pub const isBookmarkedStorage = storage_ffi.isBookmarkedStorage;
 pub const listBookmarksStorage = storage_ffi.listBookmarksStorage;
 pub const freeStorageBuffer = storage_ffi.freeStorageBuffer;
 
+/// Maximum URL length held by fixed-size state buffers (16 KiB).
+/// Comfortably above the 10 KB repro and real-world OAuth/SSO callback URLs.
+pub const MAX_URL_LEN: usize = 16384;
+
+/// Emit a visible diagnostic when a URL exceeds a fixed buffer's capacity.
+/// Truncation remains as a last-resort guard but must never be silent.
+fn warnUrlTruncation(site: []const u8, input_len: usize, capacity: usize) void {
+    if (input_len <= capacity) return;
+    std.debug.print("[ZAWRA-URL] {s}: input {d} bytes exceeds capacity {d} bytes; truncating\n", .{ site, input_len, capacity });
+}
+
 pub const resetMockTier1Storage = storage_ffi.resetMockTier1Storage;
 pub const settingSetStorage = storage_ffi.settingSetStorage;
 pub const settingGetStorage = storage_ffi.settingGetStorage;
@@ -142,7 +153,7 @@ pub const TabItem = struct {
     id: u32,
     title_buf: [128]u8 = [_]u8{0} ** 128,
     title_len: usize = 0,
-    url_buf: [512]u8 = [_]u8{0} ** 512,
+    url_buf: [MAX_URL_LEN]u8 = [_]u8{0} ** MAX_URL_LEN,
     url_len: usize = 0,
     active: bool = false,
     is_private: bool = false,
@@ -169,6 +180,7 @@ pub const TabItem = struct {
     }
 
     pub fn setUrl(self: *TabItem, new_url: []const u8) void {
+        warnUrlTruncation("TabItem.setUrl", new_url.len, self.url_buf.len);
         const copy_len = @min(new_url.len, self.url_buf.len);
         @memcpy(self.url_buf[0..copy_len], new_url[0..copy_len]);
         self.url_len = copy_len;
@@ -203,7 +215,7 @@ pub const DownloadStatus = enum {
 
 pub const DownloadItem = struct {
     id: u64,
-    url_buf: [512]u8 = [_]u8{0} ** 512,
+    url_buf: [MAX_URL_LEN]u8 = [_]u8{0} ** MAX_URL_LEN,
     url_len: usize = 0,
     filename_buf: [256]u8 = [_]u8{0} ** 256,
     filename_len: usize = 0,
@@ -219,6 +231,7 @@ pub const DownloadItem = struct {
     }
 
     pub fn setUrl(self: *DownloadItem, url: []const u8) void {
+        warnUrlTruncation("DownloadItem.setUrl", url.len, self.url_buf.len);
         const n = @min(url.len, self.url_buf.len);
         @memcpy(self.url_buf[0..n], url[0..n]);
         self.url_len = n;
@@ -247,7 +260,7 @@ pub const DownloadItem = struct {
 };
 
 pub const OmnibarInput = struct {
-    buffer: [512]u8 = [_]u8{0} ** 512,
+    buffer: [MAX_URL_LEN]u8 = [_]u8{0} ** MAX_URL_LEN,
     len: usize = 0,
     cursor_pos: usize = 0,
     selection_start: ?usize = null,
@@ -261,6 +274,7 @@ pub const OmnibarInput = struct {
     }
 
     pub fn setText(self: *OmnibarInput, text: []const u8) void {
+        warnUrlTruncation("OmnibarInput.setText", text.len, self.buffer.len);
         const copy_len = @min(text.len, self.buffer.len);
         @memcpy(self.buffer[0..copy_len], text[0..copy_len]);
         self.len = copy_len;
@@ -276,7 +290,7 @@ pub const AutocompleteSource = enum {
 pub const AutocompleteItem = struct {
     title_buf: [128]u8 = [_]u8{0} ** 128,
     title_len: usize = 0,
-    url_buf: [256]u8 = [_]u8{0} ** 256,
+    url_buf: [MAX_URL_LEN]u8 = [_]u8{0} ** MAX_URL_LEN,
     url_len: usize = 0,
     source: AutocompleteSource = .history,
 
@@ -296,6 +310,7 @@ pub const AutocompleteItem = struct {
     }
 
     pub fn setUrl(self: *AutocompleteItem, u: []const u8) void {
+        warnUrlTruncation("AutocompleteItem.setUrl", u.len, self.url_buf.len);
         const n = @min(u.len, self.url_buf.len);
         @memcpy(self.url_buf[0..n], u[0..n]);
         self.url_len = n;
@@ -553,7 +568,7 @@ pub const ShellState = struct {
     headless: bool = false,
     // Pending PERF-NAV for an internal-page navigation (bypasses WebKit
     // load-changed); flushed by the shell loop on the first frame shown.
-    pending_internal_nav_url_buf: [512]u8 = [_]u8{0} ** 512,
+    pending_internal_nav_url_buf: [MAX_URL_LEN]u8 = [_]u8{0} ** MAX_URL_LEN,
     pending_internal_nav_url_len: usize = 0,
     pending_internal_nav_t0_ns: i64 = 0,
     can_go_back: bool = false,
@@ -925,8 +940,9 @@ pub const ShellState = struct {
             self.is_current_bookmarked = false;
             return;
         }
-        var c_url: [512:0]u8 = undefined;
-        const n = @min(url.len, 511);
+        var c_url: [MAX_URL_LEN + 1 : 0]u8 = undefined;
+        warnUrlTruncation("refreshBookmarkStatus c_url", url.len, MAX_URL_LEN);
+        const n = @min(url.len, MAX_URL_LEN);
         @memcpy(c_url[0..n], url[0..n]);
         c_url[n] = 0;
         self.is_current_bookmarked = (isBookmarkedStorage(&c_url) != 0);
@@ -975,8 +991,9 @@ pub const ShellState = struct {
         const url = active_tab.getUrl();
         if (isInternalPage(url)) return;
 
-        var c_url: [512:0]u8 = undefined;
-        const u_len = @min(url.len, 511);
+        var c_url: [MAX_URL_LEN + 1 : 0]u8 = undefined;
+        warnUrlTruncation("toggleBookmark c_url", url.len, MAX_URL_LEN);
+        const u_len = @min(url.len, MAX_URL_LEN);
         @memcpy(c_url[0..u_len], url[0..u_len]);
         c_url[u_len] = 0;
 
@@ -999,8 +1016,9 @@ pub const ShellState = struct {
 
     pub fn deleteBookmarkByUrl(self: *ShellState, url: []const u8) void {
         if (url.len == 0) return;
-        var c_url: [512:0]u8 = undefined;
-        const n = @min(url.len, 511);
+        var c_url: [MAX_URL_LEN + 1 : 0]u8 = undefined;
+        warnUrlTruncation("deleteBookmarkByUrl c_url", url.len, MAX_URL_LEN);
+        const n = @min(url.len, MAX_URL_LEN);
         @memcpy(c_url[0..n], url[0..n]);
         c_url[n] = 0;
         _ = removeBookmarkStorage(&c_url);
@@ -1109,11 +1127,12 @@ pub const ShellState = struct {
         return false;
     }
 
-    pub fn normaliseSearchOrUrl(buf: *[512]u8, input: []const u8, engine: SearchEngine) []const u8 {
+    pub fn normaliseSearchOrUrl(buf: []u8, input: []const u8, engine: SearchEngine) []const u8 {
         const trimmed = std.mem.trim(u8, input, " \t\r\n");
         if (trimmed.len == 0) return "";
 
         if (hasPreservedUrlScheme(trimmed)) {
+            warnUrlTruncation("normaliseSearchOrUrl (preserved scheme)", trimmed.len, buf.len);
             const copy_len = @min(trimmed.len, buf.len);
             @memcpy(buf[0..copy_len], trimmed[0..copy_len]);
             return buf[0..copy_len];
@@ -1126,6 +1145,12 @@ pub const ShellState = struct {
 
         if (!has_space and has_dot and !is_bare_file) {
             const prefix = "https://";
+            warnUrlTruncation("normaliseSearchOrUrl (bare domain)", prefix.len + trimmed.len, buf.len);
+            if (buf.len < prefix.len) {
+                const n = @min(prefix.len, buf.len);
+                @memcpy(buf[0..n], prefix[0..n]);
+                return buf[0..n];
+            }
             const copy_len = @min(trimmed.len, buf.len - prefix.len);
             @memcpy(buf[0..prefix.len], prefix);
             @memcpy(buf[prefix.len .. prefix.len + copy_len], trimmed[0..copy_len]);
@@ -1137,6 +1162,12 @@ pub const ShellState = struct {
             .duckduckgo => "https://duckduckgo.com/?q=",
             .brave => "https://search.brave.com/search?q=",
         };
+        warnUrlTruncation("normaliseSearchOrUrl (search query)", prefix.len + trimmed.len, buf.len);
+        if (buf.len < prefix.len) {
+            const n = @min(prefix.len, buf.len);
+            @memcpy(buf[0..n], prefix[0..n]);
+            return buf[0..n];
+        }
         var out_idx: usize = 0;
         @memcpy(buf[0..prefix.len], prefix);
         out_idx += prefix.len;
@@ -1154,13 +1185,13 @@ pub const ShellState = struct {
         return buf[0..out_idx];
     }
 
-    pub fn normaliseUrlBuf(buf: *[512]u8, input: []const u8) []const u8 {
+    pub fn normaliseUrlBuf(buf: []u8, input: []const u8) []const u8 {
         return normaliseSearchOrUrl(buf, input, .duckduckgo);
     }
 
     pub fn navigateToUrl(self: *ShellState, input_url: []const u8) void {
         self.ui_dirty = true;
-        var norm_buf: [512]u8 = undefined;
+        var norm_buf: [MAX_URL_LEN]u8 = undefined;
         const url = normaliseSearchOrUrl(&norm_buf, input_url, self.search_engine);
         if (url.len == 0) return;
 
@@ -1200,6 +1231,7 @@ pub const ShellState = struct {
             // Internal pages (zawra://*, about:blank) never reach WebKit
             // load-changed, so no [PERF-NAV] fires. Record the start here;
             // the shell loop emits it on the first frame the page is shown.
+            warnUrlTruncation("navigateToUrl pending_internal_nav_url_buf", url.len, self.pending_internal_nav_url_buf.len);
             const copy_len = @min(url.len, self.pending_internal_nav_url_buf.len);
             @memcpy(self.pending_internal_nav_url_buf[0..copy_len], url[0..copy_len]);
             self.pending_internal_nav_url_len = copy_len;
@@ -1220,8 +1252,9 @@ pub const ShellState = struct {
             self.pending_internal_nav_url_len = 0;
             self.recordLastWebDomain(url);
             if (!active_is_private) {
-                var c_url: [512:0]u8 = undefined;
-                const u_len = @min(url.len, 511);
+                var c_url: [MAX_URL_LEN + 1 : 0]u8 = undefined;
+                warnUrlTruncation("navigateToUrl recordHistory c_url", url.len, MAX_URL_LEN);
+                const u_len = @min(url.len, MAX_URL_LEN);
                 @memcpy(c_url[0..u_len], url[0..u_len]);
                 c_url[u_len] = 0;
 
@@ -2725,6 +2758,52 @@ test "syncHoverRects updates ShellState hover fields and sets ui_dirty only on c
     input_mod.syncHoverRects(&state, back.x + 4.0, back.y + 4.0, bindings);
     try std.testing.expect(!state.nav_back_hovered);
     try std.testing.expect(state.ui_dirty);
+}
+
+test "MAX_URL_LEN: 10KB URL round-trips through TabItem.setUrl/getUrl and normaliseSearchOrUrl without truncation" {
+    const allocator = std.testing.allocator;
+
+    // 10 KiB-class URL (the r14 repro scale): 22-byte origin + long path.
+    const prefix = "https://example.com/";
+    const long_url = try allocator.alloc(u8, 10240);
+    defer allocator.free(long_url);
+    @memcpy(long_url[0..prefix.len], prefix);
+    @memset(long_url[prefix.len..], 'a');
+
+    var tab = TabItem{ .id = 1 };
+    tab.setUrl(long_url);
+    try std.testing.expectEqual(@as(usize, 10240), tab.url_len);
+    try std.testing.expectEqualStrings(long_url, tab.getUrl());
+
+    // Preserved-scheme path copies verbatim into a MAX_URL_LEN buffer.
+    var buf: [MAX_URL_LEN]u8 = undefined;
+    try std.testing.expectEqualStrings(long_url, ShellState.normaliseSearchOrUrl(&buf, long_url, .google));
+
+    // Bare-domain path (>512 bytes, no spaces) gains only the https:// prefix.
+    const bare = try allocator.alloc(u8, 2048);
+    defer allocator.free(bare);
+    @memcpy(bare[0..prefix.len], prefix);
+    @memset(bare[prefix.len..], 'b');
+    // Strip the scheme so it takes the bare-domain branch.
+    const bare_domain = bare[8..];
+    const bare_out = ShellState.normaliseSearchOrUrl(&buf, bare_domain, .duckduckgo);
+    try std.testing.expectEqual(@as(usize, 8 + bare_domain.len), bare_out.len);
+    try std.testing.expectEqualStrings("https://", bare_out[0..8]);
+    try std.testing.expectEqualStrings(bare_domain, bare_out[8..]);
+
+    // Long search query (>512 bytes) is fully captured after the engine prefix.
+    const query = try allocator.alloc(u8, 2048);
+    defer allocator.free(query);
+    @memset(query, 'x');
+    query[10] = ' ';
+    const search_out = ShellState.normaliseSearchOrUrl(&buf, query, .google);
+    try std.testing.expectEqual(@as(usize, "https://www.google.com/search?q=".len + query.len), search_out.len);
+    try std.testing.expectEqual(@as(u8, '+'), search_out["https://www.google.com/search?q=".len + 10]);
+
+    // Omnibar text holds the long URL too (navigateToUrl copies via setText).
+    var omnibar = OmnibarInput{};
+    omnibar.setText(long_url);
+    try std.testing.expectEqualStrings(long_url, omnibar.getText());
 }
 
 test {

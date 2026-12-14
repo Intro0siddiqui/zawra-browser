@@ -648,13 +648,14 @@ pub fn runShellFromArgs(init: std.process.Init.Minimal) !void {
     var height: u32 = 800;
     var headless: bool = false;
     var max_frames: ?usize = null;
-    var target_url_buf: [2048]u8 = undefined;
+    var target_url_buf: [state_mod.MAX_URL_LEN]u8 = undefined;
     var target_url: ?[]const u8 = null;
     var seen_double_dash: bool = false;
 
     _ = args.next(); // skip exe name
     while (args.next()) |arg| {
         if (seen_double_dash) {
+            if (arg.len > target_url_buf.len) std.debug.print("[ZAWRA-URL] shell target_url_buf: input {d} bytes exceeds capacity {d} bytes; truncating\n", .{ arg.len, target_url_buf.len });
             const copy_len = @min(arg.len, target_url_buf.len);
             @memcpy(target_url_buf[0..copy_len], arg[0..copy_len]);
             target_url = target_url_buf[0..copy_len];
@@ -677,6 +678,7 @@ pub fn runShellFromArgs(init: std.process.Init.Minimal) !void {
             std.debug.print("[ZAWRA-SHELL] Unknown option: {s}\n", .{arg});
             return error.UnknownOption;
         } else {
+            if (arg.len > target_url_buf.len) std.debug.print("[ZAWRA-URL] shell target_url_buf: input {d} bytes exceeds capacity {d} bytes; truncating\n", .{ arg.len, target_url_buf.len });
             const copy_len = @min(arg.len, target_url_buf.len);
             @memcpy(target_url_buf[0..copy_len], arg[0..copy_len]);
             target_url = target_url_buf[0..copy_len];

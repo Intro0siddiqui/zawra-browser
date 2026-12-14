@@ -95,8 +95,8 @@ static bool znetDebugEnabled()
     static const bool enabled = [] {
         char buf[64];
         size_t len = 0;
-        return zrt_env_get_non_empty("ZAWRA_DEBUG", sizeof("ZAWRA_DEBUG") - 1, buf, sizeof(buf), &len) == ZRT_OK
-            && std::strcmp(buf, "0") != 0;
+        const int32_t rc = zrt_env_get_non_empty("ZAWRA_DEBUG", sizeof("ZAWRA_DEBUG") - 1, buf, sizeof(buf), &len);
+        return rc == ZRT_ERR_BUFFER_TOO_SMALL || (rc == ZRT_OK && std::strcmp(buf, "0") != 0);
     }();
     return enabled;
 }

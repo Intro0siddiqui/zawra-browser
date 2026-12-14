@@ -6,7 +6,7 @@ const renderer_mod = @import("renderer.zig");
 const wpe = @import("wpe.zig");
 
 pub fn installFatalSignalHandler() void {
-    const alloc = std.heap.page_allocator;
+    const alloc = std.heap.c_allocator;
     const base_dir = zrt.dirs.profileDir(alloc, "zawra") catch null;
     defer if (base_dir) |d| alloc.free(d);
 
@@ -14,7 +14,12 @@ pub fn installFatalSignalHandler() void {
     const log_path: []const u8 = if (base_dir) |d| blk: {
         zrt.fs.createDirAll(d) catch {};
         break :blk std.fmt.bufPrint(&path_buf, "{s}/crash.log", .{d}) catch return;
-    } else "/tmp/zawra-crash.log";
+    } else blk: {
+        const tmp_owned = zrt.dirs.tempDir(alloc) catch null;
+        defer if (tmp_owned) |t| alloc.free(t);
+        const tmp_base = std.mem.trimEnd(u8, tmp_owned orelse "/tmp", "/\\");
+        break :blk std.fmt.bufPrint(&path_buf, "{s}/zawra-crash.log", .{tmp_base}) catch "/tmp/zawra-crash.log";
+    };
 
     zrt.signal.installCrashHandler(log_path) catch {};
 }

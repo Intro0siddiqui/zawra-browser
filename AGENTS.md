@@ -29,11 +29,18 @@ cargo run --release -p zawra-setup
 
 ### 3. Build WPE WebKit
 ```bash
-# Configure (uses sccache + mold; set ENABLE_UNIFIED_BUILDS=OFF for incremental C++ edits)
+# Configure (uses sccache + mold; see unified-build rule below)
 ./tools/configure_webkit.sh
 ninja -j8 -C webkit/build lib/libWPEWebKit-2.0.so
 ./thermal_build_control.sh
 ```
+
+**Unified-build mode rule (bundle vs incremental):**
+- **Full/huge WebKit compiles** (clean build, or header/config changes invalidating most TUs): build in **bundle mode** — configure with `ENABLE_UNIFIED_BUILDS=ON` (export it before `./tools/configure_webkit.sh`, or pass `-DENABLE_UNIFIED_BUILDS=ON` to CMake). Grouped TUs parse headers once per group, so total CPU work is much lower. Use a lower compile pool (8) in this mode: unified jobs are several GiB each on a 15 GiB + zram machine.
+- **Incremental/day-to-day C++ edits**: switch **back to incremental mode** — `ENABLE_UNIFIED_BUILDS=OFF` (the `tools/configure_webkit.sh` default). Touching one file then only recompiles that file (plus cache hits elsewhere); unified mode would recompile its whole group per edit.
+- Switching modes invalidates sccache for everything, so flip modes only at build boundaries — never mid-build — and decide the mode *before* starting a huge compile based on whether it is a full rebuild or incremental work.
+- Parallelism: this machine has 14 cores / 15 GiB RAM + 8 GiB zram. Compile pool `WEBKIT_NINJA_COMPILE_MAX=12` with `-j12` is the current default for non-unified builds (per-job RSS ~0.3–1.1 GiB); drop the pool if jobs OOM. `WEBKIT_NINJA_LINK_MAX=1` always (mold links are RAM-heavy).
+- CPU governor: `powersave` drops all-core clocks to ~1.7–2.3 GHz during builds; set `performance` (all `scaling_governor` files) for huge compiles, restore `powersave` afterwards.
 
 ### 4. Git PR-Based Workflow (Proactively ask user before pushing changes)
 1.  **Branch off active development** (never direct to master, never branch from main if incomplete).

@@ -394,7 +394,7 @@ checksum = "4785bdd1c96b2a846b2bd7cc02e86b6b3dbf14e7e53446c4f54c92a361040822"
 name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
+checksum = "9330f8b2ff13f34540b44e946ef3511825727b38d33286ef986142615121801"
 
 [[package]]
 name = "cfg_aliases"
@@ -4789,7 +4789,6 @@ dependencies = [
  "adblock",
  "base64 0.23.1",
  "dashmap",
- "libc",
  "ring 0.17.14",
  "serde_json",
  "z-net-engine",

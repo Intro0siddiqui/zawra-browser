@@ -599,6 +599,10 @@ export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
 export WEBKIT_SKIA_ENABLE_CPU_RENDERING="${WEBKIT_SKIA_ENABLE_CPU_RENDERING:-1}"
 
 # Unify BrowserDB profile path across UIProcess/auxiliary processes (absolute only)
+# Honor legacy ZAWRA_PROFILE when ZAWRA_PROFILE_DIR is unset (direct bin/zawra does).
+if [[ -z "${ZAWRA_PROFILE_DIR:-}" && -n "${ZAWRA_PROFILE:-}" ]]; then
+    export ZAWRA_PROFILE_DIR="${ZAWRA_PROFILE}"
+fi
 if [[ -z "${ZAWRA_PROFILE_DIR:-}" && -n "${HOME:-}" ]]; then
     export ZAWRA_PROFILE_DIR="${HOME}/.zawra/profile"
 fi

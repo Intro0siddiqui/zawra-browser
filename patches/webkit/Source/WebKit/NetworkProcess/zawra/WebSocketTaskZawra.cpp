@@ -557,7 +557,6 @@ bool WebSocketTask::processOneFrame()
             m_hasFragment = true;
             return true;
         }
-        payload = WTF::move(payload);
         break;
     case 0x0: // Continuation.
         if (!m_hasFragment) {

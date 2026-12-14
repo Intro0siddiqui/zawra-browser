@@ -25,82 +25,10 @@ const NS_ERROR_FAILURE: i32 = -2147467259i32;
 ///   2. `ZAWRA_PROFILE` (if set and non-empty; legacy/UIProcess alias)
 ///   3. Platform default (`$HOME/.zawra/profile` on Linux/Unix)
 ///   4. `/tmp/zawra-profile` fallback only if `HOME` is unset/empty
-fn absolutize_profile_path(p: &str) -> String {
-    let path = PathBuf::from(p);
-    if path.is_absolute() {
-        return p.to_string();
-    }
-    match std::env::current_dir() {
-        Ok(cwd) => cwd.join(path).to_string_lossy().into_owned(),
-        Err(_) => p.to_string(),
-    }
-}
-
 fn resolve_default_profile_dir() -> String {
-    if let Ok(p) = std::env::var("ZAWRA_PROFILE_DIR") {
-        if !p.is_empty() {
-            let path = absolutize_profile_path(&p);
-            std::fs::create_dir_all(&path).ok();
-            return path;
-        }
-    }
-    if let Ok(p) = std::env::var("ZAWRA_PROFILE") {
-        if !p.is_empty() {
-            let path = absolutize_profile_path(&p);
-            std::fs::create_dir_all(&path).ok();
-            return path;
-        }
-    }
-    if let Ok(p) = std::env::var("ZAWRA_ANDROID_DATA_DIR") {
-        if !p.is_empty() {
-            let dir = PathBuf::from(p).join("profile");
-            std::fs::create_dir_all(&dir).ok();
-            return dir.to_string_lossy().into_owned();
-        }
-    }
-
-    #[cfg(target_os = "android")]
-    {
-        let android_dir = PathBuf::from("/data/data/com.zawra.browser/files/profile");
-        if std::fs::create_dir_all(&android_dir).is_ok() {
-            return android_dir.to_string_lossy().into_owned();
-        }
-        let fallback = PathBuf::from("/data/local/tmp/zawra_profile");
-        std::fs::create_dir_all(&fallback).ok();
-        return fallback.to_string_lossy().into_owned();
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            if !home.is_empty() {
-                let mac_dir = PathBuf::from(home)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Zawra")
-                    .join("profile");
-                std::fs::create_dir_all(&mac_dir).ok();
-                return mac_dir.to_string_lossy().into_owned();
-            }
-        }
-        let fallback = PathBuf::from("/tmp/zawra-profile");
-        std::fs::create_dir_all(&fallback).ok();
-        return fallback.to_string_lossy().into_owned();
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "macos")))]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            if !home.is_empty() {
-                let dir = PathBuf::from(home).join(".zawra").join("profile");
-                std::fs::create_dir_all(&dir).ok();
-                return dir.to_string_lossy().into_owned();
-            }
-        }
-        let fallback = PathBuf::from("/tmp/zawra-profile");
-        std::fs::create_dir_all(&fallback).ok();
-        fallback.to_string_lossy().into_owned()
-    }
+    crate::zrt::resolve_zawra_profile_dir()
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Initialise both the `z-net` engine and `BrowserDB`.
@@ -366,33 +294,8 @@ pub unsafe extern "C" fn Z_Hajr_MemAlloc(size: usize) -> *mut std::ffi::c_void {
     static RESOLVED_HAJR_ALLOC: std::sync::OnceLock<Option<unsafe extern "C" fn(usize) -> *mut std::ffi::c_void>> =
         std::sync::OnceLock::new();
     let alloc_fn = RESOLVED_HAJR_ALLOC.get_or_init(|| {
-        #[cfg(target_os = "windows")]
-        let sym = {
-            extern "system" {
-                fn GetModuleHandleA(lpModuleName: *const std::ffi::c_char) -> *mut std::ffi::c_void;
-                fn GetProcAddress(hModule: *mut std::ffi::c_void, lpProcName: *const std::ffi::c_char) -> *mut std::ffi::c_void;
-            }
-            unsafe {
-                let h = GetModuleHandleA(std::ptr::null());
-                if !h.is_null() {
-                    GetProcAddress(h, b"Zawra_Hajr_MemAlloc\0".as_ptr() as *const std::ffi::c_char)
-                } else {
-                    std::ptr::null_mut()
-                }
-            }
-        };
-        #[cfg(not(target_os = "windows"))]
-        let sym = unsafe {
-            libc::dlsym(
-                libc::RTLD_DEFAULT,
-                b"Zawra_Hajr_MemAlloc\0".as_ptr() as *const libc::c_char,
-            )
-        };
-        if !sym.is_null() {
-            Some(unsafe { std::mem::transmute(sym) })
-        } else {
-            None
-        }
+        crate::zrt::dynlib_lookup_global("Zawra_Hajr_MemAlloc")
+            .map(|sym| unsafe { std::mem::transmute(sym) })
     });
 
     if let Some(f) = alloc_fn {
@@ -418,49 +321,8 @@ pub unsafe extern "C" fn Z_Hajr_MemProtect(
     read: bool,
     write: bool,
 ) -> i32 {
-    #[cfg(target_os = "windows")]
-    {
-        extern "system" {
-            fn VirtualProtect(
-                lpAddress: *mut std::ffi::c_void,
-                dwSize: usize,
-                flNewProtect: u32,
-                lpflOldProtect: *mut u32,
-            ) -> i32;
-        }
-        const PAGE_NOACCESS: u32 = 0x01;
-        const PAGE_READONLY: u32 = 0x02;
-        const PAGE_READWRITE: u32 = 0x04;
-
-        let prot = if read && write {
-            PAGE_READWRITE
-        } else if read {
-            PAGE_READONLY
-        } else {
-            PAGE_NOACCESS
-        };
-
-        let mut old_protect = 0u32;
-        if unsafe { VirtualProtect(ptr, size, prot, &mut old_protect) } != 0 {
-            0
-        } else {
-            -1
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let mut prot = libc::PROT_NONE;
-        if read {
-            prot |= libc::PROT_READ;
-        }
-        if write {
-            prot |= libc::PROT_WRITE;
-        }
-
-        if unsafe { libc::mprotect(ptr, size, prot) } == 0 {
-            0
-        } else {
-            -1
-        }
+    match unsafe { crate::zrt::mem_protect(ptr, size, read, write, false) } {
+        Ok(()) => 0,
+        Err(_) => -1,
     }
 }

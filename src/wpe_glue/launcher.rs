@@ -26,51 +26,8 @@ unsafe extern "C" {
 // Path Resolution
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-fn absolutize_path(path: PathBuf) -> PathBuf {
-    if path.is_absolute() {
-        return path;
-    }
-    match std::env::current_dir() {
-        Ok(cwd) => cwd.join(path),
-        Err(_) => path,
-    }
-}
-
 pub fn resolve_profile_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("ZAWRA_PROFILE_DIR") {
-        if !p.is_empty() {
-            let path = absolutize_path(PathBuf::from(p));
-            std::fs::create_dir_all(&path).ok();
-            return path;
-        }
-    }
-
-    if let Ok(p) = std::env::var("ZAWRA_PROFILE") {
-        if !p.is_empty() {
-            let path = absolutize_path(PathBuf::from(p));
-            std::fs::create_dir_all(&path).ok();
-            return path;
-        }
-    }
-
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            let path = PathBuf::from(home).join(".zawra").join("profile");
-            std::fs::create_dir_all(&path).ok();
-            return path;
-        }
-    }
-
-    if let Some(mut home) = dirs::home_dir() {
-        home.push(".zawra");
-        home.push("profile");
-        std::fs::create_dir_all(&home).ok();
-        return home;
-    }
-
-    let fallback = PathBuf::from("/tmp/zawra-profile");
-    std::fs::create_dir_all(&fallback).ok();
-    fallback
+    crate::zrt::resolve_zawra_profile_dir()
 }
 
 /// Search relative to binary and known project locations for WPE libraries and binaries.

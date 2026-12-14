@@ -1,14 +1,72 @@
 //! Zawra Browser — Build Script
 //!
 //! Responsibilities:
-//!  1. Detect a precompiled `libWPEBackend-fdo.so` / `libwebkit2gtk-4.0.so` in well-known locations.
-//!  2. Emit `cargo:rustc-link-*` directives if found.
-//!  3. If NOT found, emit a warning but allow the crate to compile in
+//!  1. Link `libz_runtime.a` from `dependencies/z-runtime` (building it into
+//!     `OUT_DIR` via `zig` if `Z_RUNTIME_LIB_DIR` / `zig-out/lib` is absent).
+//!  2. Detect a precompiled `libWPEBackend-fdo.so` / `libwebkit2gtk-4.0.so` in well-known locations.
+//!  3. Emit `cargo:rustc-link-*` directives if found.
+//!  4. If NOT found, emit a warning but allow the crate to compile in
 //!     "headless / network-stack only" mode so CI can still build and test
 //!     the glue layer without a full WPE install.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn has_z_runtime_lib(dir: &Path) -> bool {
+    dir.join("libz_runtime.a").exists() || dir.join("z_runtime.lib").exists()
+}
+
+fn ensure_z_runtime(manifest_dir: &Path) -> Option<PathBuf> {
+    if let Ok(custom_dir) = env::var("Z_RUNTIME_LIB_DIR") {
+        let p = PathBuf::from(custom_dir);
+        if has_z_runtime_lib(&p) {
+            return Some(p);
+        }
+    }
+
+    let zrt_root = manifest_dir.join("dependencies/z-runtime");
+    let prebuilt = zrt_root.join("zig-out/lib");
+    if has_z_runtime_lib(&prebuilt) {
+        return Some(prebuilt);
+    }
+
+    if !zrt_root.join("build.zig").exists() {
+        return None;
+    }
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").ok()?);
+    let prefix_dir = out_dir.join("z-runtime-out");
+    let out_lib = prefix_dir.join("lib");
+    if has_z_runtime_lib(&out_lib) {
+        return Some(out_lib);
+    }
+
+    let zig_bin = env::var("ZIG").unwrap_or_else(|_| "zig".to_string());
+    let profile = env::var("PROFILE").unwrap_or_default();
+    let mut cmd = Command::new(&zig_bin);
+    cmd.current_dir(&zrt_root)
+        .arg("build")
+        .arg("--prefix")
+        .arg(&prefix_dir)
+        .arg("--cache-dir")
+        .arg(out_dir.join("z-runtime-zig-cache"));
+    if profile == "release" {
+        cmd.arg("-Doptimize=ReleaseSafe");
+    }
+
+    match cmd.status() {
+        Ok(status) if status.success() && has_z_runtime_lib(&out_lib) => Some(out_lib),
+        Ok(status) => {
+            println!("cargo:warning=Failed to build dependencies/z-runtime (exit: {status})");
+            None
+        }
+        Err(err) => {
+            println!("cargo:warning=Could not invoke '{zig_bin}' to build dependencies/z-runtime: {err}");
+            None
+        }
+    }
+}
 
 fn main() {
     // Declare known custom cfg flags to rustc check-cfg
@@ -16,8 +74,25 @@ fn main() {
 
     // ── Re-run only when relevant files change ──────────────────────────────
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=dependencies/z-runtime/build.zig");
+    println!("cargo:rerun-if-changed=dependencies/z-runtime/src");
     println!("cargo:rerun-if-env-changed=WPE_PATH");
     println!("cargo:rerun-if-env-changed=WEBKIT_PATH");
+    println!("cargo:rerun-if-env-changed=Z_RUNTIME_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=ZIG");
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let is_macos = target_os == "macos";
+    let is_windows = target_os == "windows";
+
+    // ── Link z-runtime static library ───────────────────────────────────────
+    if let Some(zrt_lib_dir) = ensure_z_runtime(&manifest_dir) {
+        println!("cargo:rustc-link-search=native={}", zrt_lib_dir.display());
+        println!("cargo:rustc-link-lib=static=z_runtime");
+    } else {
+        println!("cargo:warning=libz_runtime.a not found; set Z_RUNTIME_LIB_DIR or install zig.");
+    }
 
     // ── Search locations (precedence: env var → common install paths) ────────
     let search_dirs: Vec<PathBuf> = {
@@ -32,8 +107,7 @@ fn main() {
         }
 
         // 2. Common distro locations
-        let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-        if target_os == "macos" {
+        if is_macos {
             dirs.push(PathBuf::from("/opt/homebrew/lib"));
             dirs.push(PathBuf::from("/usr/local/lib"));
         } else {
@@ -48,10 +122,6 @@ fn main() {
     };
 
     // ── Locate libWPE (or WebKitWPE) ──────────────────────────────────────────
-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let is_macos = target_os == "macos";
-    let is_windows = target_os == "windows";
-
     let wpe_info = search_dirs.iter().find_map(|dir| {
         let ext = if is_macos {
             "dylib"
@@ -84,9 +154,6 @@ fn main() {
             // Link against WPE shared objects
             println!("cargo:rustc-link-search=native={}", wpe_dir.display());
             println!("cargo:rustc-link-lib=dylib={}", lib_name);
-
-            // Emit a cfg flag so conditional WPE code can be activated
-            // println!("cargo:rustc-cfg=wpe_available");
         }
         None => {
             // No WPE found — emit a prominent warning but don't fail.
@@ -98,24 +165,25 @@ fn main() {
     }
 
     // ── Link hajr sandbox static library ────────────────────────────────────
-    let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into());
-    let hajr_lib = PathBuf::from(&manifest_dir).join("dependencies/hajr/zig-out/lib");
+    let hajr_lib = manifest_dir.join("dependencies/hajr/zig-out/lib");
     if hajr_lib.exists() {
         println!("cargo:rustc-link-search=native={}", hajr_lib.display());
         println!("cargo:rustc-link-lib=dylib=hajr_ffi");
-        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib");
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", hajr_lib.display());
+        if target_os == "linux" {
+            println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", hajr_lib.display());
+        }
     }
 
     // ── Link z-graphics & UI static libraries ────────────────────────────────
-    let zawra_ui_lib = PathBuf::from(&manifest_dir).join("ui/zig-out/lib");
+    let zawra_ui_lib = manifest_dir.join("ui/zig-out/lib");
     println!("cargo:rerun-if-changed={}", zawra_ui_lib.join("libzawra-ui.a").display());
     if zawra_ui_lib.exists() {
         println!("cargo:rustc-link-search=native={}", zawra_ui_lib.display());
         println!("cargo:rustc-link-lib=static=zawra-ui");
     }
 
-    let z_graphics_lib = PathBuf::from(&manifest_dir).join("dependencies/z-graphics/zig-out/lib");
+    let z_graphics_lib = manifest_dir.join("dependencies/z-graphics/zig-out/lib");
     println!("cargo:rerun-if-changed={}", z_graphics_lib.join("libz-graphics.a").display());
     if z_graphics_lib.exists() {
         println!("cargo:rustc-link-search=native={}", z_graphics_lib.display());

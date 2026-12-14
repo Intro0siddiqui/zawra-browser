@@ -5,6 +5,9 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="${1:-release}"
 
 if [ "$MODE" = "--dev" ]; then
+    echo "=== Building dependencies/z-runtime/ (Zig Debug) ==="
+    (cd "$ROOT_DIR/dependencies/z-runtime" && zig build)
+
     echo "=== Building dependencies/hajr/ (Zig Debug) ==="
     (cd "$ROOT_DIR/dependencies/hajr" && zig build)
 
@@ -18,6 +21,9 @@ if [ "$MODE" = "--dev" ]; then
     echo "=== Building zawra (Cargo dev) ==="
     (cd "$ROOT_DIR" && cargo build --bin zawra)
 else
+    echo "=== Building dependencies/z-runtime/ (Zig ReleaseSafe) ==="
+    (cd "$ROOT_DIR/dependencies/z-runtime" && zig build -Doptimize=ReleaseSafe)
+
     echo "=== Building dependencies/hajr/ (Zig ReleaseSafe) ==="
     (cd "$ROOT_DIR/dependencies/hajr" && zig build -Doptimize=ReleaseSafe)
 

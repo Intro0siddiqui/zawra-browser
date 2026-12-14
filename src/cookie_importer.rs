@@ -50,14 +50,7 @@ pub extern "C" fn Zawra_Register_WebKit_Cookie_Inserter(cb: Option<WebKitCookieI
 }
 
 fn import_marker_path() -> PathBuf {
-    if let Ok(profile) = std::env::var("ZAWRA_PROFILE") {
-        if !profile.is_empty() {
-            return PathBuf::from(profile).join(".cookie_import_done");
-        }
-    }
-    let mut home = dirs::home_dir().unwrap_or_default();
-    home.push(".zawra/profile/.cookie_import_done");
-    home
+    crate::zrt::resolve_zawra_profile_dir().join(".cookie_import_done")
 }
 
 fn mark_import_done() {
@@ -69,7 +62,7 @@ fn mark_import_done() {
 }
 
 pub fn find_brave_cookies_db() -> Option<PathBuf> {
-    let home = dirs::home_dir()?;
+    let home = crate::zrt::home_dir()?;
     let base = home.join(".config/BraveSoftware/Brave-Browser");
     for profile in ["Default", "Profile 1", "Profile 2"] {
         let candidate = base.join(profile).join("Cookies");
@@ -81,7 +74,7 @@ pub fn find_brave_cookies_db() -> Option<PathBuf> {
 }
 
 pub fn find_firefox_cookies_db() -> Option<PathBuf> {
-    let home = dirs::home_dir()?;
+    let home = crate::zrt::home_dir()?;
     let base = home.join(".mozilla/firefox");
     let entries = fs::read_dir(&base).ok()?;
     let mut fallback: Option<PathBuf> = None;
@@ -204,7 +197,7 @@ type Sqlite3ColumnBytesFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type Sqlite3ColumnInt64Fn = unsafe extern "C" fn(*mut c_void, c_int) -> i64;
 
 struct SqliteApi {
-    _handle: *mut c_void,
+    _lib: crate::zrt::DynLib,
     open_v2: Sqlite3OpenV2Fn,
     close: Sqlite3CloseFn,
     prepare_v2: Sqlite3PrepareV2Fn,
@@ -218,42 +211,45 @@ struct SqliteApi {
 
 impl SqliteApi {
     fn load() -> Result<Self, String> {
-        unsafe {
-            let mut handle = std::ptr::null_mut();
-            for lib in [b"libsqlite3.so.0\0".as_slice(), b"libsqlite3.so\0".as_slice()] {
-                handle = libc::dlopen(lib.as_ptr() as *const c_char, libc::RTLD_LAZY);
-                if !handle.is_null() {
-                    break;
-                }
-            }
-            if handle.is_null() {
-                return Err("Could not dlopen libsqlite3.so.0".to_string());
-            }
+        let lib = crate::zrt::DynLib::open_first(&[
+            "libsqlite3.so.0",
+            "libsqlite3.so",
+            "libsqlite3.dylib",
+            "sqlite3.dll",
+        ])
+        .ok_or_else(|| "Could not load libsqlite3".to_string())?;
 
-            macro_rules! sym {
-                ($name:literal, $ty:ty) => {{
-                    let ptr = libc::dlsym(handle, concat!($name, "\0").as_ptr() as *const c_char);
-                    if ptr.is_null() {
-                        libc::dlclose(handle);
-                        return Err(format!("Missing sqlite3 symbol {}", $name));
-                    }
-                    std::mem::transmute::<*mut c_void, $ty>(ptr)
-                }};
-            }
-
-            Ok(Self {
-                _handle: handle,
-                open_v2: sym!("sqlite3_open_v2", Sqlite3OpenV2Fn),
-                close: sym!("sqlite3_close", Sqlite3CloseFn),
-                prepare_v2: sym!("sqlite3_prepare_v2", Sqlite3PrepareV2Fn),
-                step: sym!("sqlite3_step", Sqlite3StepFn),
-                finalize: sym!("sqlite3_finalize", Sqlite3FinalizeFn),
-                column_text: sym!("sqlite3_column_text", Sqlite3ColumnTextFn),
-                column_blob: sym!("sqlite3_column_blob", Sqlite3ColumnBlobFn),
-                column_bytes: sym!("sqlite3_column_bytes", Sqlite3ColumnBytesFn),
-                column_int64: sym!("sqlite3_column_int64", Sqlite3ColumnInt64Fn),
-            })
+        macro_rules! sym {
+            ($name:literal, $ty:ty) => {{
+                let ptr = lib
+                    .lookup($name)
+                    .ok_or_else(|| format!("Missing sqlite3 symbol {}", $name))?;
+                unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
+            }};
         }
+
+        let open_v2 = sym!("sqlite3_open_v2", Sqlite3OpenV2Fn);
+        let close = sym!("sqlite3_close", Sqlite3CloseFn);
+        let prepare_v2 = sym!("sqlite3_prepare_v2", Sqlite3PrepareV2Fn);
+        let step = sym!("sqlite3_step", Sqlite3StepFn);
+        let finalize = sym!("sqlite3_finalize", Sqlite3FinalizeFn);
+        let column_text = sym!("sqlite3_column_text", Sqlite3ColumnTextFn);
+        let column_blob = sym!("sqlite3_column_blob", Sqlite3ColumnBlobFn);
+        let column_bytes = sym!("sqlite3_column_bytes", Sqlite3ColumnBytesFn);
+        let column_int64 = sym!("sqlite3_column_int64", Sqlite3ColumnInt64Fn);
+
+        Ok(Self {
+            _lib: lib,
+            open_v2,
+            close,
+            prepare_v2,
+            step,
+            finalize,
+            column_text,
+            column_blob,
+            column_bytes,
+            column_int64,
+        })
     }
 
     unsafe fn col_str(&self, stmt: *mut c_void, col: c_int) -> String {
@@ -277,14 +273,6 @@ impl SqliteApi {
                 return Vec::new();
             }
             std::slice::from_raw_parts(ptr as *const u8, len as usize).to_vec()
-        }
-    }
-}
-
-impl Drop for SqliteApi {
-    fn drop(&mut self) {
-        if !self._handle.is_null() {
-            unsafe { libc::dlclose(self._handle) };
         }
     }
 }

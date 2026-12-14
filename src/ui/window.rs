@@ -120,36 +120,18 @@ fn load_gtk() -> Option<&'static GtkLib> {
         ];
         #[cfg(not(target_os = "macos"))]
         let paths = ["libgtk-4.so.1", "libgtk-4.so"];
-        let mut handle = std::ptr::null_mut();
-        for path in &paths {
-            if let Ok(path_c) = CString::new(*path) {
-                handle = unsafe { libc::dlopen(path_c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_GLOBAL) };
-                if !handle.is_null() {
-                    break;
-                }
-            }
-        }
-        if handle.is_null() {
+        let Some(lib) = crate::zrt::DynLib::open_first(&paths) else {
             eprintln!("[zawra-ui] Failed to load libgtk-4 dynamically");
             return None;
-        }
+        };
 
         unsafe {
-            let sym = |name: &str| -> Option<*mut c_void> {
-                let name_c = CString::new(name).ok()?;
-                let ptr = libc::dlsym(handle, name_c.as_ptr());
-                if ptr.is_null() {
-                    None
-                } else {
-                    Some(ptr)
-                }
-            };
-
-            let gtk_init = std::mem::transmute(sym("gtk_init")?);
-            let gtk_window_new = std::mem::transmute(sym("gtk_window_new")?);
-            let gtk_window_set_title = std::mem::transmute(sym("gtk_window_set_title")?);
-            let gtk_window_set_default_size = std::mem::transmute(sym("gtk_window_set_default_size")?);
-            let gtk_window_present = std::mem::transmute(sym("gtk_window_present")?);
+            let gtk_init = std::mem::transmute(lib.lookup("gtk_init")?);
+            let gtk_window_new = std::mem::transmute(lib.lookup("gtk_window_new")?);
+            let gtk_window_set_title = std::mem::transmute(lib.lookup("gtk_window_set_title")?);
+            let gtk_window_set_default_size = std::mem::transmute(lib.lookup("gtk_window_set_default_size")?);
+            let gtk_window_present = std::mem::transmute(lib.lookup("gtk_window_present")?);
+            std::mem::forget(lib);
 
             Some(GtkLib {
                 gtk_init,

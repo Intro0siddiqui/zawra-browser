@@ -1,16 +1,16 @@
 pub enum JSContext {}
 pub enum JSObject {}
 pub type JSExternalArrayBufferContentsDeleter =
-    unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void);
+    unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void);
 
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_NewExternalArrayBuffer(
     cx: *mut JSContext,
     size: usize,
-    contents: *mut libc::c_void,
+    contents: *mut std::ffi::c_void,
     deleter: Option<JSExternalArrayBufferContentsDeleter>,
-    user_data: *mut libc::c_void,
+    user_data: *mut std::ffi::c_void,
 ) -> *mut JSObject {
     if cx.is_null() || contents.is_null() || size == 0 {
         return std::ptr::null_mut();
@@ -18,32 +18,23 @@ pub unsafe extern "C" fn JS_NewExternalArrayBuffer(
 
     type JSObjectMakeArrayBufferWithBytesNoCopyFn = unsafe extern "C" fn(
         ctx: *mut JSContext,
-        bytes: *mut libc::c_void,
+        bytes: *mut std::ffi::c_void,
         byte_length: usize,
         bytes_deallocator: Option<JSExternalArrayBufferContentsDeleter>,
-        deallocator_context: *mut libc::c_void,
-        exception: *mut *mut libc::c_void,
+        deallocator_context: *mut std::ffi::c_void,
+        exception: *mut *mut std::ffi::c_void,
     ) -> *mut JSObject;
 
     static RESOLVED_FN: std::sync::OnceLock<Option<JSObjectMakeArrayBufferWithBytesNoCopyFn>> =
         std::sync::OnceLock::new();
 
     let make_fn = RESOLVED_FN.get_or_init(|| {
-        let sym = unsafe {
-            libc::dlsym(
-                libc::RTLD_DEFAULT,
-                b"JSObjectMakeArrayBufferWithBytesNoCopy\0".as_ptr() as *const libc::c_char,
-            )
-        };
-        if !sym.is_null() {
-            Some(unsafe { std::mem::transmute(sym) })
-        } else {
-            None
-        }
+        crate::zrt::dynlib_lookup_global("JSObjectMakeArrayBufferWithBytesNoCopy")
+            .map(|sym| unsafe { std::mem::transmute(sym) })
     });
 
     if let Some(f) = make_fn {
-        let mut exception: *mut libc::c_void = std::ptr::null_mut();
+        let mut exception: *mut std::ffi::c_void = std::ptr::null_mut();
         unsafe { f(cx, contents, size, deleter, user_data, &mut exception) }
     } else {
         std::ptr::null_mut()
@@ -59,8 +50,8 @@ unsafe extern "Rust" {
 /// Standardized on `blob_id` approach to avoid Rust ABI issues and safely
 /// manage memory reclamation across the FFI boundary.
 unsafe extern "C" fn browserdb_buffer_deleter(
-    _contents: *mut libc::c_void,
-    user_data: *mut libc::c_void,
+    _contents: *mut std::ffi::c_void,
+    user_data: *mut std::ffi::c_void,
 ) {
     if !user_data.is_null() {
         // Fix for Problem 1: Reclaim the Box from the raw pointer.
@@ -92,7 +83,7 @@ pub unsafe fn create_zero_copy_buffer(
 ) -> *mut JSObject {
     // We box the blob_id to pass it as user_data. This memory will be
     // managed by our browserdb_buffer_deleter to ensure allocator consistency.
-    let user_data = Box::into_raw(Box::new(blob_id)) as *mut libc::c_void;
+    let user_data = Box::into_raw(Box::new(blob_id)) as *mut std::ffi::c_void;
 
     // Map BrowserDB memory directly to JS via an ExternalArrayBuffer.
     // This eliminates copying overhead but requires careful lifecycle management.
@@ -101,7 +92,7 @@ pub unsafe fn create_zero_copy_buffer(
         JS_NewExternalArrayBuffer(
             cx,
             size,
-            data_ptr as *mut libc::c_void,
+            data_ptr as *mut std::ffi::c_void,
             Some(browserdb_buffer_deleter),
             user_data,
         )

@@ -82,6 +82,7 @@ list(APPEND WebCore_LIBRARIES
     GLib::Module
     ${UPOWERGLIB_LIBRARIES}
     "${CMAKE_SOURCE_DIR}/../../dependencies/z-graphics/zig-out/lib/libz-graphics.a"
+    "${CMAKE_SOURCE_DIR}/../../dependencies/z-runtime/zig-out/lib/libz_runtime.a"
     vulkan
     X11
 )

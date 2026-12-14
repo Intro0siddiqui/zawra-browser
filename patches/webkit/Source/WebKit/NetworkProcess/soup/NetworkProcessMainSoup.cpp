@@ -31,6 +31,7 @@
 #include "NetworkSession.h"
 #include <WebCore/NetworkStorageSession.h>
 #include "z_runtime.h"
+#include <cstdio>
 
 #if USE(GCRYPT)
 #include <pal/crypto/gcrypt/Initialization.h>

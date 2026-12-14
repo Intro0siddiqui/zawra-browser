@@ -3,6 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const is_linux = target.result.os.tag == .linux;
 
     // Generate shader module embedding precompiled SPIR-V binaries
     const shader_gen = b.addWriteFiles();
@@ -25,11 +26,13 @@ pub fn build(b: *std.Build) void {
     });
     zg_mod.link_libc = true;
     zg_mod.addIncludePath(b.path("../dependencies/z-graphics/src/platform"));
-    zg_mod.addCSourceFile(.{
-        .file = b.path("../dependencies/z-graphics/src/platform/xdg-shell-protocol.c"),
-        .flags = &.{},
-    });
-    zg_mod.linkSystemLibrary("wayland-client", .{});
+    if (is_linux) {
+        zg_mod.addCSourceFile(.{
+            .file = b.path("../dependencies/z-graphics/src/platform/xdg-shell-protocol.c"),
+            .flags = &.{},
+        });
+        zg_mod.linkSystemLibrary("wayland-client", .{});
+    }
 
     // Shaders for z-graphics
     const zg_shaders_gen = b.addWriteFiles();
@@ -75,7 +78,9 @@ pub fn build(b: *std.Build) void {
     ui_mod.addImport("lib", zg_mod);
     ui_mod.addImport("zrt", zrt_mod);
     ui_mod.link_libc = true;
-    ui_mod.linkSystemLibrary("wayland-client", .{});
+    if (is_linux) {
+        ui_mod.linkSystemLibrary("wayland-client", .{});
+    }
     ui_mod.addIncludePath(b.path("../dependencies/z-graphics/src/platform"));
 
     // Static library libzawra-ui.a
@@ -91,7 +96,9 @@ pub fn build(b: *std.Build) void {
     const unit_tests = b.addTest(.{
         .root_module = ui_mod,
     });
-    unit_tests.root_module.linkSystemLibrary("vulkan", .{});
+    if (is_linux) {
+        unit_tests.root_module.linkSystemLibrary("vulkan", .{});
+    }
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
     // Black-box UI & portal specification tests
@@ -102,7 +109,9 @@ pub fn build(b: *std.Build) void {
     });
     state_mod.addImport("zrt", zrt_mod);
     state_mod.link_libc = true;
-    state_mod.linkSystemLibrary("wayland-client", .{});
+    if (is_linux) {
+        state_mod.linkSystemLibrary("wayland-client", .{});
+    }
 
     const blackbox_mod = b.createModule(.{
         .root_source_file = b.path("tests/blackbox.zig"),
@@ -112,7 +121,9 @@ pub fn build(b: *std.Build) void {
     blackbox_mod.addImport("state", state_mod);
     blackbox_mod.addImport("zrt", zrt_mod);
     blackbox_mod.link_libc = true;
-    blackbox_mod.linkSystemLibrary("wayland-client", .{});
+    if (is_linux) {
+        blackbox_mod.linkSystemLibrary("wayland-client", .{});
+    }
 
     const blackbox_tests = b.addTest(.{
         .root_module = blackbox_mod,

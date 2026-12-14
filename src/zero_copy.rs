@@ -88,7 +88,7 @@ pub unsafe fn create_zero_copy_buffer(
     // Map BrowserDB memory directly to JS via an ExternalArrayBuffer.
     // This eliminates copying overhead but requires careful lifecycle management.
     // SAFETY: JS_NewExternalArrayBuffer expects a valid data pointer and deleter.
-    unsafe {
+    let obj = unsafe {
         JS_NewExternalArrayBuffer(
             cx,
             size,
@@ -96,5 +96,11 @@ pub unsafe fn create_zero_copy_buffer(
             Some(browserdb_buffer_deleter),
             user_data,
         )
+    };
+    if obj.is_null() {
+        // Reclaim the Box<u64> and release the BrowserDB pin when allocation/binding fails.
+        let blob_id = unsafe { *Box::from_raw(user_data as *mut u64) };
+        unsafe { release_browserdb_pin(blob_id) };
     }
+    obj
 }

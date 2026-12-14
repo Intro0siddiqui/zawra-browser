@@ -11,6 +11,12 @@ pub const ZRT_OK: i32 = 0;
 pub const ZRT_ERR_INVALID_ARG: i32 = -1;
 pub const ZRT_ERR_BUFFER_TOO_SMALL: i32 = -2;
 pub const ZRT_ERR_NOT_FOUND: i32 = -3;
+pub const ZRT_ERR_ACCESS_DENIED: i32 = -4;
+pub const ZRT_ERR_ALREADY_EXISTS: i32 = -5;
+pub const ZRT_ERR_IS_SYMLINK: i32 = -6;
+pub const ZRT_ERR_BAD_HANDLE: i32 = -7;
+pub const ZRT_ERR_OUT_OF_MEMORY: i32 = -8;
+pub const ZRT_ERR_UNSUPPORTED: i32 = -9;
 pub const ZRT_ERR_IO: i32 = -10;
 
 pub const ZRT_PROT_NONE: u32 = 0;
@@ -78,6 +84,7 @@ unsafe extern "C" {
     fn zrt_dirs_temp(out_buf: *mut c_char, out_cap: usize, out_len: *mut usize) -> i32;
     fn zrt_dirs_current(out_buf: *mut c_char, out_cap: usize, out_len: *mut usize) -> i32;
 
+    fn zrt_dynlib_shared_ext(out_buf: *mut c_char, out_cap: usize, out_len: *mut usize) -> i32;
     fn zrt_dynlib_open(
         path_ptr: *const c_char,
         path_len: usize,
@@ -111,7 +118,7 @@ where
             return String::from_utf8(buf).map_err(|_| ZRT_ERR_IO);
         }
         if rc == ZRT_ERR_BUFFER_TOO_SMALL {
-            cap = out_len.saturating_add(1).max(cap * 2);
+            cap = out_len.saturating_add(1).max(cap.saturating_mul(2));
             continue;
         }
         return Err(rc);
@@ -250,80 +257,115 @@ pub fn absolutize_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Resolves the Zawra profile directory consistently across all modules:
+/// Resolves the Zawra profile directory path without creating it on disk:
 /// 1. `ZAWRA_PROFILE_DIR` (if set and non-empty; absolutized)
 /// 2. `ZAWRA_PROFILE` (if set and non-empty; absolutized)
 /// 3. `ZAWRA_ANDROID_DATA_DIR/profile` (if set and non-empty)
 /// 4. Platform default (`$HOME/.zawra/profile` on Linux/Unix,
 ///    `~/Library/Application Support/Zawra/profile` on macOS,
+///    `zrt_dirs_profile("zawra")/profile` on Windows,
 ///    `/data/data/com.zawra.browser/files/profile` on Android,
-///    or `zrt_dirs_profile("zawra")/profile` / temp fallback).
-pub fn resolve_zawra_profile_dir() -> PathBuf {
+///    or temp directory fallback).
+pub fn resolve_zawra_profile_path() -> PathBuf {
     if let Some(p) = env_get_non_empty("ZAWRA_PROFILE_DIR") {
-        let path = absolutize_path(Path::new(&p));
-        let _ = create_dir_all(&path);
-        return path;
+        return absolutize_path(Path::new(&p));
     }
     if let Some(p) = env_get_non_empty("ZAWRA_PROFILE") {
-        let path = absolutize_path(Path::new(&p));
-        let _ = create_dir_all(&path);
-        return path;
+        return absolutize_path(Path::new(&p));
     }
     if let Some(p) = env_get_non_empty("ZAWRA_ANDROID_DATA_DIR") {
-        let dir = PathBuf::from(p).join("profile");
-        let _ = create_dir_all(&dir);
-        return dir;
+        return PathBuf::from(p).join("profile");
     }
 
     #[cfg(target_os = "android")]
     {
-        let android_dir = PathBuf::from("/data/data/com.zawra.browser/files/profile");
-        if create_dir_all(&android_dir).is_ok() {
-            return android_dir;
-        }
-        let fallback = PathBuf::from("/data/local/tmp/zawra_profile");
-        let _ = create_dir_all(&fallback);
-        return fallback;
+        return PathBuf::from("/data/data/com.zawra.browser/files/profile");
     }
 
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = home_dir() {
-            let mac_dir = home
+            return home
                 .join("Library")
                 .join("Application Support")
                 .join("Zawra")
                 .join("profile");
-            let _ = create_dir_all(&mac_dir);
-            return mac_dir;
         }
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(prof) = dirs_profile("zawra") {
+            return prof.join("profile");
+        }
+        if let Some(home) = home_dir() {
+            return home.join(".zawra").join("profile");
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "macos", target_os = "windows")))]
     {
         if let Some(home) = home_dir() {
-            let dir = home.join(".zawra").join("profile");
-            let _ = create_dir_all(&dir);
-            return dir;
+            return home.join(".zawra").join("profile");
         }
         if let Some(prof) = dirs_profile("zawra") {
-            let dir = prof.join("profile");
-            let _ = create_dir_all(&dir);
-            return dir;
+            return prof.join("profile");
         }
     }
 
-    let fallback = dirs_temp()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("zawra-profile");
-    let _ = create_dir_all(&fallback);
-    fallback
+    dirs_temp()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("zawra-profile")
+}
+
+/// Resolves the Zawra profile directory and ensures it exists on disk.
+pub fn resolve_zawra_profile_dir() -> PathBuf {
+    let path = resolve_zawra_profile_path();
+    #[cfg(target_os = "android")]
+    {
+        if create_dir_all(&path).is_ok() {
+            return path;
+        }
+        let fallback = PathBuf::from("/data/local/tmp/zawra_profile");
+        let _ = create_dir_all(&fallback);
+        return fallback;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = create_dir_all(&path);
+        path
+    }
+}
+
+/// Returns the platform's canonical shared library extension (e.g. `".so"`, `".dylib"`, `".dll"`).
+pub fn dynlib_shared_ext() -> String {
+    read_zrt_string(|buf, cap, out_len| unsafe { zrt_dynlib_shared_ext(buf, cap, out_len) })
+        .unwrap_or_else(|_| {
+            #[cfg(target_os = "macos")]
+            {
+                ".dylib".to_string()
+            }
+            #[cfg(target_os = "windows")]
+            {
+                ".dll".to_string()
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                ".so".to_string()
+            }
+        })
 }
 
 /// Owned dynamic library handle backed by `zrt_dynlib_*`.
 pub struct DynLib {
     ptr: *mut ZrtDynLib,
 }
+
+// SAFETY: OS dynamic library handles (dlopen/LoadLibrary) are process-global
+// and safe to share across threads for symbol lookup; closing occurs only in
+// `Drop` with exclusive `&mut self` access.
+unsafe impl Send for DynLib {}
+unsafe impl Sync for DynLib {}
 
 impl DynLib {
     pub fn open(path: &str) -> Option<Self> {
@@ -407,6 +449,7 @@ mod tests {
         let t1 = monotonic_ns();
         let t2 = monotonic_ns();
         assert!(t2 >= t1);
+        assert!(matches!(dynlib_shared_ext().as_str(), ".so" | ".dylib" | ".dll"));
     }
 
     #[test]

@@ -96,6 +96,7 @@ impl BrowserWindow {
 
 #[cfg(not(any(target_os = "android", target_os = "windows")))]
 struct GtkLib {
+    _lib: crate::zrt::DynLib,
     gtk_init: unsafe extern "C" fn(),
     gtk_window_new: unsafe extern "C" fn() -> *mut c_void,
     gtk_window_set_title: unsafe extern "C" fn(*mut c_void, *const c_char),
@@ -115,8 +116,6 @@ fn load_gtk() -> Option<&'static GtkLib> {
             "/opt/homebrew/lib/libgtk-4.dylib",
             "/usr/local/lib/libgtk-4.1.dylib",
             "/usr/local/lib/libgtk-4.dylib",
-            "libgtk-4.so.1",
-            "libgtk-4.so",
         ];
         #[cfg(not(target_os = "macos"))]
         let paths = ["libgtk-4.so.1", "libgtk-4.so"];
@@ -131,9 +130,9 @@ fn load_gtk() -> Option<&'static GtkLib> {
             let gtk_window_set_title = std::mem::transmute(lib.lookup("gtk_window_set_title")?);
             let gtk_window_set_default_size = std::mem::transmute(lib.lookup("gtk_window_set_default_size")?);
             let gtk_window_present = std::mem::transmute(lib.lookup("gtk_window_present")?);
-            std::mem::forget(lib);
 
             Some(GtkLib {
+                _lib: lib,
                 gtk_init,
                 gtk_window_new,
                 gtk_window_set_title,
@@ -146,14 +145,18 @@ fn load_gtk() -> Option<&'static GtkLib> {
 
 #[cfg(target_os = "windows")]
 fn create_win32_window(config: &WindowConfig) -> *mut std::ffi::c_void {
-    extern "system" {
+    unsafe extern "system" {
+        fn GetModuleHandleW(lpModuleName: *const u16) -> *mut std::ffi::c_void;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
         fn DefWindowProcW(
             hWnd: *mut std::ffi::c_void,
             Msg: u32,
             wParam: usize,
             lParam: isize,
         ) -> isize;
-        fn GetModuleHandleW(lpModuleName: *const u16) -> *mut std::ffi::c_void;
         fn RegisterClassW(lpWndClass: *const WndClassW) -> u16;
         fn CreateWindowExW(
             dwExStyle: u32,
@@ -226,7 +229,8 @@ fn create_win32_window(config: &WindowConfig) -> *mut std::ffi::c_void {
 
 #[cfg(target_os = "windows")]
 fn show_win32_window(handle: *mut std::ffi::c_void) {
-    extern "system" {
+    #[link(name = "user32")]
+    unsafe extern "system" {
         fn ShowWindow(hWnd: *mut std::ffi::c_void, nCmdShow: i32) -> i32;
         fn UpdateWindow(hWnd: *mut std::ffi::c_void) -> i32;
     }
@@ -239,7 +243,8 @@ fn show_win32_window(handle: *mut std::ffi::c_void) {
 
 #[cfg(target_os = "windows")]
 fn set_win32_title(handle: *mut std::ffi::c_void, title: &str) {
-    extern "system" {
+    #[link(name = "user32")]
+    unsafe extern "system" {
         fn SetWindowTextW(hWnd: *mut std::ffi::c_void, lpString: *const u16) -> i32;
     }
     let title_utf16: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
@@ -256,14 +261,14 @@ fn create_native_window(config: &WindowConfig) -> *mut std::ffi::c_void {
     }
     #[cfg(target_os = "windows")]
     {
-        if std::env::var("ZAWRA_HEADLESS").is_ok() {
+        if crate::zrt::env_is_truthy("ZAWRA_HEADLESS") {
             return std::ptr::null_mut();
         }
         create_win32_window(config)
     }
     #[cfg(not(any(target_os = "android", target_os = "windows")))]
     {
-        if std::env::var("ZAWRA_HEADLESS").is_ok() {
+        if crate::zrt::env_is_truthy("ZAWRA_HEADLESS") {
             return std::ptr::null_mut();
         }
 

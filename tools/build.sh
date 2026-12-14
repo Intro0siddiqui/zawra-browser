@@ -3,36 +3,54 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="${1:-release}"
+ZIG_BIN="${ZIG:-zig}"
+
+copy_hajr_ffi() {
+    if [ -d "$ROOT_DIR/webkit/build/lib" ]; then
+        for ext in so dylib; do
+            if [ -f "$ROOT_DIR/dependencies/hajr/zig-out/lib/libhajr_ffi.$ext" ]; then
+                cp "$ROOT_DIR/dependencies/hajr/zig-out/lib/libhajr_ffi.$ext" "$ROOT_DIR/webkit/build/lib/libhajr_ffi.$ext"
+            fi
+        done
+    fi
+}
 
 if [ "$MODE" = "--dev" ]; then
     echo "=== Building dependencies/z-runtime/ (Zig Debug) ==="
-    (cd "$ROOT_DIR/dependencies/z-runtime" && zig build)
+    (cd "$ROOT_DIR/dependencies/z-runtime" && "$ZIG_BIN" build)
 
     echo "=== Building dependencies/hajr/ (Zig Debug) ==="
-    (cd "$ROOT_DIR/dependencies/hajr" && zig build)
+    (cd "$ROOT_DIR/dependencies/hajr" && "$ZIG_BIN" build)
 
-    if [ -d "$ROOT_DIR/webkit/build/lib" ] && [ -f "$ROOT_DIR/dependencies/hajr/zig-out/lib/libhajr_ffi.so" ]; then
-        cp "$ROOT_DIR/dependencies/hajr/zig-out/lib/libhajr_ffi.so" "$ROOT_DIR/webkit/build/lib/libhajr_ffi.so"
+    copy_hajr_ffi
+
+    if [ -f "$ROOT_DIR/dependencies/z-graphics/build.zig" ]; then
+        echo "=== Building dependencies/z-graphics/ (Zig Debug) ==="
+        (cd "$ROOT_DIR/dependencies/z-graphics" && "$ZIG_BIN" build)
     fi
 
     echo "=== Building ui/ (Zig Debug) ==="
-    (cd "$ROOT_DIR/ui" && zig build)
+    (cd "$ROOT_DIR/ui" && "$ZIG_BIN" build)
 
     echo "=== Building zawra (Cargo dev) ==="
-    (cd "$ROOT_DIR" && cargo build --bin zawra)
+    # Build both lib and bin targets so target/debug/libzawra_browser.a stays fresh for WebKit.
+    (cd "$ROOT_DIR" && cargo build)
 else
     echo "=== Building dependencies/z-runtime/ (Zig ReleaseSafe) ==="
-    (cd "$ROOT_DIR/dependencies/z-runtime" && zig build -Doptimize=ReleaseSafe)
+    (cd "$ROOT_DIR/dependencies/z-runtime" && "$ZIG_BIN" build -Doptimize=ReleaseSafe)
 
     echo "=== Building dependencies/hajr/ (Zig ReleaseSafe) ==="
-    (cd "$ROOT_DIR/dependencies/hajr" && zig build -Doptimize=ReleaseSafe)
+    (cd "$ROOT_DIR/dependencies/hajr" && "$ZIG_BIN" build -Doptimize=ReleaseSafe)
 
-    if [ -d "$ROOT_DIR/webkit/build/lib" ] && [ -f "$ROOT_DIR/dependencies/hajr/zig-out/lib/libhajr_ffi.so" ]; then
-        cp "$ROOT_DIR/dependencies/hajr/zig-out/lib/libhajr_ffi.so" "$ROOT_DIR/webkit/build/lib/libhajr_ffi.so"
+    copy_hajr_ffi
+
+    if [ -f "$ROOT_DIR/dependencies/z-graphics/build.zig" ]; then
+        echo "=== Building dependencies/z-graphics/ (Zig ReleaseFast) ==="
+        (cd "$ROOT_DIR/dependencies/z-graphics" && "$ZIG_BIN" build -Doptimize=ReleaseFast)
     fi
 
     echo "=== Building ui/ (Zig ReleaseFast) ==="
-    (cd "$ROOT_DIR/ui" && zig build -Doptimize=ReleaseFast)
+    (cd "$ROOT_DIR/ui" && "$ZIG_BIN" build -Doptimize=ReleaseFast)
 
     echo "=== Building zawra (Cargo release) ==="
     # NOTE: must build the lib target too — libWPEWebKit links
@@ -43,7 +61,8 @@ fi
 # Auto-clean Cargo target/ if it exceeds 6 GB (6442450944 bytes)
 LIMIT_BYTES=$((6 * 1024 * 1024 * 1024))
 if [ -d "$ROOT_DIR/target" ]; then
-    TARGET_BYTES=$(du -sb "$ROOT_DIR/target" | awk '{print $1}')
+    TARGET_KB=$(du -sk "$ROOT_DIR/target" | awk '{print $1}')
+    TARGET_BYTES=$((TARGET_KB * 1024))
     if [ "$TARGET_BYTES" -gt "$LIMIT_BYTES" ]; then
         echo "=== target/ exceeds 6GB ($((TARGET_BYTES / 1024 / 1024)) MB), running cargo sweep ==="
         if command -v cargo-sweep >/dev/null 2>&1 || cargo sweep --version >/dev/null 2>&1; then

@@ -38,13 +38,11 @@
 #include <WebCore/ResourceResponse.h>
 #include <wtf/RunLoop.h>
 #include <wtf/text/MakeString.h>
+#include "zawra/NetworkDataTaskFile.h"
 #include "znet/NetworkDataTaskZNet.h"
 
 #if PLATFORM(COCOA)
 #include "NetworkDataTaskCocoa.h"
-#endif
-#if USE(SOUP)
-#include "NetworkDataTaskSoup.h"
 #endif
 #if USE(CURL)
 #include "NetworkDataTaskCurl.h"
@@ -64,10 +62,10 @@ Ref<NetworkDataTask> NetworkDataTask::create(NetworkSession& session, NetworkDat
             return NetworkDataTaskDataURL::create(session, client, parameters);
 #if USE(SOUP)
         // z-net is HTTP/HTTPS-only. Delegate file:// (and any other
-        // non-HTTP-family scheme) to the stock Soup task, which serves
+        // non-HTTP-family scheme) to the Zawra file task, which serves
         // local files via GFile and fails other schemes as InvalidURL.
         if (!parameters.request.url().protocolIsInHTTPFamily())
-            return NetworkDataTaskSoup::create(session, client, parameters);
+            return NetworkDataTaskFile::create(session, client, parameters);
         return NetworkDataTaskZNet::create(session, client, parameters);
 #endif
 #if USE(CURL)

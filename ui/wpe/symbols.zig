@@ -1,4 +1,4 @@
-//! Zawra Browser — WPE WebKit, GLib, GIO, and libsoup Dynamic Symbol Table
+//! Zawra Browser — WPE WebKit, GLib, and GIO Dynamic Symbol Table
 //!
 //! Declares C-ABI function pointer types and provides comptime struct-field
 //! reflection helpers (`loadSymbols`, `fillMissingSymbols`) to resolve symbols
@@ -77,10 +77,10 @@ pub const WpeSymbols = struct {
     webkit_network_session_get_cookie_manager: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
     webkit_cookie_manager_set_persistent_storage: ?*const fn (?*anyopaque, [*:0]const u8, c_int) callconv(.c) void = null,
     webkit_cookie_manager_add_cookie: ?*const fn (?*anyopaque, ?*anyopaque, ?*anyopaque, ?*const anyopaque, ?*anyopaque) callconv(.c) void = null,
-    soup_cookie_new: ?*const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, [*:0]const u8, i64) callconv(.c) ?*anyopaque = null,
-    soup_cookie_set_secure: ?*const fn (?*anyopaque, c_int) callconv(.c) void = null,
-    soup_cookie_set_http_only: ?*const fn (?*anyopaque, c_int) callconv(.c) void = null,
-    soup_cookie_free: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_cookie_new: ?*const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, [*:0]const u8, i64) callconv(.c) ?*anyopaque = null,
+    webkit_cookie_set_secure: ?*const fn (?*anyopaque, c_int) callconv(.c) void = null,
+    webkit_cookie_set_http_only: ?*const fn (?*anyopaque, c_int) callconv(.c) void = null,
+    webkit_cookie_free: ?*const fn (?*anyopaque) callconv(.c) void = null,
     webkit_web_view_get_user_content_manager: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
     webkit_user_content_manager_remove_all_scripts: ?*const fn (?*anyopaque) callconv(.c) void = null,
     webkit_user_content_manager_remove_all_style_sheets: ?*const fn (?*anyopaque) callconv(.c) void = null,

@@ -135,8 +135,8 @@ extern "C" {
 #endif
 
 #if USE(SOUP)
-#include "NetworkSessionSoup.h"
-#include <WebCore/SoupNetworkSession.h>
+#include "NetworkSessionZawra.h"
+#include <WebCore/ZawraNetworkSession.h>
 #endif
 
 #if USE(CURL)

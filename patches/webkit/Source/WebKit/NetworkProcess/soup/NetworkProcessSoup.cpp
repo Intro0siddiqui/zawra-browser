@@ -33,15 +33,14 @@ extern "C" void hajr_seal_process_debug(unsigned int);
 #include "NetworkCache.h"
 #include "NetworkProcessCreationParameters.h"
 #include "NetworkProcessProxyMessages.h"
-#include "NetworkSessionSoup.h"
+#include "NetworkSessionZawra.h"
 #include "WebCookieManager.h"
 #include "WebKitCachedResolver.h"
 #include "WebKitOverridingResolver.h"
 #include <WebCore/CertificateInfo.h>
 #include <WebCore/NetworkStorageSession.h>
 #include <WebCore/NotImplemented.h>
-#include <WebCore/SoupNetworkSession.h>
-#include <libsoup/soup.h>
+#include <WebCore/ZawraNetworkSession.h>
 #if OS(LINUX)
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -104,29 +103,29 @@ static CString buildAcceptLanguages(const Vector<String>& languages)
 HashSet<String> NetworkProcess::hostNamesWithHSTSCache(PAL::SessionID sessionID) const
 {
     HashSet<String> hostNames;
-    const auto* session = static_cast<NetworkSessionSoup*>(networkSession(sessionID));
-    session->soupNetworkSession().getHostNamesWithHSTSCache(hostNames);
+    const auto* session = static_cast<NetworkSessionZawra*>(networkSession(sessionID));
+    session->zNetworkSession().getHostNamesWithHSTSCache(hostNames);
     return hostNames;
 }
 
 void NetworkProcess::deleteHSTSCacheForHostNames(PAL::SessionID sessionID, const Vector<String>& hostNames)
 {
-    const auto* session = static_cast<NetworkSessionSoup*>(networkSession(sessionID));
-    session->soupNetworkSession().deleteHSTSCacheForHostNames(hostNames);
+    const auto* session = static_cast<NetworkSessionZawra*>(networkSession(sessionID));
+    session->zNetworkSession().deleteHSTSCacheForHostNames(hostNames);
 }
 
 void NetworkProcess::clearHSTSCache(PAL::SessionID sessionID, WallTime modifiedSince)
 {
-    const auto* session = static_cast<NetworkSessionSoup*>(networkSession(sessionID));
-    session->soupNetworkSession().clearHSTSCache(modifiedSince);
+    const auto* session = static_cast<NetworkSessionZawra*>(networkSession(sessionID));
+    session->zNetworkSession().clearHSTSCache(modifiedSince);
 }
 
 void NetworkProcess::userPreferredLanguagesChanged(const Vector<String>& languages)
 {
     auto acceptLanguages = buildAcceptLanguages(languages);
-    SoupNetworkSession::setInitialAcceptLanguages(acceptLanguages);
+    ZawraNetworkSession::setInitialAcceptLanguages(acceptLanguages);
     forEachNetworkSession([&acceptLanguages](const auto& session) {
-        static_cast<const NetworkSessionSoup&>(session).soupNetworkSession().setAcceptLanguages(acceptLanguages);
+        static_cast<const NetworkSessionZawra&>(session).zNetworkSession().setAcceptLanguages(acceptLanguages);
     });
 }
 
@@ -169,13 +168,13 @@ void NetworkProcess::platformInitializeNetworkProcess(const NetworkProcessCreati
 void NetworkProcess::setIgnoreTLSErrors(PAL::SessionID sessionID, bool ignoreTLSErrors)
 {
     if (auto* session = networkSession(sessionID))
-        static_cast<NetworkSessionSoup&>(*session).setIgnoreTLSErrors(ignoreTLSErrors);
+        static_cast<NetworkSessionZawra&>(*session).setIgnoreTLSErrors(ignoreTLSErrors);
 }
 
 void NetworkProcess::allowSpecificHTTPSCertificateForHost(PAL::SessionID sessionID, const CertificateInfo& certificateInfo, const String& host)
 {
     if (auto* session = networkSession(sessionID))
-        static_cast<NetworkSessionSoup&>(*session).allowSpecificHTTPSCertificateForHost(certificateInfo, host);
+        static_cast<NetworkSessionZawra&>(*session).allowSpecificHTTPSCertificateForHost(certificateInfo, host);
 }
 
 void NetworkProcess::clearDiskCache(WallTime modifiedSince, CompletionHandler<void()>&& completionHandler)
@@ -192,16 +191,16 @@ void NetworkProcess::platformTerminate()
     notImplemented();
 }
 
-void NetworkProcess::setNetworkProxySettings(PAL::SessionID sessionID, SoupNetworkProxySettings&& settings)
+void NetworkProcess::setNetworkProxySettings(PAL::SessionID sessionID, ZawraNetworkProxySettings&& settings)
 {
     if (auto* session = networkSession(sessionID))
-        static_cast<NetworkSessionSoup&>(*session).setProxySettings(settings);
+        static_cast<NetworkSessionZawra&>(*session).setProxySettings(settings);
 }
 
 void NetworkProcess::setPersistentCredentialStorageEnabled(PAL::SessionID sessionID, bool enabled)
 {
     if (auto* session = networkSession(sessionID))
-        static_cast<NetworkSessionSoup&>(*session).setPersistentCredentialStorageEnabled(enabled);
+        static_cast<NetworkSessionZawra&>(*session).setPersistentCredentialStorageEnabled(enabled);
 }
 
 } // namespace WebKit

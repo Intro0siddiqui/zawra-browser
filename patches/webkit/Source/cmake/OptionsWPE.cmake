@@ -18,7 +18,13 @@ find_package(JPEG REQUIRED)
 # upstream webkit/source/ GLDisplay/PlatformDisplay are patched out; disable GBM/DRM/ANGLE/WebGL below.
 find_package(Epoxy 1.5.4 REQUIRED)
 find_package(LibGcrypt 1.7.0 REQUIRED)
-find_package(Soup3 3.0.0 REQUIRED)
+# Zawra: libsoup removed from all shipped targets. Public-suffix lookups
+# (formerly soup_tld_*) now use libpsl directly; HTTP transport is z-net.
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PSL REQUIRED IMPORTED_TARGET libpsl)
+# Optional, only for the unbuilt/unshipped WebDriver executable
+# (Source/WebDriver soup servers); no shipped target links Soup3::Soup3.
+find_package(Soup3 3.0.0)
 find_package(Tasn1 REQUIRED)
 find_package(XkbCommon 0.4.0 REQUIRED)
 find_package(LibXml2 2.9.13 REQUIRED)

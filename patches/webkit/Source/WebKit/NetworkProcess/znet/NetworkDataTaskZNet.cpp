@@ -4,9 +4,18 @@
 #include "AuthenticationManager.h"
 #include "NetworkLoadParameters.h"
 #include "NetworkSession.h"
+#include "AuthenticationChallengeDisposition.h"
+#include "NetworkSessionZawra.h"
+#include "WebErrors.h"
+#include <WebCore/AuthenticationChallenge.h>
 #include <WebCore/Cookie.h>
 #include <WebCore/CookieJar.h>
-#include <libsoup/soup.h>
+#include <WebCore/CredentialStorage.h>
+#include <WebCore/ProtectionSpace.h>
+#include <WebCore/ZawraNetworkSession.h>
+#include <gcrypt.h>
+#include <wtf/HexNumber.h>
+#include <wtf/text/Base64.h>
 #include <WebCore/FormData.h>
 #include <WebCore/HTTPHeaderNames.h>
 #include <WebCore/HTTPParsers.h>
@@ -119,6 +128,13 @@ struct StreamContext : std::enable_shared_from_this<StreamContext> {
     bool isRedirected { false };
     ResourceRequest redirectRequest;
     bool redirectRejected { false };
+
+    // Authentication retry tracking
+    bool isAuthRetry { false };
+    bool authRejected { false };
+    ResourceRequest authRetryRequest;
+    int authStatusCode { 0 };
+    String authReasonPhrase;
 };
 
 static const char* inferSieveRequestType(const ResourceRequest& request)
@@ -272,6 +288,40 @@ void NetworkDataTaskZNet::resume()
 
     // Cookie synchronization: query WebKit's NetworkStorageSession before launch
     applyStoredCookiesToRequest(session, m_firstRequest);
+
+    // URL userinfo becomes the initial credential with a preemptive Basic
+    // Authorization header (mirrors the former soup task); strip userinfo
+    // from the request URL so it is never sent in the request target.
+    {
+        auto url = m_firstRequest.url();
+        String user = url.user();
+        String password = url.password();
+        if (!user.isEmpty() || !password.isEmpty()) {
+            m_initialCredential = Credential(user, password, CredentialPersistence::None);
+            URL strippedURL = url;
+            strippedURL.setUser(emptyString());
+            strippedURL.setPassword(emptyString());
+            m_firstRequest.setURL(WTF::move(strippedURL));
+            CString credentials = makeString(user, ":"_s, password).utf8();
+            String authorization = makeString("Basic "_s, base64EncodeToString(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(credentials.data()), credentials.length())));
+            m_firstRequest.setHTTPHeaderField(HTTPHeaderName::Authorization, WTF::move(authorization));
+        }
+    }
+
+    if (auto* zawraSession = static_cast<NetworkSessionZawra*>(session)) {
+        // Accept-Language (formerly applied by SoupSession).
+        const CString& languages = zawraSession->zNetworkSession().acceptLanguages();
+        if (!languages.isNull() && !languages.isEmpty() && m_firstRequest.httpHeaderField(HTTPHeaderName::AcceptLanguage).isEmpty())
+            m_firstRequest.setHTTPHeaderField(HTTPHeaderName::AcceptLanguage, String::fromUTF8(languages.data()));
+
+        // HSTS: upgrade http:// to https:// for cached HSTS hosts (default port only).
+        auto url = m_firstRequest.url();
+        if (url.protocolIs("http"_s) && (!url.port() || url.port().value() == 80) && zawraSession->zNetworkSession().isHSTSHost(url.host())) {
+            URL httpsURL = url;
+            if (httpsURL.setProtocol("https"_s))
+                m_firstRequest.setURL(WTF::move(httpsURL));
+        }
+    }
 
     // Resolve Blob references on the main thread before spawning ZNetFetcher
     // (BlobRegistryImpl::blobDataFromURL asserts isMainThread() and networkSession() is main-thread-bound).
@@ -563,21 +613,25 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                     && ctx->task->firstRequest().allowCookies()) {
                     if (auto* session = ctx->task->networkSession()) {
                         if (auto* storageSession = session->networkStorageSession()) {
-                            if (GUri* origin = g_uri_parse(response->url().string().utf8().data(), static_cast<GUriFlags>(SOUP_HTTP_URI_FLAGS), nullptr)) {
-                                Vector<WebCore::Cookie> cookies;
-                                cookies.reserveInitialCapacity(setCookieHeaders.size());
-                                for (const auto& raw : setCookieHeaders) {
-                                    if (SoupCookie* soupCookie = soup_cookie_parse(raw.utf8().data(), origin)) {
-                                        cookies.append(WebCore::Cookie { soupCookie });
-                                        soup_cookie_free(soupCookie);
-                                    }
-                                }
-                                g_uri_unref(origin);
-                                if (!cookies.isEmpty())
-                                    storageSession->setCookies(cookies, response->url(), ctx->task->firstRequest().firstPartyForCookies());
+                            Vector<WebCore::Cookie> cookies;
+                            cookies.reserveInitialCapacity(setCookieHeaders.size());
+                            for (const auto& raw : setCookieHeaders) {
+                                if (auto cookie = WebCore::CookieUtil::parseSetCookie(raw, response->url()))
+                                    cookies.append(WTF::move(*cookie));
                             }
+                            if (!cookies.isEmpty())
+                                storageSession->setCookies(cookies, response->url(), ctx->task->firstRequest().firstPartyForCookies());
                         }
                     }
+                }
+
+                // HTTP authentication (401/407): challenge via the client and
+                // retry with credentials (mirrors the former soup task flow).
+                if (response->httpStatusCode() == 401 || response->httpStatusCode() == 407) {
+                    bool isProxy = response->httpStatusCode() == 407;
+                    String authHeader = response->httpHeaderField(String::fromLatin1(isProxy ? "Proxy-Authenticate" : "WWW-Authenticate"));
+                    if (!authHeader.isEmpty() && ctx->task->handleAuthenticationChallenge(ctx, *response, isProxy))
+                        return;
                 }
 
                 if (isRedirect) {
@@ -702,8 +756,8 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                 return;
             ctx->completedDispatched = true;
 
-            if (ctx->isRedirected) {
-                // Intermediate redirect complete; do not dispatch didCompleteWithError to client
+            if (ctx->isRedirected || ctx->isAuthRetry || ctx->authRejected) {
+                // Intermediate redirect/auth complete; do not dispatch didCompleteWithError to client
                 return;
             }
 
@@ -727,6 +781,8 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             }
             if (ctx->isRedirected)
                 return true; // Stop reading 3xx body early and proceed to fetch the redirect target
+            if (ctx->isAuthRetry || ctx->authRejected)
+                return true; // Stop reading body early and proceed with the authenticated retry
             if (ctx->policyDispatched.load() && ctx->policyAction.load() != WebCore::PolicyAction::Use) {
                 if (znetDebugEnabled())
                     WTFLogAlways("NetworkDataTaskZNet: isCancelled true: policyAction=%u", static_cast<unsigned>(ctx->policyAction.load()));
@@ -796,6 +852,36 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             continue; // Loop to fetch redirected URL!
         }
 
+        if (context->isAuthRetry) {
+            if (m_authAttemptCount > 3) {
+                m_state.store(State::Completed);
+                RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }] {
+                    if (protectedTask->isCancelled())
+                        return;
+                    protectedTask->setCompleted();
+                    if (RefPtr client = protectedTask->client())
+                        client->didCompleteWithError(ResourceError("WebKitNetworkError"_s, 401, protectedTask->firstRequest().url(), "Too many authentication attempts"_s));
+                });
+                break;
+            }
+            m_firstRequest = WTF::move(context->authRetryRequest);
+            if (znetDebugEnabled())
+                WTFLogAlways("NetworkDataTaskZNet: Retrying with credentials after authentication challenge for %s", m_firstRequest.url().string().utf8().data());
+            continue; // Loop to fetch with the Authorization header!
+        }
+
+        if (context->authRejected) {
+            m_state.store(State::Completed);
+            RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }] {
+                if (protectedTask->isCancelled())
+                    return;
+                protectedTask->setCompleted();
+                if (RefPtr client = protectedTask->client())
+                    client->didCompleteWithError(cancelledError(protectedTask->firstRequest()));
+            });
+            break;
+        }
+
         if (!context->completedDispatched) {
             context->completedDispatched = true;
             RunLoop::mainSingleton().dispatch([protectedTask = Ref { context->task.get() }, res]() mutable {
@@ -817,6 +903,347 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
 
         break; // Request done, exit loop
     }
+}
+
+// ---- HTTP authentication helpers (401/407 challenges) ----
+// Basic and Digest are supported (Digest via libgcrypt MD5). NTLM and
+// Negotiate challenges fall through to normal response handling.
+
+struct ParsedAuthChallenge {
+    String scheme;
+    HashMap<String, String, ASCIICaseInsensitiveHash> parameters;
+};
+
+static Vector<String> splitAuthHeaderValue(const String& value, UChar separator)
+{
+    Vector<String> result;
+    StringBuilder current;
+    bool inQuotes = false;
+    bool escaped = false;
+    for (size_t i = 0; i < value.length(); ++i) {
+        auto character = value[i];
+        if (escaped) {
+            current.append(character);
+            escaped = false;
+            continue;
+        }
+        if (character == '\\' && inQuotes) {
+            current.append(character);
+            escaped = true;
+            continue;
+        }
+        if (character == '"')
+            inQuotes = !inQuotes;
+        if (character == separator && !inQuotes) {
+            result.append(current.toString());
+            current.clear();
+            continue;
+        }
+        current.append(character);
+    }
+    result.append(current.toString());
+    return result;
+}
+
+static String unquoteAuthParameter(String value)
+{
+    value = value.trim(isASCIIWhitespace<char16_t>);
+    if (value.length() >= 2 && value[0] == '"' && value[value.length() - 1] == '"') {
+        StringBuilder builder;
+        bool escaped = false;
+        for (size_t i = 1; i + 1 < value.length(); ++i) {
+            auto character = value[i];
+            if (escaped) {
+                builder.append(character);
+                escaped = false;
+            } else if (character == '\\')
+                escaped = true;
+            else
+                builder.append(character);
+        }
+        return builder.toString();
+    }
+    return value;
+}
+
+static Vector<ParsedAuthChallenge> parseAuthChallenges(const String& headerValue)
+{
+    Vector<ParsedAuthChallenge> challenges;
+    for (auto& segment : splitAuthHeaderValue(headerValue, ',')) {
+        String trimmed = segment.trim(isASCIIWhitespace<char16_t>);
+        if (trimmed.isEmpty())
+            continue;
+        auto spacePosition = trimmed.find(' ');
+        ParsedAuthChallenge challenge;
+        challenge.scheme = spacePosition == notFound ? trimmed : trimmed.left(spacePosition);
+        if (spacePosition != notFound) {
+            String rest = trimmed.substring(spacePosition + 1);
+            for (auto& parameter : splitAuthHeaderValue(rest, ',')) {
+                auto equalsPosition = parameter.find('=');
+                if (equalsPosition == notFound)
+                    continue;
+                String name = parameter.left(equalsPosition).trim(isASCIIWhitespace<char16_t>);
+                String value = unquoteAuthParameter(parameter.substring(equalsPosition + 1));
+                if (!name.isEmpty())
+                    challenge.parameters.set(name, WTF::move(value));
+            }
+        }
+        challenges.append(WTF::move(challenge));
+    }
+    return challenges;
+}
+
+static String authParameter(const HashMap<String, String, ASCIICaseInsensitiveHash>& parameters, ASCIILiteral name, const String& fallback = { })
+{
+    auto it = parameters.find(String(name));
+    return it != parameters.end() ? it->value : fallback;
+}
+
+static String md5Hex(const String& input)
+{
+    static std::once_flag once;
+    std::call_once(once, [] { gcry_check_version(nullptr); });
+
+    CString utf8 = input.utf8();
+    gcry_md_hd_t handle = nullptr;
+    if (gcry_md_open(&handle, GCRY_MD_MD5, 0))
+        return { };
+    gcry_md_write(handle, utf8.data(), utf8.length());
+    const unsigned char* digest = gcry_md_read(handle, 0);
+    String result = WTF::toHexString(std::span<const uint8_t>(digest, gcry_md_get_algo_dlen(GCRY_MD_MD5)));
+    gcry_md_close(handle);
+    return result;
+}
+
+static String quoteAuthParameter(const String& value)
+{
+    StringBuilder builder;
+    builder.append('"');
+    for (size_t i = 0; i < value.length(); ++i) {
+        auto character = value[i];
+        if (character == '"' || character == '\\')
+            builder.append('\\');
+        builder.append(character);
+    }
+    builder.append('"');
+    return builder.toString();
+}
+
+static bool digestParametersSupported(const HashMap<String, String, ASCIICaseInsensitiveHash>& parameters)
+{
+    if (authParameter(parameters, "nonce"_s).isEmpty())
+        return false;
+    String algorithm = authParameter(parameters, "algorithm"_s, "MD5"_s);
+    if (!equalLettersIgnoringASCIICase(algorithm, "MD5"_s) && !equalLettersIgnoringASCIICase(algorithm, "MD5-sess"_s))
+        return false;
+    String qop = authParameter(parameters, "qop"_s);
+    if (!qop.isEmpty()) {
+        bool hasAuth = false;
+        for (auto& token : qop.split(','))
+            if (equalLettersIgnoringASCIICase(token.trim(isASCIIWhitespace<char16_t>), "auth"_s))
+                hasAuth = true;
+        if (!hasAuth)
+            return false;
+    }
+    return true;
+}
+
+bool NetworkDataTaskZNet::handleAuthenticationChallenge(std::shared_ptr<StreamContext> context, const ResourceResponse& response, bool isProxy)
+{
+    String authHeader = response.httpHeaderField(String::fromLatin1(isProxy ? "Proxy-Authenticate" : "WWW-Authenticate"));
+    if (authHeader.isEmpty())
+        return false;
+
+    auto challenges = parseAuthChallenges(authHeader);
+
+    // Prefer Basic, then Digest; other schemes (NTLM, Negotiate, Bearer)
+    // fall through to normal response handling.
+    const ParsedAuthChallenge* selected = nullptr;
+    for (auto& challenge : challenges) {
+        if (equalLettersIgnoringASCIICase(challenge.scheme, "basic"_s)) {
+            selected = &challenge;
+            break;
+        }
+    }
+    if (!selected) {
+        for (auto& challenge : challenges) {
+            if (equalLettersIgnoringASCIICase(challenge.scheme, "digest"_s) && digestParametersSupported(challenge.parameters)) {
+                selected = &challenge;
+                break;
+            }
+        }
+    }
+    if (!selected)
+        return false;
+
+    ParsedAuthChallenge challenge = *selected;
+    bool isDigest = equalLettersIgnoringASCIICase(challenge.scheme, "digest"_s);
+
+    auto url = response.url();
+    auto port = url.port().value_or(defaultPortForProtocol(url.protocol()).value_or(0));
+    ProtectionSpace::ServerType serverType;
+    if (isProxy)
+        serverType = url.protocolIs("https"_s) ? ProtectionSpace::ServerType::ProxyHTTPS : ProtectionSpace::ServerType::ProxyHTTP;
+    else
+        serverType = url.protocolIs("https"_s) ? ProtectionSpace::ServerType::HTTPS : ProtectionSpace::ServerType::HTTP;
+    ProtectionSpace protectionSpace(url.host().toString(), static_cast<int>(port), serverType,
+        authParameter(challenge.parameters, "realm"_s), isDigest ? ProtectionSpace::AuthenticationScheme::HTTPDigest : ProtectionSpace::AuthenticationScheme::HTTPBasic);
+
+    context->authStatusCode = response.httpStatusCode();
+    context->authReasonPhrase = response.httpStatusText();
+
+    auto* session = networkSession();
+    auto* storageSession = session ? session->networkStorageSession() : nullptr;
+
+    auto proceedToClientChallenge = [this, context, protectionSpace, responseCopy = ResourceResponse(response), error = ResourceError::transportError(response.url(), response.httpStatusCode(), response.httpStatusText()), challenge, isProxy](Credential&& proposedCredential) mutable {
+        auto finishUnableToAuthenticate = [context]() {
+            context->authRejected = true;
+            context->policyAction.store(WebCore::PolicyAction::Ignore);
+            context->policyDispatched.store(true);
+            context->policySemaphore.signal();
+        };
+
+        RefPtr client = this->client();
+        if (!client) {
+            finishUnableToAuthenticate();
+            return;
+        }
+
+        if (proposedCredential.isEmpty() && m_authAttemptCount == 0 && !m_initialCredential.isEmpty())
+            proposedCredential = m_initialCredential;
+
+        AuthenticationChallenge authenticationChallenge(protectionSpace, proposedCredential, static_cast<unsigned>(m_authAttemptCount), responseCopy, error);
+        client->didReceiveChallenge(WTF::move(authenticationChallenge), NegotiatedLegacyTLS::No,
+            [this, context, protectionSpace, responseCopy, challenge, isProxy](AuthenticationChallengeDisposition disposition, const Credential& credential) mutable {
+                if (disposition == AuthenticationChallengeDisposition::UseCredential && !credential.isEmpty()) {
+                    if (m_storedCredentialsPolicy == StoredCredentialsPolicy::Use) {
+                        if (auto* currentSession = networkSession()) {
+                            if (auto* currentStorageSession = currentSession->networkStorageSession()) {
+                                if (credential.persistence() == CredentialPersistence::ForSession || credential.persistence() == CredentialPersistence::Permanent)
+                                    currentStorageSession->credentialStorage().set(m_partition, credential, protectionSpace, responseCopy.url());
+                                if (credential.persistence() == CredentialPersistence::Permanent && static_cast<NetworkSessionZawra*>(currentSession)->persistentCredentialStorageEnabled())
+                                    currentStorageSession->saveCredentialToPersistentStorage(protectionSpace, credential);
+                            }
+                        }
+                    }
+                    applyCredentialAndRetry(context, credential, challenge.scheme, challenge.parameters, isProxy);
+                    return;
+                }
+
+                if (disposition == AuthenticationChallengeDisposition::PerformDefaultHandling) {
+                    context->policyAction.store(WebCore::PolicyAction::Use);
+                    context->policyDispatched.store(true);
+                    context->policySemaphore.signal();
+                    return;
+                }
+
+                context->authRejected = true;
+                context->policyAction.store(WebCore::PolicyAction::Ignore);
+                context->policyDispatched.store(true);
+                context->policySemaphore.signal();
+            });
+    };
+
+    if (m_storedCredentialsPolicy == StoredCredentialsPolicy::Use && storageSession) {
+        if (m_authAttemptCount > 0) {
+            // The previously supplied credential was rejected; drop the stored one.
+            storageSession->credentialStorage().remove(m_partition, protectionSpace);
+        } else {
+            Credential storedCredential = storageSession->credentialStorage().get(m_partition, protectionSpace);
+            if (!storedCredential.isEmpty() && storedCredential != m_initialCredential) {
+                storageSession->credentialStorage().set(m_partition, storedCredential, protectionSpace, response.url());
+                applyCredentialAndRetry(context, storedCredential, challenge.scheme, challenge.parameters, isProxy);
+                return true;
+            }
+        }
+
+        if (session && static_cast<NetworkSessionZawra*>(session)->persistentCredentialStorageEnabled()) {
+            storageSession->getCredentialFromPersistentStorage(protectionSpace, nullptr,
+                [proceedToClientChallenge = WTF::move(proceedToClientChallenge)](Credential&& credential) mutable {
+                    proceedToClientChallenge(WTF::move(credential));
+                });
+            return true;
+        }
+    }
+
+    proceedToClientChallenge({ });
+    return true;
+}
+
+void NetworkDataTaskZNet::applyCredentialAndRetry(std::shared_ptr<StreamContext> context, const Credential& credential, const String& scheme, const HashMap<String, String, ASCIICaseInsensitiveHash>& challengeParameters, bool isProxy)
+{
+    auto finishRejected = [context]() {
+        context->authRejected = true;
+        context->policyAction.store(WebCore::PolicyAction::Ignore);
+        context->policyDispatched.store(true);
+        context->policySemaphore.signal();
+    };
+
+    String authorization;
+    if (equalLettersIgnoringASCIICase(scheme, "basic"_s)) {
+        CString credentials = makeString(credential.user(), ":"_s, credential.password()).utf8();
+        authorization = makeString("Basic "_s, base64EncodeToString(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(credentials.data()), credentials.length())));
+    } else if (equalLettersIgnoringASCIICase(scheme, "digest"_s)) {
+        String realm = authParameter(challengeParameters, "realm"_s);
+        String nonce = authParameter(challengeParameters, "nonce"_s);
+        String opaque = authParameter(challengeParameters, "opaque"_s);
+        String algorithm = authParameter(challengeParameters, "algorithm"_s, "MD5"_s);
+        String qopParameter = authParameter(challengeParameters, "qop"_s);
+        bool hasQop = !qopParameter.isEmpty();
+        bool isSessionAlgorithm = equalLettersIgnoringASCIICase(algorithm, "MD5-sess"_s);
+
+        if (nonce.isEmpty()) {
+            finishRejected();
+            return;
+        }
+
+        String cnonce;
+        if (hasQop || isSessionAlgorithm) {
+            unsigned char randomBytes[8];
+            GRand* random = g_rand_new();
+            for (size_t i = 0; i < sizeof(randomBytes); i += 4) {
+                guint32 chunk = g_rand_int(random);
+                memcpy(randomBytes + i, &chunk, std::min<size_t>(4, sizeof(randomBytes) - i));
+            }
+            g_rand_free(random);
+            cnonce = WTF::toHexString(std::span<const uint8_t>(randomBytes, sizeof(randomBytes)));
+        }
+
+        const URL& url = firstRequest().url();
+        String uri = url.path().isEmpty() ? "/"_s : url.path().toString();
+        if (url.hasQuery())
+            uri = makeString(uri, '?', url.query());
+
+        String ha1 = md5Hex(makeString(credential.user(), ":"_s, realm, ":"_s, credential.password()));
+        if (isSessionAlgorithm)
+            ha1 = md5Hex(makeString(ha1, ":"_s, nonce, ":"_s, cnonce));
+        String ha2 = md5Hex(makeString(firstRequest().httpMethod().isEmpty() ? "GET"_s : firstRequest().httpMethod(), ":"_s, uri));
+        String responseDigest = hasQop
+            ? md5Hex(makeString(ha1, ":"_s, nonce, ":00000001:"_s, cnonce, ":auth:"_s, ha2))
+            : md5Hex(makeString(ha1, ":"_s, nonce, ":"_s, ha2));
+
+        StringBuilder builder;
+        builder.append("Digest username="_s, quoteAuthParameter(credential.user()), ", realm="_s, quoteAuthParameter(realm), ", nonce="_s, quoteAuthParameter(nonce), ", uri="_s, quoteAuthParameter(uri), ", response="_s, quoteAuthParameter(responseDigest));
+        if (!opaque.isEmpty())
+            builder.append(", opaque="_s, quoteAuthParameter(opaque));
+        if (!equalLettersIgnoringASCIICase(algorithm, "MD5"_s))
+            builder.append(", algorithm="_s, algorithm);
+        if (hasQop)
+            builder.append(", qop=auth, nc=00000001, cnonce="_s, quoteAuthParameter(cnonce));
+        authorization = builder.toString();
+    } else {
+        finishRejected();
+        return;
+    }
+
+    context->authRetryRequest = firstRequest();
+    String headerName = isProxy ? "Proxy-Authorization"_s : "Authorization"_s;
+    context->authRetryRequest.setHTTPHeaderField(headerName, authorization);
+    context->isAuthRetry = true;
+    ++m_authAttemptCount;
+    context->policyAction.store(WebCore::PolicyAction::Ignore);
+    context->policyDispatched.store(true);
+    context->policySemaphore.signal();
 }
 
 } // namespace WebKit

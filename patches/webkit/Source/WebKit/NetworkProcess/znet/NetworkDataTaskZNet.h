@@ -2,12 +2,15 @@
 
 #include "NetworkDataTask.h"
 #include "NetworkLoadParameters.h"
+#include <WebCore/Credential.h>
 #include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <wtf/HashMap.h>
 #include <wtf/RunLoop.h>
 #include <wtf/Threading.h>
+#include <wtf/text/StringHash.h>
 
 namespace WebKit {
 
@@ -34,6 +37,8 @@ private:
     NetworkDataTask::State state() const override;
 
     void startFetch(uint64_t sessionId);
+    bool handleAuthenticationChallenge(std::shared_ptr<StreamContext> context, const WebCore::ResourceResponse& response, bool isProxy);
+    void applyCredentialAndRetry(std::shared_ptr<StreamContext> context, const WebCore::Credential& credential, const String& scheme, const HashMap<String, String, ASCIICaseInsensitiveHash>& challengeParameters, bool isProxy);
 
     std::atomic<State> m_state { State::Suspended };
     RefPtr<Thread> m_thread;
@@ -41,6 +46,8 @@ private:
     PreconnectOnly m_shouldPreconnectOnly { PreconnectOnly::No };
     std::mutex m_streamContextMutex;
     std::shared_ptr<StreamContext> m_streamContext;
+    WebCore::Credential m_initialCredential;
+    int m_authAttemptCount { 0 };
 };
 
 } // namespace WebKit

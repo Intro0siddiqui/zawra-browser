@@ -15,6 +15,9 @@ const wayland = @cImport({
 const symbols = @import("wpe/symbols.zig");
 const portal = @import("wpe/portal.zig");
 
+// Keep in sync with MAX_URL_LEN in state.zig (shared URL capacity).
+const MAX_URL_LEN: usize = 16384;
+
 const WpeSymbols = symbols.WpeSymbols;
 pub const GError = symbols.GError;
 pub const sanitizeDbusUniqueName = portal.sanitizeDbusUniqueName;
@@ -112,8 +115,6 @@ const sieve_get_blocked_count_fn = if (builtin.is_test) mock_Zawra_Sieve_GetBloc
 const sieve_get_total_requests_fn = if (builtin.is_test) mock_Zawra_Sieve_GetTotalRequests else Zawra_Sieve_GetTotalRequests;
 const sieve_is_domain_enabled_fn = if (builtin.is_test) mock_Zawra_Sieve_IsDomainEnabled else Zawra_Sieve_IsDomainEnabled;
 const sieve_set_domain_enabled_fn = if (builtin.is_test) mock_Zawra_Sieve_SetDomainEnabled else Zawra_Sieve_SetDomainEnabled;
-
-var soup_lib: ?zrt.dynlib.Library = null;
 
 // Intentionally kept loaded for the process lifetime: GLib/GType registers static
 // types and class structs that cannot be safely unloaded via dlclose().
@@ -772,7 +773,7 @@ var nav_t0_ns: i64 = 0;
 var nav_started_ms: f64 = 0.0;
 var nav_committed_ms: f64 = 0.0;
 var nav_finished_ms: f64 = 0.0;
-var nav_url_buf: [2048]u8 = undefined;
+var nav_url_buf: [MAX_URL_LEN]u8 = undefined;
 var nav_url_len: usize = 0;
 
 fn recordHistoryTimed(url: [*:0]const u8, title: [*:0]const u8) void {
@@ -1185,14 +1186,12 @@ pub fn init(
     if (gobject_lib == null) gobject_lib = symbols.openFirstAvailable(&.{ "libgobject-2.0.so.0", "libgobject-2.0.so" });
     if (glib_lib == null) glib_lib = symbols.openFirstAvailable(&.{ "libglib-2.0.so.0", "libglib-2.0.so" });
     if (gio_lib == null) gio_lib = symbols.openFirstAvailable(&.{ "libgio-2.0.so.0", "libgio-2.0.so" });
-    if (soup_lib == null) soup_lib = symbols.openFirstAvailable(&.{ "libsoup-3.0.so.0", "libsoup-3.0.so" });
 
     syms = .{};
     symbols.loadSymbols(WpeSymbols, lib, &syms);
     if (gobject_lib) |*gobj| symbols.fillMissingSymbols(WpeSymbols, gobj, &syms);
     if (glib_lib) |*glib| symbols.fillMissingSymbols(WpeSymbols, glib, &syms);
     if (gio_lib) |*gio| symbols.fillMissingSymbols(WpeSymbols, gio, &syms);
-    if (soup_lib) |*slib| symbols.fillMissingSymbols(WpeSymbols, slib, &syms);
     portal.bindSymbols(&syms);
 
     errdefer {
@@ -1908,8 +1907,8 @@ fn addCookieToWebKit(
 ) callconv(.c) void {
     const get_cm = syms.webkit_network_session_get_cookie_manager orelse return;
     const add_cookie = syms.webkit_cookie_manager_add_cookie orelse return;
-    const cookie_new = syms.soup_cookie_new orelse return;
-    const cookie_free = syms.soup_cookie_free orelse return;
+    const cookie_new = syms.webkit_cookie_new orelse return;
+    const cookie_free = syms.webkit_cookie_free orelse return;
 
     const session = network_session orelse blk: {
         const get_session = syms.webkit_network_session_get_default orelse return;
@@ -1917,8 +1916,8 @@ fn addCookieToWebKit(
     };
     const manager = get_cm(session) orelse return;
     const cookie = cookie_new(name, value, domain, path, max_age) orelse return;
-    if (syms.soup_cookie_set_secure) |set_sec| set_sec(cookie, is_secure);
-    if (syms.soup_cookie_set_http_only) |set_http| set_http(cookie, is_http_only);
+    if (syms.webkit_cookie_set_secure) |set_sec| set_sec(cookie, is_secure);
+    if (syms.webkit_cookie_set_http_only) |set_http| set_http(cookie, is_http_only);
     add_cookie(manager, cookie, null, null, null);
     cookie_free(cookie);
 }
@@ -2064,7 +2063,7 @@ fn applySieveForUrlOnView(view: *anyopaque, url: []const u8) void {
     const get_ucm = syms.webkit_web_view_get_user_content_manager orelse return;
     const ucm = get_ucm(view) orelse return;
 
-    var url_buf: [2048:0]u8 = undefined;
+    var url_buf: [MAX_URL_LEN + 1 : 0]u8 = undefined;
     if (url.len >= url_buf.len) {
         return;
     }
@@ -2135,7 +2134,7 @@ pub fn loadUrl(url: []const u8) void {
     const view = tv.web_view orelse return;
     const load_fn = syms.webkit_web_view_load_uri orelse return;
 
-    var buf: [2048:0]u8 = undefined;
+    var buf: [MAX_URL_LEN + 1 : 0]u8 = undefined;
     if (url.len >= buf.len) {
         std.debug.print("[ZAWRA-WPE] URL too long ({} bytes)\n", .{url.len});
         return;

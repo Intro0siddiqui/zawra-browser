@@ -1,0 +1,18 @@
+// Zawra-native replacement for platform/SourcesSoup.txt (libsoup removed).
+// File/directory names keep the upstream "Soup" suffix for forwarding-header
+// and unified-build compatibility; implementations are backed by z-net,
+// BrowserDB, WebCore::FileSystem and libpsl.
+
+platform/network/soup/AuthenticationChallengeSoup.cpp
+platform/network/soup/CertificateInfoSoup.cpp
+platform/network/soup/CookieSoup.cpp
+platform/network/soup/CookieStorageSoup.cpp
+platform/network/soup/CredentialSoup.cpp
+platform/network/soup/NetworkStorageSessionSoup.cpp
+platform/network/soup/ResourceErrorSoup.cpp
+platform/network/soup/ResourceRequestSoup.cpp
+platform/network/soup/ResourceResponseSoup.cpp
+platform/network/soup/ZawraNetworkSession.cpp
+platform/network/soup/WebKitFormDataInputStream.cpp @no-unify
+
+platform/soup/PublicSuffixStoreSoup.cpp

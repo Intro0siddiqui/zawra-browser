@@ -100,7 +100,9 @@ extern "C" {
 #include <WebCore/SecurityOriginData.h>
 #include <WebCore/SecurityPolicy.h>
 #include <WebCore/UserContentURLPattern.h>
+#include "z_runtime.h"
 #include <algorithm>
+#include <string>
 #include <wtf/CallbackAggregator.h>
 #include <wtf/CryptographicallyRandomNumber.h>
 #include <wtf/OptionSet.h>
@@ -334,8 +336,69 @@ void NetworkProcess::initializeNetworkProcess(NetworkProcessCreationParameters&&
     WebCore::NetworkStorageSession::permitProcessToUseCookieAPI(true);
     platformInitializeNetworkProcess(parameters);
 
-    const char* profilePath = "/tmp/zawra-profile";
-    Z_Storage_Init(profilePath);
+    auto getEnvNonEmpty = [](const char* key, size_t keyLen) -> std::string {
+        char buf[4096];
+        size_t len = 0;
+        const int32_t rc = zrt_env_get_non_empty(key, keyLen, buf, sizeof(buf), &len);
+        if (rc == ZRT_OK && len > 0)
+            return std::string(buf, len);
+        if (rc == ZRT_ERR_BUFFER_TOO_SMALL && len > 0) {
+            std::string out(len + 1, '\0');
+            if (zrt_env_get_non_empty(key, keyLen, out.data(), out.size(), &len) == ZRT_OK && len > 0) {
+                out.resize(len);
+                return out;
+            }
+        }
+        return { };
+    };
+    auto getZrtDir = [](int32_t (*fn)(char*, size_t, size_t*)) -> std::string {
+        char buf[4096];
+        size_t len = 0;
+        const int32_t rc = fn(buf, sizeof(buf), &len);
+        if (rc == ZRT_OK && len > 0)
+            return std::string(buf, len);
+        if (rc == ZRT_ERR_BUFFER_TOO_SMALL && len > 0) {
+            std::string out(len + 1, '\0');
+            if (fn(out.data(), out.size(), &len) == ZRT_OK && len > 0) {
+                out.resize(len);
+                return out;
+            }
+        }
+        return { };
+    };
+
+    std::string profileDir = getEnvNonEmpty("ZAWRA_PROFILE_DIR", sizeof("ZAWRA_PROFILE_DIR") - 1);
+    if (profileDir.empty())
+        profileDir = getEnvNonEmpty("ZAWRA_PROFILE", sizeof("ZAWRA_PROFILE") - 1);
+    if (profileDir.empty()) {
+        std::string home = getEnvNonEmpty("HOME", sizeof("HOME") - 1);
+        if (!home.empty()) {
+            while (home.size() > 1 && home.back() == '/')
+                home.pop_back();
+            profileDir = (home == "/") ? "/.zawra/profile" : (home + "/.zawra/profile");
+        }
+    }
+    if (profileDir.empty()) {
+        std::string tempDir = getZrtDir(&zrt_dirs_temp);
+        if (!tempDir.empty()) {
+            while (tempDir.size() > 1 && tempDir.back() == '/')
+                tempDir.pop_back();
+            profileDir = (tempDir == "/") ? "/zawra-profile" : (tempDir + "/zawra-profile");
+        } else
+            profileDir = "zawra-profile";
+    }
+    if (!profileDir.empty() && profileDir.front() != '/') {
+        std::string cwd = getZrtDir(&zrt_dirs_current);
+        if (!cwd.empty()) {
+            while (cwd.size() > 1 && cwd.back() == '/')
+                cwd.pop_back();
+            profileDir = (cwd == "/") ? ("/" + profileDir) : (cwd + "/" + profileDir);
+        }
+    }
+    while (profileDir.size() > 1 && profileDir.back() == '/')
+        profileDir.pop_back();
+    std::string dbPath = (profileDir == "/") ? "/zawra_db" : (profileDir + "/zawra_db");
+    Z_Storage_Init(dbPath.c_str());
 
     WTF::Thread::setCurrentThreadIsUserInitiated();
     WebCore::initializeCommonAtomStrings();

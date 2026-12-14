@@ -69,15 +69,17 @@ fn parse_env_truthy(val: &str) -> bool {
     trimmed == "1"
         || trimmed.eq_ignore_ascii_case("true")
         || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
 }
 
 /// Returns `true` when `ZAWRA_DISABLE_SIEVE` is set to a truthy value
-/// (`"1"`, `"true"`, `"yes"`, case-insensitive). Cached once per process via `OnceLock<bool>`.
+/// (`"1"`, `"true"`, `"yes"`, `"on"`, case-insensitive). Cached once per process via `OnceLock<bool>`.
 pub fn is_sieve_disabled_by_env() -> bool {
     *SIEVE_DISABLED_BY_ENV.get_or_init(|| {
-        std::env::var("ZAWRA_DISABLE_SIEVE")
-            .map(|v| parse_env_truthy(&v))
-            .unwrap_or(false)
+        crate::zrt::env_is_truthy("ZAWRA_DISABLE_SIEVE")
+            || crate::zrt::env_get("ZAWRA_DISABLE_SIEVE")
+                .map(|v| parse_env_truthy(&v))
+                .unwrap_or(false)
     })
 }
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const zrt = @import("zrt");
 const font = @import("../font.zig");
 const state_mod = @import("../state.zig");
 const wpe = @import("../wpe.zig");
@@ -106,9 +107,7 @@ pub fn renderHistoryPage(r: anytype, state: *const state_mod.ShellState) void {
 
 fn formatRelativeTime(buf: *[24]u8, visit_time: u64) []const u8 {
     if (visit_time == 0) return "Recent";
-    var ts: std.posix.timespec = .{ .sec = 0, .nsec = 0 };
-    if (std.posix.system.clock_gettime(.REALTIME, &ts) != 0) return "Recent";
-    const now: u64 = @intCast(@max(@as(i64, 0), ts.sec));
+    const now: u64 = zrt.time.realtimeSecs();
     const diff: u64 = if (now > visit_time) now - visit_time else 0;
     if (diff < 60) return "just now";
     if (diff < 3600) return std.fmt.bufPrint(buf, "{d}m ago", .{diff / 60}) catch "Recent";

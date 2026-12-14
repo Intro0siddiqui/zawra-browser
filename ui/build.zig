@@ -55,6 +55,15 @@ pub fn build(b: *std.Build) void {
     zg_mod.addImport("shaders", zg_shaders_mod);
     zg_mod.addImport("lib", zg_mod);
 
+    // z-runtime OS-agnostic runtime module
+    const zrt_mod = b.createModule(.{
+        .root_source_file = b.path("../dependencies/z-runtime/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .pic = true,
+        .link_libc = true,
+    });
+
     // Zawra UI module
     const ui_mod = b.createModule(.{
         .root_source_file = b.path("shell.zig"),
@@ -64,6 +73,7 @@ pub fn build(b: *std.Build) void {
     });
     ui_mod.addImport("shaders", shaders_mod);
     ui_mod.addImport("lib", zg_mod);
+    ui_mod.addImport("zrt", zrt_mod);
     ui_mod.link_libc = true;
     ui_mod.linkSystemLibrary("wayland-client", .{});
     ui_mod.addIncludePath(b.path("../dependencies/z-graphics/src/platform"));
@@ -90,6 +100,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    state_mod.addImport("zrt", zrt_mod);
     state_mod.link_libc = true;
     state_mod.linkSystemLibrary("wayland-client", .{});
 
@@ -99,6 +110,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     blackbox_mod.addImport("state", state_mod);
+    blackbox_mod.addImport("zrt", zrt_mod);
     blackbox_mod.link_libc = true;
     blackbox_mod.linkSystemLibrary("wayland-client", .{});
 

@@ -1,68 +1,26 @@
 const std = @import("std");
+const zrt = @import("zrt");
 const zgraphics = @import("lib");
 const state_mod = @import("state.zig");
 const renderer_mod = @import("renderer.zig");
 const wpe = @import("wpe.zig");
 
-const SigType = @TypeOf(std.c.SIG.SEGV);
-
-fn fatalSignalHandler(sig: SigType) callconv(.c) void {
-    const sig_name: []const u8 = switch (sig) {
-        std.c.SIG.SEGV => "SIGSEGV (Segmentation fault)",
-        std.c.SIG.BUS => "SIGBUS (Bus error)",
-        std.c.SIG.ABRT => "SIGABRT (Abort)",
-        std.c.SIG.ILL => "SIGILL (Illegal instruction)",
-        std.c.SIG.FPE => "SIGFPE (Floating point exception)",
-        else => "Fatal Signal",
-    };
-
-    var line_buf: [256]u8 = undefined;
-    const line = std.fmt.bufPrint(&line_buf, "[CRASH] Process: UIProcess | Reason: Fatal signal {d} ({s})\n", .{
-        @intFromEnum(sig), sig_name,
-    }) catch return;
-
-    _ = std.c.write(2, line.ptr, line.len);
-
-    const home = std.c.getenv("HOME");
-    var path_buf: [256]u8 = undefined;
-    const log_path = std.fmt.bufPrintZ(&path_buf, "{s}/.zawra/crash.log", .{
-        if (home) |h| std.mem.span(h) else "/home/intro",
-    }) catch return;
-
-    const o_flags: std.c.O = @bitCast(@as(u32, 0o2101)); // O_WRONLY | O_CREAT | O_APPEND
-    const fd = std.c.open(log_path.ptr, o_flags, @as(std.c.mode_t, 0o644));
-    if (fd >= 0) {
-        _ = std.c.write(fd, line.ptr, line.len);
-        _ = std.c.close(fd);
-    }
-
-    std.debug.dumpCurrentStackTrace(.{ .first_address = @returnAddress() });
-
-    var act: std.c.Sigaction = std.mem.zeroes(std.c.Sigaction);
-    act.handler = .{ .handler = std.c.SIG.DFL };
-    _ = std.c.sigaction(sig, &act, null);
-    _ = std.c.raise(sig);
-}
-
 pub fn installFatalSignalHandler() void {
-    const signals = [_]SigType{
-        std.c.SIG.SEGV,
-        std.c.SIG.BUS,
-        std.c.SIG.ABRT,
-        std.c.SIG.ILL,
-        std.c.SIG.FPE,
-    };
-    var act: std.c.Sigaction = std.mem.zeroes(std.c.Sigaction);
-    act.handler = .{ .handler = fatalSignalHandler };
-    for (signals) |sig| {
-        _ = std.c.sigaction(sig, &act, null);
-    }
+    const alloc = std.heap.page_allocator;
+    const base_dir = zrt.dirs.profileDir(alloc, "zawra") catch null;
+    defer if (base_dir) |d| alloc.free(d);
+
+    var path_buf: [512]u8 = undefined;
+    const log_path: []const u8 = if (base_dir) |d| blk: {
+        zrt.fs.createDirAll(d) catch {};
+        break :blk std.fmt.bufPrint(&path_buf, "{s}/crash.log", .{d}) catch return;
+    } else "/tmp/zawra-crash.log";
+
+    zrt.signal.installCrashHandler(log_path) catch {};
 }
 
 fn getMonotonicNs() i64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.syscall2(.clock_gettime, 1, @intFromPtr(&ts));
-    return @as(i64, ts.sec) * 1_000_000_000 + ts.nsec;
+    return @intCast(zrt.time.monotonicNs());
 }
 
 const MetricStats = struct {
@@ -569,8 +527,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
                 const elapsed = getMonotonicNs() - frame_start_ns;
                 if (elapsed >= frame_budget_ns) break;
                 if (wpe.pumpEventsSingle() == 0) {
-                    const req = std.os.linux.timespec{ .sec = 0, .nsec = 1 * 1000 * 1000 };
-                    _ = std.os.linux.nanosleep(&req, null);
+                    zrt.time.sleepNs(1 * 1000 * 1000);
                 }
             }
         }
@@ -583,8 +540,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         const grace_deadline_ns = getMonotonicNs() + 1_000_000_000;
         while (getMonotonicNs() < grace_deadline_ns and !wpe.hasWebProcessCrashed()) {
             wpe.pumpEvents();
-            const req = std.os.linux.timespec{ .sec = 0, .nsec = 10 * 1000 * 1000 };
-            _ = std.os.linux.nanosleep(&req, null);
+            zrt.time.sleepNs(10 * 1000 * 1000);
         }
     }
 
@@ -618,7 +574,7 @@ fn printShellUsage() void {
         \\    --height=<H>       Initial viewport height (default: 800)
         \\
     ;
-    _ = std.c.write(1, usage.ptr, usage.len);
+    zrt.process.writeStdout(usage) catch {};
 }
 
 pub export fn Zawra_UI_PrewarmFontconfigCache() void {

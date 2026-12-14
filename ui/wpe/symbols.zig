@@ -5,6 +5,7 @@
 //! from `std.DynLib` without manual per-symbol lookup boilerplate.
 
 const std = @import("std");
+const zrt = @import("zrt");
 
 pub const GError = extern struct {
     domain: u32,
@@ -129,39 +130,15 @@ pub const WpeSymbols = struct {
     webkit_file_chooser_request_get_select_multiple: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
     webkit_file_chooser_request_select_files: ?*const fn (?*anyopaque, [*c]const [*c]const u8) callconv(.c) void = null,
     webkit_file_chooser_request_cancel: ?*const fn (?*anyopaque) callconv(.c) void = null,
-    g_variant_type_new: ?*const fn ([*:0]const u8) callconv(.c) ?*anyopaque = null,
-    g_variant_type_free: ?*const fn (?*anyopaque) callconv(.c) void = null,
-    g_variant_builder_new: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
-    g_variant_builder_add_value: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void = null,
-    g_variant_builder_end: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
-    g_variant_builder_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
-    g_variant_new_string: ?*const fn ([*:0]const u8) callconv(.c) ?*anyopaque = null,
-    g_variant_new_boolean: ?*const fn (c_int) callconv(.c) ?*anyopaque = null,
-    g_variant_new_variant: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
-    g_variant_new_dict_entry: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque = null,
-    g_variant_new_tuple: ?*const fn ([*]const ?*anyopaque, usize) callconv(.c) ?*anyopaque = null,
-    g_variant_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
-    g_variant_n_children: ?*const fn (?*anyopaque) callconv(.c) usize = null,
-    g_variant_get_child_value: ?*const fn (?*anyopaque, usize) callconv(.c) ?*anyopaque = null,
-    g_variant_get_uint32: ?*const fn (?*anyopaque) callconv(.c) u32 = null,
-    g_variant_lookup_value: ?*const fn (?*anyopaque, [*:0]const u8, ?*anyopaque) callconv(.c) ?*anyopaque = null,
-    g_variant_get_string: ?*const fn (?*anyopaque, ?*usize) callconv(.c) ?[*:0]const u8 = null,
-    g_filename_from_uri: ?*const fn ([*:0]const u8, ?*?[*:0]u8, ?*?*GError) callconv(.c) ?[*:0]u8 = null,
     g_free: ?*const fn (?*anyopaque) callconv(.c) void = null,
     g_error_free: ?*const fn (?*GError) callconv(.c) void = null,
     g_main_context_iteration: ?*const fn (?*anyopaque, c_int) callconv(.c) c_int = null,
-    g_bus_get_sync: ?*const fn (c_int, ?*anyopaque, ?*?*GError) callconv(.c) ?*anyopaque = null,
-    g_dbus_connection_get_unique_name: ?*const fn (?*anyopaque) callconv(.c) ?[*:0]const u8 = null,
-    g_dbus_connection_signal_subscribe: ?*const fn (?*anyopaque, ?[*:0]const u8, ?[*:0]const u8, ?[*:0]const u8, ?[*:0]const u8, ?[*:0]const u8, u32, ?*const anyopaque, ?*anyopaque, ?*const anyopaque) callconv(.c) u32 = null,
-    g_dbus_connection_signal_unsubscribe: ?*const fn (?*anyopaque, u32) callconv(.c) void = null,
-    g_dbus_connection_call: ?*const fn (?*anyopaque, ?[*:0]const u8, [*:0]const u8, [*:0]const u8, [*:0]const u8, ?*anyopaque, ?*anyopaque, u32, c_int, ?*anyopaque, ?*const anyopaque, ?*anyopaque) callconv(.c) void = null,
-    g_dbus_connection_call_finish: ?*const fn (?*anyopaque, ?*anyopaque, ?*?*GError) callconv(.c) ?*anyopaque = null,
 };
 
-/// Opens the first shared library name from `names` that succeeds via `std.DynLib.open`.
-pub fn openFirstAvailable(names: []const []const u8) ?std.DynLib {
+/// Opens the first shared library name from `names` that succeeds via `zrt.dynlib.Library.open`.
+pub fn openFirstAvailable(names: []const []const u8) ?zrt.dynlib.Library {
     for (names) |name| {
-        if (std.DynLib.open(name)) |lib| {
+        if (zrt.dynlib.Library.open(name)) |lib| {
             return lib;
         } else |_| {}
     }
@@ -170,7 +147,7 @@ pub fn openFirstAvailable(names: []const []const u8) ?std.DynLib {
 
 /// Resolves every optional function-pointer field in `dest` from `lib` using
 /// comptime struct-field reflection.
-pub fn loadSymbols(comptime T: type, lib: *std.DynLib, dest: *T) void {
+pub fn loadSymbols(comptime T: type, lib: *zrt.dynlib.Library, dest: *T) void {
     inline for (@typeInfo(T).@"struct".fields) |field| {
         const opt_info = @typeInfo(field.type);
         if (opt_info != .optional) {
@@ -183,7 +160,7 @@ pub fn loadSymbols(comptime T: type, lib: *std.DynLib, dest: *T) void {
 
 /// Resolves only currently-`null` optional function-pointer fields in `dest` from `lib`,
 /// preserving symbols already resolved from higher-priority libraries.
-pub fn fillMissingSymbols(comptime T: type, lib: *std.DynLib, dest: *T) void {
+pub fn fillMissingSymbols(comptime T: type, lib: *zrt.dynlib.Library, dest: *T) void {
     inline for (@typeInfo(T).@"struct".fields) |field| {
         const opt_info = @typeInfo(field.type);
         if (opt_info != .optional) {
@@ -198,7 +175,7 @@ pub fn fillMissingSymbols(comptime T: type, lib: *std.DynLib, dest: *T) void {
 
 test "WpeSymbols comptime reflection and loadSymbols/fillMissingSymbols compile cleanly" {
     const fields = @typeInfo(WpeSymbols).@"struct".fields;
-    try std.testing.expect(fields.len >= 120);
+    try std.testing.expect(fields.len >= 95);
 
     inline for (fields) |field| {
         const opt_info = @typeInfo(field.type);
@@ -209,19 +186,19 @@ test "WpeSymbols comptime reflection and loadSymbols/fillMissingSymbols compile 
     const empty: WpeSymbols = .{};
     try std.testing.expect(empty.wpe_display_wayland_new == null);
     try std.testing.expect(empty.wpe_display_headless_new == null);
-    try std.testing.expect(empty.g_dbus_connection_call_finish == null);
+    try std.testing.expect(empty.g_main_context_iteration == null);
     try std.testing.expect(empty.webkit_web_view_evaluate_javascript == null);
     try std.testing.expect(empty.webkit_web_view_evaluate_javascript_finish == null);
     try std.testing.expect(empty.jsc_value_to_string == null);
 
     // Force full semantic analysis of comptime reflection against WpeSymbols.
     const load_wrapper = struct {
-        fn run(lib: *std.DynLib, dest: *WpeSymbols) void {
+        fn run(lib: *zrt.dynlib.Library, dest: *WpeSymbols) void {
             loadSymbols(WpeSymbols, lib, dest);
         }
     }.run;
     const fill_wrapper = struct {
-        fn run(lib: *std.DynLib, dest: *WpeSymbols) void {
+        fn run(lib: *zrt.dynlib.Library, dest: *WpeSymbols) void {
             fillMissingSymbols(WpeSymbols, lib, dest);
         }
     }.run;

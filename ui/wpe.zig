@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const zrt = @import("zrt");
 const wayland = @cImport({
     @cInclude("wayland-client.h");
 });
@@ -112,14 +113,14 @@ const sieve_get_total_requests_fn = if (builtin.is_test) mock_Zawra_Sieve_GetTot
 const sieve_is_domain_enabled_fn = if (builtin.is_test) mock_Zawra_Sieve_IsDomainEnabled else Zawra_Sieve_IsDomainEnabled;
 const sieve_set_domain_enabled_fn = if (builtin.is_test) mock_Zawra_Sieve_SetDomainEnabled else Zawra_Sieve_SetDomainEnabled;
 
-var soup_lib: ?std.DynLib = null;
+var soup_lib: ?zrt.dynlib.Library = null;
 
 // Intentionally kept loaded for the process lifetime: GLib/GType registers static
 // types and class structs that cannot be safely unloaded via dlclose().
-var wpe_lib: ?std.DynLib = null;
-var gobject_lib: ?std.DynLib = null;
-var glib_lib: ?std.DynLib = null;
-var gio_lib: ?std.DynLib = null;
+var wpe_lib: ?zrt.dynlib.Library = null;
+var gobject_lib: ?zrt.dynlib.Library = null;
+var glib_lib: ?zrt.dynlib.Library = null;
+var gio_lib: ?zrt.dynlib.Library = null;
 var syms: WpeSymbols = .{};
 
 // WebKitCacheModel enum (WebKitWebContext.h):
@@ -249,13 +250,16 @@ pub fn resetWebProcessCrashState() void {
     last_supervisor_exit_code = null;
 }
 
-fn openWpeLibrary() !std.DynLib {
+fn openWpeLibrary() !zrt.dynlib.Library {
+    const alloc = std.heap.page_allocator;
     // 1. Check explicit environment override
-    if (std.c.getenv("ZAWRA_WPE_LIB_PATH")) |env_path| {
-        if (std.DynLib.open(std.mem.span(env_path))) |lib| return lib else |_| {}
+    if (zrt.env.getNonEmpty(alloc, "ZAWRA_WPE_LIB_PATH") catch null) |env_path| {
+        defer alloc.free(env_path);
+        if (zrt.dynlib.Library.open(env_path)) |lib| return lib else |_| {}
     }
-    if (std.c.getenv("WPE_PATH")) |wpe_path| {
-        if (std.DynLib.open(std.mem.span(wpe_path))) |lib| return lib else |_| {}
+    if (zrt.env.getNonEmpty(alloc, "WPE_PATH") catch null) |wpe_path| {
+        defer alloc.free(wpe_path);
+        if (zrt.dynlib.Library.open(wpe_path)) |lib| return lib else |_| {}
     }
 
     // 2. Known local build directories
@@ -269,7 +273,7 @@ fn openWpeLibrary() !std.DynLib {
     };
 
     for (fallbacks) |path| {
-        if (std.DynLib.open(path)) |lib| {
+        if (zrt.dynlib.Library.open(path)) |lib| {
             return lib;
         } else |_| {}
     }
@@ -278,19 +282,22 @@ fn openWpeLibrary() !std.DynLib {
 }
 
 fn appendCrashLog(process_name: []const u8, reason: []const u8) void {
-    const home_dir: []const u8 = if (std.c.getenv("HOME")) |h| std.mem.span(h) else "/home/intro";
-    var log_path_buf: [256]u8 = undefined;
-    const log_path = std.fmt.bufPrintZ(&log_path_buf, "{s}/.zawra/crash.log", .{home_dir}) catch return;
+    const alloc = std.heap.page_allocator;
+    const base_dir = zrt.dirs.profileDir(alloc, "zawra") catch null;
+    defer if (base_dir) |d| alloc.free(d);
 
-    const file = std.c.fopen(log_path.ptr, "a") orelse return;
-    defer _ = std.c.fclose(file);
+    var log_path_buf: [512]u8 = undefined;
+    const log_path: []const u8 = if (base_dir) |d| blk: {
+        zrt.fs.createDirAll(d) catch {};
+        break :blk std.fmt.bufPrint(&log_path_buf, "{s}/crash.log", .{d}) catch return;
+    } else "/tmp/zawra-crash.log";
 
     var line_buf: [256]u8 = undefined;
     const line = std.fmt.bufPrint(&line_buf, "[CRASH] Process: {s} | Reason: {s}\n", .{
         process_name, reason,
     }) catch return;
 
-    _ = std.c.fwrite(line.ptr, 1, line.len, file);
+    zrt.fs.appendFile(log_path, line) catch {};
 }
 
 fn onWebProcessTerminated(
@@ -350,21 +357,16 @@ pub fn checkSupervisorStatus() void {
     const fd = getSupervisorStatusFd(0); // 0 = web process
     if (fd < 0) return;
 
-    var pfd = [_]std.os.linux.pollfd{.{
-        .fd = fd,
-        .events = std.os.linux.POLL.IN | std.os.linux.POLL.HUP | std.os.linux.POLL.ERR,
-        .revents = 0,
-    }};
-    const poll_res = std.os.linux.syscall3(.poll, @intFromPtr(&pfd), 1, 0);
-    if (poll_res > 0 and (pfd[0].revents & (std.os.linux.POLL.IN | std.os.linux.POLL.HUP)) != 0) {
-        var packet: ExitPacket = undefined;
-        const n = std.os.linux.syscall3(.read, @as(usize, @intCast(fd)), @intFromPtr(&packet), @sizeOf(ExitPacket));
-        if (@as(isize, @bitCast(n)) == @sizeOf(ExitPacket)) {
-            if (std.posix.W.IFSIGNALED(packet.status)) {
-                const sig = @intFromEnum(std.posix.W.TERMSIG(packet.status));
+    var packet: ExitPacket = undefined;
+    const poll_res = zrt.process.pollReadPipe(@as(i64, fd), std.mem.asBytes(&packet), 0) catch return;
+    if (poll_res.state == .ready and poll_res.bytes_read == @sizeOf(ExitPacket)) {
+        const exit_st = zrt.types.ExitStatus.decodePosixWaitStatus(@bitCast(packet.status));
+        switch (exit_st.kind) {
+            .signaled => {
+                const sig = exit_st.code;
                 web_process_crashed = true;
                 web_process_crash_count +|= 1;
-                last_supervisor_signal = @intCast(sig);
+                last_supervisor_signal = sig;
                 const sig_name: []const u8 = switch (sig) {
                     31 => "SIGSYS (Seccomp policy denial)",
                     11 => "SIGSEGV (Segmentation fault)",
@@ -385,18 +387,20 @@ pub fn checkSupervisorStatus() void {
                 var reason_buf: [128]u8 = undefined;
                 const reason = std.fmt.bufPrint(&reason_buf, "Terminated by signal {d} ({s})", .{ sig, sig_name }) catch "Signal termination";
                 appendCrashLog("WPEWebProcess", reason);
-            } else if (std.posix.W.IFEXITED(packet.status)) {
-                const code = std.posix.W.EXITSTATUS(packet.status);
+            },
+            .exited => {
+                const code = exit_st.code;
                 if (code != 0) {
                     web_process_crashed = true;
                     web_process_crash_count +|= 1;
-                    last_supervisor_exit_code = @intCast(code);
+                    last_supervisor_exit_code = code;
                     std.debug.print("[HAJR-SUPERVISOR] WPEWebProcess exited with error code {d}\n", .{code});
                     var reason_buf: [128]u8 = undefined;
                     const reason = std.fmt.bufPrint(&reason_buf, "Exited with code {d}", .{code}) catch "Non-zero exit";
                     appendCrashLog("WPEWebProcess", reason);
                 }
-            }
+            },
+            .unknown => {},
         }
     }
 }
@@ -552,10 +556,13 @@ fn onDownloadDecideDestination(
     var safe_name_buf: [256]u8 = undefined;
     const safe_name = sanitizeFilename(raw_name, &safe_name_buf);
 
-    const home_dir: []const u8 = if (std.c.getenv("HOME")) |h| std.mem.span(h) else "/tmp";
+    const alloc = std.heap.page_allocator;
+    const dl_dir = zrt.dirs.downloadsDir(alloc) catch null;
+    defer if (dl_dir) |d| alloc.free(d);
+    const downloads_dir = dl_dir orelse "/tmp";
+    zrt.fs.createDirAll(downloads_dir) catch {};
     var dir_buf: [512]u8 = undefined;
-    const downloads_dir_z = std.fmt.bufPrintZ(&dir_buf, "{s}/Downloads", .{home_dir}) catch return 0;
-    _ = std.c.mkdir(downloads_dir_z.ptr, 0o755);
+    const downloads_dir_z = std.fmt.bufPrintZ(&dir_buf, "{s}", .{downloads_dir}) catch return 0;
 
     var dest_buf: [1024]u8 = undefined;
     const dest_z = std.fmt.bufPrintZ(&dest_buf, "{s}/{s}", .{ downloads_dir_z, safe_name }) catch return 0;
@@ -757,9 +764,7 @@ pub fn syncPageMetadata() void {
 }
 
 fn getMonotonicNs() i64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.syscall2(.clock_gettime, 1, @intFromPtr(&ts));
-    return @as(i64, ts.sec) * 1_000_000_000 + ts.nsec;
+    return @intCast(zrt.time.monotonicNs());
 }
 
 var nav_t0_ns: i64 = 0;
@@ -1202,9 +1207,10 @@ pub fn init(
     default_vp_w = if (width > 0) @intCast(width) else 1;
     default_vp_h = if (height > 0) @intCast(height) else 1;
     console_debug_enabled = blk: {
-        const raw = std.c.getenv("ZAWRA_CONSOLE_DEBUG") orelse break :blk false;
-        const val = std.mem.span(raw);
-        break :blk val.len > 0 and !std.mem.eql(u8, val, "0");
+        const alloc = std.heap.page_allocator;
+        const val = (zrt.env.getNonEmpty(alloc, "ZAWRA_CONSOLE_DEBUG") catch null) orelse break :blk false;
+        defer alloc.free(val);
+        break :blk !std.mem.eql(u8, val, "0");
     };
 
     resetWebProcessCrashState();
@@ -1300,8 +1306,14 @@ pub fn init(
 
     initialized = true;
     register_cookie_inserter_fn(&addCookieToWebKit);
-    if (std.c.getenv("ZAWRA_IMPORT_COOKIES")) |src_ptr| {
-        _ = import_cookies_fn(src_ptr);
+    if (zrt.env.getNonEmpty(std.heap.page_allocator, "ZAWRA_IMPORT_COOKIES") catch null) |src| {
+        defer std.heap.page_allocator.free(src);
+        var src_buf: [256:0]u8 = undefined;
+        if (src.len < src_buf.len) {
+            @memcpy(src_buf[0..src.len], src);
+            src_buf[src.len] = 0;
+            _ = import_cookies_fn(&src_buf);
+        }
     }
     std.debug.print("[ZAWRA-WPE] Shared WPEPlatform & WebKitWebContext initialized successfully\n", .{});
 }
@@ -1326,48 +1338,33 @@ fn createMemoryPressureSettings(
 }
 
 fn makePath(path: []const u8) void {
-    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
-    if (path.len == 0 or path.len >= buf.len) return;
-    @memcpy(buf[0..path.len], path);
-    buf[path.len] = 0;
-    var i: usize = 1;
-    while (i < path.len) : (i += 1) {
-        if (buf[i] == '/') {
-            buf[i] = 0;
-            _ = std.c.mkdir(&buf, 0o755);
-            buf[i] = '/';
-        }
-    }
-    _ = std.c.mkdir(&buf, 0o755);
+    zrt.fs.createDirAll(path) catch {};
 }
 
 fn absolutizeProfilePath(out_buf: []u8, p: []const u8) []const u8 {
     if (p.len > 0 and p[0] == '/')
         return std.fmt.bufPrint(out_buf, "{s}", .{p}) catch "/tmp/zawra-profile";
-    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (std.c.getcwd(&cwd_buf, cwd_buf.len)) |cwd_ptr| {
-        var cwd_len: usize = 0;
-        while (cwd_len < cwd_buf.len and cwd_ptr[cwd_len] != 0) cwd_len += 1;
-        const cwd = cwd_ptr[0..cwd_len];
+    const alloc = std.heap.page_allocator;
+    if (zrt.dirs.currentDir(alloc) catch null) |cwd| {
+        defer alloc.free(cwd);
         return std.fmt.bufPrint(out_buf, "{s}/{s}", .{ cwd, p }) catch "/tmp/zawra-profile";
     }
     return std.fmt.bufPrint(out_buf, "{s}", .{p}) catch "/tmp/zawra-profile";
 }
 
 fn resolveProfileDir(out_buf: []u8) []const u8 {
-    if (std.c.getenv("ZAWRA_PROFILE_DIR")) |p_ptr| {
-        const p = std.mem.span(p_ptr);
-        if (p.len > 0) return absolutizeProfilePath(out_buf, p);
+    const alloc = std.heap.page_allocator;
+    if (zrt.env.getNonEmpty(alloc, "ZAWRA_PROFILE_DIR") catch null) |p| {
+        defer alloc.free(p);
+        return absolutizeProfilePath(out_buf, p);
     }
-    if (std.c.getenv("ZAWRA_PROFILE")) |p_ptr| {
-        const p = std.mem.span(p_ptr);
-        if (p.len > 0) return absolutizeProfilePath(out_buf, p);
+    if (zrt.env.getNonEmpty(alloc, "ZAWRA_PROFILE") catch null) |p| {
+        defer alloc.free(p);
+        return absolutizeProfilePath(out_buf, p);
     }
-    if (std.c.getenv("HOME")) |h_ptr| {
-        const h = std.mem.span(h_ptr);
-        if (h.len > 0) {
-            return std.fmt.bufPrint(out_buf, "{s}/.zawra/profile", .{h}) catch "/tmp/zawra-profile";
-        }
+    if (zrt.env.getNonEmpty(alloc, "HOME") catch null) |h| {
+        defer alloc.free(h);
+        return std.fmt.bufPrint(out_buf, "{s}/.zawra/profile", .{h}) catch "/tmp/zawra-profile";
     }
     return std.fmt.bufPrint(out_buf, "/tmp/zawra-profile", .{}) catch "/tmp/zawra-profile";
 }
@@ -1381,17 +1378,17 @@ fn formatProfileSubpath(out_buf: []u8, subpath: []const u8) ?[:0]const u8 {
     return std.fmt.bufPrintZ(out_buf, "{s}/{s}", .{ profile_dir, subpath }) catch null;
 }
 
-extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-
-fn envValueNonEmpty(name: [*:0]const u8) bool {
-    const v = std.c.getenv(name) orelse return false;
-    return std.mem.span(v).len > 0;
+fn envValueNonEmpty(name: []const u8) bool {
+    const alloc = std.heap.page_allocator;
+    const v = (zrt.env.getNonEmpty(alloc, name) catch null) orelse return false;
+    alloc.free(v);
+    return true;
 }
 
 fn formatTmpWebProcessCacheFallback(out_buf: []u8) []const u8 {
-    const uid = std.c.getuid();
-    return std.fmt.bufPrint(out_buf, "/tmp/zawra-profile-{d}/.zawra-webprocess-cache", .{uid}) catch "/tmp/zawra-profile/.zawra-webprocess-cache";
+    var uid_buf: [64]u8 = undefined;
+    const uid_tag = zrt.process.uidOrUserTag(&uid_buf);
+    return std.fmt.bufPrint(out_buf, "/tmp/zawra-profile-{s}/.zawra-webprocess-cache", .{uid_tag}) catch "/tmp/zawra-profile/.zawra-webprocess-cache";
 }
 
 /// Renderer-private cache root for the WebProcess, mirroring hajr's
@@ -1407,8 +1404,8 @@ fn resolveWebProcessCacheRoot(out_buf: []u8) []const u8 {
         const trimmed = std.mem.trimEnd(u8, profile, "/");
         return std.fmt.bufPrint(out_buf, "{s}/.zawra-webprocess-cache", .{trimmed}) catch formatTmpWebProcessCacheFallback(out_buf);
     }
-    if (std.c.getenv("XDG_CACHE_HOME")) |x_ptr| {
-        const xdg = std.mem.span(x_ptr);
+    if (zrt.env.getNonEmpty(std.heap.page_allocator, "XDG_CACHE_HOME") catch null) |xdg| {
+        defer std.heap.page_allocator.free(xdg);
         if (xdg.len > 0 and xdg[0] == '/') {
             const trimmed = std.mem.trimEnd(u8, xdg, "/");
             if (std.mem.endsWith(u8, trimmed, "/zawra-webprocess")) {
@@ -1433,25 +1430,21 @@ fn isValidFontconfigCacheFilename(name: []const u8) bool {
     return true;
 }
 
-fn webProcessFontconfigCacheIsWarm(fontconfig_dir_z: [*:0]const u8) bool {
-    const dir = std.c.opendir(fontconfig_dir_z) orelse return false;
-    defer _ = std.c.closedir(dir);
-    const dir_slice = std.mem.span(fontconfig_dir_z);
-    const rd_flags: std.c.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true };
-    while (std.c.readdir(dir)) |entry| {
-        var name_len: usize = 0;
-        while (name_len < entry.name.len and entry.name[name_len] != 0) name_len += 1;
-        const name = entry.name[0..name_len];
-        if (!isValidFontconfigCacheFilename(name)) continue;
-
-        var path_buf: [std.fs.max_path_bytes:0]u8 = undefined;
-        const path = std.fmt.bufPrintZ(&path_buf, "{s}/{s}", .{ dir_slice, name }) catch continue;
-        const fd = std.c.open(path.ptr, rd_flags, @as(std.c.mode_t, 0));
-        if (fd < 0) continue;
-        defer _ = std.c.close(fd);
-
-        const st = fstatFd(fd) orelse continue;
-        if ((st.mode & std.c.S.IFMT) == std.c.S.IFREG and st.size > 0) return true;
+fn webProcessFontconfigCacheIsWarm(fontconfig_dir: []const u8) bool {
+    const alloc = std.heap.page_allocator;
+    const entries = zrt.fs.readDir(alloc, fontconfig_dir) catch return false;
+    defer {
+        for (entries) |e| alloc.free(e.name);
+        alloc.free(entries);
+    }
+    for (entries) |entry| {
+        if (!isValidFontconfigCacheFilename(entry.name)) continue;
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ fontconfig_dir, entry.name }) catch continue;
+        var file = zrt.fs.openReadNoFollow(path) catch continue;
+        defer zrt.fs.close(&file);
+        const st = zrt.fs.statFd(file) catch continue;
+        if (st.is_regular and st.size > 0) return true;
     }
     return false;
 }
@@ -1460,102 +1453,25 @@ fn webProcessFontconfigCacheIsWarm(fontconfig_dir_z: [*:0]const u8) bool {
 /// Used when FcInit read-hit a populated system cache (/var/cache) and
 /// therefore never wrote the private cache — the sealed WebProcess is
 /// Landlocked out of /var/cache and would rebuild it cold anyway.
-/// Raw kernel stat for fstat syscall (std.c.fstat/std.posix.system.fstat
-/// are not callable functions under this toolchain/libc combination).
-const KernelStat = extern struct {
-    dev: u64,
-    ino: u64,
-    nlink: u64,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    __pad0: u32,
-    rdev: u64,
-    size: i64,
-    blksize: i64,
-    blocks: i64,
-    atime: i64,
-    atime_nsec: i64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
-    __unused: [3]i64,
-};
-
-fn fstatFd(fd: std.c.fd_t) ?KernelStat {
-    var st: KernelStat = undefined;
-    const rc = std.os.linux.syscall2(.fstat, @as(usize, @intCast(fd)), @intFromPtr(&st));
-    if (rc != 0) return null;
-    return st;
-}
-
-fn copyFontconfigCacheFiles(src_dir_z: [*:0]const u8, dst_dir_z: [*:0]const u8) usize {
-    const dir = std.c.opendir(src_dir_z) orelse return 0;
-    defer _ = std.c.closedir(dir);
-    const src_dir = std.mem.span(src_dir_z);
-    const dst_dir = std.mem.span(dst_dir_z);
-    const pid = std.c.getpid();
-    const rd_flags: std.c.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true };
-    const wr_flags: std.c.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true };
+fn copyFontconfigCacheFiles(src_dir: []const u8, dst_dir: []const u8) usize {
+    const alloc = std.heap.page_allocator;
+    const entries = zrt.fs.readDir(alloc, src_dir) catch return 0;
+    defer {
+        for (entries) |e| alloc.free(e.name);
+        alloc.free(entries);
+    }
     var copied: usize = 0;
-    var seq: usize = 0;
-    while (std.c.readdir(dir)) |entry| {
-        var name_len: usize = 0;
-        while (name_len < entry.name.len and entry.name[name_len] != 0) name_len += 1;
-        const name = entry.name[0..name_len];
-        if (!isValidFontconfigCacheFilename(name)) continue;
+    for (entries) |entry| {
+        if (!isValidFontconfigCacheFilename(entry.name)) continue;
+        var src_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const src_path = std.fmt.bufPrint(&src_buf, "{s}/{s}", .{ src_dir, entry.name }) catch continue;
+        var dst_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dst_path = std.fmt.bufPrint(&dst_buf, "{s}/{s}", .{ dst_dir, entry.name }) catch continue;
 
-        var src_buf: [std.fs.max_path_bytes:0]u8 = undefined;
-        const src_path = std.fmt.bufPrintZ(&src_buf, "{s}/{s}", .{ src_dir, name }) catch continue;
-        var dst_buf: [std.fs.max_path_bytes:0]u8 = undefined;
-        const dst_path = std.fmt.bufPrintZ(&dst_buf, "{s}/{s}", .{ dst_dir, name }) catch continue;
-        seq += 1;
-        var tmp_buf: [std.fs.max_path_bytes:0]u8 = undefined;
-        const tmp_path = std.fmt.bufPrintZ(&tmp_buf, "{s}/.{s}.tmp.{d}.{d}", .{ dst_dir, name, pid, seq }) catch continue;
+        const st = zrt.fs.statPath(src_path) catch continue;
+        if (!st.is_regular or st.size == 0) continue;
 
-        const in_fd = std.c.open(src_path.ptr, rd_flags, @as(std.c.mode_t, 0));
-        if (in_fd < 0) continue;
-        defer _ = std.c.close(in_fd);
-
-        const st = fstatFd(in_fd) orelse continue;
-        if ((st.mode & std.c.S.IFMT) != std.c.S.IFREG or st.size <= 0) continue;
-
-        const out_fd = std.c.open(tmp_path.ptr, wr_flags, @as(std.c.mode_t, 0o600));
-        if (out_fd < 0) continue;
-
-        var io_buf: [16384]u8 = undefined;
-        var ok = true;
-        var total_written: usize = 0;
-        while (true) {
-            const n = std.c.read(in_fd, &io_buf, io_buf.len);
-            if (n == 0) break;
-            if (n < 0) {
-                ok = false;
-                break;
-            }
-            const n_usize: usize = @intCast(n);
-            var written: usize = 0;
-            while (written < n_usize) {
-                const w = std.c.write(out_fd, io_buf[written..n_usize].ptr, n_usize - written);
-                if (w <= 0) {
-                    ok = false;
-                    break;
-                }
-                written += @intCast(w);
-            }
-            if (!ok) break;
-            total_written += n_usize;
-        }
-        const close_rc = std.c.close(out_fd);
-        if (!ok or close_rc != 0 or total_written == 0) {
-            _ = std.c.unlink(tmp_path.ptr);
-            continue;
-        }
-        if (std.c.rename(tmp_path.ptr, dst_path.ptr) != 0) {
-            _ = std.c.unlink(tmp_path.ptr);
-            continue;
-        }
+        zrt.fs.atomicCopyFile(src_path, dst_path) catch continue;
         copied += 1;
     }
     return copied;
@@ -1567,104 +1483,56 @@ fn copyFontconfigCacheFiles(src_dir_z: [*:0]const u8, dst_dir_z: [*:0]const u8) 
 /// build on its main thread during first layout/paint, stalling the
 /// rendering updates that deliver rAF/ResizeObserver/IntersectionObserver
 /// callbacks. Best-effort: every failure logs one line and startup
-/// continues. Must run while single-threaded before bootstrap_zawra()
-/// spawns worker threads, because setenv/unsetenv are not thread-safe.
+/// continues.
 pub fn prewarmWebProcessFontconfigCache() void {
+    const alloc = std.heap.page_allocator;
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = resolveWebProcessCacheRoot(&root_buf);
 
-    var fc_dir_buf: [std.fs.max_path_bytes:0]u8 = undefined;
-    const fc_dir = std.fmt.bufPrintZ(&fc_dir_buf, "{s}/fontconfig", .{root}) catch {
+    var fc_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const fc_dir = std.fmt.bufPrint(&fc_dir_buf, "{s}/fontconfig", .{root}) catch {
         std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: cache path too long\n", .{});
         return;
     };
-    if (webProcessFontconfigCacheIsWarm(fc_dir.ptr)) return;
+    if (webProcessFontconfigCacheIsWarm(fc_dir)) return;
 
-    var root_z_buf: [std.fs.max_path_bytes:0]u8 = undefined;
-    const root_z = std.fmt.bufPrintZ(&root_z_buf, "{s}", .{root}) catch {
-        std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: cache path too long\n", .{});
-        return;
-    };
     makePath(root);
-    _ = std.c.chmod(root_z.ptr, 0o700);
+    zrt.fs.chmodOwnerOnly(root, true) catch {};
 
-    // Save the previous XDG_CACHE_HOME by copy: setenv may realloc environ.
-    // Per XDG Base Directory spec, an empty XDG_CACHE_HOME ("") is treated as unset.
-    var prev_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var prev_len: ?usize = null;
-    if (std.c.getenv("XDG_CACHE_HOME")) |prev_ptr| {
-        const prev = std.mem.span(prev_ptr);
-        if (prev.len > 0) {
-            if (prev.len >= prev_buf.len) {
-                std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: XDG_CACHE_HOME too long to save\n", .{});
-                return;
-            }
-            @memcpy(prev_buf[0..prev.len], prev);
-            prev_len = prev.len;
-        }
-    }
+    const prev_xdg = zrt.env.getNonEmpty(alloc, "XDG_CACHE_HOME") catch null;
+    defer if (prev_xdg) |p| alloc.free(p);
 
     const t0_ns = getMonotonicNs();
-    if (setenv("XDG_CACHE_HOME", root_z.ptr, 1) != 0) {
-        std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: setenv XDG_CACHE_HOME failed\n", .{});
-        return;
-    }
-    defer {
-        if (prev_len) |plt| {
-            var prev_z_buf: [std.fs.max_path_bytes:0]u8 = undefined;
-            @memcpy(prev_z_buf[0..plt], prev_buf[0..plt]);
-            prev_z_buf[plt] = 0;
-            _ = setenv("XDG_CACHE_HOME", &prev_z_buf, 1);
-        } else {
-            _ = unsetenv("XDG_CACHE_HOME");
-        }
-    }
-
-    var fc_lib = std.DynLib.open("libfontconfig.so.1") catch {
-        std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: dlopen libfontconfig.so.1 failed\n", .{});
+    var scoped_xdg = zrt.env.ScopedEnv.init(alloc, "XDG_CACHE_HOME", root) catch {
+        std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: set XDG_CACHE_HOME failed\n", .{});
         return;
     };
-    defer fc_lib.close();
+    defer scoped_xdg.deinit();
 
-    const FcInitFn = *const fn () callconv(.c) ?*anyopaque;
-    const FcConfigDestroyFn = *const fn (?*anyopaque) callconv(.c) void;
-    const fc_init = fc_lib.lookup(FcInitFn, "FcInitLoadConfigAndFonts") orelse {
-        std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: FcInitLoadConfigAndFonts not found\n", .{});
-        return;
-    };
-    const fc_config_destroy = fc_lib.lookup(FcConfigDestroyFn, "FcConfigDestroy");
-
-    const cfg = fc_init();
-    if (cfg == null) {
-        std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: FcInitLoadConfigAndFonts returned null\n", .{});
-        return;
-    }
-    if (fc_config_destroy) |destroy| destroy(cfg);
+    zrt.font_cache.prewarm();
 
     const elapsed_ms: i64 = @divTrunc(@max(0, getMonotonicNs() - t0_ns), 1_000_000);
-    if (!webProcessFontconfigCacheIsWarm(fc_dir.ptr)) {
+    if (!webProcessFontconfigCacheIsWarm(fc_dir)) {
         // FcInit read-hit a populated system cache and wrote nothing here.
         // Copy an existing system/shared cache into the private dir instead.
         makePath(fc_dir);
-        _ = copyFontconfigCacheFiles("/var/cache/fontconfig", fc_dir.ptr);
-        if (!webProcessFontconfigCacheIsWarm(fc_dir.ptr)) {
-            if (prev_len) |plt| {
-                var shared_buf: [std.fs.max_path_bytes:0]u8 = undefined;
-                if (std.fmt.bufPrintZ(&shared_buf, "{s}/fontconfig", .{prev_buf[0..plt]})) |shared| {
-                    _ = copyFontconfigCacheFiles(shared.ptr, fc_dir.ptr);
+        _ = copyFontconfigCacheFiles("/var/cache/fontconfig", fc_dir);
+        if (!webProcessFontconfigCacheIsWarm(fc_dir)) {
+            if (prev_xdg) |p| {
+                var shared_buf: [std.fs.max_path_bytes]u8 = undefined;
+                if (std.fmt.bufPrint(&shared_buf, "{s}/fontconfig", .{p})) |shared| {
+                    _ = copyFontconfigCacheFiles(shared, fc_dir);
                 } else |_| {}
-            } else if (std.c.getenv("HOME")) |home_ptr| {
-                const home = std.mem.span(home_ptr);
-                if (home.len > 0) {
-                    var shared_buf: [std.fs.max_path_bytes:0]u8 = undefined;
-                    if (std.fmt.bufPrintZ(&shared_buf, "{s}/.cache/fontconfig", .{home})) |shared| {
-                        _ = copyFontconfigCacheFiles(shared.ptr, fc_dir.ptr);
-                    } else |_| {}
-                }
+            } else if (zrt.env.getNonEmpty(alloc, "HOME") catch null) |home| {
+                defer alloc.free(home);
+                var shared_buf: [std.fs.max_path_bytes]u8 = undefined;
+                if (std.fmt.bufPrint(&shared_buf, "{s}/.cache/fontconfig", .{home})) |shared| {
+                    _ = copyFontconfigCacheFiles(shared, fc_dir);
+                } else |_| {}
             }
         }
     }
-    if (!webProcessFontconfigCacheIsWarm(fc_dir.ptr)) {
+    if (!webProcessFontconfigCacheIsWarm(fc_dir)) {
         std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: cache still cold after FcInit ({s})\n", .{root});
         return;
     }
@@ -2169,12 +2037,8 @@ pub fn applySieveForUrl(url: []const u8) void {
     applySieveForUrlOnView(view, url);
 }
 
-fn isEnvVarTruthy(name: [*:0]const u8) bool {
-    const raw = std.c.getenv(name) orelse return false;
-    const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-    return std.mem.eql(u8, trimmed, "1") or
-        std.ascii.eqlIgnoreCase(trimmed, "true") or
-        std.ascii.eqlIgnoreCase(trimmed, "yes");
+fn isEnvVarTruthy(name: []const u8) bool {
+    return zrt.env.isTruthy(name);
 }
 
 fn applySieveForUrlOnView(view: *anyopaque, url: []const u8) void {

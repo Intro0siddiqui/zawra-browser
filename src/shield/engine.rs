@@ -474,13 +474,7 @@ pub fn builtin_resources() -> Vec<Resource> {
 /// Resolves the user filter directory: `$XDG_DATA_HOME/zawra/filters` if `XDG_DATA_HOME`
 /// is set and non-empty, otherwise `~/.local/share/zawra/filters`.
 pub fn resolve_filters_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("zawra").join("filters"));
-        }
-    }
-    dirs::home_dir().map(|home| home.join(".local").join("share").join("zawra").join("filters"))
+    crate::zrt::dirs_data("zawra").map(|dir| dir.join("filters"))
 }
 
 /// Loads user `.txt` / `.list` filter files and optional `resources.json` from `filters_dir`.

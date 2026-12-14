@@ -1,4 +1,5 @@
 const std = @import("std");
+const zrt = @import("zrt");
 pub const wpe = @import("wpe.zig");
 pub const storage_ffi = @import("state/storage_ffi.zig");
 pub const layout_mod = @import("state/layout.zig");
@@ -119,9 +120,7 @@ pub fn isInternalPage(url: []const u8) bool {
 }
 
 fn getMonotonicNs() i64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.syscall2(.clock_gettime, 1, @intFromPtr(&ts));
-    return @as(i64, ts.sec) * 1_000_000_000 + ts.nsec;
+    return @intCast(zrt.time.monotonicNs());
 }
 
 pub const FocusTarget = enum {

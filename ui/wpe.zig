@@ -1,7 +1,7 @@
 //! Zawra Browser — Direct WPE WebKit Wayland Subsurface Bridge
 //!
 //! Owns WPE WebKit lifecycle on Thread 1:
-//! - Loads libWPEWebKit-2.0.so via std.DynLib
+//! - Loads libWPEWebKit-2.0.so via zrt.dynlib.Library
 //! - Directly drives the Wayland subsurface lifecycle
 //! - Directly forwards mouse, keyboard, resize, and URL load events
 //! - Directly pumps GLib event iteration on Thread 1
@@ -179,8 +179,8 @@ var console_debug_enabled: bool = false;
 var web_process_crashed: bool = false;
 var web_process_crash_count: u32 = 0;
 var last_web_process_termination_reason: ?c_int = null;
-var last_supervisor_signal: ?u32 = null;
-var last_supervisor_exit_code: ?u32 = null;
+var last_supervisor_signal: ?i32 = null;
+var last_supervisor_exit_code: ?i32 = null;
 
 fn findTabView(tab_id: u32) ?*TabWebView {
     if (tab_id == 0) return null;
@@ -234,11 +234,11 @@ pub fn getLastWebProcessTerminationReason() ?c_int {
     return last_web_process_termination_reason;
 }
 
-pub fn getLastSupervisorSignal() ?u32 {
+pub fn getLastSupervisorSignal() ?i32 {
     return last_supervisor_signal;
 }
 
-pub fn getLastSupervisorExitCode() ?u32 {
+pub fn getLastSupervisorExitCode() ?i32 {
     return last_supervisor_exit_code;
 }
 
@@ -251,7 +251,7 @@ pub fn resetWebProcessCrashState() void {
 }
 
 fn openWpeLibrary() !zrt.dynlib.Library {
-    const alloc = std.heap.page_allocator;
+    const alloc = std.heap.c_allocator;
     // 1. Check explicit environment override
     if (zrt.env.getNonEmpty(alloc, "ZAWRA_WPE_LIB_PATH") catch null) |env_path| {
         defer alloc.free(env_path);
@@ -262,9 +262,8 @@ fn openWpeLibrary() !zrt.dynlib.Library {
         if (zrt.dynlib.Library.open(wpe_path)) |lib| return lib else |_| {}
     }
 
-    // 2. Known local build directories
+    // 2. Standard system library search paths
     const fallbacks = [_][]const u8{
-        "/home/intro/spectre-enviroment/browser/zawra-browser/webkit/build/lib/libWPEWebKit-2.0.so",
         "libWPEWebKit-2.0.so",
         "libWPEWebKit-2.0.so.1",
         "/usr/lib/libWPEWebKit-2.0.so",
@@ -282,7 +281,7 @@ fn openWpeLibrary() !zrt.dynlib.Library {
 }
 
 fn appendCrashLog(process_name: []const u8, reason: []const u8) void {
-    const alloc = std.heap.page_allocator;
+    const alloc = std.heap.c_allocator;
     const base_dir = zrt.dirs.profileDir(alloc, "zawra") catch null;
     defer if (base_dir) |d| alloc.free(d);
 
@@ -290,7 +289,7 @@ fn appendCrashLog(process_name: []const u8, reason: []const u8) void {
     const log_path: []const u8 = if (base_dir) |d| blk: {
         zrt.fs.createDirAll(d) catch {};
         break :blk std.fmt.bufPrint(&log_path_buf, "{s}/crash.log", .{d}) catch return;
-    } else "/tmp/zawra-crash.log";
+    } else formatTmpFallback(&log_path_buf, "zawra-crash.log", "/tmp/zawra-crash.log");
 
     var line_buf: [256]u8 = undefined;
     const line = std.fmt.bufPrint(&line_buf, "[CRASH] Process: {s} | Reason: {s}\n", .{
@@ -556,10 +555,12 @@ fn onDownloadDecideDestination(
     var safe_name_buf: [256]u8 = undefined;
     const safe_name = sanitizeFilename(raw_name, &safe_name_buf);
 
-    const alloc = std.heap.page_allocator;
+    const alloc = std.heap.c_allocator;
     const dl_dir = zrt.dirs.downloadsDir(alloc) catch null;
     defer if (dl_dir) |d| alloc.free(d);
-    const downloads_dir = dl_dir orelse "/tmp";
+    const tmp_dir = if (dl_dir == null) zrt.dirs.tempDir(alloc) catch null else null;
+    defer if (tmp_dir) |t| alloc.free(t);
+    const downloads_dir = dl_dir orelse tmp_dir orelse "/tmp";
     zrt.fs.createDirAll(downloads_dir) catch {};
     var dir_buf: [512]u8 = undefined;
     const downloads_dir_z = std.fmt.bufPrintZ(&dir_buf, "{s}", .{downloads_dir}) catch return 0;
@@ -1207,7 +1208,7 @@ pub fn init(
     default_vp_w = if (width > 0) @intCast(width) else 1;
     default_vp_h = if (height > 0) @intCast(height) else 1;
     console_debug_enabled = blk: {
-        const alloc = std.heap.page_allocator;
+        const alloc = std.heap.c_allocator;
         const val = (zrt.env.getNonEmpty(alloc, "ZAWRA_CONSOLE_DEBUG") catch null) orelse break :blk false;
         defer alloc.free(val);
         break :blk !std.mem.eql(u8, val, "0");
@@ -1306,8 +1307,8 @@ pub fn init(
 
     initialized = true;
     register_cookie_inserter_fn(&addCookieToWebKit);
-    if (zrt.env.getNonEmpty(std.heap.page_allocator, "ZAWRA_IMPORT_COOKIES") catch null) |src| {
-        defer std.heap.page_allocator.free(src);
+    if (zrt.env.getNonEmpty(std.heap.c_allocator, "ZAWRA_IMPORT_COOKIES") catch null) |src| {
+        defer std.heap.c_allocator.free(src);
         var src_buf: [256:0]u8 = undefined;
         if (src.len < src_buf.len) {
             @memcpy(src_buf[0..src.len], src);
@@ -1341,19 +1342,27 @@ fn makePath(path: []const u8) void {
     zrt.fs.createDirAll(path) catch {};
 }
 
+fn formatTmpFallback(out_buf: []u8, suffix: []const u8, comptime literal_fallback: []const u8) []const u8 {
+    const alloc = std.heap.c_allocator;
+    const tmp_owned = zrt.dirs.tempDir(alloc) catch null;
+    defer if (tmp_owned) |t| alloc.free(t);
+    const tmp_base = std.mem.trimEnd(u8, tmp_owned orelse "/tmp", "/\\");
+    return std.fmt.bufPrint(out_buf, "{s}/{s}", .{ tmp_base, suffix }) catch literal_fallback;
+}
+
 fn absolutizeProfilePath(out_buf: []u8, p: []const u8) []const u8 {
     if (p.len > 0 and p[0] == '/')
-        return std.fmt.bufPrint(out_buf, "{s}", .{p}) catch "/tmp/zawra-profile";
-    const alloc = std.heap.page_allocator;
+        return std.fmt.bufPrint(out_buf, "{s}", .{p}) catch formatTmpFallback(out_buf, "zawra-profile", "/tmp/zawra-profile");
+    const alloc = std.heap.c_allocator;
     if (zrt.dirs.currentDir(alloc) catch null) |cwd| {
         defer alloc.free(cwd);
-        return std.fmt.bufPrint(out_buf, "{s}/{s}", .{ cwd, p }) catch "/tmp/zawra-profile";
+        return std.fmt.bufPrint(out_buf, "{s}/{s}", .{ cwd, p }) catch formatTmpFallback(out_buf, "zawra-profile", "/tmp/zawra-profile");
     }
-    return std.fmt.bufPrint(out_buf, "{s}", .{p}) catch "/tmp/zawra-profile";
+    return std.fmt.bufPrint(out_buf, "{s}", .{p}) catch formatTmpFallback(out_buf, "zawra-profile", "/tmp/zawra-profile");
 }
 
 fn resolveProfileDir(out_buf: []u8) []const u8 {
-    const alloc = std.heap.page_allocator;
+    const alloc = std.heap.c_allocator;
     if (zrt.env.getNonEmpty(alloc, "ZAWRA_PROFILE_DIR") catch null) |p| {
         defer alloc.free(p);
         return absolutizeProfilePath(out_buf, p);
@@ -1364,9 +1373,9 @@ fn resolveProfileDir(out_buf: []u8) []const u8 {
     }
     if (zrt.env.getNonEmpty(alloc, "HOME") catch null) |h| {
         defer alloc.free(h);
-        return std.fmt.bufPrint(out_buf, "{s}/.zawra/profile", .{h}) catch "/tmp/zawra-profile";
+        return std.fmt.bufPrint(out_buf, "{s}/.zawra/profile", .{h}) catch formatTmpFallback(out_buf, "zawra-profile", "/tmp/zawra-profile");
     }
-    return std.fmt.bufPrint(out_buf, "/tmp/zawra-profile", .{}) catch "/tmp/zawra-profile";
+    return formatTmpFallback(out_buf, "zawra-profile", "/tmp/zawra-profile");
 }
 
 fn formatProfileSubpath(out_buf: []u8, subpath: []const u8) ?[:0]const u8 {
@@ -1379,16 +1388,20 @@ fn formatProfileSubpath(out_buf: []u8, subpath: []const u8) ?[:0]const u8 {
 }
 
 fn envValueNonEmpty(name: []const u8) bool {
-    const alloc = std.heap.page_allocator;
+    const alloc = std.heap.c_allocator;
     const v = (zrt.env.getNonEmpty(alloc, name) catch null) orelse return false;
     alloc.free(v);
     return true;
 }
 
 fn formatTmpWebProcessCacheFallback(out_buf: []u8) []const u8 {
+    const alloc = std.heap.c_allocator;
+    const tmp_owned = zrt.dirs.tempDir(alloc) catch null;
+    defer if (tmp_owned) |t| alloc.free(t);
+    const tmp_base = std.mem.trimEnd(u8, tmp_owned orelse "/tmp", "/\\");
     var uid_buf: [64]u8 = undefined;
     const uid_tag = zrt.process.uidOrUserTag(&uid_buf);
-    return std.fmt.bufPrint(out_buf, "/tmp/zawra-profile-{s}/.zawra-webprocess-cache", .{uid_tag}) catch "/tmp/zawra-profile/.zawra-webprocess-cache";
+    return std.fmt.bufPrint(out_buf, "{s}/zawra-profile-{s}/.zawra-webprocess-cache", .{ tmp_base, uid_tag }) catch "/tmp/zawra-profile/.zawra-webprocess-cache";
 }
 
 /// Renderer-private cache root for the WebProcess, mirroring hajr's
@@ -1404,8 +1417,8 @@ fn resolveWebProcessCacheRoot(out_buf: []u8) []const u8 {
         const trimmed = std.mem.trimEnd(u8, profile, "/");
         return std.fmt.bufPrint(out_buf, "{s}/.zawra-webprocess-cache", .{trimmed}) catch formatTmpWebProcessCacheFallback(out_buf);
     }
-    if (zrt.env.getNonEmpty(std.heap.page_allocator, "XDG_CACHE_HOME") catch null) |xdg| {
-        defer std.heap.page_allocator.free(xdg);
+    if (zrt.env.getNonEmpty(std.heap.c_allocator, "XDG_CACHE_HOME") catch null) |xdg| {
+        defer std.heap.c_allocator.free(xdg);
         if (xdg.len > 0 and xdg[0] == '/') {
             const trimmed = std.mem.trimEnd(u8, xdg, "/");
             if (std.mem.endsWith(u8, trimmed, "/zawra-webprocess")) {
@@ -1431,7 +1444,7 @@ fn isValidFontconfigCacheFilename(name: []const u8) bool {
 }
 
 fn webProcessFontconfigCacheIsWarm(fontconfig_dir: []const u8) bool {
-    const alloc = std.heap.page_allocator;
+    const alloc = std.heap.c_allocator;
     const entries = zrt.fs.readDir(alloc, fontconfig_dir) catch return false;
     defer {
         for (entries) |e| alloc.free(e.name);
@@ -1454,7 +1467,7 @@ fn webProcessFontconfigCacheIsWarm(fontconfig_dir: []const u8) bool {
 /// therefore never wrote the private cache — the sealed WebProcess is
 /// Landlocked out of /var/cache and would rebuild it cold anyway.
 fn copyFontconfigCacheFiles(src_dir: []const u8, dst_dir: []const u8) usize {
-    const alloc = std.heap.page_allocator;
+    const alloc = std.heap.c_allocator;
     const entries = zrt.fs.readDir(alloc, src_dir) catch return 0;
     defer {
         for (entries) |e| alloc.free(e.name);
@@ -1485,7 +1498,7 @@ fn copyFontconfigCacheFiles(src_dir: []const u8, dst_dir: []const u8) usize {
 /// callbacks. Best-effort: every failure logs one line and startup
 /// continues.
 pub fn prewarmWebProcessFontconfigCache() void {
-    const alloc = std.heap.page_allocator;
+    const alloc = std.heap.c_allocator;
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = resolveWebProcessCacheRoot(&root_buf);
 

@@ -30,8 +30,7 @@
 #include "NetworkProcess.h"
 #include "NetworkSession.h"
 #include <WebCore/NetworkStorageSession.h>
-#include <sys/syscall.h>
-#include <unistd.h>
+#include "z_runtime.h"
 
 #if USE(GCRYPT)
 #include <pal/crypto/gcrypt/Initialization.h>
@@ -67,14 +66,14 @@ extern "C" void hajr_trace_set_process_kind(uint8_t);
 int NetworkProcessMain(int argc, char** argv)
 {
     hajr_trace_set_process_kind(3);
-    fprintf(stderr, "[NETCONN-MAIN] NetworkProcessMain ENTER argc=%d pid=%d tid=%d\n", argc, (int)getpid(), (int)syscall(SYS_gettid));
+    fprintf(stderr, "[NETCONN-MAIN] NetworkProcessMain ENTER argc=%d pid=%u tid=%llu\n", argc, zrt_process_pid(), (unsigned long long)zrt_process_tid());
     // Resolve profile directory via ZAWRA_PROFILE_DIR / ZAWRA_PROFILE / $HOME/.zawra/profile (fallback /tmp/zawra-profile)
     Z_Init_Subsystems(nullptr);
-    fprintf(stderr, "[NETCONN-MAIN] NetworkProcessMain Zawra_Init_Subsystems done pid=%d tid=%d\n", (int)getpid(), (int)syscall(SYS_gettid));
+    fprintf(stderr, "[NETCONN-MAIN] NetworkProcessMain Zawra_Init_Subsystems done pid=%u tid=%llu\n", zrt_process_pid(), (unsigned long long)zrt_process_tid());
     Z_Register_Protocols();
-    fprintf(stderr, "[NETCONN-MAIN] NetworkProcessMain Zawra_Register_Protocols done pid=%d tid=%d\n", (int)getpid(), (int)syscall(SYS_gettid));
+    fprintf(stderr, "[NETCONN-MAIN] NetworkProcessMain Zawra_Register_Protocols done pid=%u tid=%llu\n", zrt_process_pid(), (unsigned long long)zrt_process_tid());
     int result = AuxiliaryProcessMain<NetworkProcessMainSoup>(argc, argv);
-    fprintf(stderr, "[NETCONN-MAIN] NetworkProcessMain AuxiliaryProcessMain returned result=%d pid=%d tid=%d\n", result, (int)getpid(), (int)syscall(SYS_gettid));
+    fprintf(stderr, "[NETCONN-MAIN] NetworkProcessMain AuxiliaryProcessMain returned result=%d pid=%u tid=%llu\n", result, zrt_process_pid(), (unsigned long long)zrt_process_tid());
     return result;
 }
 

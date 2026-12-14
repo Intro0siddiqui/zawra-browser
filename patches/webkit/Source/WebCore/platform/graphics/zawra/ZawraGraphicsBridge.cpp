@@ -1,12 +1,11 @@
 #include "config.h"
 #include "ZawraGraphicsBridge.h"
+#include "z_runtime.h"
 #include <cstdio>
-#include <unistd.h>
-#include <sys/syscall.h>
 #include <wtf/Assertions.h>
 
 #define ZLOG(msg, ...) do { \
-    fprintf(stderr, "[ZAWRA-BRIDGE pid=%d tid=%d] " msg "\n", getpid(), (int)syscall(SYS_gettid), ##__VA_ARGS__); \
+    fprintf(stderr, "[ZAWRA-BRIDGE pid=%u tid=%llu] " msg "\n", zrt_process_pid(), (unsigned long long)zrt_process_tid(), ##__VA_ARGS__); \
     fflush(stderr); \
 } while(0)
 

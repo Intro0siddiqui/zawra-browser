@@ -465,6 +465,7 @@ list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES
 
 list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES
     "${JavaScriptCoreGLib_DERIVED_SOURCES_DIR}/jsc"
+    "${CMAKE_SOURCE_DIR}/../../dependencies/z-runtime/include"
 )
 
 list(APPEND WebKit_LIBRARIES
@@ -473,6 +474,7 @@ list(APPEND WebKit_LIBRARIES
     Soup3::Soup3
     "${CMAKE_SOURCE_DIR}/../../dependencies/hajr/zig-out/lib/libhajr_ffi.so"
     "${CMAKE_SOURCE_DIR}/../../target/release/libzawra_browser.a"
+    "${CMAKE_SOURCE_DIR}/../../dependencies/z-runtime/zig-out/lib/libz_runtime.a"
     "${CMAKE_SOURCE_DIR}/../../target/release/libbrowserdb.so"
 )
 

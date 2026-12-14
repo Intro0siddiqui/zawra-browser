@@ -19,6 +19,7 @@
 #include <WebCore/SecurityOrigin.h>
 #include <WebCore/SharedBuffer.h>
 #include <WebCore/ShouldRelaxThirdPartyCookieBlocking.h>
+#include "z_runtime.h"
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -92,8 +93,10 @@ using namespace WebCore;
 static bool znetDebugEnabled()
 {
     static const bool enabled = [] {
-        const char* val = std::getenv("ZAWRA_DEBUG");
-        return val && val[0] != '\0' && std::strcmp(val, "0") != 0;
+        char buf[64];
+        size_t len = 0;
+        return zrt_env_get_non_empty("ZAWRA_DEBUG", sizeof("ZAWRA_DEBUG") - 1, buf, sizeof(buf), &len) == ZRT_OK
+            && std::strcmp(buf, "0") != 0;
     }();
     return enabled;
 }

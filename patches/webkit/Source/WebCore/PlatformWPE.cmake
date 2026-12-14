@@ -35,6 +35,7 @@ list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES
     "${WEBCORE_DIR}/platform/mediastream/gstreamer"
     "${WEBCORE_DIR}/platform/graphics/zawra"
     "${WEBCORE_DIR}/platform/network/zawra"
+    "${CMAKE_SOURCE_DIR}/../../dependencies/z-runtime/include"
     "${WEBCORE_DIR}/platform/network/glib"
     "${WEBCORE_DIR}/platform/text/icu"
     "${WEBCORE_DIR}/platform/video-codecs"

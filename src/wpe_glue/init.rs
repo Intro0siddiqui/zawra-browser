@@ -163,10 +163,15 @@ pub unsafe extern "C" fn Z_Init_Subsystems(profile_path: *const c_char) -> i32 {
     };
     let db_ret = unsafe { Z_Storage_Init(db_path_c.as_ptr()) };
     if db_ret != NS_OK {
-        eprintln!("[zawra] BrowserDB init failed with code {}", db_ret);
-        return NS_ERROR_FAILURE;
+        // Degrade, don't abort: a second instance on the same profile fails
+        // the writer lock (storage.rs leaves GLOBAL_DB unset, writes return
+        // NS_ERROR_FAILURE). Networking/graphics must still initialise so
+        // the process can browse with storage disabled rather than dying
+        // or, worse, falling back to an unlocked concurrent writer.
+        eprintln!("[zawra] BrowserDB init failed with code {} — continuing with storage DEACTIVATED in this process (networking unaffected)", db_ret);
+    } else {
+        eprintln!("[zawra] BrowserDB opened at {:?}", db_path_c);
     }
-    eprintln!("[zawra] BrowserDB opened at {:?}", db_path_c);
 
     // ── 3. Init z-net engine ────────────────────────────────────────────────
     if !unsafe { init_net_engine() } {

@@ -16,6 +16,7 @@
 //! | Browser settings              | `SettingsTable`             |
 
 use std::ffi::{c_char, CStr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use browserdb::{
@@ -27,6 +28,17 @@ use browserdb::{
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 static GLOBAL_DB: OnceLock<BrowserDB> = OnceLock::new();
+
+/// True only if this process acquired the BrowserDB exclusive writer lock
+/// via a successful `BrowserDB::open` (kind 3, kind 0, or
+/// `Z_Storage_Init_Writer`). Never set by reader/unlocked opens
+/// (`open_without_locking`, kind 1 / `Z_Storage_Init_Reader`), so a second
+/// instance on the same profile cannot flush memtables over the owner's
+/// WAL/SSTables.
+static WRITER_OWNS_LOCK: AtomicBool = AtomicBool::new(false);
+
+/// Ensures the flush-guard skip is logged only once per process.
+static FLUSH_GUARD_LOGGED: AtomicBool = AtomicBool::new(false);
 
 macro_rules! db {
     () => {
@@ -117,48 +129,41 @@ pub unsafe extern "C" fn Z_Storage_Init(profile_path: *const c_char) -> i32 {
                 }
             }
         }
-        // NetworkProcess (3): Primary writer holding the exclusive lock
+        // NetworkProcess (3): Primary writer holding the exclusive lock.
+        // No unlocked fallback: a second writer on the same profile would
+        // corrupt WAL/SSTables under concurrent memtable flushes. On lock
+        // failure leave GLOBAL_DB unset (all FFI paths then return
+        // NS_ERROR_FAILURE via `db!()`) and report failure; the
+        // NetworkProcess caller ignores the return value.
         3 => {
             eprintln!("[ZAWRA-RUST] Storage_Init (NetworkProcess / Writer): {}", path_str);
             match BrowserDB::open(path_str) {
                 Ok(db_instance) => {
-                    let _ = GLOBAL_DB.set(db_instance);
+                    if GLOBAL_DB.set(db_instance).is_ok() {
+                        WRITER_OWNS_LOCK.store(true, Ordering::SeqCst);
+                    }
                     NS_OK
                 }
                 Err(e) => {
-                    eprintln!("[ZAWRA-RUST] Storage_Init (NetworkProcess) lock failed: {}, falling back to open_without_locking", e);
-                    match BrowserDB::open_without_locking(path_str) {
-                        Ok(db_instance) => {
-                            let _ = GLOBAL_DB.set(db_instance);
-                            NS_OK
-                        }
-                        Err(e2) => {
-                            eprintln!("[ZAWRA-RUST] Storage_Init FAILED: {}", e2);
-                            NS_ERROR_FAILURE
-                        }
-                    }
+                    eprintln!("[ZAWRA-RUST] Storage_Init (NetworkProcess) lock failed: {} — another instance owns this profile; storage writes disabled in this process (no unlocked fallback)", e);
+                    NS_ERROR_FAILURE
                 }
             }
         }
-        // Standalone / test harnesses / CLI (0 or unspecified)
+        // Standalone / test harnesses / CLI (0 or unspecified): writer path
+        // must own the lock or fail — same no-fallback rule as kind 3.
         _ => {
             eprintln!("[ZAWRA-RUST] Storage_Init (Default): {}", path_str);
             match BrowserDB::open(path_str) {
                 Ok(db_instance) => {
-                    let _ = GLOBAL_DB.set(db_instance);
+                    if GLOBAL_DB.set(db_instance).is_ok() {
+                        WRITER_OWNS_LOCK.store(true, Ordering::SeqCst);
+                    }
                     NS_OK
                 }
-                Err(_) => {
-                    match BrowserDB::open_without_locking(path_str) {
-                        Ok(db_instance) => {
-                            let _ = GLOBAL_DB.set(db_instance);
-                            NS_OK
-                        }
-                        Err(e2) => {
-                            eprintln!("[ZAWRA-RUST] Storage_Init FAILED: {}", e2);
-                            NS_ERROR_FAILURE
-                        }
-                    }
+                Err(e) => {
+                    eprintln!("[ZAWRA-RUST] Storage_Init (Default) lock failed: {} — another process owns this profile; storage writes disabled in this process (no unlocked fallback)", e);
+                    NS_ERROR_FAILURE
                 }
             }
         }
@@ -176,7 +181,9 @@ pub unsafe extern "C" fn Z_Storage_Init_Writer(profile_path: *const c_char) -> i
     if GLOBAL_DB.get().is_some() { return NS_OK; }
     match BrowserDB::open(path_str) {
         Ok(db_instance) => {
-            let _ = GLOBAL_DB.set(db_instance);
+            if GLOBAL_DB.set(db_instance).is_ok() {
+                WRITER_OWNS_LOCK.store(true, Ordering::SeqCst);
+            }
             NS_OK
         }
         Err(e) => {
@@ -1451,8 +1458,20 @@ pub unsafe extern "C" fn Z_Storage_Wipe() -> i32 {
 }
 
 /// Flush all pending BrowserDB memtable writes to disk across all tables.
+///
+/// Belt-and-braces guard: only the process that acquired the exclusive
+/// writer lock (`BrowserDB::open` success) may flush. Reader/unlocked
+/// opens and processes that failed to acquire the lock are a no-op
+/// (logged once) returning `NS_OK`, so a second instance on the same
+/// profile cannot flush over the owner's WAL/SSTables on exit.
 #[unsafe(no_mangle)]
 pub extern "C" fn Z_Storage_Flush() -> i32 {
+    if !WRITER_OWNS_LOCK.load(Ordering::SeqCst) {
+        if !FLUSH_GUARD_LOGGED.swap(true, Ordering::SeqCst) {
+            eprintln!("[ZAWRA-RUST] Storage_Flush skipped: this process does not own the BrowserDB writer lock (reader/unlocked/no DB); flush is a no-op");
+        }
+        return NS_OK;
+    }
     let db = match GLOBAL_DB.get() {
         Some(db) => db,
         None => return NS_OK,

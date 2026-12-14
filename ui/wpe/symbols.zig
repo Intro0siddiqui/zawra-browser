@@ -2,7 +2,7 @@
 //!
 //! Declares C-ABI function pointer types and provides comptime struct-field
 //! reflection helpers (`loadSymbols`, `fillMissingSymbols`) to resolve symbols
-//! from `std.DynLib` without manual per-symbol lookup boilerplate.
+//! from `zrt.dynlib.Library` without manual per-symbol lookup boilerplate.
 
 const std = @import("std");
 const zrt = @import("zrt");
@@ -133,6 +133,7 @@ pub const WpeSymbols = struct {
     g_free: ?*const fn (?*anyopaque) callconv(.c) void = null,
     g_error_free: ?*const fn (?*GError) callconv(.c) void = null,
     g_main_context_iteration: ?*const fn (?*anyopaque, c_int) callconv(.c) c_int = null,
+    g_idle_add: ?*const fn (*const fn (?*anyopaque) callconv(.c) c_int, ?*anyopaque) callconv(.c) c_uint = null,
 };
 
 /// Opens the first shared library name from `names` that succeeds via `zrt.dynlib.Library.open`.
@@ -175,7 +176,7 @@ pub fn fillMissingSymbols(comptime T: type, lib: *zrt.dynlib.Library, dest: *T) 
 
 test "WpeSymbols comptime reflection and loadSymbols/fillMissingSymbols compile cleanly" {
     const fields = @typeInfo(WpeSymbols).@"struct".fields;
-    try std.testing.expect(fields.len >= 95);
+    try std.testing.expect(fields.len >= 96);
 
     inline for (fields) |field| {
         const opt_info = @typeInfo(field.type);
@@ -187,6 +188,7 @@ test "WpeSymbols comptime reflection and loadSymbols/fillMissingSymbols compile 
     try std.testing.expect(empty.wpe_display_wayland_new == null);
     try std.testing.expect(empty.wpe_display_headless_new == null);
     try std.testing.expect(empty.g_main_context_iteration == null);
+    try std.testing.expect(empty.g_idle_add == null);
     try std.testing.expect(empty.webkit_web_view_evaluate_javascript == null);
     try std.testing.expect(empty.webkit_web_view_evaluate_javascript_finish == null);
     try std.testing.expect(empty.jsc_value_to_string == null);

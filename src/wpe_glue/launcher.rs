@@ -32,7 +32,7 @@ pub fn resolve_profile_dir() -> PathBuf {
 
 /// Search relative to binary and known project locations for WPE libraries and binaries.
 pub fn resolve_wpe_environment() -> Option<PathBuf> {
-    const WPE_LIB_NAME: &str = "libWPEWebKit-2.0.so";
+    let wpe_lib_name = format!("libWPEWebKit-2.0{}", crate::zrt::dynlib_shared_ext());
 
     // 1. Check environment overrides first
     if let Ok(env_path) = std::env::var("WPE_PATH") {
@@ -50,7 +50,7 @@ pub fn resolve_wpe_environment() -> Option<PathBuf> {
             }
             return Some(p);
         } else if p.is_dir() {
-            let candidate = p.join(WPE_LIB_NAME);
+            let candidate = p.join(&wpe_lib_name);
             if candidate.is_file() {
                 unsafe {
                     std::env::set_var("ZAWRA_WPE_LIB_PATH", candidate.to_string_lossy().as_ref());
@@ -71,7 +71,7 @@ pub fn resolve_wpe_environment() -> Option<PathBuf> {
     if let Ok(exe_path) = std::env::current_exe() {
         let mut curr = exe_path.parent();
         while let Some(dir) = curr {
-            let candidate_lib = dir.join("webkit/build/lib").join(WPE_LIB_NAME);
+            let candidate_lib = dir.join("webkit/build/lib").join(&wpe_lib_name);
             if candidate_lib.is_file() {
                 let candidate_bin = dir.join("webkit/build/bin");
                 if candidate_bin.join("WPEWebProcess").is_file() {
@@ -87,7 +87,7 @@ pub fn resolve_wpe_environment() -> Option<PathBuf> {
                 return Some(candidate_lib);
             }
 
-            let candidate_lib2 = dir.join("lib").join(WPE_LIB_NAME);
+            let candidate_lib2 = dir.join("lib").join(&wpe_lib_name);
             if candidate_lib2.is_file() {
                 let candidate_bin2 = dir.join("bin");
                 if candidate_bin2.join("WPEWebProcess").is_file() {
@@ -107,17 +107,17 @@ pub fn resolve_wpe_environment() -> Option<PathBuf> {
         }
     }
 
-    // 3. Fallback known workspace locations
-    let fallback_paths = [
-        "/home/intro/spectre-enviroment/browser/zawra-browser/webkit/build/lib/libWPEWebKit-2.0.so",
-        "/home/intro/spectre-enviroment/browser/zawra-browser-znet-e2e/webkit/build/lib/libWPEWebKit-2.0.so",
-        "/usr/lib/x86_64-linux-gnu/libWPEWebKit-2.0.so",
-        "/usr/lib64/libWPEWebKit-2.0.so",
-        "/usr/lib/libWPEWebKit-2.0.so",
+    // 3. Fallback standard system locations
+    let fallback_dirs = [
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib",
+        "/opt/homebrew/lib",
+        "/usr/local/lib",
     ];
 
-    for path_str in &fallback_paths {
-        let p = PathBuf::from(path_str);
+    for dir in &fallback_dirs {
+        let p = PathBuf::from(dir).join(&wpe_lib_name);
         if p.is_file() {
             if let Some(parent) = p.parent() {
                 let bin_dir = parent.parent().map(|p| p.join("bin"));

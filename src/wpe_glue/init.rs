@@ -24,7 +24,7 @@ const NS_ERROR_FAILURE: i32 = -2147467259i32;
 ///   1. `ZAWRA_PROFILE_DIR` (if set and non-empty)
 ///   2. `ZAWRA_PROFILE` (if set and non-empty; legacy/UIProcess alias)
 ///   3. Platform default (`$HOME/.zawra/profile` on Linux/Unix)
-///   4. `/tmp/zawra-profile` fallback only if `HOME` is unset/empty
+///   4. Temp directory fallback only if `HOME` is unset/empty
 fn resolve_default_profile_dir() -> String {
     crate::zrt::resolve_zawra_profile_dir()
         .to_string_lossy()
@@ -82,7 +82,6 @@ pub unsafe extern "C" fn Z_Init_Subsystems(profile_path: *const c_char) -> i32 {
                 }),
                 Some(PathBuf::from("/opt/homebrew/lib")),
                 Some(PathBuf::from("/usr/local/lib")),
-                Some(PathBuf::from("/home/intro/spectre-enviroment/browser/zawra-browser/webkit/build/lib")),
             ];
             for maybe_dir in &mac_bundle_dirs {
                 if let Some(dir) = maybe_dir {
@@ -97,10 +96,24 @@ pub unsafe extern "C" fn Z_Init_Subsystems(profile_path: *const c_char) -> i32 {
         }
         #[cfg(not(any(target_os = "android", target_os = "macos")))]
         {
-            let default_bundle = "/home/intro/spectre-enviroment/browser/zawra-browser/webkit/build/lib";
-            if std::path::Path::new(default_bundle).is_dir() {
-                unsafe {
-                    std::env::set_var("WEBKIT_INJECTED_BUNDLE_PATH", default_bundle);
+            let mut bundle_dirs: Vec<PathBuf> = Vec::new();
+            if let Ok(build_dir) = std::env::var("ZAWRA_WEBKIT_BUILD_DIR") {
+                if !build_dir.is_empty() {
+                    bundle_dirs.push(PathBuf::from(build_dir).join("lib"));
+                }
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    bundle_dirs.push(dir.join("../lib"));
+                    bundle_dirs.push(dir.join("lib"));
+                }
+            }
+            for dir in bundle_dirs {
+                if dir.is_dir() {
+                    unsafe {
+                        std::env::set_var("WEBKIT_INJECTED_BUNDLE_PATH", &dir);
+                    }
+                    break;
                 }
             }
         }
@@ -291,20 +304,6 @@ pub unsafe extern "C" fn Z_Hajr_CreateRingPair(size: usize) -> Zawra_Hajr_RingPa
 /// This is an unsafe FFI function called by WebKit.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_Hajr_MemAlloc(size: usize) -> *mut std::ffi::c_void {
-    static RESOLVED_HAJR_ALLOC: std::sync::OnceLock<Option<unsafe extern "C" fn(usize) -> *mut std::ffi::c_void>> =
-        std::sync::OnceLock::new();
-    let alloc_fn = RESOLVED_HAJR_ALLOC.get_or_init(|| {
-        crate::zrt::dynlib_lookup_global("Zawra_Hajr_MemAlloc")
-            .map(|sym| unsafe { std::mem::transmute(sym) })
-    });
-
-    if let Some(f) = alloc_fn {
-        let ptr = unsafe { f(size) };
-        if !ptr.is_null() {
-            return ptr;
-        }
-    }
-
     unsafe { Zawra_Hajr_MemAlloc(size) }
 }
 

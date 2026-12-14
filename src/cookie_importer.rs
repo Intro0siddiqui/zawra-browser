@@ -50,7 +50,7 @@ pub extern "C" fn Zawra_Register_WebKit_Cookie_Inserter(cb: Option<WebKitCookieI
 }
 
 fn import_marker_path() -> PathBuf {
-    crate::zrt::resolve_zawra_profile_dir().join(".cookie_import_done")
+    crate::zrt::resolve_zawra_profile_path().join(".cookie_import_done")
 }
 
 fn mark_import_done() {
@@ -283,12 +283,13 @@ struct TempDbCopy {
 
 impl TempDbCopy {
     fn create(src: &Path) -> Result<Self, String> {
-        let pid = std::process::id();
+        let pid = crate::zrt::pid();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dst = std::env::temp_dir().join(format!("zawra_cookie_import_{}_{}.sqlite", pid, nanos));
+        let temp_dir = crate::zrt::dirs_temp().unwrap_or_else(std::env::temp_dir);
+        let dst = temp_dir.join(format!("zawra_cookie_import_{}_{}.sqlite", pid, nanos));
         fs::copy(src, &dst).map_err(|e| format!("Failed to copy {:?}: {}", src, e))?;
         Ok(Self { path: dst })
     }

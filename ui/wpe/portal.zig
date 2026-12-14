@@ -2,7 +2,8 @@
 //!
 //! Handles WebKit `run-file-chooser` signals via `zrt.dialog.openFile`
 //! (XDG Desktop Portal on Linux, NSOpenPanel on macOS, GetOpenFileNameW on Windows)
-//! and forwards selected paths back to `WebKitFileChooserRequest`.
+//! on a background worker thread and forwards selected paths back to
+//! `WebKitFileChooserRequest` on the main GLib loop via `g_idle_add`.
 
 const std = @import("std");
 const zrt = @import("zrt");
@@ -44,51 +45,33 @@ fn cancelAndUnrefFileChooser(syms: *const WpeSymbols, request: ?*anyopaque) void
     }
 }
 
-pub fn onRunFileChooser(
-    _: ?*anyopaque,
-    request_ptr: ?*anyopaque,
-    _: ?*anyopaque,
-) callconv(.c) c_int {
-    const syms = bound_syms orelse return 0;
-    const req = request_ptr orelse return 0;
-    const ref_fn = syms.g_object_ref orelse return 0;
-    _ = ref_fn(req);
+fn deliverFileChooserResult(
+    syms: *const WpeSymbols,
+    req: *anyopaque,
+    allocator: std.mem.Allocator,
+    result: *zrt.dialog.OpenFileResult,
+) void {
+    defer result.deinit(allocator);
 
     const select_files_fn = syms.webkit_file_chooser_request_select_files orelse {
         cancelAndUnrefFileChooser(syms, req);
-        return 1;
+        return;
     };
-
-    const multiple = if (syms.webkit_file_chooser_request_get_select_multiple) |multi_fn|
-        multi_fn(req) != 0
-    else
-        false;
-
-    const allocator = std.heap.page_allocator;
-    var result = zrt.dialog.openFile(allocator, .{
-        .title = "Select File",
-        .multiple = multiple,
-    }) catch |err| {
-        std.debug.print("[ZAWRA-PORTAL] zrt.dialog.openFile failed: {}\n", .{err});
-        cancelAndUnrefFileChooser(syms, req);
-        return 1;
-    };
-    defer result.deinit(allocator);
 
     if (result.cancelled or result.paths.len == 0) {
         cancelAndUnrefFileChooser(syms, req);
-        return 1;
+        return;
     }
 
-    const c_files = allocator.alloc(?[*:0]const u8, result.paths.len + 1) catch {
+    const c_files = allocator.alloc([*c]const u8, result.paths.len + 1) catch {
         cancelAndUnrefFileChooser(syms, req);
-        return 1;
+        return;
     };
     defer allocator.free(c_files);
 
     const z_paths = allocator.alloc(?[:0]u8, result.paths.len) catch {
         cancelAndUnrefFileChooser(syms, req);
-        return 1;
+        return;
     };
     @memset(z_paths, null);
     defer {
@@ -107,7 +90,7 @@ pub fn onRunFileChooser(
     }
     if (count == 0) {
         cancelAndUnrefFileChooser(syms, req);
-        return 1;
+        return;
     }
     c_files[count] = null;
 
@@ -115,5 +98,171 @@ pub fn onRunFileChooser(
     if (syms.g_object_unref) |unref_fn| {
         unref_fn(req);
     }
+}
+
+const FileChooserContext = struct {
+    syms: *const WpeSymbols,
+    request: *anyopaque,
+    multiple: bool,
+    allocator: std.mem.Allocator,
+    result: ?zrt.dialog.OpenFileResult = null,
+    failed: bool = false,
+};
+
+fn onFileChooserCompleteIdle(user_data: ?*anyopaque) callconv(.c) c_int {
+    const raw = user_data orelse return 0; // G_SOURCE_REMOVE
+    const ctx: *FileChooserContext = @ptrCast(@alignCast(raw));
+    const allocator = ctx.allocator;
+    defer allocator.destroy(ctx);
+
+    if (ctx.failed or ctx.result == null) {
+        cancelAndUnrefFileChooser(ctx.syms, ctx.request);
+        return 0;
+    }
+
+    deliverFileChooserResult(ctx.syms, ctx.request, allocator, &ctx.result.?);
+    return 0; // G_SOURCE_REMOVE
+}
+
+fn fileChooserWorker(ctx: *FileChooserContext) void {
+    const idle_add = ctx.syms.g_idle_add orelse {
+        ctx.allocator.destroy(ctx);
+        return;
+    };
+
+    const res = zrt.dialog.openFile(ctx.allocator, .{
+        .title = "Select File",
+        .multiple = ctx.multiple,
+    }) catch |err| {
+        std.debug.print("[ZAWRA-PORTAL] zrt.dialog.openFile failed: {}\n", .{err});
+        ctx.failed = true;
+        _ = idle_add(&onFileChooserCompleteIdle, ctx);
+        return;
+    };
+
+    ctx.result = res;
+    _ = idle_add(&onFileChooserCompleteIdle, ctx);
+}
+
+pub fn onRunFileChooser(
+    _: ?*anyopaque,
+    request_ptr: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    const syms = bound_syms orelse return 0;
+    const req = request_ptr orelse return 0;
+    const ref_fn = syms.g_object_ref orelse return 0;
+    _ = ref_fn(req);
+
+    if (syms.webkit_file_chooser_request_select_files == null) {
+        cancelAndUnrefFileChooser(syms, req);
+        return 1;
+    }
+
+    const multiple = if (syms.webkit_file_chooser_request_get_select_multiple) |multi_fn|
+        multi_fn(req) != 0
+    else
+        false;
+
+    const allocator = std.heap.c_allocator;
+
+    // Run native file dialog on a background thread so the main Wayland/GLib loop
+    // stays responsive, then post completion back to the main thread via g_idle_add.
+    if (syms.g_idle_add != null) {
+        if (allocator.create(FileChooserContext)) |ctx| {
+            ctx.* = .{
+                .syms = syms,
+                .request = req,
+                .multiple = multiple,
+                .allocator = allocator,
+            };
+            if (std.Thread.spawn(.{}, fileChooserWorker, .{ctx})) |thread| {
+                thread.detach();
+                return 1;
+            } else |err| {
+                std.debug.print("[ZAWRA-PORTAL] failed to spawn file chooser thread ({}), falling back to sync\n", .{err});
+                allocator.destroy(ctx);
+            }
+        } else |_| {
+            std.debug.print("[ZAWRA-PORTAL] failed to allocate file chooser context, falling back to sync\n", .{});
+        }
+    }
+
+    // Graceful synchronous fallback when g_idle_add or thread spawn is unavailable.
+    var result = zrt.dialog.openFile(allocator, .{
+        .title = "Select File",
+        .multiple = multiple,
+    }) catch |err| {
+        std.debug.print("[ZAWRA-PORTAL] zrt.dialog.openFile failed: {}\n", .{err});
+        cancelAndUnrefFileChooser(syms, req);
+        return 1;
+    };
+
+    deliverFileChooserResult(syms, req, allocator, &result);
     return 1;
+}
+
+test "portal: onFileChooserCompleteIdle delivers selected files and cancels cleanly" {
+    const MockState = struct {
+        var select_calls: usize = 0;
+        var cancel_calls: usize = 0;
+        var unref_calls: usize = 0;
+        var last_first_file_len: usize = 0;
+
+        fn selectFiles(_: ?*anyopaque, files: [*c]const [*c]const u8) callconv(.c) void {
+            select_calls += 1;
+            if (files != null and files[0] != null) {
+                last_first_file_len = std.mem.len(files[0]);
+            }
+        }
+        fn cancel(_: ?*anyopaque) callconv(.c) void {
+            cancel_calls += 1;
+        }
+        fn unref(_: ?*anyopaque) callconv(.c) void {
+            unref_calls += 1;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var dummy_req: u8 = 0;
+    const mock_syms = WpeSymbols{
+        .webkit_file_chooser_request_select_files = &MockState.selectFiles,
+        .webkit_file_chooser_request_cancel = &MockState.cancel,
+        .g_object_unref = &MockState.unref,
+    };
+
+    // Case 1: successful selection
+    {
+        const ctx = try alloc.create(FileChooserContext);
+        const paths = try alloc.alloc([]u8, 1);
+        paths[0] = try alloc.dupe(u8, "/tmp/demo.txt");
+        ctx.* = .{
+            .syms = &mock_syms,
+            .request = @ptrCast(&dummy_req),
+            .multiple = false,
+            .allocator = alloc,
+            .result = .{ .cancelled = false, .paths = paths },
+        };
+        try std.testing.expectEqual(@as(c_int, 0), onFileChooserCompleteIdle(ctx));
+        try std.testing.expectEqual(@as(usize, 1), MockState.select_calls);
+        try std.testing.expectEqual(@as(usize, 0), MockState.cancel_calls);
+        try std.testing.expectEqual(@as(usize, 1), MockState.unref_calls);
+        try std.testing.expectEqual(@as(usize, "/tmp/demo.txt".len), MockState.last_first_file_len);
+    }
+
+    // Case 2: failed/cancelled
+    {
+        const ctx = try alloc.create(FileChooserContext);
+        ctx.* = .{
+            .syms = &mock_syms,
+            .request = @ptrCast(&dummy_req),
+            .multiple = false,
+            .allocator = alloc,
+            .failed = true,
+        };
+        try std.testing.expectEqual(@as(c_int, 0), onFileChooserCompleteIdle(ctx));
+        try std.testing.expectEqual(@as(usize, 1), MockState.select_calls);
+        try std.testing.expectEqual(@as(usize, 1), MockState.cancel_calls);
+        try std.testing.expectEqual(@as(usize, 2), MockState.unref_calls);
+    }
 }

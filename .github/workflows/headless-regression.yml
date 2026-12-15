@@ -43,10 +43,14 @@ jobs:
             --dir /tmp/zawra-rel
           tar -xzf /tmp/zawra-rel/zawra-headless-linux-x86_64.tar.gz -C /tmp/zawra-rel
 
-      - name: Fontconfig (bundle prewarm source)
+      - name: Fontconfig + software Vulkan (headless surface)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq fontconfig fonts-dejavu-core
+          sudo apt-get install -y -qq fontconfig fonts-dejavu-core mesa-vulkan-drivers
+
+      - name: Probe zawra startup (debug output on failure)
+        run: |
+          HOME=/tmp/zawra-probe /tmp/zawra-rel/zawra-linux-x86_64/run-zawra.sh --headless --smoke about:blank || true
 
       - name: Run headless regression gates
         run: python3 tools/ci_headless_regression.py /tmp/zawra-rel/zawra-linux-x86_64

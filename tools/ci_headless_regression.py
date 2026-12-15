@@ -473,9 +473,13 @@ def main():
             os.makedirs(dp, exist_ok=True)
             env = os.environ.copy()
             env["ZAWRA_PROFILE_DIR"] = dp
-            p1 = subprocess.Popen([run_sh, "--headless", "--frames=90", "about:blank"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            time.sleep(0.25)
-            p2 = subprocess.Popen([run_sh, "--headless", "--frames=90", "about:blank"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            # 600 frames (~10s) + 1s stagger: on slow CI runners the second
+            # instance's NetworkProcess must spawn while the first still
+            # holds the writer lock, otherwise there is no contention to
+            # observe (90 frames/0.25s was racy on 4-core runners).
+            p1 = subprocess.Popen([run_sh, "--headless", "--frames=600", "about:blank"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            time.sleep(1.0)
+            p2 = subprocess.Popen([run_sh, "--headless", "--frames=600", "about:blank"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             o1, _ = p1.communicate(timeout=25)
             o2, _ = p2.communicate(timeout=25)
             check_no_crash(o1, "dual_p1")

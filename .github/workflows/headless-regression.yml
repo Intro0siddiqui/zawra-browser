@@ -58,8 +58,8 @@ jobs:
 
       - name: Probe zawra startup (debug output on failure)
         run: |
-          vulkaninfo --summary 2>&1 | head -n 30 || true
-          HOME=/tmp/zawra-probe /tmp/zawra-rel/zawra-linux-x86_64/run-zawra.sh --headless --smoke about:blank || true
+          vulkaninfo --summary 2>&1 | tail -n 20 || true
+          VK_LOADER_DEBUG=all HOME=/tmp/zawra-probe /tmp/zawra-rel/zawra-linux-x86_64/run-zawra.sh --headless --smoke about:blank 2>&1 | grep -aiE "loader|icd|driver|error|fail|surface" | head -n 80 || true
 
       - name: Run headless regression gates
         run: python3 tools/ci_headless_regression.py /tmp/zawra-rel/zawra-linux-x86_64

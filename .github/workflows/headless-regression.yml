@@ -62,6 +62,13 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq fontconfig fonts-dejavu-core mesa-vulkan-drivers vulkan-tools
 
+      - name: Allow unprivileged user/mount/PID namespaces (Hajr sandbox)
+        # Ubuntu 24.04+ ships kernel.apparmor_restrict_unprivileged_userns=1,
+        # which denies Hajr's unshare(NEWNS|NEWPID) (and uid_map writes) for
+        # processes without an AppArmor profile — auxiliary processes then
+        # never start on the runner. This runner is single-use; relax it.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: Probe zawra startup (debug output on failure)
         run: |
           vulkaninfo --summary 2>&1 | tail -n 20 || true

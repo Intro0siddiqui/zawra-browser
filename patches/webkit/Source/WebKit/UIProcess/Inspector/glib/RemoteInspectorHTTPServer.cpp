@@ -231,8 +231,12 @@ unsigned RemoteInspectorHTTPServer::handleRequest(const String& path, WebCore::H
 void RemoteInspectorHTTPServer::connectionMainLoop(GRefPtr<GSocketConnection>&& connectionRef)
 {
     GSocketConnection* connection = connectionRef.get();
-    GRefPtr<GInputStream> inputStream = adoptGRef(g_io_stream_get_input_stream(G_IO_STREAM(connection)));
-    GRefPtr<GOutputStream> outputStream = adoptGRef(g_io_stream_get_output_stream(G_IO_STREAM(connection)));
+    // g_io_stream_get_*_stream() are transfer-none (owned by the
+    // GSocketConnection): take our own references instead of adopting
+    // theirs, otherwise the locals free the substreams on return and the
+    // connection's dispose later closes dangling streams (segfault).
+    GRefPtr<GInputStream> inputStream = GRefPtr<GInputStream>(g_io_stream_get_input_stream(G_IO_STREAM(connection)));
+    GRefPtr<GOutputStream> outputStream = GRefPtr<GOutputStream>(g_io_stream_get_output_stream(G_IO_STREAM(connection)));
 
     // Read the request headers (bounded).
     Vector<uint8_t> buffer;

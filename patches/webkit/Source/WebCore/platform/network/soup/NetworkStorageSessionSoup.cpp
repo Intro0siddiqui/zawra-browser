@@ -241,7 +241,10 @@ void NetworkStorageSession::loadCookiesFromPersistentStorage()
             if (*cookie.expires <= now)
                 continue;
         } else {
-            cookie.session = true;
+            // Expiry 0/unparseable: session cookies are never persisted
+            // (RFC 6265 §5.3). Drop legacy jar lines written by older
+            // builds instead of resurrecting them as session cookies.
+            continue;
         }
         if (cookie.name.isEmpty() || cookie.domain.isEmpty())
             continue;
@@ -256,6 +259,10 @@ void NetworkStorageSession::saveCookiesToPersistentStorage() const
 
     StringBuilder builder;
     for (auto& cookie : m_cookies) {
+        // Session cookies must not survive restart (RFC 6265 §5.3):
+        // only persistent cookies (expiry set) are written to the jar file.
+        if (cookie.session || !cookie.expires)
+            continue;
         if (cookie.httpOnly)
             builder.append("#HttpOnly_"_s);
         builder.append(normalizedCookieDomain(cookie.domain));

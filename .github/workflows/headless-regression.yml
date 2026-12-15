@@ -33,6 +33,12 @@ jobs:
       # ICD's deps (libLLVM etc.) fail to load; run-zawra.sh appends
       # ambient LD_LIBRARY_PATH to its bundle library path.
       LD_LIBRARY_PATH: /usr/lib/x86_64-linux-gnu
+      # Ubuntu 26.04 system libs need GLIBC_2.42, newer than the bundle's
+      # glibc: lavapipe fails to load under the bundled loader
+      # ("version `GLIBC_2.42' not found ... Ignoring this JSON").
+      # Host loader (newer glibc, backward-compatible with bundle libs)
+      # handles both bundle and system libs correctly.
+      ZAWRA_USE_HOST_LOADER: "1"
     steps:
       - uses: actions/checkout@v4
 

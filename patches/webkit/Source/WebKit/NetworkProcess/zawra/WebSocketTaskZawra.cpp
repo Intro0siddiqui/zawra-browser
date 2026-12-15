@@ -146,8 +146,10 @@ void WebSocketTask::connectCallback(GObject* socketClient, GAsyncResult* result,
     const URL& url = task->m_request.url();
     bool isSecure = url.protocolIs("wss"_s);
     if (!isSecure) {
-        task->m_inputStream = adoptGRef(g_io_stream_get_input_stream(G_IO_STREAM(task->m_connection.get())));
-        task->m_outputStream = adoptGRef(g_io_stream_get_output_stream(G_IO_STREAM(task->m_connection.get())));
+        // g_io_stream_get_*_stream() are transfer-none (owned by the
+        // GIOStream): take our own reference instead of adopting theirs.
+        task->m_inputStream = GRefPtr<GInputStream>(g_io_stream_get_input_stream(G_IO_STREAM(task->m_connection.get())));
+        task->m_outputStream = GRefPtr<GOutputStream>(g_io_stream_get_output_stream(G_IO_STREAM(task->m_connection.get())));
         task->sendHandshakeRequest();
         return;
     }
@@ -209,8 +211,9 @@ void WebSocketTask::tlsHandshakeCallback(GObject* tlsObject, GAsyncResult* resul
         }
     }
 
-    task->m_inputStream = adoptGRef(g_io_stream_get_input_stream(G_IO_STREAM(tlsConnection)));
-    task->m_outputStream = adoptGRef(g_io_stream_get_output_stream(G_IO_STREAM(tlsConnection)));
+    // Transfer-none streams (owned by the GTlsConnection): take our own refs.
+    task->m_inputStream = GRefPtr<GInputStream>(g_io_stream_get_input_stream(G_IO_STREAM(tlsConnection)));
+    task->m_outputStream = GRefPtr<GOutputStream>(g_io_stream_get_output_stream(G_IO_STREAM(tlsConnection)));
     task->sendHandshakeRequest();
 }
 
@@ -251,6 +254,7 @@ void WebSocketTask::sendHandshakeRequest()
     }
 
     StringBuilder builder;
+    builder.append("GET "_s);
     String path = url.path().isEmpty() ? "/"_s : url.path().toString();
     if (url.hasQuery())
         builder.append(path, '?', url.query());
@@ -294,6 +298,7 @@ void WebSocketTask::readMore()
 {
     if (!m_inputStream || m_state == State::Closed)
         return;
+    m_readInProgress = true;
     g_input_stream_read_async(m_inputStream.get(), m_readChunk.data(), m_readChunk.size(), RunLoopSourcePriority::AsyncIONetwork, m_cancellable.get(),
         reinterpret_cast<GAsyncReadyCallback>(readCallback), &Ref { *this }.leakRef());
 }
@@ -302,12 +307,18 @@ void WebSocketTask::readCallback(GObject* stream, GAsyncResult* result, WebSocke
 {
     RefPtr<WebSocketTask> protectedThis = adoptRef(task);
 
-    if (task->m_state == State::Closed)
-        return;
+    task->m_readInProgress = false;
 
     GUniqueOutPtr<GError> error;
     gssize bytesRead = g_input_stream_read_finish(G_INPUT_STREAM(stream), result, &error.outPtr());
+
+    if (task->m_state == State::Closed) {
+        task->maybeFinishTeardownConnection();
+        return;
+    }
+
     task->handleReadResult(bytesRead, error.get());
+    task->maybeFinishTeardownConnection();
 }
 
 void WebSocketTask::handleReadResult(gssize bytesRead, GError* error)
@@ -647,9 +658,17 @@ void WebSocketTask::writeCallback(GObject* stream, GAsyncResult* result, WebSock
         task->m_writeQueue.removeAt(0);
 
     if (!success) {
-        if (error && g_error_matches(error.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        if (error && g_error_matches(error.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            task->maybeFinishTeardownConnection();
             return;
+        }
         task->didFail(error ? String::fromUTF8(error->message) : "WebSocket write error"_s);
+        task->maybeFinishTeardownConnection();
+        return;
+    }
+
+    if (task->m_teardownPending) {
+        task->maybeFinishTeardownConnection();
         return;
     }
 
@@ -781,6 +800,29 @@ void WebSocketTask::teardownConnection()
 {
     if (m_cancellable)
         g_cancellable_cancel(m_cancellable.get());
+    // A pending write_all_async borrows m_writeQueue[0]'s buffer and a
+    // pending read_async borrows m_readChunk. Cancelling makes them
+    // complete promptly; defer closing the streams and clearing the
+    // queue until both have drained (their callbacks call
+    // maybeFinishTeardownConnection()), so GLib never touches freed
+    // buffers or streams that are already gone.
+    if (m_writeInProgress || m_readInProgress) {
+        m_teardownPending = true;
+        return;
+    }
+    finishTeardownConnection();
+}
+
+void WebSocketTask::maybeFinishTeardownConnection()
+{
+    if (!m_teardownPending || m_writeInProgress || m_readInProgress)
+        return;
+    finishTeardownConnection();
+}
+
+void WebSocketTask::finishTeardownConnection()
+{
+    m_teardownPending = false;
     if (m_outputStream)
         g_output_stream_close(m_outputStream.get(), nullptr, nullptr);
     if (m_inputStream)
@@ -790,7 +832,6 @@ void WebSocketTask::teardownConnection()
     m_tlsConnection = nullptr;
     m_connection = nullptr;
     m_writeQueue.clear();
-    m_writeInProgress = false;
 }
 
 } // namespace WebKit

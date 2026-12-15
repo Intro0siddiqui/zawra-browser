@@ -85,6 +85,8 @@ private:
     void startWrite();
     void handleWriteResult(bool success, GError* error);
     void teardownConnection();
+    void finishTeardownConnection();
+    void maybeFinishTeardownConnection();
 
     static void connectCallback(GObject*, GAsyncResult*, WebSocketTask*);
     static void tlsHandshakeCallback(GObject*, GAsyncResult*, WebSocketTask*);
@@ -117,6 +119,8 @@ private:
 
     Vector<Vector<uint8_t>> m_writeQueue;
     bool m_writeInProgress { false };
+    bool m_readInProgress { false };
+    bool m_teardownPending { false };
 
     unsigned short m_sentCloseCode { 0 };
     String m_sentCloseReason;

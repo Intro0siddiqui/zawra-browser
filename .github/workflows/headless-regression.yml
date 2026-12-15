@@ -25,6 +25,10 @@ jobs:
       startsWith(github.event.release.tag_name, 'testing-headless-')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # Bundle ships Void's Vulkan loader; point it at the lavapipe ICD
+      # explicitly (its default search paths don't reliably find it here).
+      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
     steps:
       - uses: actions/checkout@v4
 
@@ -46,10 +50,11 @@ jobs:
       - name: Fontconfig + software Vulkan (headless surface)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq fontconfig fonts-dejavu-core mesa-vulkan-drivers
+          sudo apt-get install -y -qq fontconfig fonts-dejavu-core mesa-vulkan-drivers vulkan-tools
 
       - name: Probe zawra startup (debug output on failure)
         run: |
+          vulkaninfo --summary 2>&1 | head -n 30 || true
           HOME=/tmp/zawra-probe /tmp/zawra-rel/zawra-linux-x86_64/run-zawra.sh --headless --smoke about:blank || true
 
       - name: Run headless regression gates

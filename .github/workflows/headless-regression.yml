@@ -28,7 +28,7 @@ jobs:
     env:
       # Bundle ships Void's Vulkan loader; point it at the lavapipe ICD
       # explicitly (its default search paths don't reliably find it here).
-      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
     steps:
       - uses: actions/checkout@v4
 
@@ -54,10 +54,6 @@ jobs:
 
       - name: Probe zawra startup (debug output on failure)
         run: |
-          ls -la /usr/share/vulkan/icd.d/ || true
-          dpkg -L mesa-vulkan-drivers 2>/dev/null | grep -E "icd|lvp" || true
-          find /usr -name "*lvp*icd*.json" 2>/dev/null || true
-          find /usr -name "*icd*.json" 2>/dev/null || true
           vulkaninfo --summary 2>&1 | head -n 30 || true
           HOME=/tmp/zawra-probe /tmp/zawra-rel/zawra-linux-x86_64/run-zawra.sh --headless --smoke about:blank || true
 

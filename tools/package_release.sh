@@ -376,6 +376,22 @@ if [[ "${icu_data_found}" -ne 1 ]]; then
 fi
 
 # ------------------------------------------------------------------------------
+# 5c. Stage WebKit inspector resources
+# ------------------------------------------------------------------------------
+# registerInspectorResourceIfNeeded() loads inspector.gresource from the
+# compiled-in PKGDATADIR (/usr/local/share/wpe-webkit-2.0) unless
+# WEBKIT_INSPECTOR_RESOURCES_PATH points at a directory containing it;
+# without it, enabling WEBKIT_INSPECTOR_HTTP_SERVER aborts the UIProcess.
+INSPECTOR_DIR="${STAGE_DIR}/share/wpe-webkit-2.0"
+mkdir -p "${INSPECTOR_DIR}"
+if [[ -f "${WEBKIT_DIR}/share/inspector.gresource" ]]; then
+    cp -f "${WEBKIT_DIR}/share/inspector.gresource" "${INSPECTOR_DIR}/"
+    echo "    + share/wpe-webkit-2.0/inspector.gresource"
+else
+    echo "Warning: inspector.gresource not found under ${WEBKIT_DIR}/share; remote inspector will be unavailable in bundle" >&2
+fi
+
+# ------------------------------------------------------------------------------
 # 6. Collect all shared library dependencies via ldd (including glibc & loader)
 # ------------------------------------------------------------------------------
 echo "==> Resolving shared library dependencies via ldd..."
@@ -594,6 +610,9 @@ export WEBKIT_EXEC_PATH="${BUNDLE_DIR}/bin"
 export WEBKIT_INJECTED_BUNDLE_PATH="${BUNDLE_DIR}/lib"
 if [[ -d "${BUNDLE_DIR}/share/icu" ]]; then
     export ICU_DATA="${BUNDLE_DIR}/share/icu"
+fi
+if [[ -f "${BUNDLE_DIR}/share/wpe-webkit-2.0/inspector.gresource" ]]; then
+    export WEBKIT_INSPECTOR_RESOURCES_PATH="${WEBKIT_INSPECTOR_RESOURCES_PATH:-${BUNDLE_DIR}/share/wpe-webkit-2.0}"
 fi
 export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
 export WEBKIT_SKIA_ENABLE_CPU_RENDERING="${WEBKIT_SKIA_ENABLE_CPU_RENDERING:-1}"

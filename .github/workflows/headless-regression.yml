@@ -29,6 +29,10 @@ jobs:
       # Bundle ships Void's Vulkan loader; point it at the lavapipe ICD
       # explicitly (its default search paths don't reliably find it here).
       VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
+      # Bundled (Void) ld.so doesn't search Ubuntu's multiarch dir, so the
+      # ICD's deps (libLLVM etc.) fail to load; run-zawra.sh appends
+      # ambient LD_LIBRARY_PATH to its bundle library path.
+      LD_LIBRARY_PATH: /usr/lib/x86_64-linux-gnu
     steps:
       - uses: actions/checkout@v4
 

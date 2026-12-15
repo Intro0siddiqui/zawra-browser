@@ -65,7 +65,16 @@ jobs:
       - name: Probe zawra startup (debug output on failure)
         run: |
           vulkaninfo --summary 2>&1 | tail -n 20 || true
-          VK_LOADER_DEBUG=all HOME=/tmp/zawra-probe /tmp/zawra-rel/zawra-linux-x86_64/run-zawra.sh --headless --smoke about:blank 2>&1 | grep -aiE "loader|icd|driver|error|fail|surface" | head -n 80 || true
+          HOME=/tmp/zawra-probe /tmp/zawra-rel/zawra-linux-x86_64/run-zawra.sh --headless --smoke about:blank 2>&1 | tail -n 40 || true
+          echo "=== dual-launch probe ==="
+          rm -rf /tmp/zawra-dual && mkdir -p /tmp/zawra-dual
+          ZAWRA_PROFILE_DIR=/tmp/zawra-dual timeout 30 /tmp/zawra-rel/zawra-linux-x86_64/run-zawra.sh --headless --frames=600 about:blank > /tmp/zawra-dual/p1.log 2>&1 &
+          sleep 1
+          ZAWRA_PROFILE_DIR=/tmp/zawra-dual timeout 30 /tmp/zawra-rel/zawra-linux-x86_64/run-zawra.sh --headless --frames=600 about:blank > /tmp/zawra-dual/p2.log 2>&1 &
+          wait
+          echo "--- p1 lock lines:"; grep -aE "lock|Storage_Init|no unlocked" /tmp/zawra-dual/p1.log || echo "(none)"
+          echo "--- p2 lock lines:"; grep -aE "lock|Storage_Init|no unlocked" /tmp/zawra-dual/p2.log || echo "(none)"
+          echo "--- p2 tail:"; tail -n 25 /tmp/zawra-dual/p2.log
 
       - name: Run headless regression gates
         run: python3 tools/ci_headless_regression.py /tmp/zawra-rel/zawra-linux-x86_64

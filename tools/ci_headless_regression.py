@@ -301,7 +301,7 @@ ws.onerror = () => fetch("/ev?ws_err=1");
                 hdrs_out = (
                     "HTTP/1.1 200 OK\r\nConnection: close\r\n"
                     "Content-Type: text/html\r\n"
-                    "Set-Cookie: jar_ok=r16_val; Path=/\r\n"
+                    "Set-Cookie: jar_ok=r16_val; Max-Age=3600; Path=/\r\n"
                     "Set-Cookie: psl_bad=super; Domain=com; Path=/\r\n"
                     f"Content-Length: {len(html)}\r\n\r\n"
                 ).encode()

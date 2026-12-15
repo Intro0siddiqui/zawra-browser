@@ -1,0 +1,52 @@
+name: Headless Regression
+
+# Runs the r1-r16+ headless regression gates (tools/ci_headless_regression.py)
+# against the published testing bundle:
+#   - automatically on every new testing-headless-* release
+#   - manually via workflow_dispatch (defaults to the workflow ref's tag
+#     target; pass an explicit tag to re-test any previous release)
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to test (e.g. testing-headless-20261213-r16)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  headless-regression:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.event.release.tag_name, 'testing-headless-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          TAG="${INPUT_TAG:-$RELEASE_TAG}"
+          echo "Testing release: $TAG"
+          mkdir -p /tmp/zawra-rel
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            -p 'zawra-headless-linux-x86_64.tar.gz' \
+            --dir /tmp/zawra-rel
+          tar -xzf /tmp/zawra-rel/zawra-headless-linux-x86_64.tar.gz -C /tmp/zawra-rel
+
+      - name: Fontconfig (bundle prewarm source)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fontconfig fonts-dejavu-core
+
+      - name: Run headless regression gates
+        run: python3 tools/ci_headless_regression.py /tmp/zawra-rel/zawra-linux-x86_64

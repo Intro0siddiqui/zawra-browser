@@ -639,6 +639,17 @@ if command -v patchelf >/dev/null 2>&1; then
             patchelf --set-rpath '$ORIGIN' "${bundled_lib}"
         fi
     done
+    # GStreamer plugins live one level deeper (lib/gstreamer-1.0) and dlopen
+    # against lib/ at runtime; without an RPATH they only resolve through
+    # LD_LIBRARY_PATH. Point them at the sibling lib dir.
+    if [[ -d "${GST_PLUGIN_DIR}" ]]; then
+        for gst_plugin in "${GST_PLUGIN_DIR}"/*.so; do
+            [[ -f "${gst_plugin}" && ! -L "${gst_plugin}" ]] || continue
+            if LC_ALL=C head -c 4 "${gst_plugin}" 2>/dev/null | grep -aq $'\x7fELF'; then
+                patchelf --set-rpath '$ORIGIN/..' "${gst_plugin}"
+            fi
+        done
+    fi
     shopt -u nullglob
 fi
 
@@ -664,7 +675,10 @@ if [[ -f "${BUNDLE_DIR}/share/wpe-webkit-2.0/inspector.gresource" ]]; then
     export WEBKIT_INSPECTOR_RESOURCES_PATH="${WEBKIT_INSPECTOR_RESOURCES_PATH:-${BUNDLE_DIR}/share/wpe-webkit-2.0}"
 fi
 if [[ -d "${BUNDLE_DIR}/lib/gstreamer-1.0" ]]; then
-    export GST_PLUGIN_PATH_1_0="${BUNDLE_DIR}/lib/gstreamer-1.0${GST_PLUGIN_PATH_1_0:+:${GST_PLUGIN_PATH_1_0}}"
+    # Override the *system* plugin path so only bundled plugins are scanned;
+    # GST_PLUGIN_PATH_1_0 would add the bundle on top of host plugin dirs and
+    # let host plugins load against the bundled libs.
+    export GST_PLUGIN_SYSTEM_PATH_1_0="${BUNDLE_DIR}/lib/gstreamer-1.0"
 fi
 export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
 export WEBKIT_SKIA_ENABLE_CPU_RENDERING="${WEBKIT_SKIA_ENABLE_CPU_RENDERING:-1}"

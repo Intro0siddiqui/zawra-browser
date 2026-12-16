@@ -748,25 +748,18 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                     if (redirectURL.hasCredentials())
                         redirectURL = URL { Zawra::stripUrlUserinfo(redirectURL.string()) };
 
-                    // z-net only speaks HTTP(S). Forwarding a file:/data:/... Location
-                    // to willPerformHTTPRedirection makes the WebProcess navigate to a
-                    // local resource, which crashes reportLocalLoadFailed on a frame
-                    // without a document. Fail the load instead.
+                    // z-net only speaks HTTP(S). Handing a file:/data:/... Location
+                    // to willPerformHTTPRedirection makes the WebProcess cancel the
+                    // navigation, and that teardown kills the WebProcess (r17 repro).
+                    // Deliver the 3xx as a final response instead, with Location
+                    // cleared, so no local resource is loaded and the navigation
+                    // completes normally.
                     if (!redirectURL.protocolIsInHTTPFamily()) {
                         if (znetDebugEnabled())
-                            WTFLogAlways("NetworkDataTaskZNet: rejecting redirect to non-HTTP(S) URL %s", redirectURL.string().utf8().data());
-                        ResourceRequest rejectedRequest = ctx->task->firstRequest();
-                        rejectedRequest.setURL(WTF::move(redirectURL));
-                        ctx->policyAction.store(WebCore::PolicyAction::Ignore);
-                        ctx->policyDispatched.store(true);
-                        ctx->completedDispatched = true;
-                        ctx->policySemaphore.signal();
-                        RunLoop::mainSingleton().dispatch([protectedTask = Ref { ctx->task.get() }, rejectedRequest]() mutable {
-                            if (protectedTask->isCancelled())
-                                return;
-                            protectedTask->setCompleted();
-                            if (RefPtr client = protectedTask->client())
-                                client->didCompleteWithError(interruptedForPolicyChangeError(rejectedRequest));
+                            WTFLogAlways("NetworkDataTaskZNet: blocking redirect to non-HTTP(S) URL %s", redirectURL.string().utf8().data());
+                        response->setHTTPHeaderField(HTTPHeaderName::Location, String());
+                        ctx->task->didReceiveResponse(WTF::move(*response), NegotiatedLegacyTLS::No, PrivateRelayed::No, std::nullopt, [ctx](WebCore::PolicyAction action) {
+                            ctx->task->completePolicyDecision(ctx, action);
                         });
                         return;
                     }

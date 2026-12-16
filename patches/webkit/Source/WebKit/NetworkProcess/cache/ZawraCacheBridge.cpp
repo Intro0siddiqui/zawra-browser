@@ -1,5 +1,6 @@
 #include "config.h"
 #include "ZawraCacheBridge.h"
+#include "../../../WebCore/platform/network/zawra/ZawraUrlSanitizer.h"
 
 #include <wtf/SHA1.h>
 #include <wtf/WallTime.h>
@@ -19,6 +20,14 @@ namespace NetworkCache {
 void ZawraCacheBridge::storeRecord(const SHA1::Digest& keyHash, WallTime timestamp, const uint8_t* headerData, size_t headerSize, const uint8_t* bodyData, size_t bodySize)
 {
     if ((headerSize && !headerData) || (bodySize && !bodyData))
+        return;
+
+    // The serialized header embeds request/response URLs (e.g. the redirect
+    // request), so a URL with RFC 3986 userinfo would persist credentials into
+    // binarystore.wal. The record is checksummed, so redacting it after the
+    // fact would make it undecodable: skip storing it instead (cache misses
+    // are harmless). The same data is also re-checked on the Rust side.
+    if (headerSize && Zawra::containsUrlWithUserinfo(std::span { headerData, headerSize }))
         return;
 
     double ts = timestamp.secondsSinceEpoch().value();

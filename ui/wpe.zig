@@ -14,6 +14,7 @@ const wayland = @cImport({
 });
 const symbols = @import("wpe/symbols.zig");
 const portal = @import("wpe/portal.zig");
+const url_util = @import("url_util.zig");
 
 // Keep in sync with MAX_URL_LEN in state.zig (shared URL capacity).
 const MAX_URL_LEN: usize = 16384;
@@ -848,9 +849,25 @@ var nav_finished_ms: f64 = 0.0;
 var nav_url_buf: [MAX_URL_LEN]u8 = undefined;
 var nav_url_len: usize = 0;
 
+/// Strip userinfo from a NUL-terminated URL/title, returning `input` untouched
+/// when clean and otherwise a pointer into `buf` (fail closed on overflow:
+/// returns the empty string rather than the raw credential-bearing input).
+fn sanitizedCString(input: [*:0]const u8, buf: *[MAX_URL_LEN:0]u8) [*:0]const u8 {
+    const s = std.mem.span(input);
+    const clean = url_util.stripUrlUserinfo(s, buf[0..MAX_URL_LEN]);
+    if (clean.ptr == s.ptr and clean.len == s.len)
+        return input;
+    if (clean.len == 0 and s.len != 0)
+        return "";
+    buf[clean.len] = 0;
+    return buf[0..clean.len :0].ptr;
+}
+
 fn recordHistoryTimed(url: [*:0]const u8, title: [*:0]const u8) void {
     const start_ns = getMonotonicNs();
-    _ = history_record_fn(url, title);
+    var url_buf: [MAX_URL_LEN:0]u8 = undefined;
+    var title_buf: [MAX_URL_LEN:0]u8 = undefined;
+    _ = history_record_fn(sanitizedCString(url, &url_buf), sanitizedCString(title, &title_buf));
     const elapsed_ns = getMonotonicNs() - start_ns;
     const elapsed_ms = @as(f64, @floatFromInt(@max(0, elapsed_ns))) / 1_000_000.0;
     std.debug.print("[PERF-FFI] Zawra_History_Record took {d:.3} ms\n", .{elapsed_ms});

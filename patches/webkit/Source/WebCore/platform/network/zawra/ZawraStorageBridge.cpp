@@ -1,5 +1,6 @@
 #include "config.h"
 #include "ZawraStorageBridge.h"
+#include "ZawraUrlSanitizer.h"
 #include <cstring>
 #include <span>
 // ZSB = ZawraStorageBridge
@@ -117,11 +118,15 @@ String ZSB::getCookies(const URL& url)
 
 void ZSB::recordHistory(const URL& url, const String& title)
 {
+    // Never persist URL credentials: Z_History_Put writes straight into the
+    // BrowserDB history table (and its WAL), so strip RFC 3986 userinfo from
+    // both the stored URL and the hash used to key it.
+    String safeUrl = Zawra::stripUrlUserinfo(url.string());
     uint64_t hi, lo;
-    hashString(url.string(), hi, lo);
+    hashString(safeUrl, hi, lo);
     
     uint64_t ts = static_cast<uint64_t>(WallTime::now().secondsSinceEpoch().value());
-    Z_History_Put(hi, lo, url.string().utf8().data(), title.utf8().data(), ts);
+    Z_History_Put(hi, lo, safeUrl.utf8().data(), title.utf8().data(), ts);
 }
 
 void ZSB::addBookmark(const URL& url, const String& title, const String& folder)

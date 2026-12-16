@@ -1,5 +1,6 @@
 const std = @import("std");
 const zrt = @import("zrt");
+const url_util = @import("url_util.zig");
 pub const wpe = @import("wpe.zig");
 pub const storage_ffi = @import("state/storage_ffi.zig");
 pub const layout_mod = @import("state/layout.zig");
@@ -130,6 +131,13 @@ pub fn isInternalPage(url: []const u8) bool {
     return false;
 }
 
+/// Return the byte offset of the '@' that terminates the RFC 3986 userinfo
+/// component of `url`, or null when it has none.
+pub const findUrlUserinfoEnd = url_util.findUrlUserinfoEnd;
+
+/// Strip the RFC 3986 userinfo component (credentials) from `url`.
+pub const stripUrlUserinfo = url_util.stripUrlUserinfo;
+
 fn getMonotonicNs() i64 {
     return @intCast(zrt.time.monotonicNs());
 }
@@ -258,6 +266,80 @@ pub const DownloadItem = struct {
         self.dest_path_len = n;
     }
 };
+
+// ── Downloads persistence ────────────────────────────────────────────────────
+// BrowserDB has no dedicated downloads table and the C-ABI bridge exposes no
+// download FFI, so records are stored as an escaped TSV payload under the
+// `downloads` settings key (settings are BrowserDB-backed via `setting:`
+// keys). All fields are escaped so URLs/paths containing tab/newline can
+// never corrupt the encoding. Writes are throttled: state transitions
+// (start / destination / finish / fail / clear) persist immediately, while
+// per-frame progress updates persist at most once per second.
+
+pub const DOWNLOADS_STORAGE_KEY = "downloads";
+pub const DOWNLOADS_STORAGE_HEADER = "zawra-downloads-v1";
+/// Upper bound on records rehydrated at startup (each DownloadItem embeds
+/// ~17 KiB of fixed buffers; the downloads page renders 16 anyway).
+pub const DOWNLOADS_RESTORE_LIMIT: usize = 64;
+/// Minimum spacing between progress-only persistence writes.
+pub const DOWNLOADS_SAVE_INTERVAL_NS: i64 = 1_000_000_000;
+
+fn downloadStatusCode(status: DownloadStatus) u8 {
+    return switch (status) {
+        .in_progress => 0,
+        .completed => 1,
+        .failed => 2,
+    };
+}
+
+fn downloadStatusFromCode(code: u8) ?DownloadStatus {
+    return switch (code) {
+        0 => .in_progress,
+        1 => .completed,
+        2 => .failed,
+        else => null,
+    };
+}
+
+fn appendDownloadField(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    field: []const u8,
+) !void {
+    for (field) |ch| {
+        switch (ch) {
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            0 => try out.appendSlice(allocator, "\\0"),
+            else => try out.append(allocator, ch),
+        }
+    }
+}
+
+fn unescapeDownloadField(field: []const u8, out: []u8) []const u8 {
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < field.len and len < out.len) {
+        if (field[i] == '\\' and i + 1 < field.len) {
+            out[len] = switch (field[i + 1]) {
+                '\\' => '\\',
+                't' => '\t',
+                'n' => '\n',
+                'r' => '\r',
+                '0' => 0,
+                else => field[i + 1],
+            };
+            i += 2;
+        } else {
+            out[len] = field[i];
+            i += 1;
+        }
+        len += 1;
+    }
+    return out[0..len];
+}
 
 pub const OmnibarInput = struct {
     buffer: [MAX_URL_LEN]u8 = [_]u8{0} ** MAX_URL_LEN,
@@ -534,6 +616,9 @@ pub const ShellState = struct {
 
     downloads: std.ArrayList(DownloadItem) = .empty,
     downloads_clear_hovered: bool = false,
+    /// Monotonic timestamp of the last downloads snapshot write (throttles
+    /// per-frame progress persistence; see DOWNLOADS_SAVE_INTERVAL_NS).
+    downloads_last_save_ns: i64 = 0,
 
     settings_btn_hovered: bool = false,
     web_dark_mode: bool = true,
@@ -632,6 +717,7 @@ pub const ShellState = struct {
         state.loadSettings();
         state.loadRecentHistory();
         state.loadBookmarks();
+        state.loadDownloads();
         state.refreshBookmarkStatus();
         state.recomputeLayout();
         return state;
@@ -1028,6 +1114,90 @@ pub const ShellState = struct {
         self.recomputeLayout();
     }
 
+    /// Serialize the current downloads list into the `downloads` settings key.
+    /// URL and destination path fields are persisted without userinfo.
+    pub fn saveDownloads(self: *ShellState) void {
+        self.downloads_last_save_ns = getMonotonicNs();
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(self.allocator);
+
+        payload.appendSlice(self.allocator, DOWNLOADS_STORAGE_HEADER ++ "\n") catch return;
+        for (self.downloads.items) |item| {
+            var url_buf: [MAX_URL_LEN]u8 = undefined;
+            const safe_url = stripUrlUserinfo(item.getUrl(), &url_buf);
+            var dest_buf: [512]u8 = undefined;
+            const safe_dest = stripUrlUserinfo(item.getDestPath(), &dest_buf);
+
+            var num_buf: [96]u8 = undefined;
+            const nums = std.fmt.bufPrint(
+                &num_buf,
+                "{d}\t{d}\t{d}\t{d:.6}\t",
+                .{ item.id, downloadStatusCode(item.status), item.received_bytes, item.progress },
+            ) catch return;
+            payload.appendSlice(self.allocator, nums) catch return;
+            appendDownloadField(&payload, self.allocator, safe_dest) catch return;
+            payload.append(self.allocator, '\t') catch return;
+            appendDownloadField(&payload, self.allocator, item.getFilename()) catch return;
+            payload.append(self.allocator, '\t') catch return;
+            appendDownloadField(&payload, self.allocator, safe_url) catch return;
+            payload.append(self.allocator, '\n') catch return;
+        }
+        // settingSetStorage takes a NUL-terminated string.
+        payload.append(self.allocator, 0) catch return;
+        const value: [:0]const u8 = payload.items[0 .. payload.items.len - 1 :0];
+        _ = settingSetStorage(DOWNLOADS_STORAGE_KEY, value.ptr);
+    }
+
+    /// Rehydrate persisted download records (called once from `init`).
+    pub fn loadDownloads(self: *ShellState) void {
+        var out_len: usize = 0;
+        const ptr = settingGetStorage(DOWNLOADS_STORAGE_KEY, &out_len) orelse return;
+        defer freeStorageBuffer(ptr, out_len);
+        if (out_len == 0) return;
+
+        var lines = std.mem.splitScalar(u8, ptr[0..out_len], '\n');
+        const header = lines.next() orelse return;
+        if (!std.mem.eql(u8, std.mem.trim(u8, header, " \r"), DOWNLOADS_STORAGE_HEADER)) return;
+
+        var url_buf: [MAX_URL_LEN]u8 = undefined;
+        var url_strip: [MAX_URL_LEN]u8 = undefined;
+        var dest_buf: [512]u8 = undefined;
+        var dest_strip: [512]u8 = undefined;
+        var name_buf: [256]u8 = undefined;
+        var restored: usize = 0;
+
+        while (lines.next()) |line| {
+            if (restored >= DOWNLOADS_RESTORE_LIMIT) break;
+            if (line.len == 0) continue;
+            var cols = std.mem.splitScalar(u8, line, '\t');
+            const id_raw = cols.next() orelse continue;
+            const status_raw = cols.next() orelse continue;
+            const received_raw = cols.next() orelse continue;
+            const progress_raw = cols.next() orelse continue;
+            const dest_raw = cols.next() orelse continue;
+            const name_raw = cols.next() orelse continue;
+            const url_raw = cols.next() orelse continue;
+
+            const id = std.fmt.parseInt(u64, id_raw, 10) catch continue;
+            const status_code = std.fmt.parseInt(u8, status_raw, 10) catch continue;
+            const status = downloadStatusFromCode(status_code) orelse continue;
+            const received = std.fmt.parseInt(u64, received_raw, 10) catch continue;
+            const progress = std.fmt.parseFloat(f64, progress_raw) catch continue;
+
+            var item = DownloadItem{ .id = id };
+            item.status = status;
+            item.received_bytes = received;
+            item.progress = @max(0.0, @min(1.0, progress));
+            // Re-sanitize on load: payloads written before the userinfo fix
+            // (or by a future caller) must not resurrect credentials.
+            item.setUrl(stripUrlUserinfo(unescapeDownloadField(url_raw, &url_buf), &url_strip));
+            item.setDestPath(stripUrlUserinfo(unescapeDownloadField(dest_raw, &dest_buf), &dest_strip));
+            item.setFilename(unescapeDownloadField(name_raw, &name_buf));
+            self.downloads.append(self.allocator, item) catch break;
+            restored += 1;
+        }
+    }
+
     pub fn handleDownloadEvent(self: *ShellState, ev: wpe.DownloadEvent) void {
         var existing: ?*DownloadItem = null;
         for (self.downloads.items) |*item| {
@@ -1036,6 +1206,7 @@ pub const ShellState = struct {
                 break;
             }
         }
+        var persist = false;
         if (existing == null) {
             var new_item = DownloadItem{ .id = ev.id };
             if (ev.url.len > 0) new_item.setUrl(ev.url);
@@ -1051,7 +1222,9 @@ pub const ShellState = struct {
             self.downloads.insert(self.allocator, 0, new_item) catch {
                 return;
             };
+            persist = true;
         } else if (existing) |item| {
+            const prev_status = item.status;
             if (ev.url.len > 0) item.setUrl(ev.url);
             if (ev.filename.len > 0) item.setFilename(ev.filename);
             if (ev.dest_path.len > 0) item.setDestPath(ev.dest_path);
@@ -1067,20 +1240,29 @@ pub const ShellState = struct {
                 .failed => .failed,
                 else => .in_progress,
             };
+            persist = item.status != prev_status or ev.kind == .destination_decided;
+        }
+        // Transitions persist immediately; progress-only updates are
+        // throttled to at most one write per DOWNLOADS_SAVE_INTERVAL_NS.
+        if (persist or getMonotonicNs() - self.downloads_last_save_ns >= DOWNLOADS_SAVE_INTERVAL_NS) {
+            self.saveDownloads();
         }
         self.ui_dirty = true;
         self.recomputeLayout();
     }
 
     pub fn clearCompletedDownloads(self: *ShellState) void {
+        var removed = false;
         var i: usize = 0;
         while (i < self.downloads.items.len) {
             if (self.downloads.items[i].status != .in_progress) {
                 _ = self.downloads.orderedRemove(i);
+                removed = true;
             } else {
                 i += 1;
             }
         }
+        if (removed) self.saveDownloads();
         self.ui_dirty = true;
         self.recomputeLayout();
     }
@@ -1252,16 +1434,24 @@ pub const ShellState = struct {
             self.pending_internal_nav_url_len = 0;
             self.recordLastWebDomain(url);
             if (!active_is_private) {
+                // Never persist URL credentials (RFC 3986 userinfo) into
+                // BrowserDB: strip them from both the URL and the title (the
+                // title is often the raw URL for real navigations).
+                var safe_url_buf: [MAX_URL_LEN]u8 = undefined;
+                const safe_url = stripUrlUserinfo(url, &safe_url_buf);
+
                 var c_url: [MAX_URL_LEN + 1 : 0]u8 = undefined;
-                warnUrlTruncation("navigateToUrl recordHistory c_url", url.len, MAX_URL_LEN);
-                const u_len = @min(url.len, MAX_URL_LEN);
-                @memcpy(c_url[0..u_len], url[0..u_len]);
+                warnUrlTruncation("navigateToUrl recordHistory c_url", safe_url.len, MAX_URL_LEN);
+                const u_len = @min(safe_url.len, MAX_URL_LEN);
+                @memcpy(c_url[0..u_len], safe_url[0..u_len]);
                 c_url[u_len] = 0;
 
                 var c_title: [256:0]u8 = undefined;
-                const t_title = if (self.getActiveTab()) |tab| tab.getTitle() else url;
-                const t_len = @min(t_title.len, 255);
-                @memcpy(c_title[0..t_len], t_title[0..t_len]);
+                const t_title = if (self.getActiveTab()) |tab| tab.getTitle() else safe_url;
+                var safe_title_buf: [256]u8 = undefined;
+                const safe_title = stripUrlUserinfo(t_title, &safe_title_buf);
+                const t_len = @min(safe_title.len, 255);
+                @memcpy(c_title[0..t_len], safe_title[0..t_len]);
                 c_title[t_len] = 0;
 
                 _ = recordHistory(&c_url, &c_title);
@@ -1308,8 +1498,10 @@ pub const ShellState = struct {
         const shown_ms = @max(elapsed_ms, 0.1);
         self.pending_internal_nav_t0_ns = 0;
         self.pending_internal_nav_url_len = 0;
+        var safe_url_buf: [MAX_URL_LEN]u8 = undefined;
+        const safe_url = stripUrlUserinfo(url, &safe_url_buf);
         std.debug.print("[PERF-NAV] {s} | started={d:.1}ms committed={d:.1}ms finished={d:.1}ms\n", .{
-            url, 0.0, shown_ms, shown_ms,
+            safe_url, 0.0, shown_ms, shown_ms,
         });
     }
 
@@ -2810,4 +3002,56 @@ test {
     _ = @import("state/storage_ffi.zig");
     _ = @import("state/layout.zig");
     _ = @import("state/input.zig");
+}
+
+test "stripUrlUserinfo drops RFC 3986 userinfo only" {
+    var buf: [512]u8 = undefined;
+
+    // No userinfo: returned unchanged.
+    try std.testing.expectEqualStrings("https://example.com/a?b#c", stripUrlUserinfo("https://example.com/a?b#c", &buf));
+    // '@' after the authority is not userinfo.
+    try std.testing.expectEqualStrings("https://example.com/@x", stripUrlUserinfo("https://example.com/@x", &buf));
+    // Non-URL strings are returned defensively unchanged.
+    try std.testing.expectEqualStrings("mailto:user@example.com", stripUrlUserinfo("mailto:user@example.com", &buf));
+
+    // Userinfo (with and without password) is dropped together with its '@'.
+    try std.testing.expectEqualStrings("https://example.com/a", stripUrlUserinfo("https://user:pass@example.com/a", &buf));
+    try std.testing.expectEqualStrings("http://host", stripUrlUserinfo("http://user@host", &buf));
+    // RFC 3986: everything before the *last* '@' in the authority.
+    try std.testing.expectEqualStrings("http://host", stripUrlUserinfo("http://a@b@host", &buf));
+
+    // Fail closed when the output buffer is too small.
+    var tiny: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("", stripUrlUserinfo("https://u:p@example.com", &tiny));
+}
+
+test "downloads persist across ShellState instances without URL userinfo" {
+    const allocator = std.testing.allocator;
+    resetMockTier1Storage();
+    defer resetMockTier1Storage();
+
+    {
+        var state = try ShellState.init(allocator, 1280, 800);
+        defer state.deinit();
+        state.handleDownloadEvent(.{
+            .id = 7,
+            .kind = .started,
+            .url = "https://user:pass@example.com/file.zip",
+            .filename = "file.zip",
+            .dest_path = "/tmp/file.zip",
+            .received_bytes = 0,
+            .progress = 0.0,
+        });
+        try std.testing.expectEqual(@as(usize, 1), state.downloads.items.len);
+    }
+
+    {
+        var restored = try ShellState.init(allocator, 1280, 800);
+        defer restored.deinit();
+        try std.testing.expectEqual(@as(usize, 1), restored.downloads.items.len);
+        try std.testing.expectEqualStrings("file.zip", restored.downloads.items[0].getFilename());
+        try std.testing.expectEqualStrings("/tmp/file.zip", restored.downloads.items[0].getDestPath());
+        // Credentials never reach the settings/BrowserDB store.
+        try std.testing.expectEqualStrings("https://example.com/file.zip", restored.downloads.items[0].getUrl());
+    }
 }

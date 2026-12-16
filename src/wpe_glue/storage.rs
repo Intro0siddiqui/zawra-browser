@@ -15,6 +15,7 @@
 //! | Navigation history            | `HistoryTable`              |
 //! | Browser settings              | `SettingsTable`             |
 
+use std::borrow::Cow;
 use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -409,7 +410,7 @@ pub unsafe extern "C" fn Z_Bookmark_Put(
     let folder_str = if folder.is_null() { String::new() } else {
         unsafe { CStr::from_ptr(folder).to_string_lossy().into_owned() }
     };
-    eprintln!("[ZAWRA-RUST] Bookmark_Put: {} ({})", url_str, title_str);
+    eprintln!("[ZAWRA-RUST] Bookmark_Put: {} ({})", strip_url_userinfo(&url_str), title_str);
     let entry = BookmarkEntry {
         url_hash,
         url: url_str,
@@ -1117,6 +1118,105 @@ pub unsafe extern "C" fn Z_LocalStorage_Clear(
 
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// URL credential sanitisation
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+/// Byte offset of the '@' terminating the RFC 3986 userinfo component of
+/// `url`, or `None` when it has none.
+///
+/// The authority starts after the first "://" and ends at the first '/',
+/// '?' or '#'. Per RFC 3986 the userinfo is everything before the *last*
+/// '@' in that authority (`http://a@b@host/` drops `a@b`). Byte-oriented so
+/// it is also safe to probe opaque binary buffers for embedded URLs.
+fn userinfo_end(url: &[u8]) -> Option<usize> {
+    let scheme_end = url.windows(3).position(|w| w == b"://")? + 3;
+    let rest = &url[scheme_end..];
+    let authority_len = rest
+        .iter()
+        .position(|&b| b == b'/' || b == b'?' || b == b'#')
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_len];
+    authority.iter().rposition(|&b| b == b'@').map(|at| scheme_end + at)
+}
+
+/// Strip the RFC 3986 userinfo component (credentials) from `url`.
+///
+/// Returns `Cow::Borrowed(url)` unchanged (no allocation) when there is no
+/// userinfo, and for non-URL strings without "://". Otherwise only the
+/// userinfo and its '@' are dropped; the rest of the URL is preserved byte
+/// for byte (no re-encoding or normalisation).
+fn strip_url_userinfo(url: &str) -> Cow<'_, str> {
+    match userinfo_end(url.as_bytes()) {
+        None => Cow::Borrowed(url),
+        Some(at) => {
+            let scheme_end = url.find("://").expect("userinfo implies a scheme") + 3;
+            let mut out = String::with_capacity(url.len() - (at + 1 - scheme_end));
+            out.push_str(&url[..scheme_end]);
+            out.push_str(&url[at + 1..]);
+            Cow::Owned(out)
+        }
+    }
+}
+
+/// True when `data` contains any `scheme://userinfo@host` URL.
+///
+/// Opaque network-cache headers embed request/response URLs. WebKit strings
+/// are serialized either as raw 8-bit bytes or as native-endian UTF-16 code
+/// units, so both interpretations are probed. A false positive merely skips
+/// caching one record.
+fn contains_url_with_userinfo(data: &[u8]) -> bool {
+    fn userinfo_end_units(count: usize, unit: impl Fn(usize) -> u16) -> bool {
+        let mut offset = 0;
+        while offset + 3 <= count {
+            let mut separator = None;
+            for i in offset..=count - 3 {
+                if unit(i) == b':' as u16 && unit(i + 1) == b'/' as u16 && unit(i + 2) == b'/' as u16 {
+                    separator = Some(i);
+                    break;
+                }
+            }
+            let Some(separator) = separator else { return false };
+            let authority_start = separator + 3;
+            let mut authority_end = count;
+            for i in authority_start..count {
+                let c = unit(i);
+                if c == b'/' as u16 || c == b'?' as u16 || c == b'#' as u16 {
+                    authority_end = i;
+                    break;
+                }
+            }
+            if (authority_start..authority_end).rev().any(|i| unit(i) == b'@' as u16) {
+                return true;
+            }
+            offset = authority_start;
+        }
+        false
+    }
+
+    if userinfo_end_units(data.len(), |i| data[i] as u16) {
+        return true;
+    }
+    if data.len() % 2 != 0 {
+        return false;
+    }
+    userinfo_end_units(data.len() / 2, |i| u16::from_ne_bytes([data[2 * i], data[2 * i + 1]]))
+}
+
+/// Header slice of a network-cache record written by
+/// `ZawraCacheBridge::storeRecord`:
+/// `[f64 timestamp][u32 header_len][header][u32 body_len][body]`.
+fn cache_record_header(data: &[u8]) -> Option<&[u8]> {
+    if data.len() < 12 {
+        return None;
+    }
+    let header_len = u32::from_ne_bytes(data[8..12].try_into().ok()?) as usize;
+    if header_len > data.len() - 12 {
+        return None;
+    }
+    Some(&data[12..12 + header_len])
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // Navigation History
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -1151,7 +1251,8 @@ pub unsafe extern "C" fn Z_History_Put(
 ) -> i32 {
     if url.is_null() { return NS_ERROR_INVALID_ARG; }
     let url_hash  = ((url_hash_hi as u128) << 64) | (url_hash_lo as u128);
-    let url_str   = unsafe { CStr::from_ptr(url).to_string_lossy().into_owned() };
+    let raw_url   = unsafe { CStr::from_ptr(url).to_string_lossy() };
+    let url_str   = strip_url_userinfo(&raw_url).into_owned();
     let title_str = if title.is_null() { String::new() } else {
         unsafe { CStr::from_ptr(title).to_string_lossy().into_owned() }
     };
@@ -1192,20 +1293,20 @@ fn get_history_tx() -> &'static std::sync::mpsc::SyncSender<HistoryMsg> {
                                     Ok(_) => {
                                         eprintln!(
                                             "[ZAWRA-HISTORY] Recorded visit: {} - {}",
-                                            entry.url, entry.title
+                                            strip_url_userinfo(&entry.url), entry.title
                                         );
                                     }
                                     Err(e) => {
                                         eprintln!(
                                             "[ZAWRA-HISTORY] Failed to record visit {}: {}",
-                                            entry.url, e
+                                            strip_url_userinfo(&entry.url), e
                                         );
                                     }
                                 }
                             } else {
                                 eprintln!(
                                     "[ZAWRA-HISTORY] Global DB not initialized, ignoring visit: {}",
-                                    entry.url
+                                    strip_url_userinfo(&entry.url)
                                 );
                             }
                         }
@@ -1243,10 +1344,12 @@ pub unsafe extern "C" fn Zawra_History_Record(
     if url.is_null() {
         return NS_OK;
     }
-    let url_str = match unsafe { CStr::from_ptr(url).to_str() } {
+    let raw_url = match unsafe { CStr::from_ptr(url).to_str() } {
         Ok(s) => s.trim(),
         Err(_) => return NS_OK,
     };
+    // Never let URL credentials reach BrowserDB (history WAL) or stderr.
+    let url_str = strip_url_userinfo(raw_url);
     if url_str.is_empty()
         || url_str.starts_with("zawra://")
         || url_str.starts_with("about:")
@@ -1818,6 +1921,23 @@ pub unsafe extern "C" fn Z_CacheStore_Store(
     }
     let hash = unsafe { std::slice::from_raw_parts(hash_ptr, hash_len) };
     let data = unsafe { std::slice::from_raw_parts(data_ptr, data_len) };
+    // The cached header embeds request/response URLs (redirect requests). A
+    // URL with userinfo would persist credentials into binarystore.wal, so
+    // refuse to store such a record: caching is best-effort and the checksum
+    // inside the opaque record cannot be repaired after redaction. Only the
+    // header is scanned so cached bodies stay cheap and false-positive free.
+    let contains_credentials = match cache_record_header(data) {
+        Some(header) => contains_url_with_userinfo(header),
+        // Unknown layout: fail safe and scan the whole payload.
+        None => contains_url_with_userinfo(data),
+    };
+    if contains_credentials {
+        eprintln!(
+            "[ZAWRA-RUST] CacheStore_Store: refusing to persist a record containing URL credentials ({} bytes)",
+            data_len
+        );
+        return NS_OK;
+    }
     let key = cache_key(hash);
     match db!().binarystore().put(key, data.to_vec()) {
         Ok(_) => NS_OK,
@@ -2985,6 +3105,49 @@ mod tests {
             assert_eq!(count_after_clear, 0, "Expected 0 history entries after Zawra_History_Clear");
         }
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_strip_url_userinfo() {
+        // No userinfo: unchanged, and no allocation.
+        assert_eq!(strip_url_userinfo("https://example.com/path?q=1#f"), "https://example.com/path?q=1#f");
+        assert!(matches!(strip_url_userinfo("https://example.com"), std::borrow::Cow::Borrowed(_)));
+        // Userinfo (with and without password) is dropped with its '@'.
+        assert_eq!(strip_url_userinfo("https://user:pass@example.com/path"), "https://example.com/path");
+        assert_eq!(strip_url_userinfo("http://user@example.com"), "http://example.com");
+        // RFC 3986: everything before the *last* '@' in the authority.
+        assert_eq!(strip_url_userinfo("http://a@b@example.com/x"), "http://example.com/x");
+        assert!(matches!(strip_url_userinfo("https://u:p@example.com"), std::borrow::Cow::Owned(_)));
+        // '@' outside the authority is not userinfo.
+        assert_eq!(strip_url_userinfo("https://example.com/path@x"), "https://example.com/path@x");
+        // Non-URL strings are returned defensively unchanged.
+        assert_eq!(strip_url_userinfo("mailto:user@example.com"), "mailto:user@example.com");
+        assert_eq!(strip_url_userinfo("not a url @ all"), "not a url @ all");
+    }
+
+    #[test]
+    fn test_contains_url_with_userinfo() {
+        assert!(!contains_url_with_userinfo(b"https://example.com/"));
+        assert!(!contains_url_with_userinfo(b"https://example.com/path@x"));
+        assert!(contains_url_with_userinfo(b"\x00prefix http://user:pass@example.com/ \x00"));
+        // Serialized 16-bit strings are native-endian UTF-16 code units.
+        let utf16: Vec<u8> = "http://user:pass@example.com/"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_ne_bytes())
+            .collect();
+        assert!(contains_url_with_userinfo(&utf16));
+    }
+
+    #[test]
+    fn test_cache_record_header_layout() {
+        let mut record = Vec::new();
+        record.extend_from_slice(&1.5f64.to_ne_bytes());
+        record.extend_from_slice(&4u32.to_ne_bytes());
+        record.extend_from_slice(b"http://user@example.com/");
+        record.extend_from_slice(&2u32.to_ne_bytes());
+        record.extend_from_slice(b"ok");
+        assert_eq!(cache_record_header(&record), Some(&b"http"[..]));
+        assert_eq!(cache_record_header(&[0, 1, 2]), None);
     }
 
     #[test]

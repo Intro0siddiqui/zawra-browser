@@ -16,6 +16,7 @@
 #include <WebCore/HTTPStatusCodes.h>
 #include <WebCore/ProtectionSpace.h>
 #include <WebCore/ZawraNetworkSession.h>
+#include "../../../WebCore/platform/network/zawra/ZawraUrlSanitizer.h"
 #include <pal/text/TextEncoding.h>
 #include <gcrypt.h>
 #include <wtf/HexNumber.h>
@@ -740,6 +741,12 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                     URL redirectURL = URL(ctx->task->firstRequest().url(), location);
                     if (!redirectURL.hasFragmentIdentifier() && ctx->task->firstRequest().url().hasFragmentIdentifier())
                         redirectURL.setFragmentIdentifier(ctx->task->firstRequest().url().fragmentIdentifier());
+
+                    // Never carry credentials embedded in a redirect Location
+                    // forward: they would land in the next request URL, logs and
+                    // history. (The initial URL is stripped before loading.)
+                    if (redirectURL.hasCredentials())
+                        redirectURL = URL { stripUrlUserinfo(redirectURL.string()) };
 
                     // z-net only speaks HTTP(S). Forwarding a file:/data:/... Location
                     // to willPerformHTTPRedirection makes the WebProcess navigate to a

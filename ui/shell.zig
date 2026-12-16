@@ -304,6 +304,13 @@ fn onNewTabRequested(url: []const u8, is_private: bool) void {
 }
 
 pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, target_url: ?[]const u8) !void {
+    // Defense in depth: both CLI parsers already reject these values via
+    // parseShellDimension, but runShell is the shared choke point for every
+    // caller, and a zero extent must never reach z-graphics/Vulkan.
+    if (width == 0 or height == 0 or width > MAX_SHELL_DIMENSION or height > MAX_SHELL_DIMENSION) {
+        std.debug.print("[ZAWRA-SHELL] Invalid dimensions: {}x{} (expected integer 1..{d} per dimension)\n", .{ width, height, MAX_SHELL_DIMENSION });
+        return error.InvalidDimension;
+    }
     installFatalSignalHandler();
     const allocator = std.heap.c_allocator;
     std.debug.print("[ZAWRA-SHELL] Initializing native Zig UI Shell ({}x{})...\n", .{ width, height });
@@ -586,6 +593,22 @@ pub export fn Zawra_UI_PrewarmFontconfigCache() void {
     wpe.prewarmWebProcessFontconfigCache();
 }
 
+/// Largest window dimension accepted from the CLI. 16384 matches the
+/// maxImageDimension2D reported by virtually all desktop Vulkan drivers and
+/// keeps absurd values from reaching the graphics layer.
+const MAX_SHELL_DIMENSION: u32 = 16384;
+
+/// Parses a --width=/--height= value. Returns null for any value that is not
+/// a plain decimal integer in 1..MAX_SHELL_DIMENSION: empty, non-numeric,
+/// negative, overflowing u32, zero, or above the sanity bound are all
+/// rejected (callers print an error and exit nonzero rather than silently
+/// substituting a default).
+fn parseShellDimension(value: []const u8) ?u32 {
+    const parsed = std.fmt.parseInt(u32, value, 10) catch return null;
+    if (parsed == 0 or parsed > MAX_SHELL_DIMENSION) return null;
+    return parsed;
+}
+
 pub export fn Zawra_UI_Run(argc: c_int, argv: ?[*]const ?[*:0]const u8) c_int {
     var width: u32 = 1280;
     var height: u32 = 800;
@@ -614,9 +637,15 @@ pub export fn Zawra_UI_Run(argc: c_int, argv: ?[*]const ?[*:0]const u8) c_int {
                 } else if (std.mem.startsWith(u8, arg, "--frames=")) {
                     max_frames = std.fmt.parseInt(usize, arg[9..], 10) catch null;
                 } else if (std.mem.startsWith(u8, arg, "--width=")) {
-                    width = std.fmt.parseInt(u32, arg[8..], 10) catch 1280;
+                    width = parseShellDimension(arg[8..]) orelse {
+                        std.debug.print("[ZAWRA-SHELL] Invalid value for --width=: '{s}' (expected integer 1..{d})\n", .{ arg, MAX_SHELL_DIMENSION });
+                        return 1;
+                    };
                 } else if (std.mem.startsWith(u8, arg, "--height=")) {
-                    height = std.fmt.parseInt(u32, arg[9..], 10) catch 800;
+                    height = parseShellDimension(arg[9..]) orelse {
+                        std.debug.print("[ZAWRA-SHELL] Invalid value for --height=: '{s}' (expected integer 1..{d})\n", .{ arg, MAX_SHELL_DIMENSION });
+                        return 1;
+                    };
                 } else if (std.mem.startsWith(u8, arg, "-")) {
                     std.debug.print("[ZAWRA-SHELL] Unknown option: {s}\n", .{arg});
                     return 1;
@@ -671,9 +700,15 @@ pub fn runShellFromArgs(init: std.process.Init.Minimal) !void {
         } else if (std.mem.startsWith(u8, arg, "--frames=")) {
             max_frames = try std.fmt.parseInt(usize, arg[9..], 10);
         } else if (std.mem.startsWith(u8, arg, "--width=")) {
-            width = try std.fmt.parseInt(u32, arg[8..], 10);
+            width = parseShellDimension(arg[8..]) orelse {
+                std.debug.print("[ZAWRA-SHELL] Invalid value for --width=: '{s}' (expected integer 1..{d})\n", .{ arg, MAX_SHELL_DIMENSION });
+                return error.InvalidDimension;
+            };
         } else if (std.mem.startsWith(u8, arg, "--height=")) {
-            height = try std.fmt.parseInt(u32, arg[9..], 10);
+            height = parseShellDimension(arg[9..]) orelse {
+                std.debug.print("[ZAWRA-SHELL] Invalid value for --height=: '{s}' (expected integer 1..{d})\n", .{ arg, MAX_SHELL_DIMENSION });
+                return error.InvalidDimension;
+            };
         } else if (std.mem.startsWith(u8, arg, "-")) {
             std.debug.print("[ZAWRA-SHELL] Unknown option: {s}\n", .{arg});
             return error.UnknownOption;

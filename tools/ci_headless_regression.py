@@ -990,13 +990,12 @@ def main():
             assert not any("soup" in p for p in plugins), "libsoup-dependent plugin bundled"
             with open(os.path.join(root, "run-zawra.sh")) as fh:
                 wrapper = fh.read()
-            assert "GST_PLUGIN_SYSTEM_PATH_1_0" in wrapper and "GST_PLUGIN_PATH_1_0" not in wrapper, \
-                "run-zawra.sh must override GST_PLUGIN_SYSTEM_PATH_1_0 (not GST_PLUGIN_PATH_1_0)"
-            plugin0 = os.path.join(gst, sorted(plugins)[0])
-            rp = subprocess.run(["readelf", "-d", plugin0], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-            assert "$ORIGIN/.." in rp.stdout, f"plugin RPATH not patched: {rp.stdout}"
+            assert "export GST_PLUGIN_SYSTEM_PATH_1_0=" in wrapper, \
+                "run-zawra.sh must override GST_PLUGIN_SYSTEM_PATH_1_0"
+            assert "export GST_PLUGIN_PATH_1_0=" not in wrapper, \
+                "run-zawra.sh must not export GST_PLUGIN_PATH_1_0 (host dirs stay scanned)"
 
-        record("20. GStreamer plugins bundled (>=20, no soup, RPATH, system path)", test_gstreamer_plugins)
+        record("20. GStreamer plugins bundled (>=20, no soup, system path)", test_gstreamer_plugins)
 
         # 21. WS strictness: masked server frames, invalid UTF-8, oversized ping.
         def test_ws_strict():

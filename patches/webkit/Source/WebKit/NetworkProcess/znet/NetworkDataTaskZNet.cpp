@@ -746,7 +746,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                     // forward: they would land in the next request URL, logs and
                     // history. (The initial URL is stripped before loading.)
                     if (redirectURL.hasCredentials())
-                        redirectURL = URL { stripUrlUserinfo(redirectURL.string()) };
+                        redirectURL = URL { Zawra::stripUrlUserinfo(redirectURL.string()) };
 
                     // z-net only speaks HTTP(S). Forwarding a file:/data:/... Location
                     // to willPerformHTTPRedirection makes the WebProcess navigate to a

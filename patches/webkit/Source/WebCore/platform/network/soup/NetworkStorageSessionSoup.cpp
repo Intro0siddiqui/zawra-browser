@@ -222,7 +222,10 @@ void NetworkStorageSession::loadCookiesFromPersistentStorage()
                 continue;
         }
         bool httpOnly = line.startsWith("#HttpOnly_"_s);
-        auto fields = line.split('\t');
+        // splitAllowingEmptyEntries: a cookie with an empty value writes two
+        // adjacent tabs; plain split() would drop the empty field and shift
+        // every later column (value would load as the SameSite token).
+        auto fields = line.splitAllowingEmptyEntries('\t');
         if (fields.size() < 7)
             continue;
         String domainField = httpOnly ? fields[0].substring(10) : fields[0];

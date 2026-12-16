@@ -82,6 +82,9 @@ std::optional<Cookie> parseSetCookie(const String& cookieString, const URL& orig
     bool secure = false;
     bool httpOnly = false;
     Cookie::SameSitePolicy sameSite = Cookie::SameSitePolicy::None;
+    bool hasDomainAttribute = false;
+    bool hasPathAttribute = false;
+    bool sameSiteExplicitNone = false;
 
     for (size_t i = 1; i < parts.size(); ++i) {
         auto attribute = parts[i].trim(isASCIIWhitespace<char16_t>);
@@ -103,9 +106,12 @@ std::optional<Cookie> parseSetCookie(const String& cookieString, const URL& orig
             if (PublicSuffixStore::singleton().isPublicSuffix(attrDomain) && attrDomain != origin.host().toString().convertToASCIILowercase())
                 return std::nullopt;
             domain = attrDomain;
+            hasDomainAttribute = true;
         } else if (equalLettersIgnoringASCIICase(attrName, "path"_s)) {
-            if (attrValue.startsWith('/'))
+            if (attrValue.startsWith('/')) {
                 path = attrValue;
+                hasPathAttribute = true;
+            }
         } else if (equalLettersIgnoringASCIICase(attrName, "expires"_s)) {
             if (!hasMaxAge) {
                 if (auto expiry = parseHTTPDate(attrValue))
@@ -122,14 +128,39 @@ std::optional<Cookie> parseSetCookie(const String& cookieString, const URL& orig
         } else if (equalLettersIgnoringASCIICase(attrName, "httponly"_s)) {
             httpOnly = true;
         } else if (equalLettersIgnoringASCIICase(attrName, "samesite"_s)) {
-            if (attrEquals == notFound || equalLettersIgnoringASCIICase(attrValue, "lax"_s))
+            if (attrEquals == notFound || equalLettersIgnoringASCIICase(attrValue, "lax"_s)) {
                 sameSite = Cookie::SameSitePolicy::Lax;
-            else if (equalLettersIgnoringASCIICase(attrValue, "strict"_s))
+                sameSiteExplicitNone = false;
+            } else if (equalLettersIgnoringASCIICase(attrValue, "strict"_s)) {
                 sameSite = Cookie::SameSitePolicy::Strict;
-            else if (equalLettersIgnoringASCIICase(attrValue, "none"_s))
+                sameSiteExplicitNone = false;
+            } else if (equalLettersIgnoringASCIICase(attrValue, "none"_s)) {
                 sameSite = Cookie::SameSitePolicy::None;
+                sameSiteExplicitNone = true;
+            }
         }
     }
+
+    // RFC 6265bis §5.7 steps 19-21. Prefix matching is case-insensitive
+    // for user agents (§5.4). Secure-context check is the https-origin
+    // check used elsewhere in this layer (no SecurityOrigin is available
+    // to this parser, only the origin URL).
+    bool isSecureOrigin = origin.protocolIs("https"_s);
+
+    // Step 19 applies to an explicit SameSite=None only: §5.7 step 17
+    // gives cookies without a valid SameSite attribute a distinct
+    // "Default" flag, which this Cookie representation folds into None.
+    if (sameSiteExplicitNone && !secure)
+        return std::nullopt;
+
+    if (name.startsWithIgnoringASCIICase("__Secure-"_s) && !(secure && isSecureOrigin))
+        return std::nullopt;
+
+    // Step 21: Secure, host-only (no Domain attribute), an explicit
+    // Path attribute, and path exactly "/".
+    if (name.startsWithIgnoringASCIICase("__Host-"_s)
+        && !(secure && isSecureOrigin && !hasDomainAttribute && hasPathAttribute && path == "/"_s))
+        return std::nullopt;
 
     Cookie cookie;
     cookie.name = name;

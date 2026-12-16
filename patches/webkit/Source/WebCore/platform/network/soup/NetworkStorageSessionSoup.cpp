@@ -234,6 +234,20 @@ void NetworkStorageSession::loadCookiesFromPersistentStorage()
         cookie.name = fields[5];
         cookie.value = fields[6];
         cookie.httpOnly = httpOnly;
+        // 8th column: SameSite value written by saveCookiesToPersistentStorage().
+        // Legacy 7-column lines (and unrecognized values) keep the Cookie
+        // default, SameSitePolicy::None, preserving pre-existing send behavior.
+        if (fields.size() >= 8) {
+            String sameSiteField = fields[7];
+            if (sameSiteField.endsWith('\r'))
+                sameSiteField = sameSiteField.left(sameSiteField.length() - 1);
+            if (equalLettersIgnoringASCIICase(sameSiteField, "Strict"_s))
+                cookie.sameSite = Cookie::SameSitePolicy::Strict;
+            else if (equalLettersIgnoringASCIICase(sameSiteField, "Lax"_s))
+                cookie.sameSite = Cookie::SameSitePolicy::Lax;
+            else
+                cookie.sameSite = Cookie::SameSitePolicy::None;
+        }
         cookie.created = now;
         if (expiresSeconds && *expiresSeconds > 0) {
             cookie.expires = static_cast<double>(*expiresSeconds) * 1000.0;
@@ -278,6 +292,18 @@ void NetworkStorageSession::saveCookiesToPersistentStorage() const
         builder.append(cookie.name);
         builder.append('\t');
         builder.append(cookie.value);
+        builder.append('\t');
+        switch (cookie.sameSite) {
+        case Cookie::SameSitePolicy::Strict:
+            builder.append("Strict"_s);
+            break;
+        case Cookie::SameSitePolicy::Lax:
+            builder.append("Lax"_s);
+            break;
+        case Cookie::SameSitePolicy::None:
+            builder.append("None"_s);
+            break;
+        }
         builder.append('\n');
     }
     CString utf8 = builder.toString().utf8();

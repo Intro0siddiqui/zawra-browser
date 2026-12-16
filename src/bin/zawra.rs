@@ -53,6 +53,13 @@ fn main() {
         if arg == "--import-cookies" {
             match raw_args.get(i + 1) {
                 Some(src) if !src.is_empty() => {
+                    // Validate now (fail fast) instead of booting the full
+                    // browser and only failing inside the UI shell.
+                    let normalized = src.trim().to_ascii_lowercase();
+                    if normalized != "brave" && normalized != "firefox" {
+                        eprintln!("[zawra] Error: unknown --import-cookies source '{src}' (expected brave or firefox)");
+                        std::process::exit(1);
+                    }
                     import_cookies = Some(src.clone());
                     i += 2;
                     continue;
@@ -66,6 +73,11 @@ fn main() {
         if let Some(src) = arg.strip_prefix("--import-cookies=") {
             if src.is_empty() {
                 eprintln!("[zawra] Error: --import-cookies requires a browser argument (e.g. brave or firefox)");
+                std::process::exit(1);
+            }
+            let normalized = src.trim().to_ascii_lowercase();
+            if normalized != "brave" && normalized != "firefox" {
+                eprintln!("[zawra] Error: unknown --import-cookies source '{src}' (expected brave or firefox)");
                 std::process::exit(1);
             }
             import_cookies = Some(src.to_string());

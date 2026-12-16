@@ -392,6 +392,36 @@ else
 fi
 
 # ------------------------------------------------------------------------------
+# 5d. Stage GStreamer plugins
+# ------------------------------------------------------------------------------
+# The bundle previously shipped GStreamer core libs via ldd but no plugins,
+# so HTML5 <audio>/<video> had no demuxers/decoders on plugin-less hosts.
+# Stage host plugins (except libsoup-dependent ones) into lib/gstreamer-1.0;
+# their library closure is collected in 6b below (tolerant: missing deps of
+# exotic plugins warn instead of failing packaging).
+GST_PLUGIN_DIR="${LIB_DIR}/gstreamer-1.0"
+mkdir -p "${GST_PLUGIN_DIR}"
+gst_plugin_count=0
+for gst_dir in /usr/lib/gstreamer-1.0 /usr/lib/x86_64-linux-gnu/gstreamer-1.0 /usr/libexec/gstreamer-1.0; do
+    [[ -d "${gst_dir}" ]] || continue
+    for plugin in "${gst_dir}"/*.so; do
+        [[ -e "${plugin}" ]] || continue
+        case "$(basename "${plugin}")" in
+            *soup*) continue ;;  # libsoup-based (souphttpsrc): keep soup out of bundle
+        esac
+        cp -f "${plugin}" "${GST_PLUGIN_DIR}/"
+        gst_plugin_count=$((gst_plugin_count + 1))
+    done
+    if [[ ${gst_plugin_count} -gt 0 ]]; then
+        break
+    fi
+done
+echo "    + lib/gstreamer-1.0/ (${gst_plugin_count} plugins)"
+if [[ ${gst_plugin_count} -eq 0 ]]; then
+    echo "Warning: no GStreamer plugins found on host; media playback will be unavailable in bundle" >&2
+fi
+
+# ------------------------------------------------------------------------------
 # 6. Collect all shared library dependencies via ldd (including glibc & loader)
 # ------------------------------------------------------------------------------
 echo "==> Resolving shared library dependencies via ldd..."
@@ -535,6 +565,25 @@ if [[ ${LDD_MISSING_COUNT} -gt 0 ]]; then
     exit 1
 fi
 
+# ------------------------------------------------------------------------------
+# 6b. Collect GStreamer plugin dependencies (tolerant)
+# ------------------------------------------------------------------------------
+# Plugins are dlopen'd by the registry at runtime, so ldd them explicitly.
+# Unlike the main traversal, a missing dep of an exotic plugin must not
+# fail packaging (that plugin simply won't load; core plugins resolve).
+if [[ -d "${GST_PLUGIN_DIR}" ]]; then
+    PLUGIN_MISSING_BEFORE=${LDD_MISSING_COUNT}
+    for plugin in "${GST_PLUGIN_DIR}"/*.so; do
+        [[ -e "${plugin}" ]] || continue
+        collect_ldd_deps "$(readlink -f "${plugin}")"
+    done
+    drain_ldd_queue
+    if [[ ${LDD_MISSING_COUNT} -gt ${PLUGIN_MISSING_BEFORE} ]]; then
+        echo "Warning: $((LDD_MISSING_COUNT - PLUGIN_MISSING_BEFORE)) unresolved plugin dependenc(ies); affected plugins will not load" >&2
+        LDD_MISSING_COUNT=${PLUGIN_MISSING_BEFORE}
+    fi
+fi
+
 # Verify libhajr_ffi.so is staged if bin/zawra has DT_NEEDED for it
 zawra_needs_hajr=0
 if command -v readelf >/dev/null 2>&1; then
@@ -613,6 +662,9 @@ if [[ -d "${BUNDLE_DIR}/share/icu" ]]; then
 fi
 if [[ -f "${BUNDLE_DIR}/share/wpe-webkit-2.0/inspector.gresource" ]]; then
     export WEBKIT_INSPECTOR_RESOURCES_PATH="${WEBKIT_INSPECTOR_RESOURCES_PATH:-${BUNDLE_DIR}/share/wpe-webkit-2.0}"
+fi
+if [[ -d "${BUNDLE_DIR}/lib/gstreamer-1.0" ]]; then
+    export GST_PLUGIN_PATH_1_0="${BUNDLE_DIR}/lib/gstreamer-1.0${GST_PLUGIN_PATH_1_0:+:${GST_PLUGIN_PATH_1_0}}"
 fi
 export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
 export WEBKIT_SKIA_ENABLE_CPU_RENDERING="${WEBKIT_SKIA_ENABLE_CPU_RENDERING:-1}"

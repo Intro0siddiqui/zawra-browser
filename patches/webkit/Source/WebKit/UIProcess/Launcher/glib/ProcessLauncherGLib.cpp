@@ -8,6 +8,7 @@
 #include <glib.h>
 #include <wtf/FileSystem.h>
 #include <wtf/RunLoop.h>
+#include <wtf/ThreadSafeWeakPtr.h>
 #include <wtf/UniStdExtras.h>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/glib/Sandbox.h>
@@ -30,6 +31,21 @@ extern "C" Zawra_Hajr_RingPair Z_Hajr_CreateRingPair(size_t size);
 
 namespace WebKit {
 
+namespace {
+
+// Heap context for the Hajr child watch installed in launchProcess().
+// Owned by GLib from g_child_watch_add() until the callback runs; the
+// callback is the sole owner that deletes it. The weak (not strong) ref
+// means the watch never extends the launcher's lifetime: if the launcher
+// is destroyed first, GLib has still reaped the child before invoking
+// the callback, and the callback simply frees this context.
+struct HajrChildWatchContext {
+    ThreadSafeWeakPtr<ProcessLauncher> launcher;
+    GPid pid { 0 };
+};
+
+} // namespace
+
 static bool isSandboxEnabled(const ProcessLauncher::LaunchOptions& launchOptions)
 {
 #if !USE(SYSTEM_MALLOC)
@@ -47,6 +63,7 @@ static bool isSandboxEnabled(const ProcessLauncher::LaunchOptions& launchOptions
 #include <sys/syscall.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -170,6 +187,34 @@ void ProcessLauncher::launchProcess()
     childPidFD = syscall(__NR_pidfd_open, m_processID, 0);
 #endif
 
+    if (m_processID > 0) {
+        // Bug #20: m_processID is Hajr's intermediate pidns supervisor, which
+        // exits (forwarding the real process's status) once its grandchild
+        // dies. Nothing reaped it, leaving a zombie under the UIProcess.
+        // Install the sole reaper for this PID: g_child_watch_add() waits
+        // for exactly this PID (per-PID source; cannot steal children owned
+        // by GSubprocess elsewhere) and removes itself after dispatch, so
+        // never g_source_remove() it -- removal would un-reap the child.
+        // Deliberately not removed in platformInvalidate() either: even if
+        // this launcher is destroyed first, the callback still runs, GLib
+        // has already reaped the child, and the weak ref fails to lock.
+        auto* watchContext = new HajrChildWatchContext { ThreadSafeWeakPtr { *this }, static_cast<GPid>(m_processID) };
+        g_child_watch_add(watchContext->pid, +[](GPid, gint status, gpointer userData) {
+            auto* context = static_cast<HajrChildWatchContext*>(userData);
+            // GLib waitpid()ed the child before dispatching us: the zombie
+            // is reaped here on every path (natural exit, crash, terminate).
+            if (RefPtr<ProcessLauncher> launcher = context->launcher.get()) {
+                if (launcher->processID() == context->pid)
+                    launcher->m_processID = 0;
+            }
+            if (WIFEXITED(status))
+                fprintf(stderr, "[HAJR-CONN] child watch: pid=%d exited status=%d\n", static_cast<int>(context->pid), WEXITSTATUS(status));
+            else if (WIFSIGNALED(status))
+                fprintf(stderr, "[HAJR-CONN] child watch: pid=%d killed by signal=%d\n", static_cast<int>(context->pid), WTERMSIG(status));
+            delete context;
+        }, watchContext);
+    }
+
     if (m_processID <= -1)
         g_error("Unable to spawn a new child process via Hajr");
 
@@ -206,6 +251,10 @@ void ProcessLauncher::terminateProcess()
     if (!m_processID)
         return;
 
+    // Signal only. Reaping is owned solely by the g_child_watch_add() in
+    // launchProcess(), which reaps asynchronously and clears m_processID
+    // when it fires; zeroing it here keeps a second terminateProcess() (or
+    // one racing an already-reaped PID) from signalling a recycled PID.
 #if USE(LIBWPE) && !ENABLE(BUBBLEWRAP_SANDBOX)
     if (ProcessProviderLibWPE::singleton().isEnabled())
         ProcessProviderLibWPE::singleton().kill(m_processID);
@@ -220,6 +269,10 @@ void ProcessLauncher::terminateProcess()
 
 void ProcessLauncher::platformInvalidate()
 {
+    // Deliberately empty: do not remove the child watch here. Its context
+    // holds only a ThreadSafeWeakPtr, so it stays valid (and keeps sole
+    // ownership of reaping m_processID) even after invalidation/destruction,
+    // and the GLib source removes itself once the child has been reaped.
 }
 
 } // namespace WebKit

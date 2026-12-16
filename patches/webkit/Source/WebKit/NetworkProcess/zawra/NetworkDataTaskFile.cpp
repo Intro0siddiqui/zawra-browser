@@ -181,6 +181,17 @@ void NetworkDataTaskFile::startFetch()
     GUniqueOutPtr<GError> error;
     GRefPtr<GFileInfo> info = adoptGRef(g_file_query_info(m_file.get(), "standard::type,standard::size", G_FILE_QUERY_INFO_NONE, m_cancellable.get(), &error.outPtr()));
     bool isDirectory = info && g_file_info_get_file_type(info.get()) == G_FILE_TYPE_DIRECTORY;
+    bool isRegularFile = info && g_file_info_get_file_type(info.get()) == G_FILE_TYPE_REGULAR;
+
+    // Reject FIFOs and other special files (devices, sockets) before
+    // g_file_read(): opening/reading them can block forever. A null info
+    // (e.g. missing file) keeps the existing error path below.
+    if (info && !isDirectory && !isRegularFile) {
+        RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }] {
+            finishWithErrorOnMainThread(ResourceError("WebKitNetworkError"_s, 0, firstRequest().url(), "Unsupported file type"_s));
+        });
+        return;
+    }
 
     if (info) {
         m_response.setURL(URL { firstRequest().url() });

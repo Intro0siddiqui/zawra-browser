@@ -514,6 +514,14 @@ bool WebSocketTask::processOneFrame()
         didFail("WebSocket protocol error: reserved bits set"_s);
         return false;
     }
+    if (masked) {
+        didFail("WebSocket protocol error: masked server frame"_s);
+        return false;
+    }
+    if (opcode >= 0x8 && payloadLength > 125) {
+        didFail("WebSocket protocol error: control frame payload too large"_s);
+        return false;
+    }
     if (payloadLength > 512ull * 1024 * 1024) {
         didFail("WebSocket protocol error: frame too large"_s);
         return false;
@@ -543,8 +551,13 @@ bool WebSocketTask::processOneFrame()
         String reason;
         if (payload.size() >= 2) {
             code = (static_cast<unsigned short>(payload[0]) << 8) | payload[1];
-            if (payload.size() > 2)
+            if (payload.size() > 2) {
                 reason = String::fromUTF8(std::span<const uint8_t>(payload.span().data() + 2, payload.size() - 2));
+                if (reason.isNull()) {
+                    didFail("WebSocket protocol error: invalid UTF-8 in close reason"_s);
+                    return false;
+                }
+            }
         }
         if (m_state == State::Open) {
             m_sentCloseCode = code;
@@ -590,9 +603,15 @@ bool WebSocketTask::processOneFrame()
     if (RefPtr channel = m_channel.get()) {
         if (g_cancellable_is_cancelled(m_cancellable.get()))
             return false;
-        if (opcode == 0x1)
-            channel->didReceiveText(String::fromUTF8(payload.span()));
-        else
+        if (opcode == 0x1) {
+            // Payload here is the completed (possibly reassembled) message.
+            String text = String::fromUTF8(payload.span());
+            if (text.isNull() && !payload.isEmpty()) {
+                didFail("WebSocket protocol error: invalid UTF-8 in text message"_s);
+                return false;
+            }
+            channel->didReceiveText(WTF::move(text));
+        } else
             channel->didReceiveBinaryData(payload.span());
     }
     return true;

@@ -3,10 +3,12 @@
 #include "NetworkDataTask.h"
 #include "NetworkLoadParameters.h"
 #include <WebCore/Credential.h>
+#include <WebCore/ResourceResponse.h>
 #include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <wtf/FileSystem.h>
 #include <wtf/HashMap.h>
 #include <wtf/RunLoop.h>
 #include <wtf/Threading.h>
@@ -15,6 +17,7 @@
 namespace WebKit {
 
 struct StreamContext;
+class Download;
 
 class NetworkDataTaskZNet final : public NetworkDataTask {
 public:
@@ -36,7 +39,15 @@ private:
     void invalidateAndCancel() override;
     NetworkDataTask::State state() const override;
 
+    void setPendingDownloadLocation(const String& filename, SandboxExtension::Handle&&, bool allowOverwrite) override;
+    String suggestedFilename() const override;
+
     void startFetch(uint64_t sessionId);
+    void completePolicyDecision(const std::shared_ptr<StreamContext>&, WebCore::PolicyAction);
+    bool beginDownloadOnMainThread();
+    void finishDownloadOnMainThread();
+    void finishDownloadWithErrorOnMainThread(WebCore::ResourceError&&);
+
     bool handleAuthenticationChallenge(std::shared_ptr<StreamContext> context, const WebCore::ResourceResponse& response, bool isProxy);
     void applyCredentialAndRetry(std::shared_ptr<StreamContext> context, const WebCore::Credential& credential, const String& scheme, const HashMap<String, String, ASCIICaseInsensitiveHash>& challengeParameters, bool isProxy);
 
@@ -48,6 +59,15 @@ private:
     std::shared_ptr<StreamContext> m_streamContext;
     WebCore::Credential m_initialCredential;
     int m_authAttemptCount { 0 };
+
+    // Download state. m_response is written by the fetch thread before the
+    // response is dispatched and read on the main thread (suggestedFilename /
+    // download conversion), mirroring NetworkDataTaskFile.
+    WebCore::ResourceResponse m_response;
+    bool m_allowOverwriteDownload { false };
+    bool m_isDownloadStarted { false };
+    RefPtr<Download> m_download;
+    FileSystem::FileHandle m_downloadDestinationFile;
 };
 
 } // namespace WebKit

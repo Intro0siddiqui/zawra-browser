@@ -141,7 +141,7 @@ pub const TabWebView = struct {
     toplevel: ?*anyopaque = null,
     child_surface: ?*anyopaque = null,
     subsurface: ?*anyopaque = null,
-    signal_handler_ids: [8]c_ulong = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+    signal_handler_ids: [10]c_ulong = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
     visible: bool = false,
     pending_first_commit: bool = false,
     has_loaded: bool = false,
@@ -430,6 +430,65 @@ fn onLoadFailed(
     return 0; // Return FALSE to allow default handling
 }
 
+// WebKitPolicyDecisionType values (WebKitWebView.h):
+// 0 = WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION
+// 1 = WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION
+// 2 = WEBKIT_POLICY_DECISION_TYPE_RESPONSE
+const WEBKIT_POLICY_DECISION_TYPE_RESPONSE: c_int = 2;
+
+fn lookupHttpHeader(headers: ?*anyopaque, name: [*:0]const u8) ?[*:0]const u8 {
+    const lookup = syms.g_hash_table_lookup orelse return null;
+    const value = lookup(headers, @ptrCast(name)) orelse return null;
+    return @ptrCast(value);
+}
+
+fn onDecidePolicy(
+    _: ?*anyopaque,
+    decision: ?*anyopaque,
+    decision_type: c_int,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    const dec = decision orelse return 0;
+    if (decision_type != WEBKIT_POLICY_DECISION_TYPE_RESPONSE) return 0;
+
+    // A Content-Disposition: attachment response corresponds to a download.
+    // Return FALSE otherwise so WebKit's default handler decides (use,
+    // ignore, or download for attachments it detects itself).
+    const get_response = syms.webkit_response_policy_decision_get_response orelse return 0;
+    const response = get_response(dec) orelse return 0;
+    const get_headers = syms.webkit_uri_response_get_http_headers orelse return 0;
+    const headers = get_headers(response) orelse return 0;
+    const disposition = lookupHttpHeader(headers, "Content-Disposition") orelse
+        lookupHttpHeader(headers, "content-disposition") orelse return 0;
+
+    const raw = std.mem.span(disposition);
+    const end = std.mem.indexOfScalar(u8, raw, ';') orelse raw.len;
+    const value = std.mem.trim(u8, raw[0..end], " \t");
+    if (!std.ascii.eqlIgnoreCase(value, "attachment")) return 0;
+
+    if (syms.webkit_policy_decision_download) |download| {
+        download(dec);
+        return 1;
+    }
+    return 0;
+}
+
+fn onAuthenticate(
+    _: ?*anyopaque,
+    request: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    const req = request orelse return 0;
+    // The shell has no credential prompt (headless or not). Decline the
+    // challenge so the 401/407 response proceeds to the page instead of
+    // leaving the network request stalled forever waiting for a decision.
+    if (syms.webkit_authentication_request_cancel) |cancel| {
+        cancel(req);
+        return 1;
+    }
+    return 0;
+}
+
 pub const MetadataCallback = *const fn (tab_id: u32, maybe_uri: ?[]const u8, maybe_title: ?[]const u8) void;
 var metadata_callback: ?MetadataCallback = null;
 
@@ -567,24 +626,37 @@ fn onDownloadDecideDestination(
     const downloads_dir_z = std.fmt.bufPrintZ(&dir_buf, "{s}", .{downloads_dir}) catch return 0;
 
     var dest_buf: [1024]u8 = undefined;
-    const dest_z = std.fmt.bufPrintZ(&dest_buf, "{s}/{s}", .{ downloads_dir_z, safe_name }) catch return 0;
+    var attempt: usize = 0;
+    while (attempt < 1000) : (attempt += 1) {
+        const dest_z = if (attempt == 0)
+            std.fmt.bufPrintZ(&dest_buf, "{s}/{s}", .{ downloads_dir_z, safe_name }) catch return 0
+        else
+            std.fmt.bufPrintZ(&dest_buf, "{s}/{s} ({d})", .{ downloads_dir_z, safe_name, attempt }) catch return 0;
 
-    if (syms.webkit_download_set_destination) |set_dest| {
-        set_dest(dl, dest_z.ptr);
-    }
+        // Never clobber an existing file: append " (1)", " (2)", ... until free.
+        if (zrt.fs.statPath(dest_z)) |_| {
+            continue;
+        } else |_| {}
 
-    if (download_callback) |cb| {
-        cb(DownloadEvent{
-            .id = @intFromPtr(dl),
-            .kind = .destination_decided,
-            .url = getDownloadUri(dl),
-            .filename = safe_name,
-            .dest_path = dest_z,
-            .received_bytes = if (syms.webkit_download_get_received_data_length) |f| f(dl) else 0,
-            .progress = if (syms.webkit_download_get_estimated_progress) |f| f(dl) else 0.0,
-        });
+        if (syms.webkit_download_set_destination) |set_dest| {
+            set_dest(dl, dest_z.ptr);
+        }
+
+        if (download_callback) |cb| {
+            const filename = if (std.mem.lastIndexOfScalar(u8, dest_z, '/')) |slash| dest_z[slash + 1 ..] else dest_z;
+            cb(DownloadEvent{
+                .id = @intFromPtr(dl),
+                .kind = .destination_decided,
+                .url = getDownloadUri(dl),
+                .filename = filename,
+                .dest_path = dest_z,
+                .received_bytes = if (syms.webkit_download_get_received_data_length) |f| f(dl) else 0,
+                .progress = if (syms.webkit_download_get_estimated_progress) |f| f(dl) else 0.0,
+            });
+        }
+        return 1;
     }
-    return 1;
+    return 0;
 }
 
 fn onDownloadReceivedData(
@@ -1312,7 +1384,12 @@ pub fn init(
         if (src.len < src_buf.len) {
             @memcpy(src_buf[0..src.len], src);
             src_buf[src.len] = 0;
-            _ = import_cookies_fn(&src_buf);
+            // Negative return codes signal failure; non-negative values are
+            // the number of cookies inserted.
+            const import_rc = import_cookies_fn(&src_buf);
+            if (import_rc < 0) {
+                std.debug.print("[ZAWRA-WPE] Cookie import from '{s}' failed (code {d})\n", .{ src, import_rc });
+            }
         }
     }
     std.debug.print("[ZAWRA-WPE] Shared WPEPlatform & WebKitWebContext initialized successfully\n", .{});
@@ -1676,7 +1753,7 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
         }
     }
 
-    var sig_ids: [8]c_ulong = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    var sig_ids: [10]c_ulong = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     if (syms.g_signal_connect_data) |connect_sig| {
         const ud: ?*anyopaque = @ptrFromInt(@as(usize, tab_id));
         sig_ids[0] = connect_sig(wv, "web-process-terminated", @ptrCast(&onWebProcessTerminated), ud, null, 0);
@@ -1687,6 +1764,8 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
         sig_ids[5] = connect_sig(wv, "notify::page-icons", @ptrCast(&onNotifyPageIcons), ud, null, 0);
         sig_ids[6] = connect_sig(wv, "create", @ptrCast(&onCreateNewView), ud, null, 0);
         sig_ids[7] = connect_sig(wv, "run-file-chooser", @ptrCast(&portal.onRunFileChooser), ud, null, 0);
+        sig_ids[8] = connect_sig(wv, "decide-policy", @ptrCast(&onDecidePolicy), ud, null, 0);
+        sig_ids[9] = connect_sig(wv, "authenticate", @ptrCast(&onAuthenticate), ud, null, 0);
     }
 
     if (!is_private and network_session == null) {
@@ -1777,7 +1856,7 @@ fn destroyTabViewSlot(tv: *TabWebView) void {
     if (!tv.in_use) return;
     const closed_id = tv.tab_id;
 
-    // 1. Disconnect all 8 WebKitWebView signals first so no callbacks fire during teardown
+    // 1. Disconnect all WebKitWebView signals first so no callbacks fire during teardown
     if (syms.g_signal_handler_disconnect) |disconnect_sig| {
         if (tv.web_view) |wv| {
             for (&tv.signal_handler_ids) |*id| {

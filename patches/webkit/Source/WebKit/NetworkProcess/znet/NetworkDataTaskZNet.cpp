@@ -2,7 +2,9 @@
 #include "NetworkDataTaskZNet.h"
 
 #include "AuthenticationManager.h"
+#include "Download.h"
 #include "NetworkLoadParameters.h"
+#include "NetworkProcess.h"
 #include "NetworkSession.h"
 #include "AuthenticationChallengeDisposition.h"
 #include "NetworkSessionZawra.h"
@@ -11,8 +13,10 @@
 #include <WebCore/Cookie.h>
 #include <WebCore/CookieJar.h>
 #include <WebCore/CredentialStorage.h>
+#include <WebCore/HTTPStatusCodes.h>
 #include <WebCore/ProtectionSpace.h>
 #include <WebCore/ZawraNetworkSession.h>
+#include <pal/text/TextEncoding.h>
 #include <gcrypt.h>
 #include <wtf/HexNumber.h>
 #include <wtf/text/Base64.h>
@@ -135,6 +139,11 @@ struct StreamContext : std::enable_shared_from_this<StreamContext> {
     ResourceRequest authRetryRequest;
     int authStatusCode { 0 };
     String authReasonPhrase;
+
+    // Download tracking: set on the main thread when the response policy is
+    // Download, read by the fetch thread after the policy semaphore.
+    std::atomic<bool> downloadStarted { false };
+    std::atomic<bool> downloadFailed { false };
 };
 
 static const char* inferSieveRequestType(const ResourceRequest& request)
@@ -349,6 +358,95 @@ void NetworkDataTaskZNet::invalidateAndCancel()
 NetworkDataTask::State NetworkDataTaskZNet::state() const
 {
     return m_state.load();
+}
+
+// Download support mirrors NetworkDataTaskFile (see its
+// setPendingDownloadLocation/suggestedFilename/beginDownloadOnMainThread).
+void NetworkDataTaskZNet::setPendingDownloadLocation(const String& filename, SandboxExtension::Handle&& sandboxExtensionHandle, bool allowOverwrite)
+{
+    NetworkDataTask::setPendingDownloadLocation(filename, WTF::move(sandboxExtensionHandle), allowOverwrite);
+    m_allowOverwriteDownload = allowOverwrite;
+}
+
+String NetworkDataTaskZNet::suggestedFilename() const
+{
+    if (!m_suggestedFilename.isEmpty())
+        return m_suggestedFilename;
+
+    String suggestedFilename = m_response.suggestedFilename();
+    if (!suggestedFilename.isEmpty())
+        return suggestedFilename;
+
+    return PAL::decodeURLEscapeSequences(m_response.url().lastPathComponent());
+}
+
+void NetworkDataTaskZNet::completePolicyDecision(const std::shared_ptr<StreamContext>& context, WebCore::PolicyAction action)
+{
+    if (context->cancelled.load() || isCancelled()) {
+        context->policyAction.store(WebCore::PolicyAction::Ignore);
+        context->policyDispatched.store(true);
+        context->policySemaphore.signal();
+        return;
+    }
+
+    if (action == WebCore::PolicyAction::Download) {
+        if (beginDownloadOnMainThread())
+            context->downloadStarted.store(true);
+        else
+            context->downloadFailed.store(true);
+    }
+
+    context->policyAction.store(action);
+    context->policyDispatched.store(true);
+    context->policySemaphore.signal();
+}
+
+bool NetworkDataTaskZNet::beginDownloadOnMainThread()
+{
+    ASSERT(isDownload());
+
+    if (m_response.httpStatusCode() >= httpStatus400BadRequest) {
+        if (RefPtr client = this->client())
+            client->didCompleteWithError(downloadNetworkError(m_response.url(), m_response.httpStatusText()));
+        m_state.store(State::Completed);
+        return false;
+    }
+
+    m_downloadDestinationFile = FileSystem::openFile(m_pendingDownloadLocation, FileSystem::FileOpenMode::Truncate, FileSystem::FileAccessPermission::All, { }, !m_allowOverwriteDownload);
+    if (!m_downloadDestinationFile) {
+        if (RefPtr client = this->client())
+            client->didCompleteWithError(downloadDestinationError(m_response, "Cannot write destination file."_s));
+        m_state.store(State::Completed);
+        return false;
+    }
+
+    auto& downloadManager = m_session->networkProcess().downloadManager();
+    Ref download = Download::create(downloadManager, *m_pendingDownloadID, *this, *m_session, suggestedFilename());
+    downloadManager.dataTaskBecameDownloadTask(*m_pendingDownloadID, download.copyRef());
+    download->didCreateDestination(m_pendingDownloadLocation);
+    m_download = download.ptr();
+    m_isDownloadStarted = true;
+    return true;
+}
+
+void NetworkDataTaskZNet::finishDownloadOnMainThread()
+{
+    if (m_state.load() == State::Completed)
+        return;
+    m_state.store(State::Completed);
+    m_downloadDestinationFile = { };
+    if (m_download)
+        m_download->didFinish();
+}
+
+void NetworkDataTaskZNet::finishDownloadWithErrorOnMainThread(WebCore::ResourceError&& error)
+{
+    if (m_state.load() == State::Completed)
+        return;
+    m_state.store(State::Completed);
+    m_downloadDestinationFile = { };
+    if (m_download)
+        m_download->didFail(error, { });
 }
 
 void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
@@ -593,6 +691,10 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             bool isRedirect = (status >= 300 && status < 400 && !location.isEmpty());
             auto isolatedLocation = WTF::move(location).isolatedCopy();
 
+            // Keep a copy for suggestedFilename() / download conversion, which
+            // the main thread may consult before the policy semaphore is signalled.
+            ctx->task->m_response = *response;
+
             // Drop ZNetFetcher stack references to shared StringImpls before dispatching response to main thread.
             contentType = { };
             location = { };
@@ -638,6 +740,29 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                     URL redirectURL = URL(ctx->task->firstRequest().url(), location);
                     if (!redirectURL.hasFragmentIdentifier() && ctx->task->firstRequest().url().hasFragmentIdentifier())
                         redirectURL.setFragmentIdentifier(ctx->task->firstRequest().url().fragmentIdentifier());
+
+                    // z-net only speaks HTTP(S). Forwarding a file:/data:/... Location
+                    // to willPerformHTTPRedirection makes the WebProcess navigate to a
+                    // local resource, which crashes reportLocalLoadFailed on a frame
+                    // without a document. Fail the load instead.
+                    if (!redirectURL.protocolIsInHTTPFamily()) {
+                        if (znetDebugEnabled())
+                            WTFLogAlways("NetworkDataTaskZNet: rejecting redirect to non-HTTP(S) URL %s", redirectURL.string().utf8().data());
+                        ResourceRequest rejectedRequest = ctx->task->firstRequest();
+                        rejectedRequest.setURL(WTF::move(redirectURL));
+                        ctx->policyAction.store(WebCore::PolicyAction::Ignore);
+                        ctx->policyDispatched.store(true);
+                        ctx->completedDispatched = true;
+                        ctx->policySemaphore.signal();
+                        RunLoop::mainSingleton().dispatch([protectedTask = Ref { ctx->task.get() }, rejectedRequest]() mutable {
+                            if (protectedTask->isCancelled())
+                                return;
+                            protectedTask->setCompleted();
+                            if (RefPtr client = protectedTask->client())
+                                client->didCompleteWithError(interruptedForPolicyChangeError(rejectedRequest));
+                        });
+                        return;
+                    }
 
                     ResourceRequest redirectRequest = ctx->task->firstRequest();
                     redirectRequest.setURL(WTF::move(redirectURL));
@@ -721,9 +846,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                 ctx->task->didReceiveResponse(WTF::move(*response), NegotiatedLegacyTLS::No, PrivateRelayed::No, std::nullopt, [ctx](WebCore::PolicyAction action) {
                     if (znetDebugEnabled())
                         WTFLogAlways("NetworkDataTaskZNet: didReceiveResponse callback action=%u", static_cast<unsigned>(action));
-                    ctx->policyAction.store(action);
-                    ctx->policyDispatched.store(true);
-                    ctx->policySemaphore.signal();
+                    ctx->task->completePolicyDecision(ctx, action);
                 });
             });
 
@@ -736,7 +859,32 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             auto* ctx = static_cast<StreamContext*>(userData);
             if (!ctx || ctx->cancelled.load() || ctx->task->isCancelled() || !chunk || chunkLen == 0)
                 return;
-            if (ctx->policyAction.load() != WebCore::PolicyAction::Use)
+
+            const auto action = ctx->policyAction.load();
+            if (action == WebCore::PolicyAction::Download) {
+                if (!ctx->downloadStarted.load())
+                    return;
+                auto written = ctx->task->m_downloadDestinationFile.write(std::span<const uint8_t>(chunk, chunkLen));
+                if (!written || *written != chunkLen) {
+                    ctx->cancelled.store(true);
+                    RunLoop::mainSingleton().dispatch([protectedTask = Ref { ctx->task.get() }] {
+                        if (protectedTask->m_download)
+                            protectedTask->m_download->didFail(downloadDestinationError(protectedTask->m_response, "Cannot write destination file."_s), { });
+                        protectedTask->m_downloadDestinationFile = { };
+                        protectedTask->setCompleted();
+                    });
+                    return;
+                }
+                RunLoop::mainSingleton().dispatch([protectedTask = Ref { ctx->task.get() }, writtenCount = *written] {
+                    if (protectedTask->isCancelled())
+                        return;
+                    if (protectedTask->m_download)
+                        protectedTask->m_download->didReceiveData(writtenCount, 0, 0);
+                });
+                return;
+            }
+
+            if (action != WebCore::PolicyAction::Use)
                 return;
 
             auto bodyData = SharedBuffer::create(std::span<const uint8_t>(chunk, chunkLen));
@@ -758,6 +906,16 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
 
             if (ctx->isRedirected || ctx->isAuthRetry || ctx->authRejected) {
                 // Intermediate redirect/auth complete; do not dispatch didCompleteWithError to client
+                return;
+            }
+
+            if (ctx->downloadFailed.load())
+                return;
+
+            if (ctx->downloadStarted.load()) {
+                RunLoop::mainSingleton().dispatch([protectedTask = Ref { ctx->task.get() }] {
+                    protectedTask->finishDownloadOnMainThread();
+                });
                 return;
             }
 
@@ -783,10 +941,16 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                 return true; // Stop reading 3xx body early and proceed to fetch the redirect target
             if (ctx->isAuthRetry || ctx->authRejected)
                 return true; // Stop reading body early and proceed with the authenticated retry
-            if (ctx->policyDispatched.load() && ctx->policyAction.load() != WebCore::PolicyAction::Use) {
-                if (znetDebugEnabled())
-                    WTFLogAlways("NetworkDataTaskZNet: isCancelled true: policyAction=%u", static_cast<unsigned>(ctx->policyAction.load()));
+            if (ctx->downloadFailed.load())
                 return true;
+            if (ctx->policyDispatched.load()) {
+                const auto action = ctx->policyAction.load();
+                // Download keeps reading: the body is written to the destination file.
+                if (action != WebCore::PolicyAction::Use && action != WebCore::PolicyAction::Download) {
+                    if (znetDebugEnabled())
+                        WTFLogAlways("NetworkDataTaskZNet: isCancelled true: policyAction=%u", static_cast<unsigned>(action));
+                    return true;
+                }
             }
             return false;
         };
@@ -882,11 +1046,18 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             break;
         }
 
-        if (!context->completedDispatched) {
+        if (!context->completedDispatched && !context->downloadFailed.load()) {
             context->completedDispatched = true;
             RunLoop::mainSingleton().dispatch([protectedTask = Ref { context->task.get() }, res]() mutable {
                 if (protectedTask->isCancelled())
                     return;
+                if (protectedTask->m_isDownloadStarted) {
+                    if (res == 0)
+                        protectedTask->finishDownloadOnMainThread();
+                    else
+                        protectedTask->finishDownloadWithErrorOnMainThread(ResourceError("z-net"_s, res, protectedTask->firstRequest().url(), makeString("Network request failed in z-net (code="_s, res, ')')));
+                    return;
+                }
                 protectedTask->setCompleted();
                 if (RefPtr client = protectedTask->client()) {
                     if (res == 0) {
@@ -1130,10 +1301,15 @@ bool NetworkDataTaskZNet::handleAuthenticationChallenge(std::shared_ptr<StreamCo
                     return;
                 }
 
-                if (disposition == AuthenticationChallengeDisposition::PerformDefaultHandling) {
-                    context->policyAction.store(WebCore::PolicyAction::Use);
-                    context->policyDispatched.store(true);
-                    context->policySemaphore.signal();
+                // PerformDefaultHandling (and Cancel: the shell has no credential
+                // prompt and cancels) must not stall the fetch thread. Surface the
+                // 401/407 response through the normal response path so its policy
+                // decision signals the semaphore.
+                if (disposition == AuthenticationChallengeDisposition::PerformDefaultHandling
+                    || disposition == AuthenticationChallengeDisposition::Cancel) {
+                    context->task->didReceiveResponse(ResourceResponse(responseCopy), NegotiatedLegacyTLS::No, PrivateRelayed::No, std::nullopt, [context](WebCore::PolicyAction action) {
+                        context->task->completePolicyDecision(context, action);
+                    });
                     return;
                 }
 

@@ -2050,7 +2050,13 @@ void FrameLoader::reportLocalLoadFailed(LocalFrame* frame, const String& url)
     if (!frame)
         return;
 
-    protect(frame->document())->addConsoleMessage(MessageSource::Security, MessageLevel::Error, makeString("Not allowed to load local resource: "_s, url));
+    // The frame may not have a document yet (or it may already be detached);
+    // there is nowhere to report the console message in that case.
+    RefPtr document = frame->document();
+    if (!document)
+        return;
+
+    protect(document)->addConsoleMessage(MessageSource::Security, MessageLevel::Error, makeString("Not allowed to load local resource: "_s, url));
 }
 
 void FrameLoader::reportBlockedLoadFailed(LocalFrame& frame, const URL& url)

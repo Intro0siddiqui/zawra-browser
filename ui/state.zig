@@ -1570,7 +1570,11 @@ pub const ShellState = struct {
 
         for (self.tabs.items) |tab| {
             if (tab.is_private) continue;
-            const raw_url = std.mem.trim(u8, tab.getUrl(), " \t\r\n");
+            const raw_url_trimmed = std.mem.trim(u8, tab.getUrl(), " \t\r\n");
+            // Never persist credentials embedded in the URL (session:open_tabs
+            // lands in BrowserDB). Fail closed on overflow: strip returns "".
+            var url_buf: [MAX_URL_LEN]u8 = undefined;
+            const raw_url = stripUrlUserinfo(raw_url_trimmed, &url_buf);
             if (raw_url.len == 0 or isStartPage(raw_url)) continue;
             if (std.mem.indexOfAny(u8, raw_url, "\t\r\n") != null) continue;
 

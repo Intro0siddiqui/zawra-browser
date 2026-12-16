@@ -418,7 +418,8 @@ fn onLoadFailed(
     if (findTabView(tab_id)) |tv| {
         tv.pending_first_commit = false;
     }
-    const uri_str = if (failing_uri) |u| std.mem.span(u) else "<unknown-uri>";
+    var uri_buf: [MAX_URL_LEN]u8 = undefined;
+    const uri_str = url_util.stripUrlUserinfo(if (failing_uri) |u| std.mem.span(u) else "<unknown-uri>", &uri_buf);
     const err_msg = if (gerror) |ge| if (ge.message) |m| std.mem.span(m) else "No error message" else "No GError info";
     const err_code = if (gerror) |ge| ge.code else 0;
 
@@ -1076,8 +1077,9 @@ fn onLoadChanged(
                 }
             }
         }
+        var perf_url_buf: [MAX_URL_LEN]u8 = undefined;
         std.debug.print("[PERF-NAV] {s} | started={d:.1}ms committed={d:.1}ms finished={d:.1}ms\n", .{
-            current_url, nav_started_ms, nav_committed_ms, nav_finished_ms,
+            url_util.stripUrlUserinfo(current_url, &perf_url_buf), nav_started_ms, nav_committed_ms, nav_finished_ms,
         });
         if (load_event == 3) {
             nav_t0_ns = 0;
@@ -2255,7 +2257,8 @@ pub fn loadUrl(url: []const u8) void {
     @memcpy(nav_url_buf[0..url.len], url);
     nav_url_len = url.len;
 
-    std.debug.print("[ZAWRA-WPE] Tab {d} loading URL: {s}\n", .{ tv.tab_id, buf[0..url.len] });
+    var load_url_buf: [MAX_URL_LEN]u8 = undefined;
+    std.debug.print("[ZAWRA-WPE] Tab {d} loading URL: {s}\n", .{ tv.tab_id, url_util.stripUrlUserinfo(buf[0..url.len], &load_url_buf) });
     load_fn(view, &buf);
 }
 

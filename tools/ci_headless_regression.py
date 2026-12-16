@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Zawra Browser Headless Release Regression Gate (r1-r16+ invariants).
+Zawra Browser Headless Release Regression Gate (r1-r18+ invariants).
 
 Zero external Python dependencies; runs against an extracted zawra-linux-x86_64
 bundle directory (containing run-zawra.sh, bin/, lib/, share/).
@@ -44,7 +44,7 @@ def run_zawra(run_sh, args, env_extra=None, unset_vars=None, timeout=25):
 
 
 def check_no_crash(out, label):
-    for marker in ("SIGSEGV", "SIGABRT", "SIGBUS", "SIGSYS", "panicked at"):
+    for marker in ("SIGSEGV", "SIGABRT", "SIGBUS", "SIGSYS", "panicked at", "terminated by signal"):
         assert marker not in out, f"{label}: found {marker} in output:\n{out[-800:]}"
 
 
@@ -87,6 +87,16 @@ def ws_send_frame(conn, op, pl):
     conn.sendall(bytes(f))
 
 
+def ws_send_frame_masked(conn, op, pl):
+    # Server-to-client frames MUST be unmasked (RFC 6455 §5.1); this helper
+    # deliberately violates that so a strict client has to reject it.
+    f = bytearray([0x80 | op, 0x80 | len(pl)])
+    mask = b"\x11\x22\x33\x44"
+    f.extend(mask)
+    f.extend(bytes(b ^ mask[i % 4] for i, b in enumerate(pl)))
+    conn.sendall(bytes(f))
+
+
 class TestServer:
     def __init__(self, payload_bytes):
         self.payload_bytes = payload_bytes
@@ -100,6 +110,8 @@ class TestServer:
         self.events = []
         self.ws_methods = []
         self.cookies_seen = []
+        self.hosts = {}
+        self.cookie_by_path = {}
         self.lock = threading.Lock()
         threading.Thread(target=self._loop, daemon=True).start()
 
@@ -133,6 +145,8 @@ class TestServer:
             }
             with self.lock:
                 self.paths.append(path)
+                self.hosts[path] = hdrs.get("host", "")
+                self.cookie_by_path[path] = hdrs.get("cookie", "")
 
             if path == "/ws-echo":
                 with self.lock:
@@ -179,11 +193,68 @@ ws.onerror = () => fetch("/ev?ws_err=1");
                 )
                 return
 
+            if path in ("/ws-masked", "/ws-badutf8", "/ws-bigping"):
+                key = hdrs.get("sec-websocket-key", "")
+                acc = base64.b64encode(
+                    hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                ).decode()
+                conn.sendall(
+                    f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode()
+                )
+                if path == "/ws-masked":
+                    ws_send_frame_masked(conn, 1, b"MASKED-FROM-SERVER")
+                elif path == "/ws-badutf8":
+                    ws_send_frame(conn, 1, b"\xff\xfe")
+                else:
+                    ws_send_frame(conn, 9, b"P" * 126)  # ping control frame > 125 bytes
+                    ws_send_frame(conn, 1, b"AFTER-PING")
+                try:
+                    ws_recv_frame(conn)
+                except Exception:
+                    pass
+                return
+
+            if path in ("/ws-masked.html", "/ws-badutf8.html", "/ws-bigping.html"):
+                ep = path[:-5]
+                tag = ep[1:].replace("-", "_")
+                html = f"""<!doctype html><html><body><script>
+const ws = new WebSocket("ws://" + location.host + "{ep}");
+let got = false;
+ws.onmessage = () => {{ got = true; }};
+ws.onclose = (e) => fetch("/ev?{tag}=" + e.code + "&msg=" + got);
+ws.onerror = () => {{}};
+</script></body></html>""".encode()
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
             if path.startswith("/long/"):
                 body = f"LEN={len(path)}".encode()
                 conn.sendall(
                     f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: {len(body)}\r\n\r\n".encode()
                     + body
+                )
+                return
+
+            if path == "/auth-basic":
+                conn.sendall(
+                    b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Basic realm=\"zawra\"\r\nContent-Type: text/html\r\nContent-Length: 18\r\n\r\n<title>401</title>"
+                )
+                return
+
+            if path == "/comp-chain.html":
+                html = b"""<!doctype html><html><body><script>
+(async () => {
+  const r = await fetch('/chained-gzip');
+  const t = await r.text();
+  await fetch('/ev?ep=/chained-gzip&len=' + t.length);
+})();
+</script></body></html>"""
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
                 )
                 return
 
@@ -335,6 +406,123 @@ ws.onerror = () => fetch("/ev?ws_err=1");
   })));
 })();
 </script></body></html>""".encode()
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
+            if path == "/cl-dup":
+                conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello")
+                return
+
+            if path == "/cl-conflict":
+                # Smuggling probe: conflicting Content-Length values must be
+                # rejected by the client, not silently resolved.
+                conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\nhello")
+                return
+
+            if path == "/chained-gzip":
+                c1 = zlib.compressobj(level=6, wbits=31)
+                inner = c1.compress(self.payload_bytes) + c1.flush()
+                c2 = zlib.compressobj(level=6, wbits=31)
+                outer = c2.compress(inner) + c2.flush()
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Encoding: gzip, gzip\r\nContent-Length: {len(outer)}\r\n\r\n".encode()
+                    + outer
+                )
+                return
+
+            if path == "/echo-request.html":
+                html = f"""<!doctype html><html><body><script>
+(async () => {{
+  const r = await fetch('/ev?hostseent=' + encodeURIComponent(location.host));
+  await r.text();
+}})();
+</script></body></html>""".encode()
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
+            if path == "/cookies2-write":
+                html = """<!doctype html><html><body><script>
+document.cookie = 'lax_c=LV; Path=/; SameSite=Lax';
+document.cookie = 'strict_c=SV; Path=/; SameSite=Strict';
+document.cookie = '__Secure-sec_c=SEC; Path=/; Secure';
+document.cookie = '__Host-host_c=HOST; Path=/; Secure';
+document.cookie = 'bad_none=BN; Path=/; SameSite=None';
+document.cookie = 'ok_none=ON; Path=/; SameSite=None; Secure';
+document.cookie = 'persist_c=PC; Path=/; Max-Age=3600';
+fetch('/ev?cw=' + encodeURIComponent(document.cookie));
+</script></body></html>""".encode()
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
+            if path == "/cookies2-read":
+                html = b"""<!doctype html><html><body><script>
+fetch('/ev?cr=' + encodeURIComponent(document.cookie));
+</script></body></html>"""
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
+            if path == "/download":
+                body = b"DOWNLOAD-PAYLOAD-123"
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=r15_dl.txt\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+                    + body
+                )
+                return
+
+            if path.startswith("/redir-file"):
+                conn.sendall(
+                    f"HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\n\r\n".encode()
+                )
+                return
+
+            if path.startswith("/idb-put"):
+                val = {"1": "one", "2": "two", "3": "three"}.get(path[-1], "?")
+                html = f"""<!doctype html><html><body><script>
+(async () => {{
+  const db = await new Promise((res, rej) => {{
+    const r = indexedDB.open('l0db', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv', {{keyPath: 'id'}});
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  }});
+  const tx = db.transaction('kv', 'readwrite');
+  tx.objectStore('kv').put({{id: 1, v: '{val}'}});
+  await new Promise(r => tx.oncomplete = r);
+  db.close();
+  await fetch('/ev?idbput={val}');
+}})();
+</script></body></html>""".encode()
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
+            if path == "/idb-get":
+                html = b"""<!doctype html><html><body><script>
+(async () => {
+  const db = await new Promise((res, rej) => {
+    const r = indexedDB.open('l0db', 1);
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+  const tx = db.transaction('kv', 'readonly');
+  const g = tx.objectStore('kv').get(1);
+  g.onsuccess = () => fetch('/ev?idbgot=' + g.result.v);
+})();
+</script></body></html>"""
                 conn.sendall(
                     f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
                     + html
@@ -602,6 +790,232 @@ def main():
                 assert rc_r == 0
 
         record("8. Auto-headless observers + file:// + loop/recursion resilience", test_observers_and_resilience)
+
+        # 9. Session cookies must not survive restart (RFC 6265 §5.3);
+        #    persistent (Max-Age) cookies must.
+        def test_session_cookies():
+            pdir = os.path.join(scratch, "sess")
+            with srv.lock:
+                srv.events.clear()
+            rc1, out1, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/persist-write"], {"ZAWRA_PROFILE_DIR": pdir})
+            check_no_crash(out1, "sess_w")
+            assert rc1 == 0
+            # persist-write sets jar_ok with Max-Age now; also set a pure session cookie via cookies2-write.
+            rc2, out2, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/cookies2-write"], {"ZAWRA_PROFILE_DIR": pdir})
+            check_no_crash(out2, "sess_w2")
+            assert rc2 == 0
+            with srv.lock:
+                srv.events.clear()
+                srv.cookie_by_path.clear()
+            rc3, out3, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/persist-read"], {"ZAWRA_PROFILE_DIR": pdir})
+            check_no_crash(out3, "sess_r")
+            assert rc3 == 0
+            seen = srv.cookie_by_path.get("/persist-read", "")
+            assert "jar_ok=r16_val" in seen, f"persistent cookie lost: {seen!r}"
+            for session_cookie in ("lax_c=", "strict_c=", "ok_none="):
+                assert session_cookie not in seen, f"session cookie survived restart: {session_cookie} in {seen!r}"
+
+        record("9. Session cookies dropped on restart, persistent kept", test_session_cookies)
+
+        # 10. Cookie prefixes + SameSite=None requires Secure (in-session).
+        def test_cookie_prefixes():
+            pdir = os.path.join(scratch, "prefix")
+            with srv.lock:
+                srv.events.clear()
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/cookies2-write"], {"ZAWRA_PROFILE_DIR": pdir})
+            check_no_crash(out, "prefix")
+            assert rc == 0
+            cw = [urllib.parse.unquote(e.split("cw=", 1)[1]) for e in srv.events if "cw=" in e]
+            assert cw, f"no cookie report: {srv.events}"
+            jar = cw[0]
+            # over plain http: __Secure-/__Host- must be rejected, SameSite=None
+            # without Secure rejected too.
+            assert "__Secure-" not in jar, f"__Secure- accepted over http: {jar}"
+            assert "__Host-" not in jar, f"__Host- accepted over http: {jar}"
+            assert "bad_none" not in jar, f"SameSite=None without Secure accepted: {jar}"
+
+        record("10. Cookie prefixes & SameSite=None on insecure origin", test_cookie_prefixes)
+
+        # 11. 401 Basic auth must not hang (r17 regression); completes within timeout.
+        def test_auth_no_hang():
+            rc, out, _ = run_zawra(
+                run_sh,
+                ["--headless", "--frames=60", f"http://127.0.0.1:{srv.port}/auth-basic"],
+                {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "auth")},
+                timeout=20,
+            )
+            check_no_crash(out, "auth")
+            assert rc == 0, f"auth navigation hung/failed rc={rc}"
+            assert "Frame loop finished" in out, "auth run did not reach frame loop end (hang?)"
+
+        record("11. 401 Basic auth does not hang headless", test_auth_no_hang)
+
+        # 12. 302 -> file:// must not crash any process.
+        def test_redirect_to_file():
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=60", f"http://127.0.0.1:{srv.port}/redir-file"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "redirfile")})
+            check_no_crash(out, "redirect_file")
+            assert rc == 0
+
+        record("12. 302 to file:// does not crash", test_redirect_to_file)
+
+        # 13. Duplicate identical Content-Length accepted; conflicting rejected.
+        def test_content_length():
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=60", f"http://127.0.0.1:{srv.port}/cl-dup"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "cldup")})
+            check_no_crash(out, "cl_dup")
+            assert rc == 0
+            rc2, out2, _ = run_zawra(run_sh, ["--headless", "--frames=60", f"http://127.0.0.1:{srv.port}/cl-conflict"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "clconf")})
+            check_no_crash(out2, "cl_conflict")
+            assert rc2 == 0
+            assert "hello" not in out2, f"conflicting Content-Length body was accepted: {out2[-300:]}"
+
+        record("13. Duplicate Content-Length: identical OK, conflict rejected", test_content_length)
+
+        # 14. Chained Content-Encoding decodes correctly.
+        def test_chained_encoding():
+            with srv.lock:
+                srv.events.clear()
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/comp-chain.html"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "chain")})
+            check_no_crash(out, "chained")
+            assert rc == 0
+            evs = list(srv.events)
+            assert f"/ev?ep=/chained-gzip&len={expected_js_chars}" in evs, f"chained gzip,gzip not decoded: {evs}"
+
+        record("14. Chained Content-Encoding (gzip, gzip)", test_chained_encoding)
+
+        # 15. Host header carries non-default port.
+        def test_host_header():
+            with srv.lock:
+                srv.hosts.clear()
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=60", f"http://127.0.0.1:{srv.port}/echo-request.html"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "host")})
+            check_no_crash(out, "host_header")
+            assert rc == 0
+            got = srv.hosts.get("/echo-request.html", "")
+            assert got == f"127.0.0.1:{srv.port}", f"Host header missing non-default port: {got!r}"
+
+        record("15. Host header includes non-default port", test_host_header)
+
+        # 16. FIFO file:// must not hang.
+        def test_fifo_no_hang():
+            fifo = os.path.join(scratch, "pipe.fifo")
+            os.mkfifo(fifo)
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=45", f"file://{fifo}"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "fifo")}, timeout=25)
+            check_no_crash(out, "fifo")
+            assert rc == 0, f"fifo hung/failed rc={rc}"
+            assert "Frame loop finished" in out
+
+        record("16. file:// FIFO does not hang", test_fifo_no_hang)
+
+        # 17. --width=0 / --height=0 must not SIGSEGV.
+        def test_zero_extent():
+            for args in (["--headless", "--width=0", "--frames=30", "about:blank"], ["--headless", "--height=0", "--frames=30", "about:blank"]):
+                rc, out, _ = run_zawra(run_sh, args, {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "zero")})
+                check_no_crash(out, f"zero_extent {args[1]}")
+            # --width=0 is rejected by the shell (non-zero exit allowed), but must not crash.
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--width=0", "--frames=30", "about:blank"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "zero")})
+            assert rc >= 0, "crash (signal) on zero width"
+
+        record("17. Zero width/height no SIGSEGV", test_zero_extent)
+
+        # 18. Credentials in URLs must not reach stderr or profile WALs.
+        def test_userinfo_not_logged():
+            pdir = os.path.join(scratch, "userinfo")
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=45", f"http://user:s3cretpw@127.0.0.1:{srv.port}/ev?x=1"], {"ZAWRA_PROFILE_DIR": pdir})
+            assert "s3cretpw" not in out, f"credentials leaked to output: {[l for l in out.splitlines() if 's3cretpw' in l][:3]}"
+            leaks = []
+            for base, _, files in os.walk(pdir):
+                for fn in files:
+                    fp = os.path.join(base, fn)
+                    try:
+                        with open(fp, "rb") as fh:
+                            if b"s3cretpw" in fh.read():
+                                leaks.append(fp)
+                    except OSError:
+                        pass
+            assert not leaks, f"credentials persisted in profile files: {leaks}"
+
+        record("18. URL credentials not in stderr/profile WALs", test_userinfo_not_logged)
+
+        # 19. Direct navigation to Content-Disposition attachment downloads.
+        def test_download():
+            dl_dir = os.path.join(scratch, "downloads")
+            os.makedirs(dl_dir, exist_ok=True)
+            # Downloads go to $XDG_DOWNLOAD_DIR/$HOME/Downloads (z-runtime dirs).
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/download"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "dl"), "XDG_DOWNLOAD_DIR": dl_dir})
+            check_no_crash(out, "download")
+            assert rc == 0
+            found = []
+            for base, _, files in os.walk(scratch):
+                for fn in files:
+                    if fn.startswith("r15_dl"):
+                        found.append(os.path.join(base, fn))
+            assert found, f"no downloaded file r15_dl* anywhere under {scratch}"
+            with open(found[0], "rb") as fh:
+                assert b"DOWNLOAD-PAYLOAD-123" in fh.read(), "downloaded content mismatch"
+
+        record("19. Content-Disposition attachment navigates to download", test_download)
+
+        # 20. Bundled GStreamer plugins present (media playback closure).
+        def test_gstreamer_plugins():
+            gst = os.path.join(root, "lib", "gstreamer-1.0")
+            assert os.path.isdir(gst), f"missing {gst}"
+            plugins = [p for p in os.listdir(gst) if p.endswith(".so")]
+            assert len(plugins) >= 20, f"only {len(plugins)} GStreamer plugins bundled"
+            assert not any("soup" in p for p in plugins), "libsoup-dependent plugin bundled"
+
+        record("20. GStreamer plugins bundled (>=20, no soup)", test_gstreamer_plugins)
+
+        # 21. WS strictness: masked server frames, invalid UTF-8, oversized ping.
+        def test_ws_strict():
+            for tag, page in (("ws_masked", "ws-masked"), ("ws_badutf8", "ws-badutf8"), ("ws_bigping", "ws-bigping")):
+                with srv.lock:
+                    srv.events.clear()
+                rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=120", f"http://127.0.0.1:{srv.port}/{page}.html"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, tag)})
+                check_no_crash(out, tag)
+                assert rc == 0
+                evs = [e for e in srv.events if e.startswith(f"/ev?{tag}=")]
+                assert evs, f"{tag}: no close report: {srv.events}"
+                code = int(evs[0].split("=")[1].split("&")[0])
+                assert code != 1000 and evs[0].endswith("msg=false"), f"{tag} not rejected: {evs[0]}"
+
+        record("21. WS rejects masked/UTF-8/oversized-ping frames", test_ws_strict)
+
+        # 22. IDB newest value must survive repeated cold restarts (L0 order).
+        def test_idb_restart_order():
+            pdir = os.path.join(scratch, "idb_restart")
+            for n, val in (("1", "one"), ("2", "two"), ("3", "three")):
+                with srv.lock:
+                    srv.events.clear()
+                rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/idb-put{n}"], {"ZAWRA_PROFILE_DIR": pdir})
+                check_no_crash(out, f"idb_put{n}")
+                assert rc == 0
+                assert f"/ev?idbput={val}" in srv.events, f"idb write {n} failed: {srv.events}"
+            with srv.lock:
+                srv.events.clear()
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/idb-get"], {"ZAWRA_PROFILE_DIR": pdir})
+            check_no_crash(out, "idb_get")
+            assert rc == 0
+            assert "/ev?idbgot=three" in srv.events, f"stale L0 value after restarts: {srv.events}"
+
+        record("22. IDB newest value wins across cold restarts", test_idb_restart_order)
+
+        # 23. Duplicate download filename must not overwrite an existing file.
+        def test_download_duplicate_name():
+            dl_dir = os.path.join(scratch, "downloads_dup")
+            os.makedirs(dl_dir, exist_ok=True)
+            existing = os.path.join(dl_dir, "r15_dl.txt")
+            with open(existing, "wb") as fh:
+                fh.write(b"PRE-EXISTING")
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/download"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "dl_dup"), "XDG_DOWNLOAD_DIR": dl_dir})
+            check_no_crash(out, "download_dup")
+            assert rc == 0
+            with open(existing, "rb") as fh:
+                assert fh.read() == b"PRE-EXISTING", "download overwrote existing file"
+            new = [f for f in os.listdir(dl_dir) if f.startswith("r15_dl") and f != "r15_dl.txt"]
+            assert new, f"no suffixed duplicate in {os.listdir(dl_dir)}"
+            with open(os.path.join(dl_dir, new[0]), "rb") as fh:
+                assert b"DOWNLOAD-PAYLOAD-123" in fh.read()
+
+        record("23. Duplicate download name gets (1) suffix", test_download_duplicate_name)
 
         print(f"\nALL {len(results)} REGRESSION GATES PASSED")
         return 0

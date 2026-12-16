@@ -112,6 +112,7 @@ class TestServer:
         self.cookies_seen = []
         self.hosts = {}
         self.cookie_by_path = {}
+        self.redirect_target = None
         self.lock = threading.Lock()
         threading.Thread(target=self._loop, daemon=True).start()
 
@@ -422,6 +423,21 @@ ws.onerror = () => {{}};
                 conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\nhello")
                 return
 
+            if path == "/cl.html":
+                html = b"""<!doctype html><html><body><script>
+(async () => {
+  try { const t = await (await fetch('/cl-dup')).text(); await fetch('/ev?cldup=' + t.length); }
+  catch (e) { await fetch('/ev?cldup=rejected'); }
+  try { const t = await (await fetch('/cl-conflict')).text(); await fetch('/ev?clconf=' + t.length); }
+  catch (e) { await fetch('/ev?clconf=rejected'); }
+})();
+</script></body></html>"""
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
             if path == "/chained-gzip":
                 c1 = zlib.compressobj(level=6, wbits=31)
                 inner = c1.compress(self.payload_bytes) + c1.flush()
@@ -482,8 +498,9 @@ fetch('/ev?cr=' + encodeURIComponent(document.cookie));
                 return
 
             if path.startswith("/redir-file"):
+                target = self.redirect_target or "file:///etc/passwd"
                 conn.sendall(
-                    f"HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\n\r\n".encode()
+                    f"HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n".encode()
                 )
                 return
 
@@ -833,6 +850,9 @@ def main():
             assert "__Secure-" not in jar, f"__Secure- accepted over http: {jar}"
             assert "__Host-" not in jar, f"__Host- accepted over http: {jar}"
             assert "bad_none" not in jar, f"SameSite=None without Secure accepted: {jar}"
+            # ...while the valid cookies must still be stored.
+            for good in ("lax_c=LV", "strict_c=SV", "persist_c=PC"):
+                assert good in jar, f"valid cookie {good} missing: {jar}"
 
         record("10. Cookie prefixes & SameSite=None on insecure origin", test_cookie_prefixes)
 
@@ -850,23 +870,31 @@ def main():
 
         record("11. 401 Basic auth does not hang headless", test_auth_no_hang)
 
-        # 12. 302 -> file:// must not crash any process.
+        # 12. 302 -> file:// must not crash and must not load the local file.
         def test_redirect_to_file():
+            target = os.path.join(scratch, "redir_target.html")
+            with open(target, "w") as f:
+                f.write(f"<!doctype html><script>fetch('http://127.0.0.1:{srv.port}/ev?redir_file=executed');</script>")
+            srv.redirect_target = "file://" + target
+            with srv.lock:
+                srv.events.clear()
             rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=60", f"http://127.0.0.1:{srv.port}/redir-file"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "redirfile")})
             check_no_crash(out, "redirect_file")
             assert rc == 0
+            assert not any(e.startswith("/ev?redir_file=") for e in srv.events), f"redirect to file:// was followed: {srv.events}"
 
-        record("12. 302 to file:// does not crash", test_redirect_to_file)
+        record("12. 302 to file:// does not crash or load", test_redirect_to_file)
 
         # 13. Duplicate identical Content-Length accepted; conflicting rejected.
         def test_content_length():
-            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=60", f"http://127.0.0.1:{srv.port}/cl-dup"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "cldup")})
-            check_no_crash(out, "cl_dup")
+            with srv.lock:
+                srv.events.clear()
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/cl.html"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "cl")})
+            check_no_crash(out, "cl")
             assert rc == 0
-            rc2, out2, _ = run_zawra(run_sh, ["--headless", "--frames=60", f"http://127.0.0.1:{srv.port}/cl-conflict"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "clconf")})
-            check_no_crash(out2, "cl_conflict")
-            assert rc2 == 0
-            assert "hello" not in out2, f"conflicting Content-Length body was accepted: {out2[-300:]}"
+            evs = list(srv.events)
+            assert "/ev?cldup=5" in evs, f"identical duplicate Content-Length not accepted: {evs}"
+            assert "/ev?clconf=rejected" in evs, f"conflicting Content-Length body was accepted: {evs}"
 
         record("13. Duplicate Content-Length: identical OK, conflict rejected", test_content_length)
 
@@ -905,16 +933,15 @@ def main():
 
         record("16. file:// FIFO does not hang", test_fifo_no_hang)
 
-        # 17. --width=0 / --height=0 must not SIGSEGV.
+        # 17. --width=0 / --height=0 / oversized extents must not SIGSEGV.
         def test_zero_extent():
-            for args in (["--headless", "--width=0", "--frames=30", "about:blank"], ["--headless", "--height=0", "--frames=30", "about:blank"]):
-                rc, out, _ = run_zawra(run_sh, args, {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "zero")})
-                check_no_crash(out, f"zero_extent {args[1]}")
-            # --width=0 is rejected by the shell (non-zero exit allowed), but must not crash.
-            rc, out, _ = run_zawra(run_sh, ["--headless", "--width=0", "--frames=30", "about:blank"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "zero")})
-            assert rc >= 0, "crash (signal) on zero width"
+            for flag in ("--width=0", "--height=0", "--width=16385", "--height=16385"):
+                rc, out, _ = run_zawra(run_sh, ["--headless", flag, "--frames=30", "about:blank"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "zero")})
+                check_no_crash(out, f"extent {flag}")
+                # Invalid extents are rejected by the shell (non-zero exit), never built.
+                assert rc != 0, f"{flag} was accepted (rc={rc})"
 
-        record("17. Zero width/height no SIGSEGV", test_zero_extent)
+        record("17. Zero/oversized width/height rejected, no SIGSEGV", test_zero_extent)
 
         # 18. Credentials in URLs must not reach stderr or profile WALs.
         def test_userinfo_not_logged():
@@ -961,8 +988,15 @@ def main():
             plugins = [p for p in os.listdir(gst) if p.endswith(".so")]
             assert len(plugins) >= 20, f"only {len(plugins)} GStreamer plugins bundled"
             assert not any("soup" in p for p in plugins), "libsoup-dependent plugin bundled"
+            with open(os.path.join(root, "run-zawra.sh")) as fh:
+                wrapper = fh.read()
+            assert "GST_PLUGIN_SYSTEM_PATH_1_0" in wrapper and "GST_PLUGIN_PATH_1_0" not in wrapper, \
+                "run-zawra.sh must override GST_PLUGIN_SYSTEM_PATH_1_0 (not GST_PLUGIN_PATH_1_0)"
+            plugin0 = os.path.join(gst, sorted(plugins)[0])
+            rp = subprocess.run(["readelf", "-d", plugin0], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            assert "$ORIGIN/.." in rp.stdout, f"plugin RPATH not patched: {rp.stdout}"
 
-        record("20. GStreamer plugins bundled (>=20, no soup)", test_gstreamer_plugins)
+        record("20. GStreamer plugins bundled (>=20, no soup, RPATH, system path)", test_gstreamer_plugins)
 
         # 21. WS strictness: masked server frames, invalid UTF-8, oversized ping.
         def test_ws_strict():
@@ -975,7 +1009,7 @@ def main():
                 evs = [e for e in srv.events if e.startswith(f"/ev?{tag}=")]
                 assert evs, f"{tag}: no close report: {srv.events}"
                 code = int(evs[0].split("=")[1].split("&")[0])
-                assert code != 1000 and evs[0].endswith("msg=false"), f"{tag} not rejected: {evs[0]}"
+                assert code in (1002, 1006, 1007) and evs[0].endswith("msg=false"), f"{tag} not rejected: {evs[0]}"
 
         record("21. WS rejects masked/UTF-8/oversized-ping frames", test_ws_strict)
 
@@ -1011,7 +1045,7 @@ def main():
             with open(existing, "rb") as fh:
                 assert fh.read() == b"PRE-EXISTING", "download overwrote existing file"
             new = [f for f in os.listdir(dl_dir) if f.startswith("r15_dl") and f != "r15_dl.txt"]
-            assert new, f"no suffixed duplicate in {os.listdir(dl_dir)}"
+            assert new == ["r15_dl.txt (1)"], f"expected exactly 'r15_dl.txt (1)', got {new}"
             with open(os.path.join(dl_dir, new[0]), "rb") as fh:
                 assert b"DOWNLOAD-PAYLOAD-123" in fh.read()
 

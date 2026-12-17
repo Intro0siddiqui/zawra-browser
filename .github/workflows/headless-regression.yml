@@ -1,13 +1,19 @@
 name: Headless Regression
 
-# Runs the r1-r19+ headless regression gates (tools/ci_headless_regression.py)
-# against the published testing bundle:
+# Runs the r1-r20+ headless regression gates (tools/ci_headless_regression.py)
+# against a published testing bundle:
 #   - automatically on every new testing-headless-* release
-#   - manually via workflow_dispatch (defaults to the workflow ref's tag
-#     target; pass an explicit tag to re-test any previous release)
+#   - on push/PR to development (against the newest testing-headless-* bundle,
+#     so gate changes are validated before the next bundle is cut)
+#   - manually via workflow_dispatch (pass an explicit tag to re-test any
+#     previous release)
 on:
   release:
     types: [published]
+  push:
+    branches: [ "development" ]
+  pull_request:
+    branches: [ "development" ]
   workflow_dispatch:
     inputs:
       tag:
@@ -22,6 +28,8 @@ jobs:
   headless-regression:
     if: >-
       github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push' ||
+      github.event_name == 'pull_request' ||
       startsWith(github.event.release.tag_name, 'testing-headless-')
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -48,7 +56,16 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          TAG="${INPUT_TAG:-$RELEASE_TAG}"
+          if [ -n "${INPUT_TAG:-}" ]; then
+            TAG="$INPUT_TAG"
+          elif [ -n "${RELEASE_TAG:-}" ]; then
+            TAG="$RELEASE_TAG"
+          else
+            # push/PR: test against the newest published testing bundle
+            TAG="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 30 \
+              --json tagName --jq '[.[].tagName | select(startswith("testing-headless-"))][0]')"
+          fi
+          test -n "$TAG" && test "$TAG" != "null" || { echo "No testing-headless-* release found to test against" >&2; exit 1; }
           echo "Testing release: $TAG"
           mkdir -p /tmp/zawra-rel
           gh release download "$TAG" \

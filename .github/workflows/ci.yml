@@ -65,6 +65,37 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  # ── Zig static rules (ui/, hajr, z-graphics) ──────────────────────────────────
+  zig-static-rules:
+    name: Zig Static Rules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: python3 tools/check_zig_rules.py
+
+  # ── ui/ Zig unit tests ────────────────────────────────────────────────────────
+  ui-zig-tests:
+    name: UI Zig Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Setup Zig 0.16.0
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      # Non-blocking for now: 2 pre-existing failures in keyboard-shortcut
+      # tests (Ctrl+1..9 tab switching, Ctrl++/Ctrl+-/Ctrl+0 zoom). Remove
+      # continue-on-error once those tests pass again.
+      - name: Run ui/ Zig tests
+        continue-on-error: true
+        run: |
+          cd ui
+          zig build test --summary all
+
   # ── cargo-fuzz (nightly only) ─────────────────────────────────────────────────
   fuzz:
     name: Fuzz (nightly)

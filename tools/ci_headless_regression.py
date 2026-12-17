@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Zawra Browser Headless Release Regression Gate (r1-r19+ invariants).
+Zawra Browser Headless Release Regression Gate (r1-r20+ invariants).
 
 Zero external Python dependencies; runs against an extracted zawra-linux-x86_64
 bundle directory (containing run-zawra.sh, bin/, lib/, share/).
@@ -11,7 +11,9 @@ Usage:
 
 import base64
 import hashlib
+import io
 import json
+import math
 import os
 import shutil
 import socket
@@ -22,6 +24,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import wave
 import zlib
 
 
@@ -112,7 +115,22 @@ class TestServer:
         self.cookies_seen = []
         self.hosts = {}
         self.cookie_by_path = {}
+        self.raw_lines = []
+        self.auth_by_path = {}
+        self.bodies = {}
         self.redirect_target = None
+        # 0.5s 8 kHz mono sine WAV, generated in pure Python (no fixture files,
+        # no gst-launch dependency on the CI runner).
+        _buf = io.BytesIO()
+        with wave.open(_buf, "wb") as _w:
+            _w.setnchannels(1)
+            _w.setsampwidth(2)
+            _w.setframerate(8000)
+            _w.writeframes(b"".join(
+                struct.pack("<h", int(12000 * math.sin(2 * math.pi * 440 * i / 8000)))
+                for i in range(4000)
+            ))
+        self.wav_bytes = _buf.getvalue()
         self.lock = threading.Lock()
         threading.Thread(target=self._loop, daemon=True).start()
 
@@ -144,10 +162,20 @@ class TestServer:
                 if ":" in line
                 for k, v in [line.split(":", 1)]
             }
+            _head_b, _sep, _body = req.partition(b"\r\n\r\n")
+            _clen = int(hdrs.get("content-length", "0") or 0)
+            while len(_body) < _clen:
+                _chunk = conn.recv(65536)
+                if not _chunk:
+                    break
+                _body += _chunk
             with self.lock:
                 self.paths.append(path)
+                self.raw_lines.append(lines[0] if lines else "")
                 self.hosts[path] = hdrs.get("host", "")
                 self.cookie_by_path[path] = hdrs.get("cookie", "")
+                self.auth_by_path[path] = hdrs.get("authorization", "")
+                self.bodies[path] = (method, _body.decode("latin1"))
 
             if path == "/ws-echo":
                 with self.lock:
@@ -542,6 +570,168 @@ fetch('http://127.0.0.1:{self.port}/echo?ss=cross')
                 html = b"""<!doctype html><html><body><script>
 fetch('/ev?ssdom=' + encodeURIComponent(document.cookie));
 </script></body></html>"""
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
+            if path == "/tone.wav":
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: audio/wav\r\n"
+                    b"Accept-Ranges: bytes\r\nContent-Length: " + str(len(self.wav_bytes)).encode() + b"\r\n\r\n" + self.wav_bytes
+                )
+                return
+
+            if path == "/av.html":
+                html = b"""<!doctype html><title>av</title>
+<audio id="a" src="/tone.wav"></audio>
+<video id="v" src="/tone.wav" muted></video>
+<script>
+a.addEventListener('loadedmetadata', () => fetch('/ev?avdur=' + a.duration.toFixed(1)));
+a.addEventListener('error', () => fetch('/ev?averr=1'));
+v.addEventListener('loadedmetadata', () => fetch('/ev?vdur=' + v.duration.toFixed(1)));
+v.addEventListener('error', () => fetch('/ev?verr=1'));
+</script>"""
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
+            if path == "/redir-chain":
+                conn.sendall(b"HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: /redir-chain2\r\nContent-Length: 0\r\n\r\n")
+                return
+
+            if path == "/redir-chain2":
+                conn.sendall(
+                    f"HTTP/1.1 301 Moved Permanently\r\nConnection: close\r\nLocation: http://127.0.0.1:{self.port}/redir-final\r\nContent-Length: 0\r\n\r\n".encode()
+                )
+                return
+
+            if path == "/redir-final":
+                html = b"<!doctype html><html><body><script>fetch('/ev?redirfinal=ok');</script></body></html>"
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
+            if path == "/postred.html":
+                html = b"""<!doctype html><html><body><script>
+(async () => {
+  try {
+    const r = await fetch('/p307', {method: 'POST', body: 'PAYLOAD307'});
+    fetch('/ev?postred=' + encodeURIComponent(await r.text()));
+  } catch (e) { fetch('/ev?postred_err=' + (e.name || String(e))); }
+})();
+</script></body></html>"""
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
+            if path == "/p307":
+                conn.sendall(b"HTTP/1.1 307 Temporary Redirect\r\nConnection: close\r\nLocation: /post-echo\r\nContent-Length: 0\r\n\r\n")
+                return
+
+            if path == "/post-echo":
+                m, b = self.bodies.get(path, ("?", ""))
+                body = f"method={m} body={b}".encode()
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: "
+                    + str(len(body)).encode() + b"\r\n\r\n" + body
+                )
+                return
+
+            if path == "/status.html":
+                html = b"""<!doctype html><html><body><script>
+(async () => {
+  const a = await fetch('/st201');
+  const b = await fetch('/st404');
+  const p = await (await fetch('/post-echo', {method: 'POST', body: 'directbody'})).text();
+  fetch('/ev?status=' + a.status + ':' + a.headers.get('x-zawra-test') + ':' + b.status
+        + '&post=' + encodeURIComponent(p));
+})();
+</script></body></html>"""
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
+            if path == "/st201":
+                conn.sendall(b"HTTP/1.1 201 Created\r\nConnection: close\r\nX-Zawra-Test: yes\r\nContent-Type: text/plain\r\nContent-Length: 7\r\n\r\ncreated")
+                return
+
+            if path == "/st404":
+                conn.sendall(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nnope")
+                return
+
+            if path == "/ck-write":
+                html = b"""<!doctype html><html><body><script>
+fetch('/ev?ckdom=' + encodeURIComponent(document.cookie));
+</script></body></html>"""
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\n"
+                    b"Set-Cookie: httponly_c=HV; HttpOnly; Max-Age=3600; Path=/\r\n"
+                    b"Set-Cookie: secure_c=SV; Secure; Max-Age=3600; Path=/\r\n"
+                    b"Set-Cookie: expired_c=EV; Expires=Wed, 01 Jan 1970 00:00:00 GMT; Path=/\r\n"
+                    b"Set-Cookie: del_c=DV; Max-Age=3600; Path=/\r\n"
+                    b"Set-Cookie: plain_c=PV; Max-Age=3600; Path=/\r\n"
+                    b"Content-Length: " + str(len(html)).encode() + b"\r\n\r\n" + html
+                )
+                return
+
+            if path == "/ck-del":
+                html = b"<!doctype html><html><body>delete</body></html>"
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\n"
+                    b"Set-Cookie: del_c=; Max-Age=0; Path=/\r\n"
+                    b"Content-Length: " + str(len(html)).encode() + b"\r\n\r\n" + html
+                )
+                return
+
+            if path == "/ck-read":
+                html = b"""<!doctype html><html><body><script>
+fetch('/ev?ckread=' + encodeURIComponent(document.cookie));
+</script></body></html>"""
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
+            if path == "/cors.html":
+                html = f"""<!doctype html><html><body><script>
+(async () => {{
+  try {{ await (await fetch('http://127.0.0.1:{self.port}/noacao')).text(); fetch('/ev?cors=accepted'); }}
+  catch (e) {{ fetch('/ev?cors=rejected:' + (e.name || 'err')); }}
+  try {{ await (await fetch('http://127.0.0.1:{self.port}/acao')).text(); fetch('/ev?corsacao=accepted'); }}
+  catch (e) {{ fetch('/ev?corsacao=rejected'); }}
+}})();
+</script></body></html>""".encode()
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
+            if path == "/noacao":
+                conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok")
+                return
+
+            if path == "/acao":
+                conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok")
+                return
+
+            if path == "/auth-echo-cred":
+                conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok")
+                return
+
+            if path.startswith("/hist.html"):
+                html = b"<!doctype html><html><head><title>histtoken-r19</title></head><body>history seed</body></html>"
                 conn.sendall(
                     f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
                     + html
@@ -1144,6 +1334,209 @@ def main():
                 f"document.cookie exposed SameSite-restricted cookie cross-site: {dom_cookie!r}"
 
         record("24. Cross-site SameSite=Strict/Lax enforced after restart", test_samesite_cross_site)
+
+
+        # 25. Media elements actually play headless (GStreamer decodes the WAV,
+        #     duration is reported, and the headless GL assertion from the
+        #     r18 re-test does not fire).
+        def test_media_playback():
+            with srv.lock:
+                srv.events.clear()
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=120", f"http://127.0.0.1:{srv.port}/av.html"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "av")})
+            check_no_crash(out, "media")
+            assert rc == 0
+            assert "gst_gl_display_egl_new_with_egl_display" not in out, \
+                "headless GStreamer GL assertion fired"
+            evs = list(srv.events)
+            assert "/ev?avdur=0.5" in evs, f"audio element did not load metadata: {evs}"
+            assert "/ev?vdur=0.5" in evs, f"video element did not load metadata: {evs}"
+
+        record("25. Media playback (audio+video WAV metadata, no GL assertion)", test_media_playback)
+
+        # 26. Redirects: multi-hop GET chain reaches the final page; a POST
+        #     answered with 307 preserves method and body across the redirect.
+        def test_redirects():
+            with srv.lock:
+                srv.events.clear()
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/redir-chain"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "redirchain")})
+            check_no_crash(out, "redir_chain")
+            assert rc == 0
+            assert "/ev?redirfinal=ok" in srv.events, f"redirect chain did not reach final page: {srv.events}"
+            with srv.lock:
+                srv.events.clear()
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/postred.html"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "postred")})
+            check_no_crash(out, "post307")
+            assert rc == 0
+            pr = [urllib.parse.unquote(e.split("postred=", 1)[1]) for e in srv.events if "postred=" in e]
+            assert pr and "method=POST" in pr[0] and "body=PAYLOAD307" in pr[0], f"307 did not preserve POST: {srv.events}"
+
+        record("26. Redirect chain + POST 307 preservation", test_redirects)
+
+        # 27. Response status codes and headers reach JS; POST bodies arrive
+        #     intact at the server.
+        def test_status_and_post():
+            with srv.lock:
+                srv.events.clear()
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/status.html"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "status")})
+            check_no_crash(out, "status")
+            assert rc == 0
+            evs = [e for e in srv.events if e.startswith("/ev?status=")]
+            assert evs, f"no status report: {srv.events}"
+            assert "status=201:yes:404" in evs[0], f"status/header mismatch: {evs[0]}"
+            assert "method%3DPOST" in evs[0] and "directbody" in evs[0], f"POST body lost: {evs[0]}"
+
+        record("27. Status codes, response headers, POST body", test_status_and_post)
+
+        # 28. Cookie attributes from Set-Cookie headers: HttpOnly hidden from
+        #     document.cookie but sent; Secure rejected over http; expired
+        #     rejected; Max-Age=0 deletes a previously stored cookie.
+        def test_cookie_header_attrs():
+            pdir = os.path.join(scratch, "ckattrs")
+            with srv.lock:
+                srv.events.clear()
+                srv.cookie_by_path.clear()
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/ck-write"], {"ZAWRA_PROFILE_DIR": pdir})
+            check_no_crash(out, "ck_write")
+            assert rc == 0
+            dom_evs = [e for e in srv.events if e.startswith("/ev?ckdom=")]
+            assert dom_evs, f"no DOM cookie report: {srv.events}"
+            dom = urllib.parse.unquote(dom_evs[0].split("ckdom=", 1)[1])
+            assert "plain_c=PV" in dom and "del_c=DV" in dom, f"expected cookies missing from DOM: {dom!r}"
+            for hidden in ("httponly_c", "secure_c", "expired_c"):
+                assert hidden not in dom, f"{hidden} leaked into document.cookie: {dom!r}"
+            hdr_key = next((k for k in srv.cookie_by_path if k.startswith("/ev?ckdom=")), "")
+            sent = srv.cookie_by_path.get(hdr_key, "")
+            assert "httponly_c=HV" in sent, f"HttpOnly cookie not sent: {sent!r}"
+            assert "secure_c" not in sent and "expired_c" not in sent, f"Secure/expired cookie sent over http: {sent!r}"
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=60", f"http://127.0.0.1:{srv.port}/ck-del"], {"ZAWRA_PROFILE_DIR": pdir})
+            check_no_crash(out, "ck_del")
+            assert rc == 0
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/ck-read"], {"ZAWRA_PROFILE_DIR": pdir})
+            check_no_crash(out, "ck_read")
+            assert rc == 0
+            sent = srv.cookie_by_path.get("/ck-read", "")
+            assert "del_c" not in sent, f"deleted cookie still sent: {sent!r}"
+            assert "plain_c=PV" in sent and "httponly_c=HV" in sent, f"surviving cookies lost: {sent!r}"
+
+        record("28. Cookie header attrs (HttpOnly/Secure/expired/expiry-delete)", test_cookie_header_attrs)
+
+        # 29. CORS: cross-origin fetch without ACAO is rejected; with
+        #     Access-Control-Allow-Origin: * it succeeds.
+        def test_cors():
+            with srv.lock:
+                srv.events.clear()
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=120", f"http://127.0.0.2:{srv.port}/cors.html"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "cors")})
+            check_no_crash(out, "cors")
+            assert rc == 0
+            evs = list(srv.events)
+            assert any(e.startswith("/ev?cors=rejected") for e in evs), f"no-ACAO fetch not rejected: {evs}"
+            assert "/ev?corsacao=accepted" in evs, f"ACAO fetch not accepted: {evs}"
+
+        record("29. CORS rejection without ACAO, acceptance with ACAO", test_cors)
+
+        # 30. Plain http via HTTP_PROXY uses absolute-form request targets.
+        def test_http_proxy():
+            with srv.lock:
+                srv.raw_lines.clear()
+            env = {
+                "ZAWRA_PROFILE_DIR": os.path.join(scratch, "proxy"),
+                "HTTP_PROXY": f"http://127.0.0.1:{srv.port}",
+                "http_proxy": f"http://127.0.0.1:{srv.port}",
+                "NO_PROXY": "",
+                "no_proxy": "",
+            }
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", "http://proxy-target.invalid/proxypath"], env)
+            check_no_crash(out, "proxy")
+            assert rc == 0
+            assert any(l.startswith("GET http://proxy-target.invalid/proxypath ") for l in srv.raw_lines),                 f"proxy request not absolute-form: {srv.raw_lines[:4]}"
+
+        record("30. HTTP_PROXY absolute-form requests", test_http_proxy)
+
+        # 31. CLI validation: bad --import-cookies values and unknown options
+        #     fail fast (non-zero, no crash); valid extents are accepted.
+        def test_cli_validation():
+            prof = {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "cli")}
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--import-cookies"], prof)
+            check_no_crash(out, "cli_missing_source")
+            assert rc != 0 and "--import-cookies requires a browser argument" in out, f"missing source rc={rc}: {out[:300]}"
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--import-cookies=chrome", "about:blank"], prof)
+            check_no_crash(out, "cli_bad_source")
+            assert rc != 0 and "unknown --import-cookies source 'chrome'" in out, f"bad source rc={rc}: {out[:300]}"
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--definitely-unknown-flag", "about:blank"], prof)
+            check_no_crash(out, "cli_unknown")
+            assert rc != 0 and "Unknown option: --definitely-unknown-flag" in out, f"unknown flag rc={rc}: {out[:300]}"
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--width=800", "--height=600", "--frames=30", "about:blank"], prof)
+            check_no_crash(out, "cli_valid_extent")
+            assert rc == 0, f"valid extent rejected rc={rc}"
+
+        record("31. CLI validation (--import-cookies, unknown flag, valid extent)", test_cli_validation)
+
+        # 32. URL userinfo becomes a preemptive Basic Authorization header and
+        #     is stripped from the request target sent on the wire.
+        def test_preemptive_basic_auth():
+            with srv.lock:
+                srv.auth_by_path.clear()
+                srv.raw_lines.clear()
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=60", f"http://user:pass@127.0.0.1:{srv.port}/auth-echo-cred"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "basicauth")})
+            check_no_crash(out, "basic_auth")
+            assert rc == 0
+            expected = "Basic " + base64.b64encode(b"user:pass").decode()
+            assert srv.auth_by_path.get("/auth-echo-cred") == expected, f"auth header mismatch: {srv.auth_by_path}"
+            assert not any("user:pass@" in l for l in srv.raw_lines), f"userinfo in request target: {srv.raw_lines[:3]}"
+
+        record("32. Preemptive Basic auth from URL userinfo (target stripped)", test_preemptive_basic_auth)
+
+        # 33. Visited pages are recorded in BrowserDB history and survive a
+        #     cold restart into the zawra://history internal page.
+        def test_history_persistence():
+            pdir = os.path.join(scratch, "hist")
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=60", f"http://127.0.0.1:{srv.port}/hist.html?histseed=r19hist"], {"ZAWRA_PROFILE_DIR": pdir})
+            check_no_crash(out, "hist_seed")
+            assert rc == 0
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=60", "zawra://history"], {"ZAWRA_PROFILE_DIR": pdir})
+            check_no_crash(out, "hist_page")
+            assert rc == 0
+            found = False
+            for base, _, files in os.walk(os.path.join(pdir, "zawra_db")):
+                for fn in files:
+                    if fn == "history.wal":
+                        try:
+                            with open(os.path.join(base, fn), "rb") as fh:
+                                if b"hist.html" in fh.read():
+                                    found = True
+                        except OSError:
+                            pass
+            assert found, "visited URL not found in BrowserDB history.wal after restart"
+
+        record("33. History recorded in BrowserDB across restart", test_history_persistence)
+
+        # 34. No auxiliary (WPE/zawra) processes referencing this bundle are
+        #     left running after a normal headless exit.
+        def test_no_orphans():
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=45", "about:blank"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "orphans")})
+            check_no_crash(out, "orphans")
+            assert rc == 0
+            needles = (os.path.join(root, "bin") + "/", os.path.join(root, "lib") + "/")
+            exclude = {os.getpid(), os.getppid()}
+            leftovers = []
+            for _ in range(25):
+                leftovers = []
+                for pid in os.listdir("/proc"):
+                    if not pid.isdigit() or int(pid) in exclude:
+                        continue
+                    try:
+                        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                            cmd = fh.read().replace(b"\0", b" ").decode("latin1")
+                    except OSError:
+                        continue
+                    if any(n in cmd for n in needles) and ("WPE" in cmd or "zawra" in cmd):
+                        leftovers.append((pid, cmd[:160]))
+                if not leftovers:
+                    break
+                time.sleep(0.2)
+            assert not leftovers, f"leftover bundle processes after exit: {leftovers}"
+
+        record("34. No orphan WPE/zawra processes after exit", test_no_orphans)
 
         print(f"\nALL {len(results)} REGRESSION GATES PASSED")
         return 0

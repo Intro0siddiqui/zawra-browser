@@ -233,7 +233,7 @@ void NetworkStorageSession::loadCookiesFromPersistentStorage()
         Cookie cookie;
         cookie.domain = normalizedCookieDomain(domainField);
         cookie.path = fields[2].isEmpty() ? "/"_s : fields[2];
-        cookie.secure = equalLettersIgnoringASCIICase(fields[3], "TRUE"_s);
+        cookie.secure = equalLettersIgnoringASCIICase(fields[3], "true"_s);
         cookie.name = fields[5];
         cookie.value = fields[6];
         cookie.httpOnly = httpOnly;
@@ -244,9 +244,13 @@ void NetworkStorageSession::loadCookiesFromPersistentStorage()
             String sameSiteField = fields[7];
             if (sameSiteField.endsWith('\r'))
                 sameSiteField = sameSiteField.left(sameSiteField.length() - 1);
-            if (equalLettersIgnoringASCIICase(sameSiteField, "Strict"_s))
+            // equalLettersIgnoringASCIICase requires a lowercase literal
+            // (it only lowercases the input string). CookieSoup.cpp parses
+            // "strict"/"lax"/"none"; keep the loader in the same form or
+            // persisted SameSite attributes silently reload as None.
+            if (equalLettersIgnoringASCIICase(sameSiteField, "strict"_s))
                 cookie.sameSite = Cookie::SameSitePolicy::Strict;
-            else if (equalLettersIgnoringASCIICase(sameSiteField, "Lax"_s))
+            else if (equalLettersIgnoringASCIICase(sameSiteField, "lax"_s))
                 cookie.sameSite = Cookie::SameSitePolicy::Lax;
             else
                 cookie.sameSite = Cookie::SameSitePolicy::None;
@@ -939,10 +943,9 @@ Vector<Cookie> NetworkStorageSession::domCookiesForHost(const URL& url)
 
 std::pair<String, bool> NetworkStorageSession::cookiesForDOM(const URL& firstParty, const SameSiteInfo& sameSiteInfo, const URL& url, std::optional<FrameIdentifier> frameID, std::optional<PageIdentifier> pageID, IncludeSecureCookies includeSecureCookies, ApplyTrackingPrevention applyTrackingPrevention, ShouldRelaxThirdPartyCookieBlocking relaxThirdPartyCookieBlocking, IsKnownCrossSiteTracker isKnownCrossSiteTracker) const
 {
-    String browserDbCookies = ZSB::getCookies(url);
-    if (!browserDbCookies.isEmpty())
-        return { browserDbCookies, false };
-
+    // Never serve document.cookie from the BrowserDB mirror: that string is
+    // raw stored Set-Cookie payloads and bypasses SameSite, expiry, path,
+    // Secure and HttpOnly gating. Always go through the gated jar lookup.
     return lookupCookiesHeaders(
         firstParty,
         sameSiteInfo,

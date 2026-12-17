@@ -1205,7 +1205,7 @@ static bool digestParametersSupported(const HashMap<String, String, ASCIICaseIns
     if (authParameter(parameters, "nonce"_s).isEmpty())
         return false;
     String algorithm = authParameter(parameters, "algorithm"_s, "MD5"_s);
-    if (!equalLettersIgnoringASCIICase(algorithm, "MD5"_s) && !equalLettersIgnoringASCIICase(algorithm, "MD5-sess"_s))
+    if (!equalLettersIgnoringASCIICase(algorithm, "md5"_s) && !equalLettersIgnoringASCIICase(algorithm, "md5-sess"_s))
         return false;
     String qop = authParameter(parameters, "qop"_s);
     if (!qop.isEmpty()) {
@@ -1366,7 +1366,7 @@ void NetworkDataTaskZNet::applyCredentialAndRetry(std::shared_ptr<StreamContext>
         String algorithm = authParameter(challengeParameters, "algorithm"_s, "MD5"_s);
         String qopParameter = authParameter(challengeParameters, "qop"_s);
         bool hasQop = !qopParameter.isEmpty();
-        bool isSessionAlgorithm = equalLettersIgnoringASCIICase(algorithm, "MD5-sess"_s);
+        bool isSessionAlgorithm = equalLettersIgnoringASCIICase(algorithm, "md5-sess"_s);
 
         if (nonce.isEmpty()) {
             finishRejected();
@@ -1402,7 +1402,7 @@ void NetworkDataTaskZNet::applyCredentialAndRetry(std::shared_ptr<StreamContext>
         builder.append("Digest username="_s, quoteAuthParameter(credential.user()), ", realm="_s, quoteAuthParameter(realm), ", nonce="_s, quoteAuthParameter(nonce), ", uri="_s, quoteAuthParameter(uri), ", response="_s, quoteAuthParameter(responseDigest));
         if (!opaque.isEmpty())
             builder.append(", opaque="_s, quoteAuthParameter(opaque));
-        if (!equalLettersIgnoringASCIICase(algorithm, "MD5"_s))
+        if (!equalLettersIgnoringASCIICase(algorithm, "md5"_s))
             builder.append(", algorithm="_s, algorithm);
         if (hasQop)
             builder.append(", qop=auth, nc=00000001, cnonce="_s, quoteAuthParameter(cnonce));

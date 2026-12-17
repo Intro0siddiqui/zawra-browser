@@ -606,6 +606,18 @@ fn getDownloadUri(download: ?*anyopaque) []const u8 {
     return "";
 }
 
+fn formatDownloadDestination(buf: []u8, dir: []const u8, name: []const u8, attempt: usize) ![:0]u8 {
+    if (attempt == 0)
+        return std.fmt.bufPrintZ(buf, "{s}/{s}", .{ dir, name });
+    // Insert the dedup suffix before the extension: same.txt -> "same (1).txt"
+    // (a leading dot is a hidden-file prefix, not an extension).
+    if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| {
+        if (dot > 0 and dot + 1 < name.len)
+            return std.fmt.bufPrintZ(buf, "{s}/{s} ({d}){s}", .{ dir, name[0..dot], attempt, name[dot..] });
+    }
+    return std.fmt.bufPrintZ(buf, "{s}/{s} ({d})", .{ dir, name, attempt });
+}
+
 fn onDownloadDecideDestination(
     download: ?*anyopaque,
     suggested_filename: ?[*:0]const u8,
@@ -630,12 +642,9 @@ fn onDownloadDecideDestination(
     var dest_buf: [1024]u8 = undefined;
     var attempt: usize = 0;
     while (attempt < 1000) : (attempt += 1) {
-        const dest_z = if (attempt == 0)
-            std.fmt.bufPrintZ(&dest_buf, "{s}/{s}", .{ downloads_dir_z, safe_name }) catch return 0
-        else
-            std.fmt.bufPrintZ(&dest_buf, "{s}/{s} ({d})", .{ downloads_dir_z, safe_name, attempt }) catch return 0;
+        const dest_z = formatDownloadDestination(&dest_buf, downloads_dir_z, safe_name, attempt) catch return 0;
 
-        // Never clobber an existing file: append " (1)", " (2)", ... until free.
+        // Never clobber an existing file: insert " (1)", " (2)", ... before the extension.
         if (zrt.fs.statPath(dest_z)) |_| {
             continue;
         } else |_| {}

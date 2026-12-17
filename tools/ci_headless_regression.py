@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Zawra Browser Headless Release Regression Gate (r1-r18+ invariants).
+Zawra Browser Headless Release Regression Gate (r1-r19+ invariants).
 
 Zero external Python dependencies; runs against an extracted zawra-linux-x86_64
 bundle directory (containing run-zawra.sh, bin/, lib/, share/).
@@ -102,7 +102,7 @@ class TestServer:
         self.payload_bytes = payload_bytes
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(("127.0.0.1", 0))
+        self.sock.bind(("0.0.0.0", 0))
         self.sock.listen(32)
         self.port = self.sock.getsockname()[1]
         self.stop = False
@@ -482,6 +482,65 @@ fetch('/ev?cw=' + encodeURIComponent(document.cookie));
             if path == "/cookies2-read":
                 html = b"""<!doctype html><html><body><script>
 fetch('/ev?cr=' + encodeURIComponent(document.cookie));
+</script></body></html>"""
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
+            if path == "/cache-secret":
+                body = b"<!doctype html><html><head><title>cache-secret</title></head><body>cacheable-response-body</body></html>"
+                resp = (
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\n"
+                    "Cache-Control: public, max-age=3600\r\n"
+                    "ETag: \"r19-cache-v1\"\r\n"
+                    "Last-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\n"
+                    f"Content-Length: {len(body)}\r\n\r\n"
+                ).encode() + body
+                conn.sendall(resp)
+                return
+
+            if path == "/ss-write":
+                html = b"""<!doctype html><html><body><script>
+fetch('/echo?ss=same').then(r => r.text()).then(t => fetch('/ev?ss_same=' + encodeURIComponent(t)));
+</script></body></html>"""
+                hdrs_out = (
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                    "Content-Type: text/html\r\n"
+                    "Set-Cookie: ss_strict=1; Max-Age=3600; Path=/; SameSite=Strict\r\n"
+                    "Set-Cookie: ss_lax=1; Max-Age=3600; Path=/; SameSite=Lax\r\n"
+                    "Set-Cookie: ss_default=1; Max-Age=3600; Path=/\r\n"
+                    f"Content-Length: {len(html)}\r\n\r\n"
+                ).encode()
+                conn.sendall(hdrs_out + html)
+                return
+
+            if path.startswith("/echo?ss="):
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n"
+                    b"Content-Type: text/plain\r\nContent-Length: 2\r\n\r\nok"
+                )
+                return
+
+            if path == "/ss-cross":
+                html = f"""<!doctype html><html><body>
+<iframe src="http://127.0.0.1:{self.port}/ss-frame"></iframe>
+<script>
+fetch('http://127.0.0.1:{self.port}/echo?ss=cross')
+  .then(r => r.text())
+  .then(t => fetch('/ev?ss_cross_done=' + encodeURIComponent(t)))
+  .catch(e => fetch('/ev?ss_cross_err=' + encodeURIComponent(e.name || String(e))));
+</script></body></html>""".encode()
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
+            if path == "/ss-frame":
+                html = b"""<!doctype html><html><body><script>
+fetch('/ev?ssdom=' + encodeURIComponent(document.cookie));
 </script></body></html>"""
                 conn.sendall(
                     f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
@@ -943,10 +1002,13 @@ def main():
 
         record("17. Zero/oversized width/height rejected, no SIGSEGV", test_zero_extent)
 
-        # 18. Credentials in URLs must not reach stderr or profile WALs.
+        # 18. Credentials in URLs must not reach stderr or profile files (WALs,
+        #     disk-cache records). The cacheable route exercises WebKitCache's
+        #     record key/header serialization path.
         def test_userinfo_not_logged():
             pdir = os.path.join(scratch, "userinfo")
-            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=45", f"http://user:s3cretpw@127.0.0.1:{srv.port}/ev?x=1"], {"ZAWRA_PROFILE_DIR": pdir})
+            rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=60", f"http://user:s3cretpw@127.0.0.1:{srv.port}/cache-secret"], {"ZAWRA_PROFILE_DIR": pdir})
+            check_no_crash(out, "userinfo")
             assert "s3cretpw" not in out, f"credentials leaked to output: {[l for l in out.splitlines() if 's3cretpw' in l][:3]}"
             leaks = []
             for base, _, files in os.walk(pdir):
@@ -960,7 +1022,7 @@ def main():
                         pass
             assert not leaks, f"credentials persisted in profile files: {leaks}"
 
-        record("18. URL credentials not in stderr/profile WALs", test_userinfo_not_logged)
+        record("18. URL credentials not in stderr/profile WALs/disk cache", test_userinfo_not_logged)
 
         # 19. Direct navigation to Content-Disposition attachment downloads.
         def test_download():
@@ -1044,11 +1106,44 @@ def main():
             with open(existing, "rb") as fh:
                 assert fh.read() == b"PRE-EXISTING", "download overwrote existing file"
             new = [f for f in os.listdir(dl_dir) if f.startswith("r15_dl") and f != "r15_dl.txt"]
-            assert new == ["r15_dl.txt (1)"], f"expected exactly 'r15_dl.txt (1)', got {new}"
+            assert new == ["r15_dl (1).txt"], f"expected exactly 'r15_dl (1).txt', got {new}"
             with open(os.path.join(dl_dir, new[0]), "rb") as fh:
                 assert b"DOWNLOAD-PAYLOAD-123" in fh.read()
 
-        record("23. Duplicate download name gets (1) suffix", test_download_duplicate_name)
+        record("23. Duplicate download name gets (1) suffix before extension", test_download_duplicate_name)
+
+
+        # 24. SameSite=Strict/Lax cookies must be enforced cross-site after a
+        #     cold restart (persisted-jar reload) and document.cookie must not
+        #     bypass SameSite gating in a cross-site iframe.
+        def test_samesite_cross_site():
+            pdir = os.path.join(scratch, "samesite")
+            with srv.lock:
+                srv.events.clear()
+                srv.cookie_by_path.clear()
+            rc1, out1, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/ss-write"], {"ZAWRA_PROFILE_DIR": pdir})
+            check_no_crash(out1, "samesite_write")
+            assert rc1 == 0
+            same = srv.cookie_by_path.get("/echo?ss=same", "")
+            for cookie in ("ss_strict=1", "ss_lax=1", "ss_default=1"):
+                assert cookie in same, f"same-site fetch missing {cookie}: {same!r}"
+            with srv.lock:
+                srv.events.clear()
+                srv.cookie_by_path.clear()
+            rc2, out2, _ = run_zawra(run_sh, ["--headless", "--frames=120", f"http://127.0.0.2:{srv.port}/ss-cross"], {"ZAWRA_PROFILE_DIR": pdir})
+            check_no_crash(out2, "samesite_cross")
+            assert rc2 == 0
+            cross = srv.cookie_by_path.get("/echo?ss=cross", "")
+            assert "ss_default=1" in cross, f"SameSite-unset cookie not sent cross-site: {cross!r}"
+            assert "ss_strict=1" not in cross, f"SameSite=Strict cookie sent cross-site: {cross!r}"
+            assert "ss_lax=1" not in cross, f"SameSite=Lax cookie sent cross-site: {cross!r}"
+            dom_events = [e for e in srv.events if e.startswith("/ev?ssdom=")]
+            assert dom_events, f"cross-site iframe did not report document.cookie: {srv.events}"
+            dom_cookie = urllib.parse.unquote(dom_events[0].split("ssdom=", 1)[1])
+            assert "ss_strict" not in dom_cookie and "ss_lax" not in dom_cookie, \
+                f"document.cookie exposed SameSite-restricted cookie cross-site: {dom_cookie!r}"
+
+        record("24. Cross-site SameSite=Strict/Lax enforced after restart", test_samesite_cross_site)
 
         print(f"\nALL {len(results)} REGRESSION GATES PASSED")
         return 0

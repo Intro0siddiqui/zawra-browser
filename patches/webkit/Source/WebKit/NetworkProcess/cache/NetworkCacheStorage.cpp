@@ -32,6 +32,7 @@
 #include "NetworkCacheFileSystem.h"
 #include "NetworkCacheIOChannel.h"
 #include "ZawraCacheBridge.h"
+#include "../../../WebCore/platform/network/zawra/ZawraUrlSanitizer.h"
 #include <mutex>
 #include <wtf/Condition.h>
 #include <wtf/CryptographicallyRandomNumber.h>
@@ -1049,6 +1050,25 @@ void Storage::dispatchWriteOperation(std::unique_ptr<WriteOperation> writeOperat
     addToRecordFilter(record.key);
 
     backgroundIOQueue().dispatch([this, protectedThis = Ref { *this }, identifier, record = crossThreadCopy(WTF::move(record)), storeBlobInMemoryCache = writeOperation.storeBlobInMemoryCache()]() mutable {
+        // The serialized record embeds the plaintext key (identifier URL) and
+        // the header (request/response URLs). Never write a record that would
+        // persist RFC 3986 userinfo credentials into
+        // cache/WebKitCache/.../Records/...; skip the write entirely (a cache
+        // miss is harmless).
+        auto stringHasUserinfo = [](const String& string) {
+            if (string.isEmpty())
+                return false;
+            CString utf8 = string.utf8();
+            return Zawra::containsUrlWithUserinfo(std::span { reinterpret_cast<const uint8_t*>(utf8.data()), utf8.length() });
+        };
+        if (stringHasUserinfo(record.key.identifier()) || stringHasUserinfo(record.key.partition()) || stringHasUserinfo(record.key.range())
+            || Zawra::containsUrlWithUserinfo(std::span { record.header.span().data(), record.header.size() })) {
+            RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, identifier]() mutable {
+                finishWriteOperationActivity(identifier);
+            });
+            return;
+        }
+
         auto recordDirectoryPath = recordDirectoryPathForKey(record.key);
         auto recordPath = recordPathForKey(record.key);
         FileSystem::makeAllDirectories(recordDirectoryPath);

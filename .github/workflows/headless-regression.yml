@@ -1,6 +1,6 @@
 name: Headless Regression
 
-# Runs the r1-r16+ headless regression gates (tools/ci_headless_regression.py)
+# Runs the r1-r19+ headless regression gates (tools/ci_headless_regression.py)
 # against the published testing bundle:
 #   - automatically on every new testing-headless-* release
 #   - manually via workflow_dispatch (defaults to the workflow ref's tag

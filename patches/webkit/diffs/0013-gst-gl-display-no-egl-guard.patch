@@ -8,7 +8,7 @@
 -        m_gstGLDisplay = adoptGRef(GST_GL_DISPLAY(gst_gl_display_egl_new_with_egl_display(eglDisplay())));
 +    if (!m_gstGLDisplay) {
 +        EGLDisplay eglDisplay = this->eglDisplay();
-+        if (eglDisplay == EGL_NO_DISPLAY) {
++        if (!eglDisplay) {
 +            // Headless/CPU-only mode has no EGL display. Passing EGL_NO_DISPLAY
 +            // to gst_gl_display_egl_new_with_egl_display() trips a GLib critical
 +            // assertion ('display != NULL'); report no GL display instead so
@@ -16,7 +16,7 @@
 +            GST_DEBUG("No EGL display; not creating a GStreamer GL display");
 +            return nullptr;
 +        }
-+        m_gstGLDisplay = adoptGRef(GST_GL_DISPLAY(gst_gl_display_egl_new_with_egl_display(display)));
++        m_gstGLDisplay = adoptGRef(GST_GL_DISPLAY(gst_gl_display_egl_new_with_egl_display(eglDisplay)));
 +    }
      GST_TRACE("Using GL display %" GST_PTR_FORMAT, m_gstGLDisplay.get());
      return m_gstGLDisplay.get();

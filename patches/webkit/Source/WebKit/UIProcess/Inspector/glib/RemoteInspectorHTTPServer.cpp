@@ -238,6 +238,16 @@ void RemoteInspectorHTTPServer::connectionMainLoop(GRefPtr<GSocketConnection>&& 
     GRefPtr<GInputStream> inputStream = GRefPtr<GInputStream>(g_io_stream_get_input_stream(G_IO_STREAM(connection)));
     GRefPtr<GOutputStream> outputStream = GRefPtr<GOutputStream>(g_io_stream_get_output_stream(G_IO_STREAM(connection)));
 
+    // Slowloris guard: the header read below is blocking, so bound how long a
+    // client may take to deliver a complete header block. Without this a
+    // peer that trickles bytes (or sends nothing) holds this connection
+    // thread forever; unbounded partial connections exhaust threads. The
+    // timeout is cleared once the header block arrives so long-lived
+    // WebSocket inspector connections are unaffected.
+    GSocket* socket = g_socket_connection_get_socket(connection);
+    if (socket)
+        g_socket_set_timeout(socket, 10);
+
     // Read the request headers (bounded).
     Vector<uint8_t> buffer;
     std::array<uint8_t, 8192> chunk;
@@ -257,6 +267,9 @@ void RemoteInspectorHTTPServer::connectionMainLoop(GRefPtr<GSocketConnection>&& 
             }
         }
     }
+
+    if (socket)
+        g_socket_set_timeout(socket, 0);
 
     String headerText = String::fromUTF8(buffer.span().subspan(0, headerEnd));
     Vector<uint8_t> leftover;

@@ -78,10 +78,6 @@ pub fn build(b: *std.Build) void {
     ui_mod.addImport("lib", zg_mod);
     ui_mod.addImport("zrt", zrt_mod);
     ui_mod.link_libc = true;
-    if (is_linux) {
-        ui_mod.linkSystemLibrary("wayland-client", .{});
-    }
-    ui_mod.addIncludePath(b.path("../dependencies/z-graphics/src/platform"));
 
     // Static library libzawra-ui.a
     const ui_lib = b.addLibrary(.{

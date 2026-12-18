@@ -16,9 +16,3 @@ name = "fuzz_http_parser"
 path = "fuzz_targets/fuzz_http_parser.rs"
 test = false
 doc = false
-
-[[bin]]
-name = "fuzz_url_normalise"
-path = "fuzz_targets/fuzz_url_normalise.rs"
-test = false
-doc = false

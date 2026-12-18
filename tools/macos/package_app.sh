@@ -54,13 +54,5 @@ echo "==> Installing bundle metadata..."
 cp "${REPO_ROOT}/resources/macos/Info.plist" "${CONTENTS_DIR}/Info.plist"
 echo -n "APPL????" > "${CONTENTS_DIR}/PkgInfo"
 
-# 5. Copy UI assets if available
-if [[ -f "${REPO_ROOT}/ui_shell.html" ]]; then
-    cp "${REPO_ROOT}/ui_shell.html" "${RESOURCES_DIR}/"
-fi
-if [[ -f "${REPO_ROOT}/ui_shell.css" ]]; then
-    cp "${REPO_ROOT}/ui_shell.css" "${RESOURCES_DIR}/"
-fi
-
 echo "==> Successfully created ${APP_BUNDLE}"
 echo "    Execute with: open ${APP_BUNDLE}"

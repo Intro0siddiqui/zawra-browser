@@ -3,87 +3,6 @@
 //! Tests the glue layer in isolation (no WPE required).
 //! Run with: `cargo test`
 
-// ── Address bar unit tests ────────────────────────────────────────────────────
-#[cfg(test)]
-mod address_bar_tests {
-    use zawra_browser::ui::address_bar::{normalise_url, AddressBar};
-
-    #[test]
-    fn test_normalise_already_https() {
-        assert_eq!(normalise_url("https://example.com"), "https://example.com");
-    }
-
-    #[test]
-    fn test_normalise_adds_https() {
-        assert_eq!(normalise_url("example.com"), "https://example.com");
-    }
-
-    #[test]
-    fn test_normalise_search_query() {
-        let url = normalise_url("zawra browser Rust");
-        assert!(url.starts_with("https://duckduckgo.com/?q="));
-    }
-
-    #[test]
-    fn test_address_bar_nav_history() {
-        let mut bar = AddressBar::new();
-        bar.on_navigation_start("https://a.com");
-        bar.on_navigation_start("https://b.com");
-        bar.on_navigation_start("https://c.com");
-
-        assert_eq!(bar.go_back(), Some("https://b.com".to_string()));
-        assert_eq!(bar.go_back(), Some("https://a.com".to_string()));
-        assert_eq!(bar.go_back(), None); // at start
-
-        assert_eq!(bar.go_forward(), Some("https://b.com".to_string()));
-    }
-
-    #[test]
-    fn test_address_bar_is_secure() {
-        let mut bar = AddressBar::new();
-        bar.on_navigation_start("http://insecure.com");
-        assert!(!bar.is_secure);
-
-        bar.on_navigation_start("https://secure.com");
-        assert!(bar.is_secure);
-    }
-}
-
-// ── Tab manager tests ─────────────────────────────────────────────────────────
-#[cfg(test)]
-mod tab_tests {
-    use zawra_browser::ui::tabs::TabManager;
-
-    #[test]
-    fn test_open_close_tab() {
-        let tm = TabManager::new();
-        let id = tm.open_tab("https://example.com");
-        assert_eq!(tm.tab_count(), 1);
-        assert!(tm.close_tab(id));
-        assert_eq!(tm.tab_count(), 0);
-    }
-
-    #[test]
-    fn test_active_tab_switches_on_close() {
-        let tm = TabManager::new();
-        let id1 = tm.open_tab("https://a.com");
-        let id2 = tm.open_tab("https://b.com");
-        assert_eq!(tm.active_tab_id(), Some(id2));
-        tm.close_tab(id2);
-        // After closing active tab, some other tab should be active
-        assert!(tm.active_tab_id().is_some());
-    }
-
-    #[test]
-    fn test_switch_tab() {
-        let tm = TabManager::new();
-        let id1 = tm.open_tab("https://a.com");
-        let id2 = tm.open_tab("https://b.com");
-        assert!(tm.switch_to(id1));
-        assert_eq!(tm.active_tab_id(), Some(id1));
-    }
-}
-
 // ── HTTP header parser tests ──────────────────────────────────────────────────
 #[cfg(test)]
 mod streaming_tests {
@@ -113,47 +32,6 @@ mod streaming_tests {
     #[test]
     fn test_incomplete_headers_returns_none() {
         assert!(parse_http_head(HTTP_INCOMPLETE).is_none());
-    }
-}
-
-// ── Base64 roundtrip test (storage module internal) ───────────────────────────
-#[cfg(test)]
-mod base64_tests {
-    /// Test base64 via the public Zawra_Storage_PutBlob/GetBlob round-trip.
-    /// We only test the URL-normalisation path here since the full FFI
-    /// storage round-trip requires an on-disk BrowserDB.
-    #[test]
-    fn test_url_normalise_file_scheme() {
-        use zawra_browser::ui::address_bar::normalise_url;
-        let result = normalise_url("file:///home/user/page.html");
-        assert_eq!(result, "file:///home/user/page.html");
-    }
-}
-
-// ── Window creation test (headless) ───────────────────────────────────────────
-#[cfg(test)]
-mod window_tests {
-    use zawra_browser::ui::window::{BrowserWindow, WindowConfig};
-
-    #[test]
-    fn test_headless_window() {
-        let config = WindowConfig {
-            title: "Test Window".to_string(),
-            width: 800,
-            height: 600,
-            resizable: true,
-        };
-        let win = BrowserWindow::new(config);
-        let headless_env = std::env::var("ZAWRA_HEADLESS").is_ok();
-        if headless_env {
-            assert!(win.is_headless());
-        } else {
-            // libgtk-4.so.1 may or may not be detected on the host
-            let _ = win.is_headless();
-        }
-        assert_eq!(win.size(), (800, 600));
-        win.show();
-        win.set_title("Test — Zawra");
     }
 }
 

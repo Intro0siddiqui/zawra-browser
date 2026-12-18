@@ -1778,6 +1778,28 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
                     set_console_fn(settings, 1);
                 }
             }
+            if (syms.webkit_settings_get_all_features) |get_all_features_fn| {
+                if (syms.webkit_feature_list_find) |find_feature_fn| {
+                    if (syms.webkit_settings_set_feature_enabled) |set_feature_enabled_fn| {
+                        if (get_all_features_fn()) |features| {
+                            defer if (syms.webkit_feature_list_unref) |unref_fn| unref_fn(features);
+                            const opfs_features = [_][*:0]const u8{
+                                "StorageAPI",
+                                "StorageAPIEstimate",
+                                "FileSystem",
+                                "FileSystemHandleSerialization",
+                                "FileSystemWritableStream",
+                                "AccessHandle",
+                            };
+                            for (opfs_features) |feature_id| {
+                                if (find_feature_fn(features, feature_id)) |feat| {
+                                    set_feature_enabled_fn(settings, feat, 1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

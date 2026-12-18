@@ -169,13 +169,15 @@ class TestServer:
                 if not _chunk:
                     break
                 _body += _chunk
+            _body = _body[:_clen]
+            _body_text = _body.decode("latin1")
             with self.lock:
                 self.paths.append(path)
                 self.raw_lines.append(lines[0] if lines else "")
                 self.hosts[path] = hdrs.get("host", "")
                 self.cookie_by_path[path] = hdrs.get("cookie", "")
                 self.auth_by_path[path] = hdrs.get("authorization", "")
-                self.bodies[path] = (method, _body.decode("latin1"))
+                self.bodies[path] = (method, _body_text)
 
             if path == "/ws-echo":
                 with self.lock:
@@ -585,13 +587,26 @@ fetch('/ev?ssdom=' + encodeURIComponent(document.cookie));
 
             if path == "/av.html":
                 html = b"""<!doctype html><title>av</title>
-<audio id="a" src="/tone.wav"></audio>
-<video id="v" src="/tone.wav" muted></video>
+<audio id="a"></audio>
+<video id="v" muted></video>
 <script>
-a.addEventListener('loadedmetadata', () => fetch('/ev?avdur=' + a.duration.toFixed(1)));
-a.addEventListener('error', () => fetch('/ev?averr=1'));
-v.addEventListener('loadedmetadata', () => fetch('/ev?vdur=' + v.duration.toFixed(1)));
-v.addEventListener('error', () => fetch('/ev?verr=1'));
+function wire(el, durKey, errKey) {
+  let done = false;
+  const report = () => {
+    if (done) return;
+    done = true;
+    fetch('/ev?' + durKey + '=' + el.duration.toFixed(1));
+  };
+  el.addEventListener('loadedmetadata', report);
+  el.addEventListener('error', () => fetch('/ev?' + errKey + '=1'));
+  return report;
+}
+const reportA = wire(a, 'avdur', 'averr');
+const reportV = wire(v, 'vdur', 'verr');
+a.src = '/tone.wav';
+v.src = '/tone.wav';
+if (a.readyState >= 1) reportA();
+if (v.readyState >= 1) reportV();
 </script>"""
                 conn.sendall(
                     f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
@@ -637,8 +652,7 @@ v.addEventListener('error', () => fetch('/ev?verr=1'));
                 return
 
             if path == "/post-echo":
-                m, b = self.bodies.get(path, ("?", ""))
-                body = f"method={m} body={b}".encode()
+                body = f"method={method} body={_body_text}".encode()
                 conn.sendall(
                     b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: "
                     + str(len(body)).encode() + b"\r\n\r\n" + body
@@ -1347,7 +1361,8 @@ def main():
             assert rc == 0
             assert "gst_gl_display_egl_new_with_egl_display" not in out, \
                 "headless GStreamer GL assertion fired"
-            evs = list(srv.events)
+            with srv.lock:
+                evs = list(srv.events)
             assert "/ev?avdur=0.5" in evs, f"audio element did not load metadata: {evs}"
             assert "/ev?vdur=0.5" in evs, f"video element did not load metadata: {evs}"
 
@@ -1361,14 +1376,18 @@ def main():
             rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/redir-chain"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "redirchain")})
             check_no_crash(out, "redir_chain")
             assert rc == 0
-            assert "/ev?redirfinal=ok" in srv.events, f"redirect chain did not reach final page: {srv.events}"
+            with srv.lock:
+                evs = list(srv.events)
+            assert "/ev?redirfinal=ok" in evs, f"redirect chain did not reach final page: {evs}"
             with srv.lock:
                 srv.events.clear()
             rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/postred.html"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "postred")})
             check_no_crash(out, "post307")
             assert rc == 0
-            pr = [urllib.parse.unquote(e.split("postred=", 1)[1]) for e in srv.events if "postred=" in e]
-            assert pr and "method=POST" in pr[0] and "body=PAYLOAD307" in pr[0], f"307 did not preserve POST: {srv.events}"
+            with srv.lock:
+                evs = list(srv.events)
+            pr = [urllib.parse.unquote(e.split("postred=", 1)[1]) for e in evs if "postred=" in e]
+            assert pr and "method=POST" in pr[0] and "body=PAYLOAD307" in pr[0], f"307 did not preserve POST: {evs}"
 
         record("26. Redirect chain + POST 307 preservation", test_redirects)
 
@@ -1380,8 +1399,10 @@ def main():
             rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/status.html"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "status")})
             check_no_crash(out, "status")
             assert rc == 0
-            evs = [e for e in srv.events if e.startswith("/ev?status=")]
-            assert evs, f"no status report: {srv.events}"
+            with srv.lock:
+                all_evs = list(srv.events)
+            evs = [e for e in all_evs if e.startswith("/ev?status=")]
+            assert evs, f"no status report: {all_evs}"
             assert "status=201:yes:404" in evs[0], f"status/header mismatch: {evs[0]}"
             assert "method%3DPOST" in evs[0] and "directbody" in evs[0], f"POST body lost: {evs[0]}"
 
@@ -1398,14 +1419,17 @@ def main():
             rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/ck-write"], {"ZAWRA_PROFILE_DIR": pdir})
             check_no_crash(out, "ck_write")
             assert rc == 0
-            dom_evs = [e for e in srv.events if e.startswith("/ev?ckdom=")]
-            assert dom_evs, f"no DOM cookie report: {srv.events}"
+            with srv.lock:
+                all_evs = list(srv.events)
+                cookies_snap = dict(srv.cookie_by_path)
+            dom_evs = [e for e in all_evs if e.startswith("/ev?ckdom=")]
+            assert dom_evs, f"no DOM cookie report: {all_evs}"
             dom = urllib.parse.unquote(dom_evs[0].split("ckdom=", 1)[1])
             assert "plain_c=PV" in dom and "del_c=DV" in dom, f"expected cookies missing from DOM: {dom!r}"
             for hidden in ("httponly_c", "secure_c", "expired_c"):
                 assert hidden not in dom, f"{hidden} leaked into document.cookie: {dom!r}"
-            hdr_key = next((k for k in srv.cookie_by_path if k.startswith("/ev?ckdom=")), "")
-            sent = srv.cookie_by_path.get(hdr_key, "")
+            hdr_key = next((k for k in cookies_snap if k.startswith("/ev?ckdom=")), "")
+            sent = cookies_snap.get(hdr_key, "")
             assert "httponly_c=HV" in sent, f"HttpOnly cookie not sent: {sent!r}"
             assert "secure_c" not in sent and "expired_c" not in sent, f"Secure/expired cookie sent over http: {sent!r}"
             rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=60", f"http://127.0.0.1:{srv.port}/ck-del"], {"ZAWRA_PROFILE_DIR": pdir})
@@ -1414,7 +1438,8 @@ def main():
             rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", f"http://127.0.0.1:{srv.port}/ck-read"], {"ZAWRA_PROFILE_DIR": pdir})
             check_no_crash(out, "ck_read")
             assert rc == 0
-            sent = srv.cookie_by_path.get("/ck-read", "")
+            with srv.lock:
+                sent = srv.cookie_by_path.get("/ck-read", "")
             assert "del_c" not in sent, f"deleted cookie still sent: {sent!r}"
             assert "plain_c=PV" in sent and "httponly_c=HV" in sent, f"surviving cookies lost: {sent!r}"
 
@@ -1428,7 +1453,8 @@ def main():
             rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=120", f"http://127.0.0.2:{srv.port}/cors.html"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "cors")})
             check_no_crash(out, "cors")
             assert rc == 0
-            evs = list(srv.events)
+            with srv.lock:
+                evs = list(srv.events)
             assert any(e.startswith("/ev?cors=rejected") for e in evs), f"no-ACAO fetch not rejected: {evs}"
             assert "/ev?corsacao=accepted" in evs, f"ACAO fetch not accepted: {evs}"
 
@@ -1448,7 +1474,10 @@ def main():
             rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=90", "http://proxy-target.invalid/proxypath"], env)
             check_no_crash(out, "proxy")
             assert rc == 0
-            assert any(l.startswith("GET http://proxy-target.invalid/proxypath ") for l in srv.raw_lines),                 f"proxy request not absolute-form: {srv.raw_lines[:4]}"
+            with srv.lock:
+                raw_lines = list(srv.raw_lines)
+            assert any(l.startswith("GET http://proxy-target.invalid/proxypath ") for l in raw_lines), \
+                f"proxy request not absolute-form: {raw_lines[:4]}"
 
         record("30. HTTP_PROXY absolute-form requests", test_http_proxy)
 
@@ -1481,8 +1510,11 @@ def main():
             check_no_crash(out, "basic_auth")
             assert rc == 0
             expected = "Basic " + base64.b64encode(b"user:pass").decode()
-            assert srv.auth_by_path.get("/auth-echo-cred") == expected, f"auth header mismatch: {srv.auth_by_path}"
-            assert not any("user:pass@" in l for l in srv.raw_lines), f"userinfo in request target: {srv.raw_lines[:3]}"
+            with srv.lock:
+                auth_snap = dict(srv.auth_by_path)
+                raw_lines = list(srv.raw_lines)
+            assert auth_snap.get("/auth-echo-cred") == expected, f"auth header mismatch: {auth_snap}"
+            assert not any("user:pass@" in l for l in raw_lines), f"userinfo in request target: {raw_lines[:3]}"
 
         record("32. Preemptive Basic auth from URL userinfo (target stripped)", test_preemptive_basic_auth)
 
@@ -1496,27 +1528,39 @@ def main():
             rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=60", "zawra://history"], {"ZAWRA_PROFILE_DIR": pdir})
             check_no_crash(out, "hist_page")
             assert rc == 0
+            assert "Frame loop finished" in out, "zawra://history did not finish frame loop"
+            db_dir = os.path.join(pdir, "zawra_db")
+            assert os.path.isdir(db_dir), f"missing BrowserDB dir: {db_dir}"
             found = False
-            for base, _, files in os.walk(os.path.join(pdir, "zawra_db")):
+            for base, _, files in os.walk(db_dir):
                 for fn in files:
-                    if fn == "history.wal":
-                        try:
-                            with open(os.path.join(base, fn), "rb") as fh:
-                                if b"hist.html" in fh.read():
-                                    found = True
-                        except OSError:
-                            pass
-            assert found, "visited URL not found in BrowserDB history.wal after restart"
+                    try:
+                        with open(os.path.join(base, fn), "rb") as fh:
+                            if b"hist.html" in fh.read():
+                                found = True
+                                break
+                    except OSError:
+                        pass
+                if found:
+                    break
+            assert found, "visited URL not found in BrowserDB files under zawra_db after restart"
 
         record("33. History recorded in BrowserDB across restart", test_history_persistence)
 
-        # 34. No auxiliary (WPE/zawra) processes referencing this bundle are
-        #     left running after a normal headless exit.
+        # 34. No auxiliary (WPE/zawra/hajr) processes referencing this bundle
+        #     are left running after a normal headless exit.
         def test_no_orphans():
             rc, out, _ = run_zawra(run_sh, ["--headless", "--frames=45", "about:blank"], {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "orphans")})
             check_no_crash(out, "orphans")
             assert rc == 0
-            needles = (os.path.join(root, "bin") + "/", os.path.join(root, "lib") + "/")
+            real_root = os.path.realpath(root)
+            real_root_prefix = real_root.rstrip("/") + "/"
+            needles = tuple(dict.fromkeys((
+                os.path.join(root, "bin") + "/",
+                os.path.join(root, "lib") + "/",
+                os.path.join(real_root, "bin") + "/",
+                os.path.join(real_root, "lib") + "/",
+            )))
             exclude = {os.getpid(), os.getppid()}
             leftovers = []
             for _ in range(25):
@@ -1528,15 +1572,23 @@ def main():
                         with open(f"/proc/{pid}/cmdline", "rb") as fh:
                             cmd = fh.read().replace(b"\0", b" ").decode("latin1")
                     except OSError:
+                        cmd = ""
+                    try:
+                        exe = os.readlink(f"/proc/{pid}/exe")
+                    except OSError:
+                        exe = ""
+                    if not cmd and not exe:
                         continue
-                    if any(n in cmd for n in needles) and ("WPE" in cmd or "zawra" in cmd):
-                        leftovers.append((pid, cmd[:160]))
+                    in_bundle = exe.startswith(real_root_prefix) or any(n in cmd for n in needles)
+                    target = f"{exe} {cmd}"
+                    if in_bundle and any(tok in target for tok in ("WPE", "zawra", "hajr")):
+                        leftovers.append((pid, exe, cmd[:160]))
                 if not leftovers:
                     break
                 time.sleep(0.2)
             assert not leftovers, f"leftover bundle processes after exit: {leftovers}"
 
-        record("34. No orphan WPE/zawra processes after exit", test_no_orphans)
+        record("34. No orphan WPE/zawra/hajr processes after exit", test_no_orphans)
 
         print(f"\nALL {len(results)} REGRESSION GATES PASSED")
         return 0

@@ -12,14 +12,24 @@ on:
     types: [published]
   push:
     branches: [ "development" ]
+    paths:
+      - 'tools/ci_headless_regression.py'
+      - '.github/workflows/headless-regression.yml'
   pull_request:
     branches: [ "development" ]
+    paths:
+      - 'tools/ci_headless_regression.py'
+      - '.github/workflows/headless-regression.yml'
   workflow_dispatch:
     inputs:
       tag:
         description: "Release tag to test (e.g. testing-headless-20261213-r16)"
         required: true
         type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -62,7 +72,7 @@ jobs:
             TAG="$RELEASE_TAG"
           else
             # push/PR: test against the newest published testing bundle
-            TAG="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 30 \
+            TAG="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 30 \
               --json tagName --jq '[.[].tagName | select(startswith("testing-headless-"))][0]')"
           fi
           test -n "$TAG" && test "$TAG" != "null" || { echo "No testing-headless-* release found to test against" >&2; exit 1; }

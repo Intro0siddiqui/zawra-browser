@@ -238,24 +238,32 @@ void RemoteInspectorHTTPServer::connectionMainLoop(GRefPtr<GSocketConnection>&& 
     GRefPtr<GInputStream> inputStream = GRefPtr<GInputStream>(g_io_stream_get_input_stream(G_IO_STREAM(connection)));
     GRefPtr<GOutputStream> outputStream = GRefPtr<GOutputStream>(g_io_stream_get_output_stream(G_IO_STREAM(connection)));
 
-    // Slowloris guard: the header read below is blocking, so bound how long a
-    // client may take to deliver a complete header block. Without this a
-    // peer that trickles bytes (or sends nothing) holds this connection
-    // thread forever; unbounded partial connections exhaust threads. The
-    // timeout is cleared once the header block arrives so long-lived
+    // Slowloris guard: the header read below is blocking, so bound the total
+    // monotonic time a client may take to deliver a complete header block.
+    // Without a total deadline, a peer that trickles bytes slowly would reset
+    // the per-read socket timeout indefinitely and exhaust connection threads.
+    // The timeout is cleared once the header block arrives so long-lived
     // WebSocket inspector connections are unaffected.
     GSocket* socket = g_socket_connection_get_socket(connection);
-    if (socket)
-        g_socket_set_timeout(socket, 10);
+    const gint64 headerDeadline = g_get_monotonic_time() + static_cast<gint64>(10) * G_USEC_PER_SEC;
 
-    // Read the request headers (bounded).
+    // Read the request headers (bounded in both size and total elapsed time).
     Vector<uint8_t> buffer;
     std::array<uint8_t, 8192> chunk;
     size_t headerEnd = notFound;
     while (headerEnd == notFound) {
+        gint64 remainingUsec = headerDeadline - g_get_monotonic_time();
+        if (remainingUsec <= 0)
+            return;
+        if (socket) {
+            guint remainingSeconds = static_cast<guint>((remainingUsec + G_USEC_PER_SEC - 1) / G_USEC_PER_SEC);
+            g_socket_set_timeout(socket, remainingSeconds ? remainingSeconds : 1);
+        }
         GUniqueOutPtr<GError> error;
         gssize bytesRead = g_input_stream_read(inputStream.get(), chunk.data(), chunk.size(), nullptr, &error.outPtr());
         if (bytesRead <= 0)
+            return;
+        if (g_get_monotonic_time() > headerDeadline)
             return;
         buffer.append(std::span<const uint8_t>(chunk.data(), static_cast<size_t>(bytesRead)));
         if (buffer.size() > 64 * 1024)

@@ -124,19 +124,19 @@ struct StreamContext : std::enable_shared_from_this<StreamContext> {
     Ref<NetworkDataTaskZNet> task;
     std::atomic<bool> cancelled { false };
     bool responseDispatched { false };
-    bool completedDispatched { false };
+    std::atomic<bool> completedDispatched { false };
     WTF::BinarySemaphore policySemaphore;
     std::atomic<WebCore::PolicyAction> policyAction { WebCore::PolicyAction::Ignore };
     std::atomic<bool> policyDispatched { false };
 
     // Redirection tracking
-    bool isRedirected { false };
+    std::atomic<bool> isRedirected { false };
     ResourceRequest redirectRequest;
-    bool redirectRejected { false };
+    std::atomic<bool> redirectRejected { false };
 
     // Authentication retry tracking
-    bool isAuthRetry { false };
-    bool authRejected { false };
+    std::atomic<bool> isAuthRetry { false };
+    std::atomic<bool> authRejected { false };
     ResourceRequest authRetryRequest;
     int authStatusCode { 0 };
     String authReasonPhrase;
@@ -703,7 +703,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             RunLoop::mainSingleton().dispatch([ctx, response = WTF::move(response), isRedirect, location = WTF::move(isolatedLocation), setCookieHeaders = WTF::move(setCookieHeaders)]() mutable {
                 if (ctx->cancelled.load() || ctx->task->isCancelled()) {
                     if (isRedirect)
-                        ctx->redirectRejected = true;
+                        ctx->redirectRejected.store(true);
                     ctx->policyAction.store(WebCore::PolicyAction::Ignore);
                     ctx->policyDispatched.store(true);
                     ctx->policySemaphore.signal();
@@ -793,7 +793,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                         client->willPerformHTTPRedirection(WTF::move(*response), WTF::move(redirectRequest), [ctx](ResourceRequest&& newRequest) {
                             if (!ctx->cancelled.load() && !ctx->task->isCancelled()) {
                                 if (newRequest.isNull()) {
-                                    ctx->redirectRejected = true;
+                                    ctx->redirectRejected.store(true);
                                 } else {
                                     // Re-query WebKit's NetworkStorageSession for the redirect target URL on the main thread
                                     // after Set-Cookie headers from the 3xx response have been synchronized.
@@ -823,18 +823,18 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                                     else
                                         newRequest.removeHTTPHeaderField(HTTPHeaderName::Cookie);
 
-                                    ctx->isRedirected = true;
+                                    ctx->isRedirected.store(true);
                                     ctx->redirectRequest = WTF::move(newRequest);
                                 }
                             } else {
-                                ctx->redirectRejected = true;
+                                ctx->redirectRejected.store(true);
                             }
                             ctx->policyAction.store(WebCore::PolicyAction::Ignore);
                             ctx->policyDispatched.store(true);
                             ctx->policySemaphore.signal();
                         });
                     } else {
-                        ctx->redirectRejected = true;
+                        ctx->redirectRejected.store(true);
                         ctx->policyAction.store(WebCore::PolicyAction::Ignore);
                         ctx->policyDispatched.store(true);
                         ctx->policySemaphore.signal();
@@ -900,11 +900,10 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             if (znetDebugEnabled())
                 WTFLogAlways("NetworkDataTaskZNet: onCompleteCallback");
             auto* ctx = static_cast<StreamContext*>(userData);
-            if (!ctx || ctx->completedDispatched)
+            if (!ctx || ctx->completedDispatched.exchange(true))
                 return;
-            ctx->completedDispatched = true;
 
-            if (ctx->isRedirected || ctx->isAuthRetry || ctx->authRejected) {
+            if (ctx->isRedirected.load() || ctx->redirectRejected.load() || ctx->isAuthRetry.load() || ctx->authRejected.load()) {
                 // Intermediate redirect/auth complete; do not dispatch didCompleteWithError to client
                 return;
             }
@@ -937,9 +936,9 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                     WTFLogAlways("NetworkDataTaskZNet: isCancelled true: task->isCancelled()");
                 return true;
             }
-            if (ctx->isRedirected)
-                return true; // Stop reading 3xx body early and proceed to fetch the redirect target
-            if (ctx->isAuthRetry || ctx->authRejected)
+            if (ctx->isRedirected.load() || ctx->redirectRejected.load())
+                return true; // Stop reading 3xx body early and proceed to fetch or abort the redirect
+            if (ctx->isAuthRetry.load() || ctx->authRejected.load())
                 return true; // Stop reading body early and proceed with the authenticated retry
             if (ctx->downloadFailed.load())
                 return true;
@@ -993,11 +992,12 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             break;
         }
 
-        if (context->isRedirected) {
-            if (context->redirectRejected) {
-                m_state.store(State::Completed);
-                break;
-            }
+        if (context->redirectRejected.load()) {
+            m_state.store(State::Completed);
+            break;
+        }
+
+        if (context->isRedirected.load()) {
             if (++redirectCount > maxRedirects) {
                 RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }] {
                     if (protectedTask->isCancelled())
@@ -1016,7 +1016,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             continue; // Loop to fetch redirected URL!
         }
 
-        if (context->isAuthRetry) {
+        if (context->isAuthRetry.load()) {
             if (m_authAttemptCount > 3) {
                 m_state.store(State::Completed);
                 RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }] {
@@ -1034,7 +1034,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             continue; // Loop to fetch with the Authorization header!
         }
 
-        if (context->authRejected) {
+        if (context->authRejected.load()) {
             m_state.store(State::Completed);
             RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }] {
                 if (protectedTask->isCancelled())
@@ -1046,8 +1046,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             break;
         }
 
-        if (!context->completedDispatched && !context->downloadFailed.load()) {
-            context->completedDispatched = true;
+        if (!context->downloadFailed.load() && !context->completedDispatched.exchange(true)) {
             RunLoop::mainSingleton().dispatch([protectedTask = Ref { context->task.get() }, res]() mutable {
                 if (protectedTask->isCancelled())
                     return;
@@ -1268,7 +1267,7 @@ bool NetworkDataTaskZNet::handleAuthenticationChallenge(std::shared_ptr<StreamCo
 
     auto proceedToClientChallenge = [this, context, protectionSpace, responseCopy = ResourceResponse(response), error = ResourceError::transportError(response.url(), response.httpStatusCode(), response.httpStatusText()), challenge, isProxy](Credential&& proposedCredential) mutable {
         auto finishUnableToAuthenticate = [context]() {
-            context->authRejected = true;
+            context->authRejected.store(true);
             context->policyAction.store(WebCore::PolicyAction::Ignore);
             context->policyDispatched.store(true);
             context->policySemaphore.signal();
@@ -1313,7 +1312,7 @@ bool NetworkDataTaskZNet::handleAuthenticationChallenge(std::shared_ptr<StreamCo
                     return;
                 }
 
-                context->authRejected = true;
+                context->authRejected.store(true);
                 context->policyAction.store(WebCore::PolicyAction::Ignore);
                 context->policyDispatched.store(true);
                 context->policySemaphore.signal();
@@ -1349,7 +1348,7 @@ bool NetworkDataTaskZNet::handleAuthenticationChallenge(std::shared_ptr<StreamCo
 void NetworkDataTaskZNet::applyCredentialAndRetry(std::shared_ptr<StreamContext> context, const Credential& credential, const String& scheme, const HashMap<String, String, ASCIICaseInsensitiveHash>& challengeParameters, bool isProxy)
 {
     auto finishRejected = [context]() {
-        context->authRejected = true;
+        context->authRejected.store(true);
         context->policyAction.store(WebCore::PolicyAction::Ignore);
         context->policyDispatched.store(true);
         context->policySemaphore.signal();
@@ -1415,7 +1414,7 @@ void NetworkDataTaskZNet::applyCredentialAndRetry(std::shared_ptr<StreamContext>
     context->authRetryRequest = firstRequest();
     String headerName = isProxy ? "Proxy-Authorization"_s : "Authorization"_s;
     context->authRetryRequest.setHTTPHeaderField(headerName, authorization);
-    context->isAuthRetry = true;
+    context->isAuthRetry.store(true);
     ++m_authAttemptCount;
     context->policyAction.store(WebCore::PolicyAction::Ignore);
     context->policyDispatched.store(true);

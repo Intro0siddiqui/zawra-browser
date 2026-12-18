@@ -210,7 +210,7 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
 
     // Reload shortcut: Ctrl+R (evdev 19, 'r', 'R') or F5 (evdev 63)
     // Shift modifier triggers reloadBypassCache()
-    if ((is_ctrl and (key == 19 or key == 'r' or key == 'R')) or key == 63) {
+    if ((is_ctrl and (key == 19 or key == 'r')) or key == 63) {
         self.ui_dirty = true;
         if (self.shift_pressed) {
             wpe.reloadBypassCache();
@@ -315,7 +315,7 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
     }
 
     // Ctrl+Tab / Ctrl+Shift+Tab cycles next / previous tab
-    if (is_ctrl and (key == 15 or key == '\t')) {
+    if (is_ctrl and key == 15) {
         if (self.tabs.items.len > 1) {
             var active_idx: usize = 0;
             for (self.tabs.items, 0..) |tab, i| {

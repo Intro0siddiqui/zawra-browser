@@ -9,9 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const zrt = @import("zrt");
-const wayland = @cImport({
-    @cInclude("wayland-client.h");
-});
+const wayland_bridge = @import("wpe/wayland_bridge.zig");
 const symbols = @import("wpe/symbols.zig");
 const portal = @import("wpe/portal.zig");
 const url_util = @import("url_util.zig");
@@ -328,13 +326,13 @@ fn onWebProcessTerminated(
 
     std.debug.print(
         "\n" ++
-        "╔═════════════════════════════════════════════════════════════════════╗\n" ++
-        "║ [ZAWRA-CRASH] WebKit Child Process Terminated!                      ║\n" ++
-        "║   Process : WPEWebProcess (tab_id={d:<32})║\n" ++
-        "║   Reason  : {s:<48}║\n" ++
-        "║   Code    : {d:<48}║\n" ++
-        "║   LogFile : ~/.zawra/crash.log                                      ║\n" ++
-        "╚═════════════════════════════════════════════════════════════════════╝\n",
+            "╔═════════════════════════════════════════════════════════════════════╗\n" ++
+            "║ [ZAWRA-CRASH] WebKit Child Process Terminated!                      ║\n" ++
+            "║   Process : WPEWebProcess (tab_id={d:<32})║\n" ++
+            "║   Reason  : {s:<48}║\n" ++
+            "║   Code    : {d:<48}║\n" ++
+            "║   LogFile : ~/.zawra/crash.log                                      ║\n" ++
+            "╚═════════════════════════════════════════════════════════════════════╝\n",
         .{ tab_id, reason_str, reason },
     );
 
@@ -377,12 +375,12 @@ pub fn checkSupervisorStatus() void {
                 };
                 std.debug.print(
                     "\n" ++
-                    "╔═════════════════════════════════════════════════════════════════════╗\n" ++
-                    "║ [HAJR-SUPERVISOR] WebKit Child Process Terminated by Signal!        ║\n" ++
-                    "║   Process : WPEWebProcess (PID {d:<39})║\n" ++
-                    "║   Signal  : {d:<4} ({s:<42})║\n" ++
-                    "║   LogFile : ~/.zawra/crash.log                                      ║\n" ++
-                    "╚═════════════════════════════════════════════════════════════════════╝\n",
+                        "╔═════════════════════════════════════════════════════════════════════╗\n" ++
+                        "║ [HAJR-SUPERVISOR] WebKit Child Process Terminated by Signal!        ║\n" ++
+                        "║   Process : WPEWebProcess (PID {d:<39})║\n" ++
+                        "║   Signal  : {d:<4} ({s:<42})║\n" ++
+                        "║   LogFile : ~/.zawra/crash.log                                      ║\n" ++
+                        "╚═════════════════════════════════════════════════════════════════════╝\n",
                     .{ packet.pid, sig, sig_name },
                 );
                 var reason_buf: [128]u8 = undefined;
@@ -425,8 +423,8 @@ fn onLoadFailed(
 
     std.debug.print(
         "\n[ZAWRA-LOAD-FAIL] Failed to load URL: '{s}'\n" ++
-        "  Error code: {d}\n" ++
-        "  Reason:     {s}\n",
+            "  Error code: {d}\n" ++
+            "  Reason:     {s}\n",
         .{ uri_str, err_code, err_msg },
     );
     return 0; // Return FALSE to allow default handling
@@ -885,23 +883,12 @@ fn recordHistoryTimed(url: [*:0]const u8, title: [*:0]const u8) void {
 
 fn detachSurfaceBuffer(surface_ptr: ?*anyopaque) void {
     if (is_headless_mode) return;
-    if (surface_ptr) |cs| {
-        const wl_surf: *wayland.wl_surface = @ptrCast(@alignCast(cs));
-        wayland.wl_surface_attach(wl_surf, null, 0, 0);
-        wayland.wl_surface_commit(wl_surf);
-    }
+    wayland_bridge.detachChildSurface(surface_ptr);
 }
 
 fn applyEmptyInputRegionForSurface(surface_ptr: ?*anyopaque) void {
     if (is_headless_mode) return;
-    const comp_ptr = wl_compositor_handle orelse return;
-    const cs_ptr = surface_ptr orelse return;
-    const wl_comp: *wayland.wl_compositor = @ptrCast(@alignCast(comp_ptr));
-    const wl_surf: *wayland.wl_surface = @ptrCast(@alignCast(cs_ptr));
-    const empty_region = wayland.wl_compositor_create_region(wl_comp) orelse return;
-    wayland.wl_surface_set_input_region(wl_surf, empty_region);
-    wayland.wl_surface_commit(wl_surf);
-    wayland.wl_region_destroy(empty_region);
+    wayland_bridge.setChildSurfacePassthroughInput(wl_compositor_handle, surface_ptr);
 }
 
 fn showTabView(tv: *TabWebView) void {
@@ -915,19 +902,7 @@ fn showTabView(tv: *TabWebView) void {
         if (tv.toplevel) |top| {
             if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| f(top, tv.last_x, tv.last_y);
         }
-        if (tv.subsurface) |sub| {
-            const wl_sub: *wayland.wl_subsurface = @ptrCast(@alignCast(sub));
-            wayland.wl_subsurface_set_desync(wl_sub);
-            wayland.wl_subsurface_set_position(wl_sub, tv.last_x, tv.last_y);
-            if (parent_surface_handle) |ps| {
-                const wl_parent: *wayland.wl_surface = @ptrCast(@alignCast(ps));
-                wayland.wl_subsurface_place_above(wl_sub, wl_parent);
-            }
-        }
-        if (parent_surface_handle) |ps| {
-            const wl_parent: *wayland.wl_surface = @ptrCast(@alignCast(ps));
-            wayland.wl_surface_commit(wl_parent);
-        }
+        wayland_bridge.showChildSurface(tv.subsurface, parent_surface_handle, tv.last_x, tv.last_y);
 
         applyEmptyInputRegionForSurface(tv.child_surface);
     }
@@ -980,14 +955,7 @@ fn hideTabView(tv: *TabWebView) void {
         }
     }
     if (!is_headless_mode) {
-        if (tv.subsurface) |sub| {
-            if (parent_surface_handle) |ps| {
-                const wl_sub: *wayland.wl_subsurface = @ptrCast(@alignCast(sub));
-                const wl_parent: *wayland.wl_surface = @ptrCast(@alignCast(ps));
-                wayland.wl_subsurface_place_below(wl_sub, wl_parent);
-                wayland.wl_surface_commit(wl_parent);
-            }
-        }
+        wayland_bridge.hideChildSurface(tv.subsurface, parent_surface_handle);
     }
     tv.visible = false;
 }
@@ -1858,10 +1826,7 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
             if (syms.wpe_view_resized) |resized_view| resized_view(v, @intCast(safe_w), @intCast(safe_h));
         }
     } else {
-        if (tab_subsurface) |sub| {
-            const wl_sub: *wayland.wl_subsurface = @ptrCast(@alignCast(sub));
-            wayland.wl_subsurface_set_desync(wl_sub);
-        }
+        wayland_bridge.setChildSurfaceDesync(tab_subsurface);
         applyEmptyInputRegionForSurface(tab_child_surface);
     }
 
@@ -2192,7 +2157,7 @@ fn applySieveForUrlOnView(view: *anyopaque, url: []const u8) void {
     const get_ucm = syms.webkit_web_view_get_user_content_manager orelse return;
     const ucm = get_ucm(view) orelse return;
 
-    var url_buf: [MAX_URL_LEN + 1 : 0]u8 = undefined;
+    var url_buf: [MAX_URL_LEN + 1:0]u8 = undefined;
     if (url.len >= url_buf.len) {
         return;
     }
@@ -2263,7 +2228,7 @@ pub fn loadUrl(url: []const u8) void {
     const view = tv.web_view orelse return;
     const load_fn = syms.webkit_web_view_load_uri orelse return;
 
-    var buf: [MAX_URL_LEN + 1 : 0]u8 = undefined;
+    var buf: [MAX_URL_LEN + 1:0]u8 = undefined;
     if (url.len >= buf.len) {
         std.debug.print("[ZAWRA-WPE] URL too long ({} bytes)\n", .{url.len});
         return;
@@ -2726,7 +2691,7 @@ pub fn evdevToKeysym(key: u32, shift: bool) u32 {
         if (shift) {
             return letter - 32; // 'A'..'Z'
         } else {
-            return letter;      // 'a'..'z'
+            return letter; // 'a'..'z'
         }
     }
 
@@ -2815,7 +2780,7 @@ pub fn sendKeyboard(key: u32, state: u32, modifiers: u32) void {
     var wpe_modifiers: u32 = 0;
     if (ctrl) wpe_modifiers |= (1 << 0); // WPE_MODIFIER_KEYBOARD_CONTROL
     if (shift) wpe_modifiers |= (1 << 1); // WPE_MODIFIER_KEYBOARD_SHIFT
-    if (alt) wpe_modifiers |= (1 << 2);   // WPE_MODIFIER_KEYBOARD_ALT
+    if (alt) wpe_modifiers |= (1 << 2); // WPE_MODIFIER_KEYBOARD_ALT
 
     const hardware_keycode: u32 = key + 8;
     const keysym: u32 = evdevToKeysym(key, shift);
@@ -2851,7 +2816,7 @@ test "evdevToKeysym printable and navigation mapping" {
     try std.testing.expectEqual(@as(u32, 0xff0d), evdevToKeysym(28, false)); // XK_Return
     try std.testing.expectEqual(@as(u32, 0xff08), evdevToKeysym(14, false)); // XK_BackSpace
     try std.testing.expectEqual(@as(u32, 0xff09), evdevToKeysym(15, false)); // XK_Tab
-    try std.testing.expectEqual(@as(u32, 0xfe20), evdevToKeysym(15, true));  // XK_ISO_Left_Tab
+    try std.testing.expectEqual(@as(u32, 0xfe20), evdevToKeysym(15, true)); // XK_ISO_Left_Tab
 
     // Navigation
     try std.testing.expectEqual(@as(u32, 0xff51), evdevToKeysym(105, false)); // XK_Left
@@ -2864,7 +2829,7 @@ test "evdevToKeysym printable and navigation mapping" {
     try std.testing.expectEqual(@as(u32, 0xff56), evdevToKeysym(109, false)); // XK_Page_Down
     try std.testing.expectEqual(@as(u32, 0xffff), evdevToKeysym(111, false)); // XK_Delete
     try std.testing.expectEqual(@as(u32, 0xff63), evdevToKeysym(110, false)); // XK_Insert
-    try std.testing.expectEqual(@as(u32, 0xff1b), evdevToKeysym(1, false));   // XK_Escape
+    try std.testing.expectEqual(@as(u32, 0xff1b), evdevToKeysym(1, false)); // XK_Escape
 
     // Keypad
     try std.testing.expectEqual(@as(u32, 0xff8d), evdevToKeysym(96, false)); // XK_KP_Enter

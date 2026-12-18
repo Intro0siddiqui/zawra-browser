@@ -109,9 +109,24 @@ pub fn build(b: *std.Build) void {
     });
     state_mod.addImport("zrt", zrt_mod);
     state_mod.link_libc = true;
-    if (is_linux) {
-        state_mod.linkSystemLibrary("wayland-client", .{});
-    }
+
+    const state_tests = b.addTest(.{
+        .root_module = state_mod,
+    });
+    const run_state_tests = b.addRunArtifact(state_tests);
+
+    const wpe_mod = b.createModule(.{
+        .root_source_file = b.path("wpe.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    wpe_mod.addImport("zrt", zrt_mod);
+    wpe_mod.link_libc = true;
+
+    const wpe_tests = b.addTest(.{
+        .root_module = wpe_mod,
+    });
+    const run_wpe_tests = b.addRunArtifact(wpe_tests);
 
     const blackbox_mod = b.createModule(.{
         .root_source_file = b.path("tests/blackbox.zig"),
@@ -121,9 +136,6 @@ pub fn build(b: *std.Build) void {
     blackbox_mod.addImport("state", state_mod);
     blackbox_mod.addImport("zrt", zrt_mod);
     blackbox_mod.link_libc = true;
-    if (is_linux) {
-        blackbox_mod.linkSystemLibrary("wayland-client", .{});
-    }
 
     const blackbox_tests = b.addTest(.{
         .root_module = blackbox_mod,
@@ -133,4 +145,9 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run UI unit tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_blackbox_tests.step);
+
+    const test_headless_step = b.step("test-headless", "Run headless UI unit & blackbox tests without Wayland/Vulkan/shaders");
+    test_headless_step.dependOn(&run_state_tests.step);
+    test_headless_step.dependOn(&run_wpe_tests.step);
+    test_headless_step.dependOn(&run_blackbox_tests.step);
 }

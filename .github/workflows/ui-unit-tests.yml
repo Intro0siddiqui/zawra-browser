@@ -1,0 +1,40 @@
+name: UI Headless Unit Tests
+
+on:
+  push:
+    branches: [ development ]
+    paths:
+      - 'ui/**'
+      - '.github/workflows/ui-unit-tests.yml'
+  pull_request:
+    branches: [ development ]
+    paths:
+      - 'ui/**'
+      - '.github/workflows/ui-unit-tests.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ui-unit-tests:
+    name: Headless UI Unit & Blackbox Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Initialize z-runtime submodule
+        run: git submodule update --init --depth 1 dependencies/z-runtime
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Run headless UI tests
+        run: cd ui && zig build test-headless --summary all

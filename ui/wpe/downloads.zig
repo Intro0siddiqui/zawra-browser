@@ -1,0 +1,249 @@
+//! Zawra Browser — WebKit Download Bridge
+//!
+//! Handles WebKit `download-started` and per-download GLib signal callbacks,
+//! sanitizing suggested filenames and deduplicating destination paths.
+
+const std = @import("std");
+const zrt = @import("zrt");
+const symbols = @import("symbols.zig");
+const WpeSymbols = symbols.WpeSymbols;
+const GError = symbols.GError;
+
+var bound_syms: ?*const WpeSymbols = null;
+
+pub fn bindSymbols(s: ?*const WpeSymbols) void {
+    bound_syms = s;
+}
+
+pub const DownloadEventKind = enum(u8) {
+    started = 0,
+    destination_decided = 1,
+    progress = 2,
+    finished = 3,
+    failed = 4,
+};
+
+pub const DownloadEvent = struct {
+    id: u64,
+    kind: DownloadEventKind,
+    url: []const u8,
+    filename: []const u8,
+    dest_path: []const u8,
+    received_bytes: u64,
+    progress: f64,
+};
+
+pub const DownloadCallback = *const fn (event: DownloadEvent) void;
+var download_callback: ?DownloadCallback = null;
+
+pub fn setDownloadCallback(cb: ?DownloadCallback) void {
+    download_callback = cb;
+}
+
+pub fn sanitizeFilename(suggested: []const u8, out_buf: []u8) []const u8 {
+    if (out_buf.len == 0) return "";
+    // Take only the trailing path component after '/' or '\'
+    var base = suggested;
+    if (std.mem.lastIndexOfAny(u8, base, "/\\")) |sep_idx| {
+        base = base[sep_idx + 1 ..];
+    }
+    base = std.mem.trim(u8, base, " \t\r\n");
+
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < base.len and out_len < out_buf.len) {
+        if (i + 1 < base.len and base[i] == '.' and base[i + 1] == '.') {
+            i += 2;
+            continue;
+        }
+        const ch = base[i];
+        i += 1;
+        if (ch == '/' or ch == '\\' or ch == 0 or ch < 0x20) continue;
+        out_buf[out_len] = ch;
+        out_len += 1;
+    }
+
+    const cleaned = std.mem.trim(u8, out_buf[0..out_len], " .");
+    if (cleaned.len == 0) {
+        const fallback = "download";
+        const copy_len = @min(fallback.len, out_buf.len);
+        @memcpy(out_buf[0..copy_len], fallback[0..copy_len]);
+        return out_buf[0..copy_len];
+    }
+    if (cleaned.ptr != out_buf.ptr) {
+        std.mem.copyForwards(u8, out_buf[0..cleaned.len], cleaned);
+    }
+    return out_buf[0..cleaned.len];
+}
+
+fn getDownloadUri(download: ?*anyopaque) []const u8 {
+    const syms = bound_syms orelse return "";
+    const dl = download orelse return "";
+    const get_req = syms.webkit_download_get_request orelse return "";
+    const get_uri = syms.webkit_uri_request_get_uri orelse return "";
+    const req = get_req(dl) orelse return "";
+    if (get_uri(req)) |u| {
+        return std.mem.span(u);
+    }
+    return "";
+}
+
+fn formatDownloadDestination(buf: []u8, dir: []const u8, name: []const u8, attempt: usize) ![:0]u8 {
+    if (attempt == 0)
+        return std.fmt.bufPrintZ(buf, "{s}/{s}", .{ dir, name });
+    // Insert the dedup suffix before the extension: same.txt -> "same (1).txt"
+    // (a leading dot is a hidden-file prefix, not an extension).
+    if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| {
+        if (dot > 0 and dot + 1 < name.len)
+            return std.fmt.bufPrintZ(buf, "{s}/{s} ({d}){s}", .{ dir, name[0..dot], attempt, name[dot..] });
+    }
+    return std.fmt.bufPrintZ(buf, "{s}/{s} ({d})", .{ dir, name, attempt });
+}
+
+fn onDownloadDecideDestination(
+    download: ?*anyopaque,
+    suggested_filename: ?[*:0]const u8,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    const syms = bound_syms orelse return 0;
+    const dl = download orelse return 0;
+    const raw_name = if (suggested_filename) |sf| std.mem.span(sf) else "";
+
+    var safe_name_buf: [256]u8 = undefined;
+    const safe_name = sanitizeFilename(raw_name, &safe_name_buf);
+
+    const alloc = std.heap.c_allocator;
+    const dl_dir = zrt.dirs.downloadsDir(alloc) catch null;
+    defer if (dl_dir) |d| alloc.free(d);
+    const tmp_dir = if (dl_dir == null) zrt.dirs.tempDir(alloc) catch null else null;
+    defer if (tmp_dir) |t| alloc.free(t);
+    const downloads_dir = dl_dir orelse tmp_dir orelse "/tmp";
+    zrt.fs.createDirAll(downloads_dir) catch {};
+    var dir_buf: [512]u8 = undefined;
+    const downloads_dir_z = std.fmt.bufPrintZ(&dir_buf, "{s}", .{downloads_dir}) catch return 0;
+
+    var dest_buf: [1024]u8 = undefined;
+    var attempt: usize = 0;
+    while (attempt < 1000) : (attempt += 1) {
+        const dest_z = formatDownloadDestination(&dest_buf, downloads_dir_z, safe_name, attempt) catch return 0;
+
+        // Never clobber an existing file: insert " (1)", " (2)", ... before the extension.
+        if (zrt.fs.statPath(dest_z)) |_| {
+            continue;
+        } else |_| {}
+
+        if (syms.webkit_download_set_destination) |set_dest| {
+            set_dest(dl, dest_z.ptr);
+        }
+
+        if (download_callback) |cb| {
+            const filename = if (std.mem.lastIndexOfScalar(u8, dest_z, '/')) |slash| dest_z[slash + 1 ..] else dest_z;
+            cb(DownloadEvent{
+                .id = @intFromPtr(dl),
+                .kind = .destination_decided,
+                .url = getDownloadUri(dl),
+                .filename = filename,
+                .dest_path = dest_z,
+                .received_bytes = if (syms.webkit_download_get_received_data_length) |f| f(dl) else 0,
+                .progress = if (syms.webkit_download_get_estimated_progress) |f| f(dl) else 0.0,
+            });
+        }
+        return 1;
+    }
+    return 0;
+}
+
+fn onDownloadReceivedData(
+    download: ?*anyopaque,
+    _: u64,
+    _: ?*anyopaque,
+) callconv(.c) void {
+    const syms = bound_syms orelse return;
+    const dl = download orelse return;
+    if (download_callback) |cb| {
+        cb(DownloadEvent{
+            .id = @intFromPtr(dl),
+            .kind = .progress,
+            .url = getDownloadUri(dl),
+            .filename = "",
+            .dest_path = "",
+            .received_bytes = if (syms.webkit_download_get_received_data_length) |f| f(dl) else 0,
+            .progress = if (syms.webkit_download_get_estimated_progress) |f| f(dl) else 0.0,
+        });
+    }
+}
+
+fn onDownloadFinished(
+    download: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) void {
+    const syms = bound_syms orelse return;
+    const dl = download orelse return;
+    if (download_callback) |cb| {
+        cb(DownloadEvent{
+            .id = @intFromPtr(dl),
+            .kind = .finished,
+            .url = getDownloadUri(dl),
+            .filename = "",
+            .dest_path = "",
+            .received_bytes = if (syms.webkit_download_get_received_data_length) |f| f(dl) else 0,
+            .progress = 1.0,
+        });
+    }
+}
+
+fn onDownloadFailed(
+    download: ?*anyopaque,
+    gerror: ?*const GError,
+    _: ?*anyopaque,
+) callconv(.c) void {
+    const syms = bound_syms orelse return;
+    const dl = download orelse return;
+    const err_msg = if (gerror) |ge| if (ge.message) |m| std.mem.span(m) else "Unknown error" else "Unknown error";
+    std.debug.print("[ZAWRA-DOWNLOAD] Download failed: {s}\n", .{err_msg});
+    if (download_callback) |cb| {
+        cb(DownloadEvent{
+            .id = @intFromPtr(dl),
+            .kind = .failed,
+            .url = getDownloadUri(dl),
+            .filename = "",
+            .dest_path = "",
+            .received_bytes = if (syms.webkit_download_get_received_data_length) |f| f(dl) else 0,
+            .progress = if (syms.webkit_download_get_estimated_progress) |f| f(dl) else 0.0,
+        });
+    }
+}
+
+pub fn onDownloadStarted(
+    _: ?*anyopaque,
+    download: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) void {
+    const syms = bound_syms orelse return;
+    const dl = download orelse return;
+    if (syms.g_signal_connect_data) |connect_sig| {
+        _ = connect_sig(dl, "decide-destination", @ptrCast(&onDownloadDecideDestination), null, null, 0);
+        _ = connect_sig(dl, "received-data", @ptrCast(&onDownloadReceivedData), null, null, 0);
+        _ = connect_sig(dl, "finished", @ptrCast(&onDownloadFinished), null, null, 0);
+        _ = connect_sig(dl, "failed", @ptrCast(&onDownloadFailed), null, null, 0);
+    }
+    if (download_callback) |cb| {
+        cb(DownloadEvent{
+            .id = @intFromPtr(dl),
+            .kind = .started,
+            .url = getDownloadUri(dl),
+            .filename = "",
+            .dest_path = "",
+            .received_bytes = 0,
+            .progress = 0.0,
+        });
+    }
+}
+
+test "sanitizeFilename strips path separators and traversal" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("report.pdf", sanitizeFilename("../../etc/report.pdf", &buf));
+    try std.testing.expectEqualStrings("archive.tar.gz", sanitizeFilename("/tmp/dir/archive.tar.gz", &buf));
+    try std.testing.expectEqualStrings("download", sanitizeFilename("../../..", &buf));
+    try std.testing.expectEqualStrings("download", sanitizeFilename("", &buf));
+}

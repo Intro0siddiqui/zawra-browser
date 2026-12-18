@@ -12,6 +12,12 @@ const zrt = @import("zrt");
 const wayland_bridge = @import("wpe/wayland_bridge.zig");
 const symbols = @import("wpe/symbols.zig");
 const portal = @import("wpe/portal.zig");
+const keymap = @import("wpe/keymap.zig");
+const favicon = @import("wpe/favicon.zig");
+const profile_cache = @import("wpe/profile_cache.zig");
+const downloads = @import("wpe/downloads.zig");
+const sieve_ffi = @import("wpe/sieve_ffi.zig");
+const crash = @import("wpe/crash.zig");
 const url_util = @import("url_util.zig");
 
 // Keep in sync with MAX_URL_LEN in state.zig (shared URL capacity).
@@ -21,6 +27,23 @@ const WpeSymbols = symbols.WpeSymbols;
 pub const GError = symbols.GError;
 pub const sanitizeDbusUniqueName = portal.sanitizeDbusUniqueName;
 pub const percentDecodeFileUri = portal.percentDecodeFileUri;
+pub const evdevToKeysym = keymap.evdevToKeysym;
+pub const downsampleBgraPremulToRgba32 = favicon.downsampleBgraPremulToRgba32;
+pub const prewarmWebProcessFontconfigCache = profile_cache.prewarmWebProcessFontconfigCache;
+pub const DownloadEventKind = downloads.DownloadEventKind;
+pub const DownloadEvent = downloads.DownloadEvent;
+pub const DownloadCallback = downloads.DownloadCallback;
+pub const setDownloadCallback = downloads.setDownloadCallback;
+pub const sanitizeFilename = downloads.sanitizeFilename;
+pub const sieveIsDomainEnabled = sieve_ffi.sieveIsDomainEnabled;
+pub const sieveSetDomainEnabled = sieve_ffi.sieveSetDomainEnabled;
+pub const hasWebProcessCrashed = crash.hasWebProcessCrashed;
+pub const getWebProcessCrashCount = crash.getWebProcessCrashCount;
+pub const getLastWebProcessTerminationReason = crash.getLastWebProcessTerminationReason;
+pub const getLastSupervisorSignal = crash.getLastSupervisorSignal;
+pub const getLastSupervisorExitCode = crash.getLastSupervisorExitCode;
+pub const resetWebProcessCrashState = crash.resetWebProcessCrashState;
+pub const checkSupervisorStatus = crash.checkSupervisorStatus;
 
 fn gMainContextIteration(context: ?*anyopaque, may_block: c_int) c_int {
     if (builtin.is_test) return 0;
@@ -32,88 +55,20 @@ fn gMainContextIteration(context: ?*anyopaque, may_block: c_int) c_int {
 
 extern "c" fn Zawra_History_Record(url: [*:0]const u8, title: [*:0]const u8) callconv(.c) i32;
 
-const WebKitCookieInserterFn = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, [*:0]const u8, i64, c_int, c_int) callconv(.c) void;
-extern "c" fn Zawra_Register_WebKit_Cookie_Inserter(cb: ?WebKitCookieInserterFn) callconv(.c) void;
-extern "c" fn Zawra_Import_Cookies(source: [*:0]const u8) callconv(.c) c_int;
-
 fn mock_Zawra_History_Record(_: [*:0]const u8, _: [*:0]const u8) callconv(.c) i32 {
     return 0;
 }
 
-fn mock_Zawra_Register_WebKit_Cookie_Inserter(_: ?WebKitCookieInserterFn) callconv(.c) void {}
-fn mock_Zawra_Import_Cookies(_: [*:0]const u8) callconv(.c) c_int {
-    return 0;
-}
-
-extern "c" fn Zawra_Sieve_GetCosmeticCss(url: [*:0]const u8) callconv(.c) ?[*:0]u8;
-extern "c" fn Zawra_Sieve_GetInjectedScript(url: [*:0]const u8) callconv(.c) ?[*:0]u8;
-extern "c" fn Zawra_Sieve_FreeString(ptr: ?[*:0]u8) callconv(.c) void;
-extern "c" fn Zawra_Sieve_GetBlockedCount() callconv(.c) u64;
-extern "c" fn Zawra_Sieve_GetTotalRequests() callconv(.c) u64;
-extern "c" fn Zawra_Sieve_IsDomainEnabled(domain: [*:0]const u8) callconv(.c) c_int;
-extern "c" fn Zawra_Sieve_SetDomainEnabled(domain: [*:0]const u8, enabled: c_int) callconv(.c) c_int;
+const history_record_fn = if (builtin.is_test) mock_Zawra_History_Record else Zawra_History_Record;
 
 pub var mock_sieve_blocked_count: u64 = 0;
 pub var mock_sieve_total_requests: u64 = 0;
-var mock_sieve_disabled_domain_buf: [256]u8 = [_]u8{0} ** 256;
-var mock_sieve_disabled_domain_len: usize = 0;
 
 pub fn resetMockSieveState() void {
     mock_sieve_blocked_count = 0;
     mock_sieve_total_requests = 0;
-    mock_sieve_disabled_domain_len = 0;
+    sieve_ffi.resetMockSieveState();
 }
-
-fn mock_Zawra_Sieve_GetCosmeticCss(_: [*:0]const u8) callconv(.c) ?[*:0]u8 {
-    return null;
-}
-
-fn mock_Zawra_Sieve_GetInjectedScript(_: [*:0]const u8) callconv(.c) ?[*:0]u8 {
-    return null;
-}
-
-fn mock_Zawra_Sieve_FreeString(_: ?[*:0]u8) callconv(.c) void {}
-
-fn mock_Zawra_Sieve_GetBlockedCount() callconv(.c) u64 {
-    return mock_sieve_blocked_count;
-}
-
-fn mock_Zawra_Sieve_GetTotalRequests() callconv(.c) u64 {
-    return mock_sieve_total_requests;
-}
-
-fn mock_Zawra_Sieve_IsDomainEnabled(domain: [*:0]const u8) callconv(.c) c_int {
-    const slice = std.mem.span(domain);
-    if (slice.len == 0 or mock_sieve_disabled_domain_len == 0) return 1;
-    if (std.mem.eql(u8, slice, mock_sieve_disabled_domain_buf[0..mock_sieve_disabled_domain_len])) {
-        return 0;
-    }
-    return 1;
-}
-
-fn mock_Zawra_Sieve_SetDomainEnabled(domain: [*:0]const u8, enabled: c_int) callconv(.c) c_int {
-    const slice = std.mem.span(domain);
-    if (slice.len == 0) return 0;
-    if (enabled == 0) {
-        const copy_len = @min(slice.len, mock_sieve_disabled_domain_buf.len);
-        @memcpy(mock_sieve_disabled_domain_buf[0..copy_len], slice[0..copy_len]);
-        mock_sieve_disabled_domain_len = copy_len;
-    } else if (std.mem.eql(u8, slice, mock_sieve_disabled_domain_buf[0..mock_sieve_disabled_domain_len])) {
-        mock_sieve_disabled_domain_len = 0;
-    }
-    return 1;
-}
-
-const history_record_fn = if (builtin.is_test) mock_Zawra_History_Record else Zawra_History_Record;
-const register_cookie_inserter_fn = if (builtin.is_test) mock_Zawra_Register_WebKit_Cookie_Inserter else Zawra_Register_WebKit_Cookie_Inserter;
-const import_cookies_fn = if (builtin.is_test) mock_Zawra_Import_Cookies else Zawra_Import_Cookies;
-const sieve_get_cosmetic_css_fn = if (builtin.is_test) mock_Zawra_Sieve_GetCosmeticCss else Zawra_Sieve_GetCosmeticCss;
-const sieve_get_injected_script_fn = if (builtin.is_test) mock_Zawra_Sieve_GetInjectedScript else Zawra_Sieve_GetInjectedScript;
-const sieve_free_string_fn = if (builtin.is_test) mock_Zawra_Sieve_FreeString else Zawra_Sieve_FreeString;
-const sieve_get_blocked_count_fn = if (builtin.is_test) mock_Zawra_Sieve_GetBlockedCount else Zawra_Sieve_GetBlockedCount;
-const sieve_get_total_requests_fn = if (builtin.is_test) mock_Zawra_Sieve_GetTotalRequests else Zawra_Sieve_GetTotalRequests;
-const sieve_is_domain_enabled_fn = if (builtin.is_test) mock_Zawra_Sieve_IsDomainEnabled else Zawra_Sieve_IsDomainEnabled;
-const sieve_set_domain_enabled_fn = if (builtin.is_test) mock_Zawra_Sieve_SetDomainEnabled else Zawra_Sieve_SetDomainEnabled;
 
 // Intentionally kept loaded for the process lifetime: GLib/GType registers static
 // types and class structs that cannot be safely unloaded via dlclose().
@@ -176,11 +131,6 @@ var default_vp_h: u32 = 800;
 var initialized: bool = false;
 var is_headless_mode: bool = false;
 var console_debug_enabled: bool = false;
-var web_process_crashed: bool = false;
-var web_process_crash_count: u32 = 0;
-var last_web_process_termination_reason: ?c_int = null;
-var last_supervisor_signal: ?i32 = null;
-var last_supervisor_exit_code: ?i32 = null;
 
 fn findTabView(tab_id: u32) ?*TabWebView {
     if (tab_id == 0) return null;
@@ -222,34 +172,6 @@ pub fn getActiveTabId() u32 {
     return active_tab_id;
 }
 
-pub fn hasWebProcessCrashed() bool {
-    return web_process_crashed;
-}
-
-pub fn getWebProcessCrashCount() u32 {
-    return web_process_crash_count;
-}
-
-pub fn getLastWebProcessTerminationReason() ?c_int {
-    return last_web_process_termination_reason;
-}
-
-pub fn getLastSupervisorSignal() ?i32 {
-    return last_supervisor_signal;
-}
-
-pub fn getLastSupervisorExitCode() ?i32 {
-    return last_supervisor_exit_code;
-}
-
-pub fn resetWebProcessCrashState() void {
-    web_process_crashed = false;
-    web_process_crash_count = 0;
-    last_web_process_termination_reason = null;
-    last_supervisor_signal = null;
-    last_supervisor_exit_code = null;
-}
-
 fn openWpeLibrary() !zrt.dynlib.Library {
     const alloc = std.heap.c_allocator;
     // 1. Check explicit environment override
@@ -278,130 +200,6 @@ fn openWpeLibrary() !zrt.dynlib.Library {
     }
 
     return error.WpeLibraryNotFound;
-}
-
-fn appendCrashLog(process_name: []const u8, reason: []const u8) void {
-    const alloc = std.heap.c_allocator;
-    const base_dir = zrt.dirs.profileDir(alloc, "zawra") catch null;
-    defer if (base_dir) |d| alloc.free(d);
-
-    var log_path_buf: [512]u8 = undefined;
-    const log_path: []const u8 = if (base_dir) |d| blk: {
-        zrt.fs.createDirAll(d) catch {};
-        break :blk std.fmt.bufPrint(&log_path_buf, "{s}/crash.log", .{d}) catch return;
-    } else formatTmpFallback(&log_path_buf, "zawra-crash.log", "/tmp/zawra-crash.log");
-
-    var line_buf: [256]u8 = undefined;
-    const line = std.fmt.bufPrint(&line_buf, "[CRASH] Process: {s} | Reason: {s}\n", .{
-        process_name, reason,
-    }) catch return;
-
-    zrt.fs.appendFile(log_path, line) catch {};
-}
-
-fn onWebProcessTerminated(
-    _: ?*anyopaque,
-    reason: c_int,
-    user_data: ?*anyopaque,
-) callconv(.c) void {
-    const tab_id = decodeTabId(user_data);
-    // WebKit 2.54 WebKitWebProcessTerminationReason:
-    // 0 = WEBKIT_WEB_PROCESS_CRASHED
-    // 1 = WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT
-    // 2 = WEBKIT_WEB_PROCESS_TERMINATED_BY_API
-    if (reason == 2) {
-        std.debug.print("[ZAWRA-WPE] Web process terminated for tab {d}: WEBKIT_WEB_PROCESS_TERMINATED_BY_API (2).\n", .{tab_id});
-        return;
-    }
-
-    web_process_crashed = true;
-    web_process_crash_count +|= 1;
-    last_web_process_termination_reason = reason;
-
-    const reason_str: []const u8 = switch (reason) {
-        0 => "WEBKIT_WEB_PROCESS_CRASHED (Abnormal signal, abort, or GPF)",
-        1 => "WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT (OOM)",
-        else => "UNKNOWN_TERMINATION_REASON",
-    };
-
-    std.debug.print(
-        "\n" ++
-            "╔═════════════════════════════════════════════════════════════════════╗\n" ++
-            "║ [ZAWRA-CRASH] WebKit Child Process Terminated!                      ║\n" ++
-            "║   Process : WPEWebProcess (tab_id={d:<32})║\n" ++
-            "║   Reason  : {s:<48}║\n" ++
-            "║   Code    : {d:<48}║\n" ++
-            "║   LogFile : ~/.zawra/crash.log                                      ║\n" ++
-            "╚═════════════════════════════════════════════════════════════════════╝\n",
-        .{ tab_id, reason_str, reason },
-    );
-
-    appendCrashLog("WPEWebProcess", reason_str);
-}
-
-const ExitPacket = extern struct {
-    pid: u32,
-    status: u32,
-};
-
-extern "c" fn hajr_get_supervisor_status_fd(process_type: u32) callconv(.c) c_int;
-
-fn mock_hajr_get_supervisor_status_fd(_: u32) callconv(.c) c_int {
-    return -1;
-}
-
-const getSupervisorStatusFd = if (builtin.is_test) mock_hajr_get_supervisor_status_fd else hajr_get_supervisor_status_fd;
-
-pub fn checkSupervisorStatus() void {
-    const fd = getSupervisorStatusFd(0); // 0 = web process
-    if (fd < 0) return;
-
-    var packet: ExitPacket = undefined;
-    const poll_res = zrt.process.pollReadPipe(@as(i64, fd), std.mem.asBytes(&packet), 0) catch return;
-    if (poll_res.state == .ready and poll_res.bytes_read == @sizeOf(ExitPacket)) {
-        const exit_st = zrt.types.ExitStatus.decodePosixWaitStatus(@bitCast(packet.status));
-        switch (exit_st.kind) {
-            .signaled => {
-                const sig = exit_st.code;
-                web_process_crashed = true;
-                web_process_crash_count +|= 1;
-                last_supervisor_signal = sig;
-                const sig_name: []const u8 = switch (sig) {
-                    31 => "SIGSYS (Seccomp policy denial)",
-                    11 => "SIGSEGV (Segmentation fault)",
-                    6 => "SIGABRT (Abort / Assertion failure)",
-                    9 => "SIGKILL (Killed)",
-                    else => "SIGNAL",
-                };
-                std.debug.print(
-                    "\n" ++
-                        "╔═════════════════════════════════════════════════════════════════════╗\n" ++
-                        "║ [HAJR-SUPERVISOR] WebKit Child Process Terminated by Signal!        ║\n" ++
-                        "║   Process : WPEWebProcess (PID {d:<39})║\n" ++
-                        "║   Signal  : {d:<4} ({s:<42})║\n" ++
-                        "║   LogFile : ~/.zawra/crash.log                                      ║\n" ++
-                        "╚═════════════════════════════════════════════════════════════════════╝\n",
-                    .{ packet.pid, sig, sig_name },
-                );
-                var reason_buf: [128]u8 = undefined;
-                const reason = std.fmt.bufPrint(&reason_buf, "Terminated by signal {d} ({s})", .{ sig, sig_name }) catch "Signal termination";
-                appendCrashLog("WPEWebProcess", reason);
-            },
-            .exited => {
-                const code = exit_st.code;
-                if (code != 0) {
-                    web_process_crashed = true;
-                    web_process_crash_count +|= 1;
-                    last_supervisor_exit_code = code;
-                    std.debug.print("[HAJR-SUPERVISOR] WPEWebProcess exited with error code {d}\n", .{code});
-                    var reason_buf: [128]u8 = undefined;
-                    const reason = std.fmt.bufPrint(&reason_buf, "Exited with code {d}", .{code}) catch "Non-zero exit";
-                    appendCrashLog("WPEWebProcess", reason);
-                }
-            },
-            .unknown => {},
-        }
-    }
 }
 
 fn onLoadFailed(
@@ -503,31 +301,6 @@ pub fn setFaviconCallback(cb: ?FaviconCallback) void {
     favicon_callback = cb;
 }
 
-pub const DownloadEventKind = enum(u8) {
-    started = 0,
-    destination_decided = 1,
-    progress = 2,
-    finished = 3,
-    failed = 4,
-};
-
-pub const DownloadEvent = struct {
-    id: u64,
-    kind: DownloadEventKind,
-    url: []const u8,
-    filename: []const u8,
-    dest_path: []const u8,
-    received_bytes: u64,
-    progress: f64,
-};
-
-pub const DownloadCallback = *const fn (event: DownloadEvent) void;
-var download_callback: ?DownloadCallback = null;
-
-pub fn setDownloadCallback(cb: ?DownloadCallback) void {
-    download_callback = cb;
-}
-
 pub const NewTabCallback = *const fn (url: []const u8, is_private: bool) void;
 var new_tab_callback: ?NewTabCallback = null;
 
@@ -555,270 +328,6 @@ fn onCreateNewView(
         cb(uri, is_private);
     }
     return null;
-}
-
-pub fn sanitizeFilename(suggested: []const u8, out_buf: []u8) []const u8 {
-    if (out_buf.len == 0) return "";
-    // Take only the trailing path component after '/' or '\'
-    var base = suggested;
-    if (std.mem.lastIndexOfAny(u8, base, "/\\")) |sep_idx| {
-        base = base[sep_idx + 1 ..];
-    }
-    base = std.mem.trim(u8, base, " \t\r\n");
-
-    var out_len: usize = 0;
-    var i: usize = 0;
-    while (i < base.len and out_len < out_buf.len) {
-        if (i + 1 < base.len and base[i] == '.' and base[i + 1] == '.') {
-            i += 2;
-            continue;
-        }
-        const ch = base[i];
-        i += 1;
-        if (ch == '/' or ch == '\\' or ch == 0 or ch < 0x20) continue;
-        out_buf[out_len] = ch;
-        out_len += 1;
-    }
-
-    const cleaned = std.mem.trim(u8, out_buf[0..out_len], " .");
-    if (cleaned.len == 0) {
-        const fallback = "download";
-        const copy_len = @min(fallback.len, out_buf.len);
-        @memcpy(out_buf[0..copy_len], fallback[0..copy_len]);
-        return out_buf[0..copy_len];
-    }
-    if (cleaned.ptr != out_buf.ptr) {
-        std.mem.copyForwards(u8, out_buf[0..cleaned.len], cleaned);
-    }
-    return out_buf[0..cleaned.len];
-}
-
-fn getDownloadUri(download: ?*anyopaque) []const u8 {
-    const dl = download orelse return "";
-    const get_req = syms.webkit_download_get_request orelse return "";
-    const get_uri = syms.webkit_uri_request_get_uri orelse return "";
-    const req = get_req(dl) orelse return "";
-    if (get_uri(req)) |u| {
-        return std.mem.span(u);
-    }
-    return "";
-}
-
-fn formatDownloadDestination(buf: []u8, dir: []const u8, name: []const u8, attempt: usize) ![:0]u8 {
-    if (attempt == 0)
-        return std.fmt.bufPrintZ(buf, "{s}/{s}", .{ dir, name });
-    // Insert the dedup suffix before the extension: same.txt -> "same (1).txt"
-    // (a leading dot is a hidden-file prefix, not an extension).
-    if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| {
-        if (dot > 0 and dot + 1 < name.len)
-            return std.fmt.bufPrintZ(buf, "{s}/{s} ({d}){s}", .{ dir, name[0..dot], attempt, name[dot..] });
-    }
-    return std.fmt.bufPrintZ(buf, "{s}/{s} ({d})", .{ dir, name, attempt });
-}
-
-fn onDownloadDecideDestination(
-    download: ?*anyopaque,
-    suggested_filename: ?[*:0]const u8,
-    _: ?*anyopaque,
-) callconv(.c) c_int {
-    const dl = download orelse return 0;
-    const raw_name = if (suggested_filename) |sf| std.mem.span(sf) else "";
-
-    var safe_name_buf: [256]u8 = undefined;
-    const safe_name = sanitizeFilename(raw_name, &safe_name_buf);
-
-    const alloc = std.heap.c_allocator;
-    const dl_dir = zrt.dirs.downloadsDir(alloc) catch null;
-    defer if (dl_dir) |d| alloc.free(d);
-    const tmp_dir = if (dl_dir == null) zrt.dirs.tempDir(alloc) catch null else null;
-    defer if (tmp_dir) |t| alloc.free(t);
-    const downloads_dir = dl_dir orelse tmp_dir orelse "/tmp";
-    zrt.fs.createDirAll(downloads_dir) catch {};
-    var dir_buf: [512]u8 = undefined;
-    const downloads_dir_z = std.fmt.bufPrintZ(&dir_buf, "{s}", .{downloads_dir}) catch return 0;
-
-    var dest_buf: [1024]u8 = undefined;
-    var attempt: usize = 0;
-    while (attempt < 1000) : (attempt += 1) {
-        const dest_z = formatDownloadDestination(&dest_buf, downloads_dir_z, safe_name, attempt) catch return 0;
-
-        // Never clobber an existing file: insert " (1)", " (2)", ... before the extension.
-        if (zrt.fs.statPath(dest_z)) |_| {
-            continue;
-        } else |_| {}
-
-        if (syms.webkit_download_set_destination) |set_dest| {
-            set_dest(dl, dest_z.ptr);
-        }
-
-        if (download_callback) |cb| {
-            const filename = if (std.mem.lastIndexOfScalar(u8, dest_z, '/')) |slash| dest_z[slash + 1 ..] else dest_z;
-            cb(DownloadEvent{
-                .id = @intFromPtr(dl),
-                .kind = .destination_decided,
-                .url = getDownloadUri(dl),
-                .filename = filename,
-                .dest_path = dest_z,
-                .received_bytes = if (syms.webkit_download_get_received_data_length) |f| f(dl) else 0,
-                .progress = if (syms.webkit_download_get_estimated_progress) |f| f(dl) else 0.0,
-            });
-        }
-        return 1;
-    }
-    return 0;
-}
-
-fn onDownloadReceivedData(
-    download: ?*anyopaque,
-    _: u64,
-    _: ?*anyopaque,
-) callconv(.c) void {
-    const dl = download orelse return;
-    if (download_callback) |cb| {
-        cb(DownloadEvent{
-            .id = @intFromPtr(dl),
-            .kind = .progress,
-            .url = getDownloadUri(dl),
-            .filename = "",
-            .dest_path = "",
-            .received_bytes = if (syms.webkit_download_get_received_data_length) |f| f(dl) else 0,
-            .progress = if (syms.webkit_download_get_estimated_progress) |f| f(dl) else 0.0,
-        });
-    }
-}
-
-fn onDownloadFinished(
-    download: ?*anyopaque,
-    _: ?*anyopaque,
-) callconv(.c) void {
-    const dl = download orelse return;
-    if (download_callback) |cb| {
-        cb(DownloadEvent{
-            .id = @intFromPtr(dl),
-            .kind = .finished,
-            .url = getDownloadUri(dl),
-            .filename = "",
-            .dest_path = "",
-            .received_bytes = if (syms.webkit_download_get_received_data_length) |f| f(dl) else 0,
-            .progress = 1.0,
-        });
-    }
-}
-
-fn onDownloadFailed(
-    download: ?*anyopaque,
-    gerror: ?*const GError,
-    _: ?*anyopaque,
-) callconv(.c) void {
-    const dl = download orelse return;
-    const err_msg = if (gerror) |ge| if (ge.message) |m| std.mem.span(m) else "Unknown error" else "Unknown error";
-    std.debug.print("[ZAWRA-DOWNLOAD] Download failed: {s}\n", .{err_msg});
-    if (download_callback) |cb| {
-        cb(DownloadEvent{
-            .id = @intFromPtr(dl),
-            .kind = .failed,
-            .url = getDownloadUri(dl),
-            .filename = "",
-            .dest_path = "",
-            .received_bytes = if (syms.webkit_download_get_received_data_length) |f| f(dl) else 0,
-            .progress = if (syms.webkit_download_get_estimated_progress) |f| f(dl) else 0.0,
-        });
-    }
-}
-
-fn onDownloadStarted(
-    _: ?*anyopaque,
-    download: ?*anyopaque,
-    _: ?*anyopaque,
-) callconv(.c) void {
-    const dl = download orelse return;
-    if (syms.g_signal_connect_data) |connect_sig| {
-        _ = connect_sig(dl, "decide-destination", @ptrCast(&onDownloadDecideDestination), null, null, 0);
-        _ = connect_sig(dl, "received-data", @ptrCast(&onDownloadReceivedData), null, null, 0);
-        _ = connect_sig(dl, "finished", @ptrCast(&onDownloadFinished), null, null, 0);
-        _ = connect_sig(dl, "failed", @ptrCast(&onDownloadFailed), null, null, 0);
-    }
-    if (download_callback) |cb| {
-        cb(DownloadEvent{
-            .id = @intFromPtr(dl),
-            .kind = .started,
-            .url = getDownloadUri(dl),
-            .filename = "",
-            .dest_path = "",
-            .received_bytes = 0,
-            .progress = 0.0,
-        });
-    }
-}
-
-pub fn downsampleBgraPremulToRgba32(
-    src: []const u8,
-    src_w: usize,
-    src_h: usize,
-    stride: usize,
-    out_rgba: *[32 * 32 * 4]u8,
-) void {
-    if (src_w == 0 or src_h == 0 or stride < src_w * 4) return;
-    var dy: usize = 0;
-    while (dy < 32) : (dy += 1) {
-        const y0 = (dy * src_h) / 32;
-        const y1 = @min(src_h, @max(y0 + 1, ((dy + 1) * src_h) / 32));
-        var dx: usize = 0;
-        while (dx < 32) : (dx += 1) {
-            const x0 = (dx * src_w) / 32;
-            const x1 = @min(src_w, @max(x0 + 1, ((dx + 1) * src_w) / 32));
-
-            var sum_b: u32 = 0;
-            var sum_g: u32 = 0;
-            var sum_r: u32 = 0;
-            var sum_a: u32 = 0;
-            var count: u32 = 0;
-
-            var y = y0;
-            while (y < y1) : (y += 1) {
-                const row_off = y * stride;
-                var x = x0;
-                while (x < x1) : (x += 1) {
-                    const off = row_off + x * 4;
-                    if (off + 3 < src.len) {
-                        sum_b += src[off + 0];
-                        sum_g += src[off + 1];
-                        sum_r += src[off + 2];
-                        sum_a += src[off + 3];
-                        count += 1;
-                    }
-                }
-            }
-
-            const dst_off = (dy * 32 + dx) * 4;
-            if (count == 0) {
-                out_rgba[dst_off + 0] = 0;
-                out_rgba[dst_off + 1] = 0;
-                out_rgba[dst_off + 2] = 0;
-                out_rgba[dst_off + 3] = 0;
-                continue;
-            }
-
-            const a = sum_a / count;
-            if (a == 0) {
-                out_rgba[dst_off + 0] = 0;
-                out_rgba[dst_off + 1] = 0;
-                out_rgba[dst_off + 2] = 0;
-                out_rgba[dst_off + 3] = 0;
-            } else {
-                const avg_r = sum_r / count;
-                const avg_g = sum_g / count;
-                const avg_b = sum_b / count;
-                const r = @min(@as(u32, 255), (avg_r * 255 + a / 2) / a);
-                const g = @min(@as(u32, 255), (avg_g * 255 + a / 2) / a);
-                const b = @min(@as(u32, 255), (avg_b * 255 + a / 2) / a);
-                out_rgba[dst_off + 0] = @intCast(r);
-                out_rgba[dst_off + 1] = @intCast(g);
-                out_rgba[dst_off + 2] = @intCast(b);
-                out_rgba[dst_off + 3] = @intCast(@min(@as(u32, 255), a));
-            }
-        }
-    }
 }
 
 fn syncPageMetadataForTab(tab_id: u32, view_override: ?*anyopaque) void {
@@ -1019,7 +528,7 @@ fn onLoadChanged(
         if (view) |v| {
             if (syms.webkit_web_view_get_uri) |get_uri_fn| {
                 if (get_uri_fn(v)) |u| {
-                    applySieveForUrlOnView(v, std.mem.span(u));
+                    sieve_ffi.applySieveForUrlOnView(&syms, v, std.mem.span(u));
                 }
             }
         }
@@ -1261,6 +770,8 @@ pub fn init(
     if (glib_lib) |*glib| symbols.fillMissingSymbols(WpeSymbols, glib, &syms);
     if (gio_lib) |*gio| symbols.fillMissingSymbols(WpeSymbols, gio, &syms);
     portal.bindSymbols(&syms);
+    downloads.bindSymbols(&syms);
+    crash.bindActiveTabId(&active_tab_id);
 
     errdefer {
         deinit();
@@ -1356,11 +867,11 @@ pub fn init(
     var data_path_buf: [600]u8 = undefined;
     var cache_path_buf: [600]u8 = undefined;
     if (syms.webkit_network_session_new) |new_ns| {
-        const data_z = formatProfileSubpath(&data_path_buf, "data");
-        const cache_z = formatProfileSubpath(&cache_path_buf, "cache");
+        const data_z = profile_cache.formatProfileSubpath(&data_path_buf, "data");
+        const cache_z = profile_cache.formatProfileSubpath(&cache_path_buf, "cache");
         if (data_z != null and cache_z != null) {
-            makePath(data_z.?);
-            makePath(cache_z.?);
+            profile_cache.makePath(data_z.?);
+            profile_cache.makePath(cache_z.?);
             if (new_ns(data_z.?.ptr, cache_z.?.ptr)) |ns| {
                 attachNetworkSession(ns, true);
             }
@@ -1373,7 +884,7 @@ pub fn init(
     }
 
     initialized = true;
-    register_cookie_inserter_fn(&addCookieToWebKit);
+    sieve_ffi.register_cookie_inserter_fn(&addCookieToWebKit);
     if (zrt.env.getNonEmpty(std.heap.c_allocator, "ZAWRA_IMPORT_COOKIES") catch null) |src| {
         defer std.heap.c_allocator.free(src);
         var src_buf: [256:0]u8 = undefined;
@@ -1382,7 +893,7 @@ pub fn init(
             src_buf[src.len] = 0;
             // Negative return codes signal failure; non-negative values are
             // the number of cookies inserted.
-            const import_rc = import_cookies_fn(&src_buf);
+            const import_rc = sieve_ffi.import_cookies_fn(&src_buf);
             if (import_rc < 0) {
                 std.debug.print("[ZAWRA-WPE] Cookie import from '{s}' failed (code {d})\n", .{ src, import_rc });
             }
@@ -1410,220 +921,6 @@ fn createMemoryPressureSettings(
     return settings;
 }
 
-fn makePath(path: []const u8) void {
-    zrt.fs.createDirAll(path) catch {};
-}
-
-fn formatTmpFallback(out_buf: []u8, suffix: []const u8, comptime literal_fallback: []const u8) []const u8 {
-    const alloc = std.heap.c_allocator;
-    const tmp_owned = zrt.dirs.tempDir(alloc) catch null;
-    defer if (tmp_owned) |t| alloc.free(t);
-    const tmp_base = std.mem.trimEnd(u8, tmp_owned orelse "/tmp", "/\\");
-    return std.fmt.bufPrint(out_buf, "{s}/{s}", .{ tmp_base, suffix }) catch literal_fallback;
-}
-
-fn absolutizeProfilePath(out_buf: []u8, p: []const u8) []const u8 {
-    if (p.len > 0 and p[0] == '/')
-        return std.fmt.bufPrint(out_buf, "{s}", .{p}) catch formatTmpFallback(out_buf, "zawra-profile", "/tmp/zawra-profile");
-    const alloc = std.heap.c_allocator;
-    if (zrt.dirs.currentDir(alloc) catch null) |cwd| {
-        defer alloc.free(cwd);
-        return std.fmt.bufPrint(out_buf, "{s}/{s}", .{ cwd, p }) catch formatTmpFallback(out_buf, "zawra-profile", "/tmp/zawra-profile");
-    }
-    return std.fmt.bufPrint(out_buf, "{s}", .{p}) catch formatTmpFallback(out_buf, "zawra-profile", "/tmp/zawra-profile");
-}
-
-fn resolveProfileDir(out_buf: []u8) []const u8 {
-    const alloc = std.heap.c_allocator;
-    if (zrt.env.getNonEmpty(alloc, "ZAWRA_PROFILE_DIR") catch null) |p| {
-        defer alloc.free(p);
-        return absolutizeProfilePath(out_buf, p);
-    }
-    if (zrt.env.getNonEmpty(alloc, "ZAWRA_PROFILE") catch null) |p| {
-        defer alloc.free(p);
-        return absolutizeProfilePath(out_buf, p);
-    }
-    if (zrt.env.getNonEmpty(alloc, "HOME") catch null) |h| {
-        defer alloc.free(h);
-        return std.fmt.bufPrint(out_buf, "{s}/.zawra/profile", .{h}) catch formatTmpFallback(out_buf, "zawra-profile", "/tmp/zawra-profile");
-    }
-    return formatTmpFallback(out_buf, "zawra-profile", "/tmp/zawra-profile");
-}
-
-fn formatProfileSubpath(out_buf: []u8, subpath: []const u8) ?[:0]const u8 {
-    var profile_buf: [512]u8 = undefined;
-    var profile_dir = resolveProfileDir(&profile_buf);
-    while (profile_dir.len > 1 and profile_dir[profile_dir.len - 1] == '/') {
-        profile_dir = profile_dir[0 .. profile_dir.len - 1];
-    }
-    return std.fmt.bufPrintZ(out_buf, "{s}/{s}", .{ profile_dir, subpath }) catch null;
-}
-
-fn envValueNonEmpty(name: []const u8) bool {
-    const alloc = std.heap.c_allocator;
-    const v = (zrt.env.getNonEmpty(alloc, name) catch null) orelse return false;
-    alloc.free(v);
-    return true;
-}
-
-fn formatTmpWebProcessCacheFallback(out_buf: []u8) []const u8 {
-    const alloc = std.heap.c_allocator;
-    const tmp_owned = zrt.dirs.tempDir(alloc) catch null;
-    defer if (tmp_owned) |t| alloc.free(t);
-    const tmp_base = std.mem.trimEnd(u8, tmp_owned orelse "/tmp", "/\\");
-    var uid_buf: [64]u8 = undefined;
-    const uid_tag = zrt.process.uidOrUserTag(&uid_buf);
-    return std.fmt.bufPrint(out_buf, "{s}/zawra-profile-{s}/.zawra-webprocess-cache", .{ tmp_base, uid_tag }) catch "/tmp/zawra-profile/.zawra-webprocess-cache";
-}
-
-/// Renderer-private cache root for the WebProcess, mirroring hajr's
-/// `resolveWebProcessCacheDir` precedence. The profile-based cases go
-/// through `resolveProfileDir` (the Rust launcher exports an absolutized
-/// `ZAWRA_PROFILE_DIR`/`ZAWRA_PROFILE`, so both sides agree); without a
-/// profile env or `$HOME`, fall back to `$XDG_CACHE_HOME/zawra-webprocess`
-/// (idempotent if already suffixed), then a UID-scoped /tmp fallback.
-fn resolveWebProcessCacheRoot(out_buf: []u8) []const u8 {
-    if (envValueNonEmpty("ZAWRA_PROFILE_DIR") or envValueNonEmpty("ZAWRA_PROFILE") or envValueNonEmpty("HOME")) {
-        var profile_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const profile = resolveProfileDir(&profile_buf);
-        const trimmed = std.mem.trimEnd(u8, profile, "/");
-        return std.fmt.bufPrint(out_buf, "{s}/.zawra-webprocess-cache", .{trimmed}) catch formatTmpWebProcessCacheFallback(out_buf);
-    }
-    if (zrt.env.getNonEmpty(std.heap.c_allocator, "XDG_CACHE_HOME") catch null) |xdg| {
-        defer std.heap.c_allocator.free(xdg);
-        if (xdg.len > 0 and xdg[0] == '/') {
-            const trimmed = std.mem.trimEnd(u8, xdg, "/");
-            if (std.mem.endsWith(u8, trimmed, "/zawra-webprocess")) {
-                return std.fmt.bufPrint(out_buf, "{s}", .{trimmed}) catch formatTmpWebProcessCacheFallback(out_buf);
-            }
-            return std.fmt.bufPrint(out_buf, "{s}/zawra-webprocess", .{trimmed}) catch formatTmpWebProcessCacheFallback(out_buf);
-        }
-    }
-    return formatTmpWebProcessCacheFallback(out_buf);
-}
-
-fn isValidFontconfigCacheFilename(name: []const u8) bool {
-    if (std.mem.indexOf(u8, name, ".cache-") == null) return false;
-    if (std.mem.endsWith(u8, name, ".NEW") or
-        std.mem.endsWith(u8, name, ".LCK") or
-        std.mem.endsWith(u8, name, ".TMP") or
-        std.mem.endsWith(u8, name, ".tmp") or
-        std.mem.indexOf(u8, name, ".tmp.") != null)
-    {
-        return false;
-    }
-    return true;
-}
-
-fn webProcessFontconfigCacheIsWarm(fontconfig_dir: []const u8) bool {
-    const alloc = std.heap.c_allocator;
-    const entries = zrt.fs.readDir(alloc, fontconfig_dir) catch return false;
-    defer {
-        for (entries) |e| alloc.free(e.name);
-        alloc.free(entries);
-    }
-    for (entries) |entry| {
-        if (!isValidFontconfigCacheFilename(entry.name)) continue;
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ fontconfig_dir, entry.name }) catch continue;
-        var file = zrt.fs.openReadNoFollow(path) catch continue;
-        defer zrt.fs.close(&file);
-        const st = zrt.fs.statFd(file) catch continue;
-        if (st.is_regular and st.size > 0) return true;
-    }
-    return false;
-}
-
-/// Copy *.cache-* files from a Fontconfig cachedir into the private dir.
-/// Used when FcInit read-hit a populated system cache (/var/cache) and
-/// therefore never wrote the private cache — the sealed WebProcess is
-/// Landlocked out of /var/cache and would rebuild it cold anyway.
-fn copyFontconfigCacheFiles(src_dir: []const u8, dst_dir: []const u8) usize {
-    const alloc = std.heap.c_allocator;
-    const entries = zrt.fs.readDir(alloc, src_dir) catch return 0;
-    defer {
-        for (entries) |e| alloc.free(e.name);
-        alloc.free(entries);
-    }
-    var copied: usize = 0;
-    for (entries) |entry| {
-        if (!isValidFontconfigCacheFilename(entry.name)) continue;
-        var src_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const src_path = std.fmt.bufPrint(&src_buf, "{s}/{s}", .{ src_dir, entry.name }) catch continue;
-        var dst_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const dst_path = std.fmt.bufPrint(&dst_buf, "{s}/{s}", .{ dst_dir, entry.name }) catch continue;
-
-        const st = zrt.fs.statPath(src_path) catch continue;
-        if (!st.is_regular or st.size == 0) continue;
-
-        zrt.fs.atomicCopyFile(src_path, dst_path) catch continue;
-        copied += 1;
-    }
-    return copied;
-}
-
-/// Build the WebProcess-private Fontconfig cache in the UIProcess when it
-/// is cold, so the WebProcess (spawned lazily on first load and sealed
-/// away from the shared font caches) does not pay the cold Fontconfig
-/// build on its main thread during first layout/paint, stalling the
-/// rendering updates that deliver rAF/ResizeObserver/IntersectionObserver
-/// callbacks. Best-effort: every failure logs one line and startup
-/// continues.
-pub fn prewarmWebProcessFontconfigCache() void {
-    const alloc = std.heap.c_allocator;
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = resolveWebProcessCacheRoot(&root_buf);
-
-    var fc_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const fc_dir = std.fmt.bufPrint(&fc_dir_buf, "{s}/fontconfig", .{root}) catch {
-        std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: cache path too long\n", .{});
-        return;
-    };
-    if (webProcessFontconfigCacheIsWarm(fc_dir)) return;
-
-    makePath(root);
-    zrt.fs.chmodOwnerOnly(root, true) catch {};
-
-    const prev_xdg = zrt.env.getNonEmpty(alloc, "XDG_CACHE_HOME") catch null;
-    defer if (prev_xdg) |p| alloc.free(p);
-
-    const t0_ns = getMonotonicNs();
-    var scoped_xdg = zrt.env.ScopedEnv.init(alloc, "XDG_CACHE_HOME", root) catch {
-        std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: set XDG_CACHE_HOME failed\n", .{});
-        return;
-    };
-    defer scoped_xdg.deinit();
-
-    zrt.font_cache.prewarm();
-
-    const elapsed_ms: i64 = @divTrunc(@max(0, getMonotonicNs() - t0_ns), 1_000_000);
-    if (!webProcessFontconfigCacheIsWarm(fc_dir)) {
-        // FcInit read-hit a populated system cache and wrote nothing here.
-        // Copy an existing system/shared cache into the private dir instead.
-        makePath(fc_dir);
-        _ = copyFontconfigCacheFiles("/var/cache/fontconfig", fc_dir);
-        if (!webProcessFontconfigCacheIsWarm(fc_dir)) {
-            if (prev_xdg) |p| {
-                var shared_buf: [std.fs.max_path_bytes]u8 = undefined;
-                if (std.fmt.bufPrint(&shared_buf, "{s}/fontconfig", .{p})) |shared| {
-                    _ = copyFontconfigCacheFiles(shared, fc_dir);
-                } else |_| {}
-            } else if (zrt.env.getNonEmpty(alloc, "HOME") catch null) |home| {
-                defer alloc.free(home);
-                var shared_buf: [std.fs.max_path_bytes]u8 = undefined;
-                if (std.fmt.bufPrint(&shared_buf, "{s}/.cache/fontconfig", .{home})) |shared| {
-                    _ = copyFontconfigCacheFiles(shared, fc_dir);
-                } else |_| {}
-            }
-        }
-    }
-    if (!webProcessFontconfigCacheIsWarm(fc_dir)) {
-        std.debug.print("[ZAWRA-SHELL] fontconfig prewarm failed: cache still cold after FcInit ({s})\n", .{root});
-        return;
-    }
-    std.debug.print("[ZAWRA-SHELL] WebProcess fontconfig cache prewarmed in {d}ms ({s})\n", .{ elapsed_ms, root });
-}
-
 fn attachNetworkSession(maybe_session: ?*anyopaque, owned: bool) void {
     if (network_session != null) return;
     const ns = maybe_session orelse return;
@@ -1640,16 +937,16 @@ fn attachNetworkSession(maybe_session: ?*anyopaque, owned: bool) void {
         if (syms.webkit_cookie_manager_set_persistent_storage) |set_storage| {
             if (get_cm(ns)) |cm| {
                 var cookies_buf: [600]u8 = undefined;
-                if (formatProfileSubpath(&cookies_buf, "cookies.txt")) |cookies_z| {
+                if (profile_cache.formatProfileSubpath(&cookies_buf, "cookies.txt")) |cookies_z| {
                     var profile_buf: [512]u8 = undefined;
-                    makePath(resolveProfileDir(&profile_buf));
+                    profile_cache.makePath(profile_cache.resolveProfileDir(&profile_buf));
                     set_storage(cm, cookies_z.ptr, 0);
                 }
             }
         }
     }
     if (syms.g_signal_connect_data) |connect_sig| {
-        download_started_handler_id = connect_sig(ns, "download-started", @ptrCast(&onDownloadStarted), null, null, 0);
+        download_started_handler_id = connect_sig(ns, "download-started", @ptrCast(&downloads.onDownloadStarted), null, null, 0);
     }
 }
 
@@ -1774,7 +1071,7 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
     var sig_ids: [10]c_ulong = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     if (syms.g_signal_connect_data) |connect_sig| {
         const ud: ?*anyopaque = @ptrFromInt(@as(usize, tab_id));
-        sig_ids[0] = connect_sig(wv, "web-process-terminated", @ptrCast(&onWebProcessTerminated), ud, null, 0);
+        sig_ids[0] = connect_sig(wv, "web-process-terminated", @ptrCast(&crash.onWebProcessTerminated), ud, null, 0);
         sig_ids[1] = connect_sig(wv, "load-failed", @ptrCast(&onLoadFailed), ud, null, 0);
         sig_ids[2] = connect_sig(wv, "load-changed", @ptrCast(&onLoadChanged), ud, null, 0);
         sig_ids[3] = connect_sig(wv, "notify::uri", @ptrCast(&onNotifyUri), ud, null, 0);
@@ -1917,6 +1214,7 @@ pub fn destroyTabView(tab_id: u32) void {
 }
 
 pub fn setActiveTab(tab_id: u32, show_subsurface: bool, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) void {
+    crash.bindActiveTabId(&active_tab_id);
     if (vp_w > 0 and vp_h > 0) {
         default_vp_x = vp_x;
         default_vp_y = vp_y;
@@ -2036,6 +1334,7 @@ pub fn deinit() void {
         console_debug_enabled = false;
         resetWebProcessCrashState();
         portal.bindSymbols(null);
+        downloads.bindSymbols(null);
         syms = .{};
         return;
     }
@@ -2103,6 +1402,7 @@ pub fn deinit() void {
     console_debug_enabled = false;
     resetWebProcessCrashState();
     portal.bindSymbols(null);
+    downloads.bindSymbols(null);
     syms = .{};
 }
 
@@ -2129,83 +1429,13 @@ pub fn detachSubsurfaceBuffer() void {
     }
 }
 
-const WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES: c_int = 0;
-const WEBKIT_USER_CONTENT_INJECT_TOP_FRAME: c_int = 1;
-const WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START: c_int = 0;
-const WEBKIT_USER_STYLE_LEVEL_USER: c_int = 0;
-
 /// Queries Zawra Sieve for per-page scriptlets (`document_start`, top-frame) and
 /// cosmetic element-hiding CSS, replacing any previously registered entries on the
 /// active `WebKitUserContentManager`.
 pub fn applySieveForUrl(url: []const u8) void {
     const tv = findActiveTabView() orelse return;
     const view = tv.web_view orelse return;
-    applySieveForUrlOnView(view, url);
-}
-
-fn isEnvVarTruthy(name: []const u8) bool {
-    return zrt.env.isTruthy(name);
-}
-
-fn applySieveForUrlOnView(view: *anyopaque, url: []const u8) void {
-    if (isEnvVarTruthy("ZAWRA_DISABLE_SIEVE")) {
-        return;
-    }
-    if (url.len == 0 or std.mem.startsWith(u8, url, "zawra://") or std.mem.startsWith(u8, url, "about:")) {
-        return;
-    }
-    const get_ucm = syms.webkit_web_view_get_user_content_manager orelse return;
-    const ucm = get_ucm(view) orelse return;
-
-    var url_buf: [MAX_URL_LEN + 1:0]u8 = undefined;
-    if (url.len >= url_buf.len) {
-        return;
-    }
-    @memcpy(url_buf[0..url.len], url);
-    url_buf[url.len] = 0;
-
-    if (syms.webkit_user_content_manager_remove_all_scripts) |remove_scripts| {
-        remove_scripts(ucm);
-    }
-    if (syms.webkit_user_content_manager_remove_all_style_sheets) |remove_sheets| {
-        remove_sheets(ucm);
-    }
-
-    if (sieve_get_injected_script_fn(&url_buf)) |script_ptr| {
-        defer sieve_free_string_fn(script_ptr);
-        if (syms.webkit_user_script_new) |script_new| {
-            if (syms.webkit_user_content_manager_add_script) |add_script| {
-                if (script_new(
-                    script_ptr,
-                    WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-                    WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
-                    null,
-                    null,
-                )) |user_script| {
-                    defer if (syms.webkit_user_script_unref) |unref_script| unref_script(user_script);
-                    add_script(ucm, user_script);
-                }
-            }
-        }
-    }
-
-    if (sieve_get_cosmetic_css_fn(&url_buf)) |css_ptr| {
-        defer sieve_free_string_fn(css_ptr);
-        if (syms.webkit_user_style_sheet_new) |sheet_new| {
-            if (syms.webkit_user_content_manager_add_style_sheet) |add_sheet| {
-                if (sheet_new(
-                    css_ptr,
-                    WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-                    WEBKIT_USER_STYLE_LEVEL_USER,
-                    null,
-                    null,
-                )) |user_sheet| {
-                    defer if (syms.webkit_user_style_sheet_unref) |unref_sheet| unref_sheet(user_sheet);
-                    add_sheet(ucm, user_sheet);
-                }
-            }
-        }
-    }
+    sieve_ffi.applySieveForUrlOnView(&syms, view, url);
 }
 
 fn ensureActiveTabView() ?*TabWebView {
@@ -2244,7 +1474,7 @@ pub fn loadUrl(url: []const u8) void {
     }
     tv.has_loaded = true;
 
-    applySieveForUrlOnView(view, url);
+    sieve_ffi.applySieveForUrlOnView(&syms, view, url);
 
     nav_t0_ns = getMonotonicNs();
     nav_started_ms = 0.0;
@@ -2440,29 +1670,13 @@ pub fn findFinish() void {
 }
 
 pub fn sieveGetBlockedCount() u64 {
-    return sieve_get_blocked_count_fn();
+    if (builtin.is_test) return mock_sieve_blocked_count;
+    return sieve_ffi.sieveGetBlockedCount();
 }
 
 pub fn sieveGetTotalRequests() u64 {
-    return sieve_get_total_requests_fn();
-}
-
-pub fn sieveIsDomainEnabled(domain: []const u8) bool {
-    if (domain.len == 0) return true;
-    var buf: [256:0]u8 = undefined;
-    const copy_len = @min(domain.len, 255);
-    @memcpy(buf[0..copy_len], domain[0..copy_len]);
-    buf[copy_len] = 0;
-    return sieve_is_domain_enabled_fn(&buf) != 0;
-}
-
-pub fn sieveSetDomainEnabled(domain: []const u8, enabled: bool) bool {
-    if (domain.len == 0) return false;
-    var buf: [256:0]u8 = undefined;
-    const copy_len = @min(domain.len, 255);
-    @memcpy(buf[0..copy_len], domain[0..copy_len]);
-    buf[copy_len] = 0;
-    return sieve_set_domain_enabled_fn(&buf, if (enabled) 1 else 0) != 0;
+    if (builtin.is_test) return mock_sieve_total_requests;
+    return sieve_ffi.sieveGetTotalRequests();
 }
 
 pub fn resize(width: u32, height: u32) void {
@@ -2585,182 +1799,6 @@ pub fn sendScroll(local_x: f64, local_y: f64, delta_x: f64, delta_y: f64, source
     unref_fn(ev);
 }
 
-pub fn evdevToKeysym(key: u32, shift: bool) u32 {
-    // 1. Special & Navigation Keys
-    switch (key) {
-        // Return / Enter
-        28 => return 0xff0d, // KEY_ENTER -> XK_Return
-        96 => return 0xff8d, // KEY_KPENTER -> XK_KP_Enter
-        // Backspace
-        14 => return 0xff08, // KEY_BACKSPACE -> XK_BackSpace
-        // Tab
-        15 => return if (shift) 0xfe20 else 0xff09, // KEY_TAB -> XK_ISO_Left_Tab / XK_Tab
-        // Linefeed
-        101 => return 0xff0a, // KEY_LINEFEED -> XK_Linefeed
-        // Escape
-        1 => return 0xff1b, // KEY_ESC -> XK_Escape
-        // Space
-        57 => return 0x0020, // KEY_SPACE -> XK_space
-        // Delete & Insert
-        111 => return 0xffff, // KEY_DELETE -> XK_Delete
-        110 => return 0xff63, // KEY_INSERT -> XK_Insert
-        // Directional arrows
-        105 => return 0xff51, // KEY_LEFT -> XK_Left
-        103 => return 0xff52, // KEY_UP -> XK_Up
-        106 => return 0xff53, // KEY_RIGHT -> XK_Right
-        108 => return 0xff54, // KEY_DOWN -> XK_Down
-        // Navigation block
-        102 => return 0xff50, // KEY_HOME -> XK_Home
-        107 => return 0xff57, // KEY_END -> XK_End
-        104 => return 0xff55, // KEY_PAGEUP -> XK_Page_Up
-        109 => return 0xff56, // KEY_PAGEDOWN -> XK_Page_Down
-        // Modifiers
-        42 => return 0xffe1, // KEY_LEFTSHIFT -> XK_Shift_L
-        54 => return 0xffe2, // KEY_RIGHTSHIFT -> XK_Shift_R
-        29 => return 0xffe3, // KEY_LEFTCTRL -> XK_Control_L
-        97 => return 0xffe4, // KEY_RIGHTCTRL -> XK_Control_R
-        56 => return 0xffe9, // KEY_LEFTALT -> XK_Alt_L
-        100 => return 0xffea, // KEY_RIGHTALT -> XK_Alt_R
-        125 => return 0xffeb, // KEY_LEFTMETA -> XK_Super_L
-        126 => return 0xffec, // KEY_RIGHTMETA -> XK_Super_R
-        58 => return 0xffe5, // KEY_CAPSLOCK -> XK_Caps_Lock
-        // Keypad numbers & operations
-        82 => return 0xffb0, // KEY_KP0 -> XK_KP_0
-        79 => return 0xffb1, // KEY_KP1 -> XK_KP_1
-        80 => return 0xffb2, // KEY_KP2 -> XK_KP_2
-        81 => return 0xffb3, // KEY_KP3 -> XK_KP_3
-        75 => return 0xffb4, // KEY_KP4 -> XK_KP_4
-        76 => return 0xffb5, // KEY_KP5 -> XK_KP_5
-        77 => return 0xffb6, // KEY_KP6 -> XK_KP_6
-        71 => return 0xffb7, // KEY_KP7 -> XK_KP_7
-        72 => return 0xffb8, // KEY_KP8 -> XK_KP_8
-        73 => return 0xffb9, // KEY_KP9 -> XK_KP_9
-        83 => return 0xffae, // KEY_KPDOT -> XK_KP_Decimal
-        98 => return 0xffaf, // KEY_KPSLASH -> XK_KP_Divide
-        55 => return 0xffaa, // KEY_KPASTERISK -> XK_KP_Multiply
-        74 => return 0xffad, // KEY_KPMINUS -> XK_KP_Subtract
-        78 => return 0xffab, // KEY_KPPLUS -> XK_KP_Add
-        117 => return 0xffbd, // KEY_KPEQUAL -> XK_KP_Equal
-        // Function keys
-        59 => return 0xffbe, // KEY_F1
-        60 => return 0xffbf, // KEY_F2
-        61 => return 0xffc0, // KEY_F3
-        62 => return 0xffc1, // KEY_F4
-        63 => return 0xffc2, // KEY_F5
-        64 => return 0xffc3, // KEY_F6
-        65 => return 0xffc4, // KEY_F7
-        66 => return 0xffc5, // KEY_F8
-        67 => return 0xffc6, // KEY_F9
-        68 => return 0xffc7, // KEY_F10
-        87 => return 0xffc8, // KEY_F11
-        88 => return 0xffc9, // KEY_F12
-        else => {},
-    }
-
-    // 2. Letters A-Z / a-z
-    const letter: u32 = switch (key) {
-        16 => 'q',
-        17 => 'w',
-        18 => 'e',
-        19 => 'r',
-        20 => 't',
-        21 => 'y',
-        22 => 'u',
-        23 => 'i',
-        24 => 'o',
-        25 => 'p',
-        30 => 'a',
-        31 => 's',
-        32 => 'd',
-        33 => 'f',
-        34 => 'g',
-        35 => 'h',
-        36 => 'j',
-        37 => 'k',
-        38 => 'l',
-        44 => 'z',
-        45 => 'x',
-        46 => 'c',
-        47 => 'v',
-        48 => 'b',
-        49 => 'n',
-        50 => 'm',
-        else => 0,
-    };
-    if (letter != 0) {
-        if (shift) {
-            return letter - 32; // 'A'..'Z'
-        } else {
-            return letter; // 'a'..'z'
-        }
-    }
-
-    // 3. Number row (1..0) and punctuation
-    if (!shift) {
-        switch (key) {
-            2 => return '1',
-            3 => return '2',
-            4 => return '3',
-            5 => return '4',
-            6 => return '5',
-            7 => return '6',
-            8 => return '7',
-            9 => return '8',
-            10 => return '9',
-            11 => return '0',
-            12 => return '-',
-            13 => return '=',
-            26 => return '[',
-            27 => return ']',
-            43 => return '\\',
-            39 => return ';',
-            40 => return '\'',
-            41 => return '`',
-            51 => return ',',
-            52 => return '.',
-            53 => return '/',
-            86 => return '<', // KEY_102ND (ISO)
-            else => {},
-        }
-    } else {
-        switch (key) {
-            2 => return '!',
-            3 => return '@',
-            4 => return '#',
-            5 => return '$',
-            6 => return '%',
-            7 => return '^',
-            8 => return '&',
-            9 => return '*',
-            10 => return '(',
-            11 => return ')',
-            12 => return '_',
-            13 => return '+',
-            26 => return '{',
-            27 => return '}',
-            43 => return '|',
-            39 => return ':',
-            40 => return '"',
-            41 => return '~',
-            51 => return '<',
-            52 => return '>',
-            53 => return '?',
-            86 => return '>', // KEY_102ND (ISO shifted)
-            else => {},
-        }
-    }
-
-    // 4. Fallback: if already an ASCII or keysym value
-    if (key >= 32 and key <= 126) {
-        return key;
-    }
-    if (key >= 0xff00) {
-        return key;
-    }
-
-    return 0;
-}
-
 pub fn sendKey(key: u32, state: u32, modifiers: u32) void {
     sendKeyboard(key, state, modifiers);
 }
@@ -2792,112 +1830,13 @@ pub fn sendKeyboard(key: u32, state: u32, modifiers: u32) void {
     }
 }
 
-test "evdevToKeysym printable and navigation mapping" {
-    // Letters
-    try std.testing.expectEqual(@as(u32, 'a'), evdevToKeysym(30, false));
-    try std.testing.expectEqual(@as(u32, 'A'), evdevToKeysym(30, true));
-    try std.testing.expectEqual(@as(u32, 'z'), evdevToKeysym(44, false));
-    try std.testing.expectEqual(@as(u32, 'Z'), evdevToKeysym(44, true));
-
-    // Digits and shifted symbols
-    try std.testing.expectEqual(@as(u32, '1'), evdevToKeysym(2, false));
-    try std.testing.expectEqual(@as(u32, '!'), evdevToKeysym(2, true));
-    try std.testing.expectEqual(@as(u32, '0'), evdevToKeysym(11, false));
-    try std.testing.expectEqual(@as(u32, ')'), evdevToKeysym(11, true));
-
-    // Punctuation
-    try std.testing.expectEqual(@as(u32, '-'), evdevToKeysym(12, false));
-    try std.testing.expectEqual(@as(u32, '_'), evdevToKeysym(12, true));
-    try std.testing.expectEqual(@as(u32, '['), evdevToKeysym(26, false));
-    try std.testing.expectEqual(@as(u32, '{'), evdevToKeysym(26, true));
-    try std.testing.expectEqual(@as(u32, ' '), evdevToKeysym(57, false));
-
-    // Return & Backspace & Tab
-    try std.testing.expectEqual(@as(u32, 0xff0d), evdevToKeysym(28, false)); // XK_Return
-    try std.testing.expectEqual(@as(u32, 0xff08), evdevToKeysym(14, false)); // XK_BackSpace
-    try std.testing.expectEqual(@as(u32, 0xff09), evdevToKeysym(15, false)); // XK_Tab
-    try std.testing.expectEqual(@as(u32, 0xfe20), evdevToKeysym(15, true)); // XK_ISO_Left_Tab
-
-    // Navigation
-    try std.testing.expectEqual(@as(u32, 0xff51), evdevToKeysym(105, false)); // XK_Left
-    try std.testing.expectEqual(@as(u32, 0xff52), evdevToKeysym(103, false)); // XK_Up
-    try std.testing.expectEqual(@as(u32, 0xff53), evdevToKeysym(106, false)); // XK_Right
-    try std.testing.expectEqual(@as(u32, 0xff54), evdevToKeysym(108, false)); // XK_Down
-    try std.testing.expectEqual(@as(u32, 0xff50), evdevToKeysym(102, false)); // XK_Home
-    try std.testing.expectEqual(@as(u32, 0xff57), evdevToKeysym(107, false)); // XK_End
-    try std.testing.expectEqual(@as(u32, 0xff55), evdevToKeysym(104, false)); // XK_Page_Up
-    try std.testing.expectEqual(@as(u32, 0xff56), evdevToKeysym(109, false)); // XK_Page_Down
-    try std.testing.expectEqual(@as(u32, 0xffff), evdevToKeysym(111, false)); // XK_Delete
-    try std.testing.expectEqual(@as(u32, 0xff63), evdevToKeysym(110, false)); // XK_Insert
-    try std.testing.expectEqual(@as(u32, 0xff1b), evdevToKeysym(1, false)); // XK_Escape
-
-    // Keypad
-    try std.testing.expectEqual(@as(u32, 0xff8d), evdevToKeysym(96, false)); // XK_KP_Enter
-    try std.testing.expectEqual(@as(u32, 0xffb0), evdevToKeysym(82, false)); // XK_KP_0
-    try std.testing.expectEqual(@as(u32, 0xffb9), evdevToKeysym(73, false)); // XK_KP_9
-    try std.testing.expectEqual(@as(u32, 0xffab), evdevToKeysym(78, false)); // XK_KP_Add
-
-    // Modifiers & Function Keys
-    try std.testing.expectEqual(@as(u32, 0xffe1), evdevToKeysym(42, false)); // XK_Shift_L
-    try std.testing.expectEqual(@as(u32, 0xffe3), evdevToKeysym(29, false)); // XK_Control_L
-    try std.testing.expectEqual(@as(u32, 0xffe9), evdevToKeysym(56, false)); // XK_Alt_L
-    try std.testing.expectEqual(@as(u32, 0xffbe), evdevToKeysym(59, false)); // XK_F1
-    try std.testing.expectEqual(@as(u32, 0xffc9), evdevToKeysym(88, false)); // XK_F12
-}
-
-test "downsampleBgraPremulToRgba32 converts premultiplied BGRA8 to straight RGBA8" {
-    var src: [4 * 4 * 4]u8 = undefined;
-    var i: usize = 0;
-    while (i < 16) : (i += 1) {
-        // Premultiplied BGRA for half-transparent red (R=255, G=0, B=0, A=128 -> R_pm=128)
-        src[i * 4 + 0] = 0;
-        src[i * 4 + 1] = 0;
-        src[i * 4 + 2] = 128;
-        src[i * 4 + 3] = 128;
-    }
-    var out: [32 * 32 * 4]u8 = [_]u8{0} ** (32 * 32 * 4);
-    downsampleBgraPremulToRgba32(&src, 4, 4, 16, &out);
-    try std.testing.expectEqual(@as(u8, 255), out[0]);
-    try std.testing.expectEqual(@as(u8, 0), out[1]);
-    try std.testing.expectEqual(@as(u8, 0), out[2]);
-    try std.testing.expectEqual(@as(u8, 128), out[3]);
-}
-
-test "sanitizeFilename strips path separators and traversal" {
-    var buf: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("report.pdf", sanitizeFilename("../../etc/report.pdf", &buf));
-    try std.testing.expectEqualStrings("archive.tar.gz", sanitizeFilename("/tmp/dir/archive.tar.gz", &buf));
-    try std.testing.expectEqualStrings("download", sanitizeFilename("../../..", &buf));
-    try std.testing.expectEqualStrings("download", sanitizeFilename("", &buf));
-}
-
-test "web process termination tracking ignores API termination and records crashes" {
-    resetWebProcessCrashState();
-    defer resetWebProcessCrashState();
-
-    try std.testing.expect(!hasWebProcessCrashed());
-    try std.testing.expectEqual(@as(u32, 0), getWebProcessCrashCount());
-
-    // Reason 2 = WEBKIT_WEB_PROCESS_TERMINATED_BY_API (benign)
-    onWebProcessTerminated(null, 2, null);
-    try std.testing.expect(!hasWebProcessCrashed());
-    try std.testing.expectEqual(@as(u32, 0), getWebProcessCrashCount());
-    try std.testing.expectEqual(@as(?c_int, null), getLastWebProcessTerminationReason());
-
-    // Reason 0 = WEBKIT_WEB_PROCESS_CRASHED
-    onWebProcessTerminated(null, 0, @ptrFromInt(1));
-    try std.testing.expect(hasWebProcessCrashed());
-    try std.testing.expectEqual(@as(u32, 1), getWebProcessCrashCount());
-    try std.testing.expectEqual(@as(?c_int, 0), getLastWebProcessTerminationReason());
-
-    // Reason 1 = WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT
-    onWebProcessTerminated(null, 1, @ptrFromInt(2));
-    try std.testing.expect(hasWebProcessCrashed());
-    try std.testing.expectEqual(@as(u32, 2), getWebProcessCrashCount());
-    try std.testing.expectEqual(@as(?c_int, 1), getLastWebProcessTerminationReason());
-}
-
 test {
     _ = @import("wpe/symbols.zig");
     _ = @import("wpe/portal.zig");
+    _ = @import("wpe/keymap.zig");
+    _ = @import("wpe/favicon.zig");
+    _ = @import("wpe/profile_cache.zig");
+    _ = @import("wpe/downloads.zig");
+    _ = @import("wpe/sieve_ffi.zig");
+    _ = @import("wpe/crash.zig");
 }

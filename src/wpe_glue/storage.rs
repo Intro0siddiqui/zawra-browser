@@ -272,6 +272,13 @@ pub unsafe extern "C" fn Z_Cache_Get(
     out_ptr:     *mut *mut u8,
     out_len:     *mut usize,
 ) -> i32 {
+    if out_ptr.is_null() || out_len.is_null() {
+        return NS_ERROR_INVALID_ARG;
+    }
+    unsafe {
+        *out_ptr = std::ptr::null_mut();
+        *out_len = 0;
+    }
     let url_hash = ((url_hash_hi as u128) << 64) | (url_hash_lo as u128);
     match db!().cache().get(url_hash) {
         Err(_) => NS_ERROR_FAILURE,

@@ -279,6 +279,15 @@ void Connection::platformInvalidate()
         m_outboundRing = nullptr;
     }
 
+    if (m_fdTransferFd != -1) {
+        closeWithRetry(m_fdTransferFd);
+        m_fdTransferFd = -1;
+    }
+    if (m_hajrPidfd != -1) {
+        closeWithRetry(m_hajrPidfd);
+        m_hajrPidfd = -1;
+    }
+
     if (m_socketDescriptor.value() != -1)
         closeWithRetry(m_socketDescriptor.release());
 
@@ -490,7 +499,20 @@ void Connection::readyReadHandler()
             uint32_t bodySize = frameHeader.bodySize;
             uint32_t receivedChecksum = frameHeader.checksum;
 
-            size_t expectedLen = sizeof(IpcPacketFrameHeader) + (static_cast<size_t>(attachmentCount) * sizeof(int32_t)) + bodySize;
+            if (attachmentCount > attachmentMaxAmount) {
+                fprintf(stderr, "[ZAWRA] readyReadHandler - INVALID ATTACHMENT COUNT: %u (max %zu)\n", attachmentCount, attachmentMaxAmount);
+                hajr_ipc_ool_release(&oolMsg);
+                connectionDidClose();
+                return;
+            }
+            size_t headerAndHandles = sizeof(IpcPacketFrameHeader) + (static_cast<size_t>(attachmentCount) * sizeof(int32_t));
+            if (static_cast<size_t>(bodySize) > SIZE_MAX - headerAndHandles) {
+                fprintf(stderr, "[ZAWRA] readyReadHandler - FRAME SIZE OVERFLOW: bodySize=%u\n", bodySize);
+                hajr_ipc_ool_release(&oolMsg);
+                connectionDidClose();
+                return;
+            }
+            size_t expectedLen = headerAndHandles + bodySize;
             if (oolMsg.length < expectedLen) {
                 fprintf(stderr, "[ZAWRA] readyReadHandler - TRUNCATED PACKET: got %zu, expected %zu\n", oolMsg.length, expectedLen);
                 hajr_ipc_ool_release(&oolMsg);

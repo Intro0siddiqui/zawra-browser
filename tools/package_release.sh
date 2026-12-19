@@ -269,7 +269,7 @@ cp -fL "${ZAWRA_BIN}" "${BIN_DIR}/zawra"
 chmod 0755 "${BIN_DIR}/zawra"
 LDD_QUEUE+=("$(readlink -f "${ZAWRA_BIN}")")
 
-# Stage any Zig UI binaries if present
+# Stage Zig UI binaries (zawra-ui is required)
 if [[ -d "${ROOT_DIR}/ui/zig-out/bin" ]]; then
     for ui_bin in "${ROOT_DIR}/ui/zig-out/bin/"*; do
         [[ -f "${ui_bin}" && -x "${ui_bin}" ]] || continue
@@ -278,14 +278,21 @@ if [[ -d "${ROOT_DIR}/ui/zig-out/bin" ]]; then
         LDD_QUEUE+=("$(readlink -f "${ui_bin}")")
     done
 fi
+if [[ ! -x "${BIN_DIR}/zawra-ui" ]]; then
+    echo "Error: required binary zawra-ui is missing or non-executable in ${ROOT_DIR}/ui/zig-out/bin." >&2
+    exit 1
+fi
 
-# Stage WebKit helper processes if present
+# Stage WebKit helper processes (WPENetworkProcess and WPEWebProcess are required)
 for helper in WPENetworkProcess WPEWebProcess WPEGPUProcess; do
     if [[ -x "${WEBKIT_DIR}/bin/${helper}" ]]; then
         install_helper_binary "${WEBKIT_DIR}/bin/${helper}"
         echo "    + bin/${helper}"
+    elif [[ "${helper}" == "WPENetworkProcess" || "${helper}" == "WPEWebProcess" ]]; then
+        echo "Error: required WebKit helper ${helper} is missing or non-executable in ${WEBKIT_DIR}/bin." >&2
+        exit 1
     else
-        echo "    - bin/${helper} (not present in ${WEBKIT_DIR}/bin, skipping)"
+        echo "    - bin/${helper} (optional, not present in ${WEBKIT_DIR}/bin, skipping)"
     fi
 done
 
@@ -626,11 +633,12 @@ fi
 # Patch RPATH on bundled binaries and shared libraries so packaged releases resolve $ORIGIN libs cleanly
 if command -v patchelf >/dev/null 2>&1; then
     echo "==> Patching RPATH on bundled ELF binaries and shared libraries..."
-    patchelf --set-rpath '$ORIGIN/../lib' "${BIN_DIR}/zawra"
     shopt -s nullglob dotglob
-    for helper_bin in "${BIN_DIR}"/.*.bin; do
-        [[ -f "${helper_bin}" && ! -L "${helper_bin}" ]] || continue
-        patchelf --set-rpath '$ORIGIN/../lib' "${helper_bin}"
+    for bin_entry in "${BIN_DIR}"/* "${BIN_DIR}"/.*.bin; do
+        [[ -f "${bin_entry}" && ! -L "${bin_entry}" ]] || continue
+        if LC_ALL=C head -c 4 "${bin_entry}" 2>/dev/null | grep -aq $'\x7fELF'; then
+            patchelf --set-rpath '$ORIGIN/../lib' "${bin_entry}"
+        fi
     done
     shopt -u dotglob
     for bundled_lib in "${LIB_DIR}"/*.so*; do

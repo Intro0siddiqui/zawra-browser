@@ -1408,10 +1408,19 @@ pub fn init(
     register_cookie_inserter_fn(&addCookieToWebKit);
     if (zrt.env.getNonEmpty(std.heap.c_allocator, "ZAWRA_IMPORT_COOKIES") catch null) |src| {
         defer std.heap.c_allocator.free(src);
-        var src_buf: [256:0]u8 = undefined;
-        if (src.len < src_buf.len) {
-            @memcpy(src_buf[0..src.len], src);
-            src_buf[src.len] = 0;
+        // Match the CLI flag's validation (src/bin/zawra.rs): only brave or
+        // firefox are valid sources. Anything else is an error here instead
+        // of being passed through to the FFI layer and lost.
+        const trimmed = std.mem.trim(u8, src, " \t\r\n");
+        const valid_source = std.ascii.eqlIgnoreCase(trimmed, "brave") or std.ascii.eqlIgnoreCase(trimmed, "firefox");
+        if (!valid_source) {
+            std.debug.print("[ZAWRA-WPE] Error: unknown --import-cookies source '{s}' (expected brave or firefox)\n", .{trimmed});
+        } else if (trimmed.len >= 256) {
+            std.debug.print("[ZAWRA-WPE] Error: --import-cookies source '{s}' too long\n", .{trimmed});
+        } else {
+            var src_buf: [256:0]u8 = undefined;
+            @memcpy(src_buf[0..trimmed.len], trimmed);
+            src_buf[trimmed.len] = 0;
             // Negative return codes signal failure; non-negative values are
             // the number of cookies inserted.
             const import_rc = import_cookies_fn(&src_buf);
@@ -1776,6 +1785,26 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
             if (console_debug_enabled) {
                 if (syms.webkit_settings_set_enable_write_console_messages_to_stdout) |set_console_fn| {
                     set_console_fn(settings, 1);
+                }
+            }
+            // Expose navigator.storage (estimate/persist) and OPFS
+            // (getDirectory): these WebPreferences default to off on
+            // non-Cocoa ports. Toggle them per-view at runtime instead of
+            // changing the generated defaults.
+            if (syms.webkit_settings_get_all_features) |get_all_features| {
+                if (syms.webkit_settings_set_feature_enabled) |set_feature| {
+                    if (syms.webkit_feature_list_find) |find_feature| {
+                        if (get_all_features()) |feature_list| {
+                            defer if (syms.webkit_feature_list_unref) |unref_list| unref_list(feature_list);
+                            // Feature identifiers drop the trailing "Enabled"
+                            // of the preference key (WebKitFeature::toIdentifier).
+                            for ([_][*:0]const u8{ "StorageAPI", "StorageAPIEstimate", "FileSystem" }) |identifier| {
+                                if (find_feature(feature_list, identifier)) |feature| {
+                                    set_feature(settings, feature, 1);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

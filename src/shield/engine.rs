@@ -480,10 +480,76 @@ pub fn resolve_filters_dir() -> Option<PathBuf> {
 }
 
 /// Loads user `.txt` / `.list` filter files and optional `resources.json` from `filters_dir`.
+/// Collect class/id tokens from generic (`##...`) cosmetic rules in `rules`.
+///
+/// adblock-rs deliberately keeps simple generic class/id hide rules out of
+/// `url_cosmetic_resources` (they are meant to be looked up per page via
+/// `hidden_class_id_selectors` for the classes/ids actually present). We do
+/// not have a per-page class/id feed, and our generic rule sets are small, so
+/// we enumerate every class/id token appearing in a generic selector and ask
+/// the engine for the matching selectors once per page (see
+/// `get_cosmetic_resources`).
+fn collect_generic_class_id_tokens(rules: &str, classes: &mut Vec<String>, ids: &mut Vec<String>) {
+    fn push_unique(v: &mut Vec<String>, tok: String) {
+        if !v.contains(&tok) {
+            v.push(tok);
+        }
+    }
+    for line in rules.lines() {
+        let line = line.trim();
+        let Some(selector) = line.strip_prefix("##") else {
+            continue;
+        };
+        let bytes = selector.as_bytes();
+        let mut i = 0;
+        let mut bracket_depth = 0usize;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                b'.' | b'#' if bracket_depth == 0 => {
+                    let is_class = b == b'.';
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+                    {
+                        end += 1;
+                    }
+                    if end > start {
+                        let tok = selector[start..end].to_string();
+                        if is_class {
+                            push_unique(classes, tok);
+                        } else {
+                            push_unique(ids, tok);
+                        }
+                    }
+                    i = end;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
 fn load_external_filters_and_resources(
     filters_dir: &Path,
     filter_set: &mut FilterSet,
     resources: &mut Vec<Resource>,
+    generic_classes: &mut Vec<String>,
+    generic_ids: &mut Vec<String>,
 ) {
     if !filters_dir.is_dir() {
         return;
@@ -506,6 +572,7 @@ fn load_external_filters_and_resources(
 
         for path in filter_paths {
             if let Ok(content) = fs::read_to_string(&path) {
+                collect_generic_class_id_tokens(&content, generic_classes, generic_ids);
                 filter_set.add_filter_list(content, ParseOptions::default());
             }
         }
@@ -559,6 +626,10 @@ pub fn normalize_domain(input: &str) -> String {
 /// The core Zawra Sieve protection engine (exported as both `ZawraShield` and `ZawraSieve`).
 pub struct ZawraShield {
     engine: Engine,
+    /// Class/id tokens from generic cosmetic rules, fed to
+    /// `Engine::hidden_class_id_selectors` per page (see `get_cosmetic_resources`).
+    generic_classes: Vec<String>,
+    generic_ids: Vec<String>,
     domain_toggles: DashMap<String, bool>,
     pub blocked_count: AtomicU64,
     pub total_requests: AtomicU64,
@@ -577,10 +648,13 @@ impl ZawraShield {
     pub fn new() -> Self {
         let mut filter_set = FilterSet::new(true);
         filter_set.add_filter_list(DEFAULT_FILTER_RULES.to_string(), ParseOptions::default());
+        let mut generic_classes = Vec::new();
+        let mut generic_ids = Vec::new();
+        collect_generic_class_id_tokens(DEFAULT_FILTER_RULES, &mut generic_classes, &mut generic_ids);
 
         let mut resources = builtin_resources();
         if let Some(dir) = resolve_filters_dir() {
-            load_external_filters_and_resources(&dir, &mut filter_set, &mut resources);
+            load_external_filters_and_resources(&dir, &mut filter_set, &mut resources, &mut generic_classes, &mut generic_ids);
         }
 
         let mut engine = Engine::new_with_filter_set(filter_set);
@@ -588,6 +662,8 @@ impl ZawraShield {
 
         Self {
             engine,
+            generic_classes,
+            generic_ids,
             domain_toggles: DashMap::new(),
             blocked_count: AtomicU64::new(0),
             total_requests: AtomicU64::new(0),
@@ -600,15 +676,20 @@ impl ZawraShield {
     pub fn new_with_filters_dir(filters_dir: &Path) -> Self {
         let mut filter_set = FilterSet::new(true);
         filter_set.add_filter_list(DEFAULT_FILTER_RULES.to_string(), ParseOptions::default());
+        let mut generic_classes = Vec::new();
+        let mut generic_ids = Vec::new();
+        collect_generic_class_id_tokens(DEFAULT_FILTER_RULES, &mut generic_classes, &mut generic_ids);
 
         let mut resources = builtin_resources();
-        load_external_filters_and_resources(filters_dir, &mut filter_set, &mut resources);
+        load_external_filters_and_resources(filters_dir, &mut filter_set, &mut resources, &mut generic_classes, &mut generic_ids);
 
         let mut engine = Engine::new_with_filter_set(filter_set);
         engine.use_resources(resources);
 
         Self {
             engine,
+            generic_classes,
+            generic_ids,
             domain_toggles: DashMap::new(),
             blocked_count: AtomicU64::new(0),
             total_requests: AtomicU64::new(0),
@@ -620,11 +701,16 @@ impl ZawraShield {
     pub fn new_with_rules(rules: &str) -> Self {
         let mut filter_set = FilterSet::new(true); // true = debug mode preserves rule text
         filter_set.add_filter_list(rules.to_string(), ParseOptions::default());
+        let mut generic_classes = Vec::new();
+        let mut generic_ids = Vec::new();
+        collect_generic_class_id_tokens(rules, &mut generic_classes, &mut generic_ids);
         let mut engine = Engine::new_with_filter_set(filter_set);
         engine.use_resources(builtin_resources());
 
         Self {
             engine,
+            generic_classes,
+            generic_ids,
             domain_toggles: DashMap::new(),
             blocked_count: AtomicU64::new(0),
             total_requests: AtomicU64::new(0),
@@ -776,11 +862,25 @@ impl ZawraShield {
 
         let resources = self.url_cosmetic_resources(url);
 
-        let css = if resources.hide_selectors.is_empty() {
+        // Generic simple class/id rules (e.g. `##.ad-banner`) are not part of
+        // `hide_selectors`; adblock-rs serves them via
+        // `hidden_class_id_selectors` for classes/ids present on the page.
+        // We have no per-page class/id feed, so query with every class/id
+        // token from our generic rules and merge the results (skipped when
+        // the page is under `$generichide`).
+        let mut selectors: Vec<_> = resources.hide_selectors.iter().cloned().collect();
+        if !resources.generichide {
+            selectors.extend(self.engine.hidden_class_id_selectors(
+                self.generic_classes.iter().map(|c| c.as_str()),
+                self.generic_ids.iter().map(|i| i.as_str()),
+                &resources.exceptions,
+            ));
+        }
+        selectors.sort();
+        selectors.dedup();
+        let css = if selectors.is_empty() {
             None
         } else {
-            let mut selectors: Vec<_> = resources.hide_selectors.into_iter().collect();
-            selectors.sort();
             Some(format!("{} {{ display: none !important; }}", selectors.join(", ")))
         };
 
@@ -1313,6 +1413,20 @@ example.com###ad-banner
         assert_eq!(stats.total_requests, 2);
         assert_eq!(stats.blocked_count, 1);
         assert_eq!(stats.bytes_saved_estimate, ESTIMATED_BYTES_PER_BLOCKED_REQUEST);
+    }
+
+    #[test]
+    fn test_generic_class_id_cosmetic_rules_applied() {
+        // Simple generic class/id rules (##.ad-banner, ###ad-container) are not
+        // in UrlSpecificResources.hide_selectors; they must still reach the
+        // generated CSS for any site (incl. IP/localhost hosts).
+        let shield = ZawraShield::new_with_rules(DEFAULT_FILTER_RULES);
+        for url in ["http://127.0.0.1:9999/page", "http://localhost:9999/page", "https://example.com/"] {
+            let css = shield.get_cosmetic_css(url).expect("generic cosmetic CSS");
+            assert!(css.contains(".ad-banner"), "{url}: missing .ad-banner in {css}");
+            assert!(css.contains("#ad-container"), "{url}: missing #ad-container in {css}");
+            assert!(css.contains("display: none !important;"), "{url}: missing hide declaration");
+        }
     }
 
     #[test]

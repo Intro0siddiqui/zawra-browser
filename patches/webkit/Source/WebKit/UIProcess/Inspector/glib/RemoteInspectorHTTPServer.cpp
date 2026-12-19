@@ -98,6 +98,7 @@ static const char* httpStatusPhrase(unsigned statusCode)
     case 400: return "Bad Request";
     case 403: return "Forbidden";
     case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
     case 500: return "Internal Server Error";
     default: return "";
     }
@@ -473,6 +474,16 @@ void RemoteInspectorHTTPServer::connectionMainLoop(GRefPtr<GSocketConnection>&& 
 
     if (!trusted) {
         writeResponse(403, WebCore::HTTPHeaderMap(), { });
+        return;
+    }
+
+    // This server only serves GET (target-list page, inspector resources,
+    // and the WebSocket upgrade handled above). Anything else is a 405,
+    // not a 200 with the target-list HTML.
+    if (!equalLettersIgnoringASCIICase(requestLine[0], "get"_s)) {
+        WebCore::HTTPHeaderMap allowHeaders;
+        allowHeaders.set(String::fromLatin1("Allow"), String::fromLatin1("GET"));
+        writeResponse(405, allowHeaders, { });
         return;
     }
 

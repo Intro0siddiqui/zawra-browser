@@ -783,6 +783,11 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                     if (isCrossOrigin) {
                         redirectRequest.clearHTTPAuthorization();
                         redirectRequest.clearHTTPOrigin();
+                        // A redirected CORS preflight must not keep advertising
+                        // the stripped Authorization header (or its method) to
+                        // the new origin.
+                        redirectRequest.removeHTTPHeaderField(HTTPHeaderName::AccessControlRequestHeaders);
+                        redirectRequest.removeHTTPHeaderField(HTTPHeaderName::AccessControlRequestMethod);
                     }
 
                     // HTTPS to HTTP downgrade: strip referer

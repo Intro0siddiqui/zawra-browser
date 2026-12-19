@@ -57,6 +57,9 @@ jobs:
       # Host loader (newer glibc, backward-compatible with bundle libs)
       # handles both bundle and system libs correctly.
       ZAWRA_USE_HOST_LOADER: "1"
+      # Redirect GStreamer media temp files (WebKit-Media-XXXXXX) away from host /var/tmp.
+      TMPDIR: /tmp
+      XDG_CACHE_HOME: /tmp/zawra-cache
     steps:
       - uses: actions/checkout@v4
 

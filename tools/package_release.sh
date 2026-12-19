@@ -698,6 +698,11 @@ fi
 if [[ -n "${ZAWRA_PROFILE_DIR:-}" ]]; then
     export ZAWRA_PROFILE="${ZAWRA_PROFILE_DIR}"
 fi
+# Redirect GStreamer media temp files (WebKit-Media-XXXXXX) away from host /var/tmp.
+export TMPDIR="${TMPDIR:-/tmp}"
+if [[ -z "${XDG_CACHE_HOME:-}" && -n "${ZAWRA_PROFILE_DIR:-}" ]]; then
+    export XDG_CACHE_HOME="${ZAWRA_PROFILE_DIR}/cache"
+fi
 
 LOADER="${BUNDLE_DIR}/lib/ld-linux-x86-64.so.2"
 if [[ ! -x "${LOADER}" ]]; then

@@ -1,0 +1,17 @@
+--- a/Source/WebCore/loader/DocumentThreadableLoader.cpp
++++ b/Source/WebCore/loader/DocumentThreadableLoader.cpp
+@@ -330,6 +330,14 @@
+     }
+ 
+     if (platformStrategies()->loaderStrategy()->havePerformedSecurityChecks(redirectResponse)) {
++        // Even on the fast path, record the network layer's stripping of
++        // Authorization (cross-origin redirects) in m_originalHeaders.
++        // Otherwise a subsequent CORS preflight for the redirect target is
++        // generated from the original headers and advertises an
++        // Authorization header that will not actually be sent. (The full
++        // m_originalHeaders replay below is skipped on this path.)
++        if (m_originalHeaders && !request.httpHeaderFields().contains(HTTPHeaderName::Authorization))
++            m_originalHeaders->remove(HTTPHeaderName::Authorization);
+         completionHandler(WTF::move(request));
+         return;
+     }

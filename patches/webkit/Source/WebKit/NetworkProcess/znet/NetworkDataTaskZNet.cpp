@@ -42,6 +42,7 @@
 #include <span>
 #include <wtf/ASCIICType.h>
 #include <wtf/FileSystem.h>
+#include <wtf/HashSet.h>
 #include <wtf/URL.h>
 #include <wtf/text/ASCIILiteral.h>
 #include <wtf/text/AtomString.h>
@@ -273,6 +274,66 @@ void NetworkDataTaskZNet::cancel()
     m_state.store(State::Completed);
 }
 
+// Cross-origin redirects strip Authorization below. WebCore may still
+// generate the redirect target's CORS preflight from the original request
+// headers, advertising an Authorization header that will never be sent.
+// Remember redirect targets where we stripped Authorization and rewrite
+// later preflights for those URLs so Access-Control-Request-Headers only
+// lists headers that will actually be sent. Main-thread only (resume() and
+// the redirect dispatch both run on the NetworkProcess main run loop).
+static HashSet<String>& strippedAuthorizationRedirectTargets()
+{
+    static HashSet<String> targets;
+    return targets;
+}
+
+static String redirectTargetKey(const URL& url)
+{
+    URL copy = url;
+    copy.setFragmentIdentifier(emptyString());
+    return copy.string().isolatedCopy();
+}
+
+static void rememberStrippedAuthorizationRedirectTarget(const URL& url)
+{
+    auto& targets = strippedAuthorizationRedirectTargets();
+    if (targets.size() > 1024)
+        targets.clear();
+    targets.add(redirectTargetKey(url));
+}
+
+static void sanitizePreflightRequestHeaders(ResourceRequest& request)
+{
+    if (!equalLettersIgnoringASCIICase(request.httpMethod(), "options"_s))
+        return;
+    String accessControlRequestHeaders = request.httpHeaderField(HTTPHeaderName::AccessControlRequestHeaders);
+    if (accessControlRequestHeaders.isEmpty())
+        return;
+    if (!strippedAuthorizationRedirectTargets().contains(redirectTargetKey(request.url())))
+        return;
+    Vector<String> kept;
+    for (auto& token : accessControlRequestHeaders.split(',')) {
+        auto trimmed = token.trim(isASCIIWhitespace<char16_t>);
+        if (trimmed.isEmpty() || equalLettersIgnoringASCIICase(trimmed, "authorization"_s))
+            continue;
+        kept.append(trimmed);
+    }
+    if (kept.isEmpty())
+        request.removeHTTPHeaderField(HTTPHeaderName::AccessControlRequestHeaders);
+    else {
+        StringBuilder builder;
+        bool appendComma = false;
+        for (auto& token : kept) {
+            if (appendComma)
+                builder.append(',');
+            else
+                appendComma = true;
+            builder.append(token);
+        }
+        request.setHTTPHeaderField(HTTPHeaderName::AccessControlRequestHeaders, builder.toString());
+    }
+}
+
 void NetworkDataTaskZNet::resume()
 {
     if (znetDebugEnabled())
@@ -298,6 +359,8 @@ void NetworkDataTaskZNet::resume()
 
     // Cookie synchronization: query WebKit's NetworkStorageSession before launch
     applyStoredCookiesToRequest(session, m_firstRequest);
+
+    sanitizePreflightRequestHeaders(m_firstRequest);
 
     // URL userinfo becomes the initial credential with a preemptive Basic
     // Authorization header (mirrors the former soup task); strip userinfo
@@ -782,6 +845,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                     bool isCrossOrigin = !protocolHostAndPortAreEqual(ctx->task->firstRequest().url(), redirectRequest.url());
                     if (isCrossOrigin) {
                         redirectRequest.clearHTTPAuthorization();
+                        rememberStrippedAuthorizationRedirectTarget(redirectRequest.url());
                         redirectRequest.clearHTTPOrigin();
                         // A redirected CORS preflight must not keep advertising
                         // the stripped Authorization header (or its method) to

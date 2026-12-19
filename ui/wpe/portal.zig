@@ -29,10 +29,16 @@ pub fn sanitizeDbusUniqueName(unique_name: []const u8, out_buf: []u8) []const u8
     return out_buf[0..copy_len];
 }
 
+fn dupeZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
+    const out = try allocator.allocSentinel(u8, s.len, 0);
+    @memcpy(out[0..s.len], s);
+    return out;
+}
+
 pub fn percentDecodeFileUri(allocator: std.mem.Allocator, uri: []const u8) ![:0]u8 {
     const decoded = try zrt.dialog.percentDecodeFileUri(allocator, uri);
     defer allocator.free(decoded);
-    return try allocator.dupeZ(u8, decoded);
+    return try dupeZ(allocator, decoded);
 }
 
 fn cancelAndUnrefFileChooser(syms: *const WpeSymbols, request: ?*anyopaque) void {
@@ -83,7 +89,7 @@ fn deliverFileChooserResult(
 
     var count: usize = 0;
     for (result.paths) |p| {
-        const z = allocator.dupeZ(u8, p) catch continue;
+        const z = dupeZ(allocator, p) catch continue;
         z_paths[count] = z;
         c_files[count] = z.ptr;
         count += 1;

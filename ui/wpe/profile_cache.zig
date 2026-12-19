@@ -50,13 +50,20 @@ pub fn resolveProfileDir(out_buf: []u8) []const u8 {
     return formatTmpFallback(out_buf, "zawra-profile", "/tmp/zawra-profile");
 }
 
+fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
+    if (buf.len == 0) return error.NoSpaceLeft;
+    const s = try std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args);
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
+}
+
 pub fn formatProfileSubpath(out_buf: []u8, subpath: []const u8) ?[:0]const u8 {
     var profile_buf: [512]u8 = undefined;
     var profile_dir = resolveProfileDir(&profile_buf);
     while (profile_dir.len > 1 and profile_dir[profile_dir.len - 1] == '/') {
         profile_dir = profile_dir[0 .. profile_dir.len - 1];
     }
-    return std.fmt.bufPrintZ(out_buf, "{s}/{s}", .{ profile_dir, subpath }) catch null;
+    return bufPrintZ(out_buf, "{s}/{s}", .{ profile_dir, subpath }) catch null;
 }
 
 fn envValueNonEmpty(name: []const u8) bool {

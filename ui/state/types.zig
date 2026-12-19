@@ -70,7 +70,7 @@ pub const SearchEngine = enum {
 };
 
 pub const OmnibarInput = struct {
-    buffer: [MAX_URL_LEN]u8 = [_]u8{0} ** MAX_URL_LEN,
+    buffer: [MAX_URL_LEN]u8 = @splat(0),
     len: usize = 0,
     cursor_pos: usize = 0,
     selection_start: ?usize = null,
@@ -98,9 +98,9 @@ pub const AutocompleteSource = enum {
 };
 
 pub const AutocompleteItem = struct {
-    title_buf: [128]u8 = [_]u8{0} ** 128,
+    title_buf: [128]u8 = @splat(0),
     title_len: usize = 0,
-    url_buf: [MAX_URL_LEN]u8 = [_]u8{0} ** MAX_URL_LEN,
+    url_buf: [MAX_URL_LEN]u8 = @splat(0),
     url_len: usize = 0,
     source: AutocompleteSource = .history,
 

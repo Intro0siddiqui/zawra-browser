@@ -13,9 +13,9 @@ const isInternalPage = url_nav.isInternalPage;
 
 pub const TabItem = struct {
     id: u32,
-    title_buf: [128]u8 = [_]u8{0} ** 128,
+    title_buf: [128]u8 = @splat(0),
     title_len: usize = 0,
-    url_buf: [MAX_URL_LEN]u8 = [_]u8{0} ** MAX_URL_LEN,
+    url_buf: [MAX_URL_LEN]u8 = @splat(0),
     url_len: usize = 0,
     active: bool = false,
     is_private: bool = false,
@@ -23,7 +23,7 @@ pub const TabItem = struct {
     close_hovered: bool = false,
     has_favicon: bool = false,
     favicon_gen: u32 = 0,
-    favicon_rgba: [32 * 32 * 4]u8 = [_]u8{0} ** (32 * 32 * 4),
+    favicon_rgba: [32 * 32 * 4]u8 = @splat(0),
 
     pub fn getTitle(self: *const TabItem) []const u8 {
         if (self.title_len == 0) return "New Tab";

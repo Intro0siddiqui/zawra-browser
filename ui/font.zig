@@ -59,7 +59,7 @@ pub const FontMetrics = struct {
             const offset = c_idx * 16;
             const slice = raw_font_data[offset .. offset + 16];
 
-            var col_bits = [_]u8{0} ** 8;
+            var col_bits: [8]u8 = @splat(0);
             for (slice) |row_byte| {
                 var bit: usize = 0;
                 while (bit < 8) : (bit += 1) {

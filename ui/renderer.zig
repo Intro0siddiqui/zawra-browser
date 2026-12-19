@@ -33,7 +33,7 @@ pub const UIRenderer = struct {
     favicon_texture: zgraphics.ZawraGraphicsTexture,
     vertex_buffer: zgraphics.ZawraGraphicsBuffer,
     wpe_texture: ?zgraphics.ZawraGraphicsTexture = null,
-    uploaded_favicon_gen: [16]u32 = [_]u32{0} ** 16,
+    uploaded_favicon_gen: [16]u32 = @splat(0),
 
     vertices: std.ArrayList(font.UIVertex) = .empty,
     favicon_vertices: std.ArrayList(font.UIVertex) = .empty,
@@ -123,7 +123,7 @@ pub const UIRenderer = struct {
         const favicon_texture = zgraphics.ZG_CreateTexture(surface, &fav_tex_desc) orelse return error.TextureCreationFailed;
         errdefer zgraphics.ZG_DestroyTexture(surface, favicon_texture);
 
-        var zero_fav_atlas = [_]u8{0} ** (128 * 128 * 4);
+        var zero_fav_atlas: [128 * 128 * 4]u8 = @splat(0);
         _ = zgraphics.ZG_UploadTexture(surface, favicon_texture, &zero_fav_atlas, zero_fav_atlas.len);
         _ = zgraphics.ZG_SetTextureParams(surface, favicon_texture, 1, 1, 1, 1); // LINEAR, CLAMP_TO_EDGE
 

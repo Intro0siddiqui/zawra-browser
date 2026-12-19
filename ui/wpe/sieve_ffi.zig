@@ -32,7 +32,7 @@ extern "c" fn Zawra_Sieve_SetDomainEnabled(domain: [*:0]const u8, enabled: c_int
 
 pub var mock_sieve_blocked_count: u64 = 0;
 pub var mock_sieve_total_requests: u64 = 0;
-var mock_sieve_disabled_domain_buf: [256]u8 = [_]u8{0} ** 256;
+var mock_sieve_disabled_domain_buf: [256]u8 = @splat(0);
 var mock_sieve_disabled_domain_len: usize = 0;
 
 pub fn resetMockSieveState() void {

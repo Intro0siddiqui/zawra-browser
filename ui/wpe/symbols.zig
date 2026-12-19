@@ -158,39 +158,41 @@ pub fn openFirstAvailable(names: []const []const u8) ?zrt.dynlib.Library {
 /// Resolves every optional function-pointer field in `dest` from `lib` using
 /// comptime struct-field reflection.
 pub fn loadSymbols(comptime T: type, lib: *zrt.dynlib.Library, dest: *T) void {
-    inline for (@typeInfo(T).@"struct".fields) |field| {
-        const opt_info = @typeInfo(field.type);
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_names, info.field_types) |name, field_type| {
+        const opt_info = @typeInfo(field_type);
         if (opt_info != .optional) {
-            @compileError("loadSymbols requires optional function pointer fields, found " ++ @typeName(field.type));
+            @compileError("loadSymbols requires optional function pointer fields, found " ++ @typeName(field_type));
         }
         const FieldPtrType = opt_info.optional.child;
-        @field(dest, field.name) = lib.lookup(FieldPtrType, field.name);
+        @field(dest, name) = lib.lookup(FieldPtrType, name);
     }
 }
 
 /// Resolves only currently-`null` optional function-pointer fields in `dest` from `lib`,
 /// preserving symbols already resolved from higher-priority libraries.
 pub fn fillMissingSymbols(comptime T: type, lib: *zrt.dynlib.Library, dest: *T) void {
-    inline for (@typeInfo(T).@"struct".fields) |field| {
-        const opt_info = @typeInfo(field.type);
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_names, info.field_types) |name, field_type| {
+        const opt_info = @typeInfo(field_type);
         if (opt_info != .optional) {
-            @compileError("fillMissingSymbols requires optional function pointer fields, found " ++ @typeName(field.type));
+            @compileError("fillMissingSymbols requires optional function pointer fields, found " ++ @typeName(field_type));
         }
-        if (@field(dest, field.name) == null) {
+        if (@field(dest, name) == null) {
             const FieldPtrType = opt_info.optional.child;
-            @field(dest, field.name) = lib.lookup(FieldPtrType, field.name);
+            @field(dest, name) = lib.lookup(FieldPtrType, name);
         }
     }
 }
 
 test "WpeSymbols comptime reflection and loadSymbols/fillMissingSymbols compile cleanly" {
-    const fields = @typeInfo(WpeSymbols).@"struct".fields;
-    try std.testing.expect(fields.len >= 96);
+    const info = @typeInfo(WpeSymbols).@"struct";
+    try std.testing.expect(info.field_names.len >= 96);
 
-    inline for (fields) |field| {
-        const opt_info = @typeInfo(field.type);
+    inline for (info.field_names, info.field_types) |name, field_type| {
+        const opt_info = @typeInfo(field_type);
         try std.testing.expect(opt_info == .optional);
-        try std.testing.expect(field.name.len > 0);
+        try std.testing.expect(name.len > 0);
     }
 
     const empty: WpeSymbols = .{};

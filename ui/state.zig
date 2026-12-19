@@ -117,11 +117,11 @@ pub const ShellState = struct {
 
     // Find in Page (Ctrl+F)
     find_open: bool = false,
-    find_buf: [128]u8 = [_]u8{0} ** 128,
+    find_buf: [128]u8 = @splat(0),
     find_len: usize = 0,
 
     // Omnibar Autocomplete (Bookmarks + History)
-    autocomplete_items: [4]AutocompleteItem = [_]AutocompleteItem{.{}} ** 4,
+    autocomplete_items: [4]AutocompleteItem = @splat(.{}),
     autocomplete_count: usize = 0,
     autocomplete_selected: ?usize = null,
     autocomplete_hovered: ?usize = null,
@@ -134,7 +134,7 @@ pub const ShellState = struct {
 
     settings_btn_hovered: bool = false,
     web_dark_mode: bool = true,
-    last_web_domain_buf: [256]u8 = [_]u8{0} ** 256,
+    last_web_domain_buf: [256]u8 = @splat(0),
     last_web_domain_len: usize = 0,
     sieve_blocked_count: u64 = 0,
     sieve_total_requests: u64 = 0,
@@ -146,7 +146,7 @@ pub const ShellState = struct {
     settings_engine_hovered: [3]bool = .{ false, false, false },
     settings_import_brave_hovered: bool = false,
     settings_import_firefox_hovered: bool = false,
-    cookie_import_status_buf: [128]u8 = [_]u8{0} ** 128,
+    cookie_import_status_buf: [128]u8 = @splat(0),
     cookie_import_status_len: usize = 0,
     cookie_import_status_is_error: bool = false,
 
@@ -165,7 +165,7 @@ pub const ShellState = struct {
     headless: bool = false,
     // Pending PERF-NAV for an internal-page navigation (bypasses WebKit
     // load-changed); flushed by the shell loop on the first frame shown.
-    pending_internal_nav_url_buf: [MAX_URL_LEN]u8 = [_]u8{0} ** MAX_URL_LEN,
+    pending_internal_nav_url_buf: [MAX_URL_LEN]u8 = @splat(0),
     pending_internal_nav_url_len: usize = 0,
     pending_internal_nav_t0_ns: i64 = 0,
     can_go_back: bool = false,

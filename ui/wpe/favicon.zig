@@ -85,7 +85,7 @@ test "downsampleBgraPremulToRgba32 converts premultiplied BGRA8 to straight RGBA
         src[i * 4 + 2] = 128;
         src[i * 4 + 3] = 128;
     }
-    var out: [32 * 32 * 4]u8 = [_]u8{0} ** (32 * 32 * 4);
+    var out: [32 * 32 * 4]u8 = @splat(0);
     downsampleBgraPremulToRgba32(&src, 4, 4, 16, &out);
     try std.testing.expectEqual(@as(u8, 255), out[0]);
     try std.testing.expectEqual(@as(u8, 0), out[1]);

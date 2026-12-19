@@ -108,7 +108,7 @@ pub const TabWebView = struct {
 // Backwards-compatible pointer to the currently active TabWebView's WebKitWebView.
 pub var global_web_view: ?*anyopaque = null;
 
-var tab_views: [MAX_TAB_VIEWS]TabWebView = [_]TabWebView{.{}} ** MAX_TAB_VIEWS;
+var tab_views: [MAX_TAB_VIEWS]TabWebView = @splat(.{});
 var active_tab_id: u32 = 0;
 var active_subsurface_allowed: bool = false;
 
@@ -710,7 +710,7 @@ fn onNotifyPageIcons(
     const raw_ptr = bytes_data_fn(gbytes, &data_len) orelse return;
     if (data_len < stride * src_h) return;
 
-    var out_rgba: [32 * 32 * 4]u8 = [_]u8{0} ** (32 * 32 * 4);
+    var out_rgba: [32 * 32 * 4]u8 = @splat(0);
     downsampleBgraPremulToRgba32(raw_ptr[0..data_len], src_w, src_h, stride, &out_rgba);
     cb(tab_id, page_uri, &out_rgba);
 }

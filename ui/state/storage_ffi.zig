@@ -73,9 +73,9 @@ fn mockHistoryDeleteUrl(_: [*:0]const u8) callconv(.c) i32 {
 }
 
 const MockBookmarkRecord = struct {
-    url: [256]u8 = [_]u8{0} ** 256,
+    url: [256]u8 = @splat(0),
     url_len: usize = 0,
-    title: [128]u8 = [_]u8{0} ** 128,
+    title: [128]u8 = @splat(0),
     title_len: usize = 0,
     created_at: u64 = 1700000000,
 };
@@ -159,9 +159,9 @@ fn mockBookmarkList(out_buf: *?[*]u8, out_len: *usize) callconv(.c) c_int {
 fn mockFreeBuffer(_: ?[*]u8, _: usize) callconv(.c) void {}
 
 const MockSettingRecord = struct {
-    key: [64]u8 = [_]u8{0} ** 64,
+    key: [64]u8 = @splat(0),
     key_len: usize = 0,
-    val: [128]u8 = [_]u8{0} ** 128,
+    val: [128]u8 = @splat(0),
     val_len: usize = 0,
 };
 

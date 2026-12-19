@@ -20,11 +20,11 @@ pub const DownloadStatus = enum {
 
 pub const DownloadItem = struct {
     id: u64,
-    url_buf: [MAX_URL_LEN]u8 = [_]u8{0} ** MAX_URL_LEN,
+    url_buf: [MAX_URL_LEN]u8 = @splat(0),
     url_len: usize = 0,
-    filename_buf: [256]u8 = [_]u8{0} ** 256,
+    filename_buf: [256]u8 = @splat(0),
     filename_len: usize = 0,
-    dest_path_buf: [512]u8 = [_]u8{0} ** 512,
+    dest_path_buf: [512]u8 = @splat(0),
     dest_path_len: usize = 0,
     received_bytes: u64 = 0,
     progress: f64 = 0.0,

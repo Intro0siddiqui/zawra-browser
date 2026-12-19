@@ -88,16 +88,23 @@ fn getDownloadUri(download: ?*anyopaque) []const u8 {
     return "";
 }
 
+fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
+    if (buf.len == 0) return error.NoSpaceLeft;
+    const s = try std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args);
+    buf[s.len] = 0;
+    return buf[0..s.len :0];
+}
+
 fn formatDownloadDestination(buf: []u8, dir: []const u8, name: []const u8, attempt: usize) ![:0]u8 {
     if (attempt == 0)
-        return std.fmt.bufPrintZ(buf, "{s}/{s}", .{ dir, name });
+        return bufPrintZ(buf, "{s}/{s}", .{ dir, name });
     // Insert the dedup suffix before the extension: same.txt -> "same (1).txt"
     // (a leading dot is a hidden-file prefix, not an extension).
     if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| {
         if (dot > 0 and dot + 1 < name.len)
-            return std.fmt.bufPrintZ(buf, "{s}/{s} ({d}){s}", .{ dir, name[0..dot], attempt, name[dot..] });
+            return bufPrintZ(buf, "{s}/{s} ({d}){s}", .{ dir, name[0..dot], attempt, name[dot..] });
     }
-    return std.fmt.bufPrintZ(buf, "{s}/{s} ({d})", .{ dir, name, attempt });
+    return bufPrintZ(buf, "{s}/{s} ({d})", .{ dir, name, attempt });
 }
 
 fn onDownloadDecideDestination(
@@ -120,7 +127,7 @@ fn onDownloadDecideDestination(
     const downloads_dir = dl_dir orelse tmp_dir orelse "/tmp";
     zrt.fs.createDirAll(downloads_dir) catch {};
     var dir_buf: [512]u8 = undefined;
-    const downloads_dir_z = std.fmt.bufPrintZ(&dir_buf, "{s}", .{downloads_dir}) catch return 0;
+    const downloads_dir_z = bufPrintZ(&dir_buf, "{s}", .{downloads_dir}) catch return 0;
 
     var dest_buf: [1024]u8 = undefined;
     var attempt: usize = 0;

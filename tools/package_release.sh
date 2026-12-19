@@ -269,7 +269,7 @@ cp -fL "${ZAWRA_BIN}" "${BIN_DIR}/zawra"
 chmod 0755 "${BIN_DIR}/zawra"
 LDD_QUEUE+=("$(readlink -f "${ZAWRA_BIN}")")
 
-# Stage Zig UI binaries (zawra-ui is required)
+# Stage optional Zig UI binaries (libzawra-ui.a is statically linked into bin/zawra)
 if [[ -d "${ROOT_DIR}/ui/zig-out/bin" ]]; then
     for ui_bin in "${ROOT_DIR}/ui/zig-out/bin/"*; do
         [[ -f "${ui_bin}" && -x "${ui_bin}" ]] || continue
@@ -277,10 +277,6 @@ if [[ -d "${ROOT_DIR}/ui/zig-out/bin" ]]; then
         chmod 0755 "${BIN_DIR}/$(basename "${ui_bin}")"
         LDD_QUEUE+=("$(readlink -f "${ui_bin}")")
     done
-fi
-if [[ ! -x "${BIN_DIR}/zawra-ui" ]]; then
-    echo "Error: required binary zawra-ui is missing or non-executable in ${ROOT_DIR}/ui/zig-out/bin." >&2
-    exit 1
 fi
 
 # Stage WebKit helper processes (WPENetworkProcess and WPEWebProcess are required)

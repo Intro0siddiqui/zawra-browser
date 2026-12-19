@@ -1,0 +1,19 @@
+--- a/Source/WebKit/NetworkProcess/NetworkLoadChecker.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkLoadChecker.cpp
+@@ -565,8 +565,15 @@
+     // FIXME: We should set the request referrer according the referrer policy.
+ 
+     // Let's fetch the request with the original headers (equivalent to request cloning specified by fetch algorithm).
+-    if (!request.httpHeaderFields().contains(HTTPHeaderName::Authorization))
++    if (!request.httpHeaderFields().contains(HTTPHeaderName::Authorization)) {
+         m_firstRequestHeaders.remove(HTTPHeaderName::Authorization);
++        // Prune Authorization from the original headers too: the redirected
++        // preflight computes Access-Control-Request-Headers (and the
++        // preflight-result cache key) from m_originalRequestHeaders, so
++        // leaving it there advertises an Authorization header that the
++        // cross-origin redirect already stripped from the actual request.
++        m_originalRequestHeaders.remove(HTTPHeaderName::Authorization);
++    }
+     request.setHTTPHeaderFields(m_firstRequestHeaders);
+ 
+     checkCORSRequest(WTF::move(request), WTF::move(handler));

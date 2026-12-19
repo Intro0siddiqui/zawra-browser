@@ -15,6 +15,12 @@ copy_hajr_ffi() {
     fi
 }
 
+echo "=== Checking Zig code safety rules ==="
+if ! python3 "$ROOT_DIR/tools/check_zig_rules.py"; then
+    echo "error: Zig safety rules check failed (see violations above)" >&2
+    exit 1
+fi
+
 if [ "$MODE" = "--dev" ]; then
     echo "=== Building dependencies/z-runtime/ (Zig Debug) ==="
     (cd "$ROOT_DIR/dependencies/z-runtime" && "$ZIG_BIN" build)

@@ -32,6 +32,18 @@ pub fn build(b: *std.Build) void {
             .flags = &.{},
         });
         zg_mod.linkSystemLibrary("wayland-client", .{});
+
+        const wayland_header = b.addWriteFiles().add("wayland_all.h",
+            \\#include <wayland-client.h>
+            \\#include "xdg-shell-client-protocol.h"
+        );
+        const wayland_c = b.addTranslateC(.{
+            .root_source_file = wayland_header,
+            .target = target,
+            .optimize = optimize,
+        });
+        wayland_c.addIncludePath(b.path("../dependencies/z-graphics/src/platform"));
+        zg_mod.addImport("wayland_c", wayland_c.createModule());
     }
 
     // Shaders for z-graphics
@@ -138,6 +150,19 @@ pub fn build(b: *std.Build) void {
     });
     const run_blackbox_tests = b.addRunArtifact(blackbox_tests);
 
+    const renderer_tests_mod = b.createModule(.{
+        .root_source_file = b.path("renderer_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    renderer_tests_mod.addImport("zrt", zrt_mod);
+    renderer_tests_mod.link_libc = true;
+
+    const renderer_tests = b.addTest(.{
+        .root_module = renderer_tests_mod,
+    });
+    const run_renderer_tests = b.addRunArtifact(renderer_tests);
+
     const test_step = b.step("test", "Run UI unit tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_blackbox_tests.step);
@@ -146,4 +171,5 @@ pub fn build(b: *std.Build) void {
     test_headless_step.dependOn(&run_state_tests.step);
     test_headless_step.dependOn(&run_wpe_tests.step);
     test_headless_step.dependOn(&run_blackbox_tests.step);
+    test_headless_step.dependOn(&run_renderer_tests.step);
 }

@@ -1594,6 +1594,42 @@ def main():
 
         record("34. No orphan WPE/zawra/hajr processes after exit", test_no_orphans)
 
+        # 35. Find-in-Page ABI gate.
+        #     Note: ui/shell.zig currently has no headless CLI/IPC/JS trigger to
+        #     drive openFindBar() / wpe.findText() at runtime, and ui/wpe.zig
+        #     does not connect WebKitFindController's found-text /
+        #     failed-to-find-text / counted-matches signals. Until a trigger
+        #     hook (e.g. --find=<query> with signal logging) is added in
+        #     ui/shell.zig + ui/wpe.zig, this gate verifies the exact required
+        #     C ABI symbols (matching ui/wpe/symbols.zig:134-138) are exported
+        #     by lib/libWPEWebKit-2.0.so rather than faking a no-op runtime test.
+        def test_find_in_page_abi():
+            wk_lib = os.path.join(root, "lib", "libWPEWebKit-2.0.so")
+            nmd = subprocess.run(
+                ["nm", "-D", "--defined-only", wk_lib],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            assert nmd.returncode == 0, f"nm failed on {wk_lib} (rc={nmd.returncode})"
+            exported = {
+                parts[-1]
+                for line in nmd.stdout.splitlines()
+                for parts in [line.split()]
+                if len(parts) >= 3
+            }
+            required = (
+                "webkit_web_view_get_find_controller",
+                "webkit_find_controller_search",
+                "webkit_find_controller_search_next",
+                "webkit_find_controller_search_previous",
+                "webkit_find_controller_search_finish",
+            )
+            missing = [sym for sym in required if sym not in exported]
+            assert not missing, f"Missing Find-in-Page ABI symbols in {wk_lib}: {missing}"
+
+        record("35. Find-in-Page WebKit ABI symbols exported (runtime trigger pending)", test_find_in_page_abi)
+
         print(f"\nALL {len(results)} REGRESSION GATES PASSED")
         return 0
     finally:

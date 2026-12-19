@@ -598,7 +598,11 @@ function wire(el, durKey, errKey) {
     fetch('/ev?' + durKey + '=' + el.duration.toFixed(1));
   };
   el.addEventListener('loadedmetadata', report);
-  el.addEventListener('error', () => fetch('/ev?' + errKey + '=1'));
+  el.addEventListener('error', () => {
+    const code = el.error ? el.error.code : 0;
+    const msg = el.error ? el.error.message : '';
+    fetch('/ev?' + errKey + '=' + code + '&msg=' + encodeURIComponent(msg));
+  });
   return report;
 }
 const reportA = wire(a, 'avdur', 'averr');
@@ -1363,8 +1367,8 @@ def main():
                 "headless GStreamer GL assertion fired"
             with srv.lock:
                 evs = list(srv.events)
-            assert "/ev?avdur=0.5" in evs, f"audio element did not load metadata: {evs}"
-            assert "/ev?vdur=0.5" in evs, f"video element did not load metadata: {evs}"
+            assert "/ev?avdur=0.5" in evs, f"audio element did not load metadata: {evs} | tail={out[-800:]!r}"
+            assert "/ev?vdur=0.5" in evs, f"video element did not load metadata: {evs} | tail={out[-800:]!r}"
 
         record("25. Media playback (audio+video WAV metadata, no GL assertion)", test_media_playback)
 

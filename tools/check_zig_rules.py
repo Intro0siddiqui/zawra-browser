@@ -2,7 +2,7 @@
 """
 Zawra Browser — Zig Code Quality & Memory Safety Static Checker
 Validates Zig codebase against Zawra's architectural & memory safety rules:
-  [RULE-01] Safe Enum Conversions: Disallow raw `@enumFromInt` on untrusted/C-FFI data (use `std.enums.fromInt`).
+  [RULE-01] Safe Enum Conversions: Disallow raw `@enumFromInt` / `@fromBackingInt` on untrusted/C-FFI data (use `std.enums.fromInt`).
   [RULE-02] No Static Comptime Slices into Defer Free: Forbid `catch &[_]` or static literals freed by allocators.
   [RULE-03] Render Loop Performance: No synchronous `std.debug.print` in inner per-frame render routines.
   [RULE-04] C-ABI Null Safety: Prohibit unchecked `std.mem.span` on raw nullable C pointers without null check.
@@ -85,8 +85,8 @@ def check_file(file_path):
         if line.startswith("//"):
             continue
 
-        # [RULE-01] Raw @enumFromInt (prefer std.enums.fromInt or switch)
-        if "@enumFromInt" in line:
+        # [RULE-01] Raw @enumFromInt / @fromBackingInt (prefer std.enums.fromInt or switch)
+        if "@enumFromInt" in line or "@fromBackingInt" in line:
             # Allow if guarded in known comptime or internal known bounds with test
             if "test " not in rel_path and "router.zig" not in rel_path:
                 if not re.search(r"@as\(\s*@Type", line):

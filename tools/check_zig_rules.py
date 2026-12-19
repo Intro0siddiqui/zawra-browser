@@ -22,6 +22,8 @@ TARGET_DIRS = [
     "ui",
     "dependencies/hajr/src",
     "dependencies/z-graphics/src",
+    "dependencies/z-runtime/src",
+    "dependencies/z-net/src",
 ]
 
 # Files to exclude (e.g. third-party, generated C wrappers)
@@ -48,12 +50,19 @@ class Violation:
 def check_file(file_path):
     violations = []
     rel_path = str(file_path)
+    recent_lines = []  # sliding window (last 40 non-empty lines) for RULE-06 evidence
+    in_test_block = False
+    test_block_depth = 0
 
     try:
         with open(file_path, "r", encoding="utf-8", errors="replace") as f:
             lines = f.readlines()
     except Exception as e:
         return [Violation(rel_path, 0, "FILE-READ", "ERROR", str(e), "")]
+
+    # RULE-06 pre-scan: names declared as many-item pointers ([*]T / ?[*]T),
+    # i.e. C-ABI pointer+length pairs with no inherent bound.
+    many_ptr_names = set(re.findall(r"(\w+)\s*:\s*\??\[\*\]", "".join(lines)))
 
     in_render_or_frame_func = False
     brace_depth = 0
@@ -83,7 +92,7 @@ def check_file(file_path):
                 if not re.search(r"@as\(\s*@Type", line):
                     # Flag as warning to review enum bounds
                     violations.append(Violation(
-                        rel_path, line_no, "RULE-01", "WARN",
+                        rel_path, line_no, "RULE-01", "ERROR",
                         "Raw '@enumFromInt' may panic on untrusted inputs. Prefer 'std.enums.fromInt(EnumType, val) orelse <fallback>'.",
                         raw_line
                     ))
@@ -115,6 +124,51 @@ def check_file(file_path):
                     raw_line
                 ))
 
+        # [RULE-06] Clamped C-ABI slicing: slicing through a many-item pointer
+        # ([*]T, @ptrCast/@as([*]...) bases) with an external length is an
+        # unbounded read/write in ReleaseFast builds (bounds checks stripped).
+        # Require @min clamp evidence or an explicit guard on the length
+        # variable within the preceding lines of the same function window.
+        if re.match(r"(pub\s+|export\s+)*(fn|test)\s", line):
+            recent_lines = []
+        if raw_line.startswith("test ") and "{" in raw_line:
+            in_test_block = True
+            test_block_depth = brace_depth
+        elif in_test_block and brace_depth < test_block_depth:
+            in_test_block = False
+        for sm in re.finditer(r"\[([^\]]*?)\.\.([^\]]+)\]", line):
+            if in_test_block or "RULE-06-OK" in raw_line:
+                continue
+            end_tok = sm.group(2).strip()
+            if re.fullmatch(r"[0-9][0-9_]*", end_tok) or "@min(" in end_tok:
+                continue
+            prefix = line[:sm.start()]
+            base_m = re.search(r"(\w+)\.?\s*$", prefix)
+            base_word = base_m.group(1) if base_m else ""
+            is_many_ptr = ("@ptrCast" in prefix or "[*]" in prefix
+                           or (base_word and base_word in many_ptr_names))
+            if not is_many_ptr:
+                continue
+            end_m = re.match(r"([A-Za-z_]\w*)", end_tok)
+            end_ident = end_m.group(1) if end_m else ""
+            window = recent_lines + [line]
+            clamped = False
+            if end_ident:
+                for w in window:
+                    if "@min(" in w and re.search(r"\b" + re.escape(end_ident) + r"\b", w):
+                        clamped = True
+                    if re.search(r"(if|assert)\s*\([^)]*\b" + re.escape(end_ident) + r"\s*(>|>=|<=|<)", w):
+                        clamped = True
+            # Slicing up to a capacity the indices were taken modulo of is bounded.
+            if not clamped and end_tok == "capacity" and any("% capacity" in w for w in window):
+                clamped = True
+            if not clamped:
+                violations.append(Violation(
+                    rel_path, line_no, "RULE-06", "ERROR",
+                    "Unclamped slice through many-item (C-ABI) pointer with external length '" + end_tok + "'. Clamp with @min(length, bound) or guard before slicing.",
+                    raw_line
+                ))
+
         # [RULE-05] Catch unreachable in FFI bindings
         if "callconv(.c)" in raw_line and "unreachable" in line:
             violations.append(Violation(
@@ -122,6 +176,10 @@ def check_file(file_path):
                 "'unreachable' inside C-ABI function can abort the entire browser process on unexpected input.",
                 raw_line
             ))
+
+        recent_lines.append(line)
+        if len(recent_lines) > 40:
+            recent_lines.pop(0)
 
     return violations
 
@@ -138,7 +196,7 @@ def check_formatting(repo_root):
             text=True
         )
         if res.returncode != 0:
-            for l in res.stderr.splitlines():
+            for l in (res.stdout + res.stderr).splitlines():
                 if l.strip():
                     violations.append(Violation(target, 0, "RULE-07", "WARN", f"Format mismatch: {l.strip()}", ""))
     return violations
@@ -180,6 +238,8 @@ def main():
                 all_violations.extend(violations)
 
     print(f"[*] Scanned {file_count} Zig files across {len(TARGET_DIRS)} subsystems.")
+
+    all_violations.extend(check_formatting(repo_root))
 
     errors = [v for v in all_violations if v.severity == "ERROR"]
     warnings = [v for v in all_violations if v.severity == "WARN"]

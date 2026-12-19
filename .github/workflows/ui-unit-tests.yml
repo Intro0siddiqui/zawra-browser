@@ -5,11 +5,13 @@ on:
     branches: [ development ]
     paths:
       - 'ui/**'
+      - 'tools/check_zig_rules.py'
       - '.github/workflows/ui-unit-tests.yml'
   pull_request:
     branches: [ development ]
     paths:
       - 'ui/**'
+      - 'tools/check_zig_rules.py'
       - '.github/workflows/ui-unit-tests.yml'
 
 concurrency:
@@ -28,13 +30,16 @@ jobs:
         with:
           submodules: false
 
-      - name: Initialize z-runtime submodule
-        run: git submodule update --init --depth 1 dependencies/z-runtime
+      - name: Initialize submodules scanned by the Zig rules checker
+        run: git submodule update --init --depth 1 dependencies/z-runtime dependencies/hajr dependencies/z-graphics dependencies/z-net
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
+
+      - name: Run Zig code safety rules check
+        run: python3 tools/check_zig_rules.py
 
       - name: Run headless UI tests
         run: cd ui && zig build test-headless --summary all

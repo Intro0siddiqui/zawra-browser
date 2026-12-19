@@ -80,9 +80,11 @@ jobs:
           mkdir -p /tmp/zawra-rel
           gh release download "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            -p 'zawra-headless-linux-x86_64.tar.gz' \
+            -p 'zawra-*linux-x86_64*.tar.gz' \
             --dir /tmp/zawra-rel
-          tar -xzf /tmp/zawra-rel/zawra-headless-linux-x86_64.tar.gz -C /tmp/zawra-rel
+          TARBALL="$(ls /tmp/zawra-rel/zawra-*linux-x86_64*.tar.gz | head -n 1)"
+          test -f "$TARBALL" || { echo "No matching Linux x86_64 tarball found in $TAG" >&2; exit 1; }
+          tar -xzf "$TARBALL" -C /tmp/zawra-rel
 
       - name: Fontconfig + software Vulkan (headless surface)
         run: |

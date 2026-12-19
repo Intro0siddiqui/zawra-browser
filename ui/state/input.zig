@@ -1,8 +1,8 @@
 const std = @import("std");
 const wpe = @import("../wpe.zig");
-const state_mod = @import("../state.zig");
+const types = @import("types.zig");
 
-const MAX_URL_LEN: usize = state_mod.MAX_URL_LEN;
+const MAX_URL_LEN: usize = types.MAX_URL_LEN;
 
 pub const HoverBinding = struct {
     hover_field: []const u8,
@@ -208,9 +208,9 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
 
     if (!is_down) return;
 
-    // Reload shortcut: Ctrl+R (evdev 19, 'r', 'R') or F5 (evdev 63)
+    // Reload shortcut: Ctrl+R (evdev KEY_R 19) or F5 (evdev 63)
     // Shift modifier triggers reloadBypassCache()
-    if ((is_ctrl and (key == 19 or key == 'r')) or key == 63) {
+    if ((is_ctrl and key == 19) or key == 63) {
         self.ui_dirty = true;
         if (self.shift_pressed) {
             wpe.reloadBypassCache();
@@ -237,27 +237,28 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
         return;
     }
 
-    // Ctrl+H toggles history drawer (ASCII 'h', 'H', or Linux KEY_H 35)
-    if (is_ctrl and (key == 'h' or key == 'H' or key == 35 or key == 0x23)) {
+    // Ctrl+H toggles history drawer (Linux evdev KEY_H = 35)
+    if (is_ctrl and key == 35) {
         self.ui_dirty = true;
         self.toggleHistory();
         return;
     }
 
-    // Ctrl+D toggles bookmark for the current page (ASCII 'd', 'D', or Linux KEY_D 32)
-    if (is_ctrl and (key == 'd' or key == 'D' or key == 32)) {
+    // Ctrl+D toggles bookmark for the current page (Linux evdev KEY_D = 32)
+    if (is_ctrl and key == 32) {
         self.toggleBookmark();
         return;
     }
 
-    // Ctrl+B toggles sidebar collapse
-    if (is_ctrl and (key == 'b' or key == 'B' or key == 48)) {
+    // Ctrl+B toggles sidebar collapse (Linux evdev KEY_B = 48)
+    if (is_ctrl and key == 48) {
         self.toggleSidebar();
         return;
     }
 
     // Ctrl+Shift+N opens new Private / Ephemeral tab and focuses omnibar (or search HUD if collapsed)
-    if (is_ctrl and self.shift_pressed and (key == 'n' or key == 'N' or key == 49)) {
+    // Match strictly on evdev KEY_N (49) so ASCII 'N' (78) does not hijack Ctrl+Shift+KP+ (KEY_KPPLUS=78).
+    if (is_ctrl and self.shift_pressed and key == 49) {
         self.ui_dirty = true;
         self.addNewPrivateTab() catch |err| {
             std.debug.print("[ZAWRA-STATE] Ctrl+Shift+N addNewPrivateTab failed: {}\n", .{err});
@@ -275,14 +276,14 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
         return;
     }
 
-    // Ctrl+F opens and focuses Find in Page bar
-    if (is_ctrl and (key == 'f' or key == 'F' or key == 33)) {
+    // Ctrl+F opens and focuses Find in Page bar (Linux evdev KEY_F = 33)
+    if (is_ctrl and key == 33) {
         self.openFindBar();
         return;
     }
 
     // Ctrl+T opens new tab (zawra://start) and focuses omnibar (or search HUD if collapsed)
-    if (is_ctrl and (key == 't' or key == 'T' or key == 20)) {
+    if (is_ctrl and key == 20) {
         self.ui_dirty = true;
         self.addNewTab() catch |err| {
             std.debug.print("[ZAWRA-STATE] Ctrl+T addNewTab failed: {}\n", .{err});
@@ -300,8 +301,8 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
         return;
     }
 
-    // Ctrl+W closes active tab
-    if (is_ctrl and (key == 'w' or key == 'W' or key == 17)) {
+    // Ctrl+W closes active tab (Linux evdev KEY_W = 17)
+    if (is_ctrl and key == 17) {
         for (self.tabs.items, 0..) |tab, i| {
             if (tab.active) {
                 self.ui_dirty = true;

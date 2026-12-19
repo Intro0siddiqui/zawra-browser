@@ -59,6 +59,7 @@ private:
     std::shared_ptr<StreamContext> m_streamContext;
     WebCore::Credential m_initialCredential;
     int m_authAttemptCount { 0 };
+    bool m_hasCrossedOrigin { false };
 
     // Download state. m_response is written by the fetch thread before the
     // response is dispatched and read on the main thread (suggestedFilename /

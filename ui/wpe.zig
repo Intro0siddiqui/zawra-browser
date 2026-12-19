@@ -16,7 +16,7 @@ const keymap = @import("wpe/keymap.zig");
 const favicon = @import("wpe/favicon.zig");
 const profile_cache = @import("wpe/profile_cache.zig");
 const downloads = @import("wpe/downloads.zig");
-const sieve_ffi = @import("wpe/sieve_ffi.zig");
+pub const sieve_ffi = @import("wpe/sieve_ffi.zig");
 const crash = @import("wpe/crash.zig");
 const url_util = @import("url_util.zig");
 
@@ -61,14 +61,7 @@ fn mock_Zawra_History_Record(_: [*:0]const u8, _: [*:0]const u8) callconv(.c) i3
 
 const history_record_fn = if (builtin.is_test) mock_Zawra_History_Record else Zawra_History_Record;
 
-pub var mock_sieve_blocked_count: u64 = 0;
-pub var mock_sieve_total_requests: u64 = 0;
-
-pub fn resetMockSieveState() void {
-    mock_sieve_blocked_count = 0;
-    mock_sieve_total_requests = 0;
-    sieve_ffi.resetMockSieveState();
-}
+pub const resetMockSieveState = sieve_ffi.resetMockSieveState;
 
 // Intentionally kept loaded for the process lifetime: GLib/GType registers static
 // types and class structs that cannot be safely unloaded via dlclose().
@@ -887,24 +880,22 @@ pub fn init(
     sieve_ffi.register_cookie_inserter_fn(&addCookieToWebKit);
     if (zrt.env.getNonEmpty(std.heap.c_allocator, "ZAWRA_IMPORT_COOKIES") catch null) |src| {
         defer std.heap.c_allocator.free(src);
-        // Match the CLI flag's validation (src/bin/zawra.rs): only brave or
-        // firefox are valid sources. Anything else is an error here instead
-        // of being passed through to the FFI layer and lost.
+        // Validate the env var against the same allowlist as the CLI flag
+        // (src/bin/zawra.rs: brave or firefox), logging and continuing on
+        // invalid env values rather than passing them through to FFI.
         const trimmed = std.mem.trim(u8, src, " \t\r\n");
         const valid_source = std.ascii.eqlIgnoreCase(trimmed, "brave") or std.ascii.eqlIgnoreCase(trimmed, "firefox");
         if (!valid_source) {
             std.debug.print("[ZAWRA-WPE] Error: unknown --import-cookies source '{s}' (expected brave or firefox)\n", .{trimmed});
-        } else if (trimmed.len >= 256) {
-            std.debug.print("[ZAWRA-WPE] Error: --import-cookies source '{s}' too long\n", .{trimmed});
         } else {
-            var src_buf: [256:0]u8 = undefined;
+            var src_buf: [16:0]u8 = undefined;
             @memcpy(src_buf[0..trimmed.len], trimmed);
             src_buf[trimmed.len] = 0;
             // Negative return codes signal failure; non-negative values are
             // the number of cookies inserted.
             const import_rc = sieve_ffi.import_cookies_fn(&src_buf);
             if (import_rc < 0) {
-                std.debug.print("[ZAWRA-WPE] Cookie import from '{s}' failed (code {d})\n", .{ src, import_rc });
+                std.debug.print("[ZAWRA-WPE] Cookie import from '{s}' failed (code {d})\n", .{ trimmed, import_rc });
             }
         }
     }
@@ -1342,6 +1333,7 @@ pub fn deinit() void {
         is_headless_mode = false;
         console_debug_enabled = false;
         resetWebProcessCrashState();
+        crash.bindActiveTabId(null);
         portal.bindSymbols(null);
         downloads.bindSymbols(null);
         syms = .{};
@@ -1410,6 +1402,7 @@ pub fn deinit() void {
     is_headless_mode = false;
     console_debug_enabled = false;
     resetWebProcessCrashState();
+    crash.bindActiveTabId(null);
     portal.bindSymbols(null);
     downloads.bindSymbols(null);
     syms = .{};
@@ -1678,15 +1671,8 @@ pub fn findFinish() void {
     }
 }
 
-pub fn sieveGetBlockedCount() u64 {
-    if (builtin.is_test) return mock_sieve_blocked_count;
-    return sieve_ffi.sieveGetBlockedCount();
-}
-
-pub fn sieveGetTotalRequests() u64 {
-    if (builtin.is_test) return mock_sieve_total_requests;
-    return sieve_ffi.sieveGetTotalRequests();
-}
+pub const sieveGetBlockedCount = sieve_ffi.sieveGetBlockedCount;
+pub const sieveGetTotalRequests = sieve_ffi.sieveGetTotalRequests;
 
 pub fn resize(width: u32, height: u32) void {
     const safe_w: u32 = if (width > 0) width else 1;

@@ -488,7 +488,7 @@ void RemoteInspectorHTTPServer::connectionMainLoop(GRefPtr<GSocketConnection>&& 
     // This server only serves GET (target-list page, inspector resources,
     // and the WebSocket upgrade handled above). Anything else is a 405,
     // not a 200 with the target-list HTML.
-    if (!equalLettersIgnoringASCIICase(requestLine[0], "get"_s)) {
+    if (requestLine[0] != "GET"_s) {
         WebCore::HTTPHeaderMap allowHeaders;
         allowHeaders.set(String::fromLatin1("Allow"), String::fromLatin1("GET"));
         writeResponse(405, allowHeaders, { });

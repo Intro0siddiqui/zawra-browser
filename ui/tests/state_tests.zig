@@ -291,7 +291,7 @@ test "keyboard shortcuts for reload, back, and forward" {
 
     // Ctrl+Shift+R Reload (bypass cache)
     state.handleKey(54, true, false); // right shift down
-    state.handleKey('r', true, true); // 'r' with ctrl
+    state.handleKey(19, true, true); // evdev KEY_R with ctrl
     try std.testing.expectEqual(@as(u32, 2), wpe.test_reload_bypass_count);
     state.handleKey(54, false, false); // shift up
 
@@ -579,8 +579,8 @@ test "normaliseSearchOrUrl routes bare file extensions to search while keeping d
 test "zawra://settings routing, Sieve FFI toggle, dark mode, and search engine selection" {
     const allocator = std.testing.allocator;
     wpe.resetMockSieveState();
-    wpe.mock_sieve_blocked_count = 42;
-    wpe.mock_sieve_total_requests = 310;
+    wpe.sieve_ffi.mock_sieve_blocked_count = 42;
+    wpe.sieve_ffi.mock_sieve_total_requests = 310;
     wpe.web_dark_mode = true;
     const initial_dark_calls = wpe.test_dark_mode_calls;
 
@@ -1257,4 +1257,16 @@ test "downloads persist across ShellState instances without URL userinfo" {
         // Credentials never reach the settings/BrowserDB store.
         try std.testing.expectEqualStrings("https://example.com/file.zip", restored.downloads.items[0].getUrl());
     }
+}
+
+test "Ctrl+Shift+KP+ (evdev 78) zooms in instead of opening private tab" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    const initial_tabs = state.tabs.items.len;
+    state.handleKey(42, true, false); // Left Shift down
+    state.handleKey(78, true, true); // Ctrl+Shift+KEY_KPPLUS (78 == ASCII 'N')
+    state.handleKey(42, false, false); // Left Shift up
+    try std.testing.expectEqual(initial_tabs, state.tabs.items.len);
 }

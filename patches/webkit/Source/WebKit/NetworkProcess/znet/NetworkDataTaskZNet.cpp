@@ -779,8 +779,11 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                     }
 
                     // Cross-origin redirect protection: strip sensitive authorization & origin headers
+                    // and keep them stripped for all subsequent hops once a chain crosses origins.
                     bool isCrossOrigin = !protocolHostAndPortAreEqual(ctx->task->firstRequest().url(), redirectRequest.url());
-                    if (isCrossOrigin) {
+                    if (isCrossOrigin)
+                        ctx->task->m_hasCrossedOrigin = true;
+                    if (isCrossOrigin || ctx->task->m_hasCrossedOrigin) {
                         redirectRequest.clearHTTPAuthorization();
                         redirectRequest.clearHTTPOrigin();
                         // A redirected CORS preflight must not keep advertising

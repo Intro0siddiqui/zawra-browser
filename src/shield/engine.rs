@@ -489,13 +489,15 @@ pub fn resolve_filters_dir() -> Option<PathBuf> {
 /// we enumerate every class/id token appearing in a generic selector and ask
 /// the engine for the matching selectors once per page (see
 /// `get_cosmetic_resources`).
+const MAX_GENERIC_COSMETIC_TOKENS: usize = 4096;
+
 fn collect_generic_class_id_tokens(rules: &str, classes: &mut Vec<String>, ids: &mut Vec<String>) {
-    fn push_unique(v: &mut Vec<String>, tok: String) {
-        if !v.contains(&tok) {
-            v.push(tok);
-        }
-    }
+    let mut seen_classes: std::collections::HashSet<String> = classes.iter().cloned().collect();
+    let mut seen_ids: std::collections::HashSet<String> = ids.iter().cloned().collect();
     for line in rules.lines() {
+        if classes.len() >= MAX_GENERIC_COSMETIC_TOKENS && ids.len() >= MAX_GENERIC_COSMETIC_TOKENS {
+            break;
+        }
         let line = line.trim();
         let Some(selector) = line.strip_prefix("##") else {
             continue;
@@ -507,6 +509,10 @@ fn collect_generic_class_id_tokens(rules: &str, classes: &mut Vec<String>, ids: 
         while i < bytes.len() {
             let b = bytes[i];
             if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
                 if b == q {
                     quote = None;
                 }
@@ -527,11 +533,13 @@ fn collect_generic_class_id_tokens(rules: &str, classes: &mut Vec<String>, ids: 
                         end += 1;
                     }
                     if end > start {
-                        let tok = selector[start..end].to_string();
+                        let tok = &selector[start..end];
                         if is_class {
-                            push_unique(classes, tok);
-                        } else {
-                            push_unique(ids, tok);
+                            if classes.len() < MAX_GENERIC_COSMETIC_TOKENS && seen_classes.insert(tok.to_string()) {
+                                classes.push(tok.to_string());
+                            }
+                        } else if ids.len() < MAX_GENERIC_COSMETIC_TOKENS && seen_ids.insert(tok.to_string()) {
+                            ids.push(tok.to_string());
                         }
                     }
                     i = end;

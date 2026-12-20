@@ -83,7 +83,9 @@ void ProcessLauncher::launchProcess()
         fdTransferFds[1] = -1;
     } else {
         fcntl(fdTransferFds[0], F_SETFD, FD_CLOEXEC);
-        // fdTransferFds[1] does not have FD_CLOEXEC so it survives child execve
+        // Prevent fdTransferFds[1] from leaking into unrelated forks; Hajr clears
+        // FD_CLOEXEC on ZAWRA_HAJR_FDTRANSFER in the target child before execve.
+        fcntl(fdTransferFds[1], F_SETFD, FD_CLOEXEC);
     }
 
     int parentPidFD = syscall(__NR_pidfd_open, getpid(), 0);

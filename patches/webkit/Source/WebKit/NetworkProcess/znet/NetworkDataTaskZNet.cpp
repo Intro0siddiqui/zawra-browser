@@ -252,8 +252,10 @@ NetworkDataTaskZNet::~NetworkDataTaskZNet()
 
 void NetworkDataTaskZNet::cancel()
 {
-    if (znetDebugEnabled())
+    if (znetDebugEnabled()) {
+        std::lock_guard<std::mutex> lock(m_firstRequestMutex);
         WTFLogAlways("NetworkDataTaskZNet::cancel() called for %s", m_firstRequest.url().string().utf8().data());
+    }
     m_isCancelled.store(true);
     m_state.store(State::Canceling);
     std::shared_ptr<StreamContext> ctx;
@@ -374,11 +376,16 @@ String NetworkDataTaskZNet::suggestedFilename() const
     if (!m_suggestedFilename.isEmpty())
         return m_suggestedFilename;
 
-    String suggestedFilename = m_response.suggestedFilename();
+    WebCore::ResourceResponse responseCopy;
+    {
+        std::lock_guard<std::mutex> lock(m_responseMutex);
+        responseCopy = m_response;
+    }
+    String suggestedFilename = responseCopy.suggestedFilename();
     if (!suggestedFilename.isEmpty())
         return suggestedFilename;
 
-    return PAL::decodeURLEscapeSequences(m_response.url().lastPathComponent());
+    return PAL::decodeURLEscapeSequences(responseCopy.url().lastPathComponent());
 }
 
 void NetworkDataTaskZNet::completePolicyDecision(const std::shared_ptr<StreamContext>& context, WebCore::PolicyAction action)
@@ -413,8 +420,13 @@ bool NetworkDataTaskZNet::beginDownloadOnMainThread()
         return false;
     }
 
-    m_downloadDestinationFile = FileSystem::openFile(m_pendingDownloadLocation, FileSystem::FileOpenMode::Truncate, FileSystem::FileAccessPermission::All, { }, !m_allowOverwriteDownload);
-    if (!m_downloadDestinationFile) {
+    bool opened = false;
+    {
+        std::lock_guard<std::mutex> lock(m_downloadFileMutex);
+        m_downloadDestinationFile = FileSystem::openFile(m_pendingDownloadLocation, FileSystem::FileOpenMode::Truncate, FileSystem::FileAccessPermission::All, { }, !m_allowOverwriteDownload);
+        opened = static_cast<bool>(m_downloadDestinationFile);
+    }
+    if (!opened) {
         if (RefPtr client = this->client())
             client->didCompleteWithError(downloadDestinationError(m_response, "Cannot write destination file."_s));
         m_state.store(State::Completed);
@@ -435,7 +447,10 @@ void NetworkDataTaskZNet::finishDownloadOnMainThread()
     if (m_state.load() == State::Completed)
         return;
     m_state.store(State::Completed);
-    m_downloadDestinationFile = { };
+    {
+        std::lock_guard<std::mutex> lock(m_downloadFileMutex);
+        m_downloadDestinationFile = { };
+    }
     if (m_download)
         m_download->didFinish();
 }
@@ -445,7 +460,10 @@ void NetworkDataTaskZNet::finishDownloadWithErrorOnMainThread(WebCore::ResourceE
     if (m_state.load() == State::Completed)
         return;
     m_state.store(State::Completed);
-    m_downloadDestinationFile = { };
+    {
+        std::lock_guard<std::mutex> lock(m_downloadFileMutex);
+        m_downloadDestinationFile = { };
+    }
     if (m_download)
         m_download->didFail(error, { });
 }
@@ -694,7 +712,10 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
 
             // Keep a copy for suggestedFilename() / download conversion, which
             // the main thread may consult before the policy semaphore is signalled.
-            ctx->task->m_response = *response;
+            {
+                std::lock_guard<std::mutex> lock(ctx->task->m_responseMutex);
+                ctx->task->m_response = response->isolatedCopy();
+            }
 
             // Drop ZNetFetcher stack references to shared StringImpls before dispatching response to main thread.
             contentType = { };
@@ -872,13 +893,25 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             if (action == WebCore::PolicyAction::Download) {
                 if (!ctx->downloadStarted.load())
                     return;
-                auto written = ctx->task->m_downloadDestinationFile.write(std::span<const uint8_t>(chunk, chunkLen));
+                std::optional<uint64_t> written;
+                {
+                    std::lock_guard<std::mutex> lock(ctx->task->m_downloadFileMutex);
+                    written = ctx->task->m_downloadDestinationFile.write(std::span<const uint8_t>(chunk, chunkLen));
+                }
                 if (!written || *written != chunkLen) {
                     ctx->cancelled.store(true);
                     RunLoop::mainSingleton().dispatch([protectedTask = Ref { ctx->task.get() }] {
+                        WebCore::ResourceResponse responseCopy;
+                        {
+                            std::lock_guard<std::mutex> lock(protectedTask->m_responseMutex);
+                            responseCopy = protectedTask->m_response;
+                        }
                         if (protectedTask->m_download)
-                            protectedTask->m_download->didFail(downloadDestinationError(protectedTask->m_response, "Cannot write destination file."_s), { });
-                        protectedTask->m_downloadDestinationFile = { };
+                            protectedTask->m_download->didFail(downloadDestinationError(responseCopy, "Cannot write destination file."_s), { });
+                        {
+                            std::lock_guard<std::mutex> lock(protectedTask->m_downloadFileMutex);
+                            protectedTask->m_downloadDestinationFile = { };
+                        }
                         protectedTask->setCompleted();
                     });
                     return;
@@ -1018,7 +1051,10 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                 break;
             }
 
-            m_firstRequest = WTF::move(context->redirectRequest);
+            {
+                std::lock_guard<std::mutex> lock(m_firstRequestMutex);
+                m_firstRequest = WTF::move(context->redirectRequest);
+            }
             if (znetDebugEnabled())
                 WTFLogAlways("NetworkDataTaskZNet: Following redirect #%u to %s", redirectCount, m_firstRequest.url().string().utf8().data());
             continue; // Loop to fetch redirected URL!
@@ -1036,7 +1072,10 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                 });
                 break;
             }
-            m_firstRequest = WTF::move(context->authRetryRequest);
+            {
+                std::lock_guard<std::mutex> lock(m_firstRequestMutex);
+                m_firstRequest = WTF::move(context->authRetryRequest);
+            }
             if (znetDebugEnabled())
                 WTFLogAlways("NetworkDataTaskZNet: Retrying with credentials after authentication challenge for %s", m_firstRequest.url().string().utf8().data());
             continue; // Loop to fetch with the Authorization header!

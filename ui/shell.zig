@@ -479,7 +479,9 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
                 if (zgraphics.ZG_CheckWindowResize(win, &new_w, &new_h)) {
                     if (new_w > 0 and new_h > 0 and (new_w != shell_state.window_width or new_h != shell_state.window_height)) {
                         shell_state.setWindowSize(new_w, new_h);
-                        zgraphics.ZG_RecreateSwapchain(surface, new_w, new_h);
+                        if (!zgraphics.ZG_RecreateSwapchain(surface, new_w, new_h)) {
+                            std.debug.print("[ZAWRA-SHELL] WARNING: ZG_RecreateSwapchain failed for {}x{}\n", .{ new_w, new_h });
+                        }
                         std.debug.print("[ZAWRA-SHELL] Window resized to {}x{}\n", .{ new_w, new_h });
                     }
                 }

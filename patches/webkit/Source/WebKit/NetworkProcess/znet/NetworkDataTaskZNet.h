@@ -56,6 +56,9 @@ private:
     std::atomic<bool> m_isCancelled { false };
     PreconnectOnly m_shouldPreconnectOnly { PreconnectOnly::No };
     std::mutex m_streamContextMutex;
+    mutable std::mutex m_responseMutex;
+    mutable std::mutex m_firstRequestMutex;
+    mutable std::mutex m_downloadFileMutex;
     std::shared_ptr<StreamContext> m_streamContext;
     WebCore::Credential m_initialCredential;
     int m_authAttemptCount { 0 };

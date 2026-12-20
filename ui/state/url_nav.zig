@@ -53,12 +53,23 @@ pub fn extractHost(url: []const u8) []const u8 {
     return rest[0..end];
 }
 
+pub fn isPdfViewerPage(url: []const u8) bool {
+    const trimmed = std.mem.trim(u8, url, " \t\r\n");
+    return std.mem.startsWith(u8, trimmed, "zawra://pdf");
+}
+
 pub fn isInternalPage(url: []const u8) bool {
     const trimmed = std.mem.trim(u8, url, " \t\r\n");
     if (trimmed.len == 0) return true;
     if (std.mem.eql(u8, trimmed, "about:blank")) return true;
     if (std.mem.startsWith(u8, trimmed, "zawra://")) return true;
     return false;
+}
+
+/// True for native Vulkan-rendered shell pages (hides WPE subsurface).
+/// False for WebKit-backed internal schemes such as `zawra://pdf`.
+pub fn isNativeInternalPage(url: []const u8) bool {
+    return isInternalPage(url) and !isPdfViewerPage(url);
 }
 
 /// Return the byte offset of the '@' that terminates the RFC 3986 userinfo

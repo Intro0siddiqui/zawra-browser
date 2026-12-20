@@ -10,6 +10,7 @@ const isHistoryPage = url_nav.isHistoryPage;
 const isBookmarksPage = url_nav.isBookmarksPage;
 const isSettingsPage = url_nav.isSettingsPage;
 const isInternalPage = url_nav.isInternalPage;
+const isNativeInternalPage = url_nav.isNativeInternalPage;
 
 pub const TabItem = struct {
     id: u32,
@@ -164,7 +165,7 @@ pub fn setActiveTab(self: anytype, index: usize) void {
         tab.active = (i == index);
         if (i == index) {
             self.omnibar.setText(tab.getUrl());
-            const is_internal = isInternalPage(tab.getUrl());
+            const is_internal = isNativeInternalPage(tab.getUrl());
             if (is_internal) {
                 if (isStartPage(tab.getUrl())) {
                     self.focus = .search_hud;

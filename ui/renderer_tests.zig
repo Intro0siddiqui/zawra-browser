@@ -295,3 +295,54 @@ test "DrawList: non-recording mode emits identical vertices with zero command al
     try testing.expectEqual(rec.vertices.items.len, prod.vertices.items.len);
     try testing.expectEqual(rec.favicon_vertices.items.len, prod.favicon_vertices.items.len);
 }
+
+test "DrawList: private tab styling and [P] badge in expanded and collapsed sidebar" {
+    var s = try initCleanState(1280, 800);
+    defer s.deinit();
+    s.tabs.items[0].is_private = true;
+    s.tabs.items[0].setUrl("https://example.com");
+
+    var dl = DrawList.initRecording(testing.allocator);
+    defer dl.deinit();
+    dl.buildFrame(&s);
+    try testing.expect(hasText(&dl, "[P]"));
+
+    s.sidebar_collapsed = true;
+    s.recomputeLayout();
+    dl.buildFrame(&s);
+    try testing.expect(dl.vertices.items.len > 0);
+}
+
+test "DrawList: internal settings and downloads pages plus active download badge" {
+    var s = try initCleanState(1280, 800);
+    defer s.deinit();
+    s.tabs.items[0].setUrl("zawra://settings");
+
+    var dl = DrawList.initRecording(testing.allocator);
+    defer dl.deinit();
+    dl.buildFrame(&s);
+    try testing.expect(dl.vertices.items.len > 0);
+    try testing.expect(dl.commands.items.len > 0);
+
+    s.tabs.items[0].setUrl("zawra://downloads");
+    dl.buildFrame(&s);
+    try testing.expect(dl.vertices.items.len > 0);
+}
+
+test "DrawList: favicon quads cap cleanly at 16 atlas slots" {
+    var s = try initCleanState(1280, 1200);
+    defer s.deinit();
+    s.tabs.items[0].has_favicon = true;
+    var i: usize = 1;
+    while (i < 18) : (i += 1) {
+        try s.addTab("Tab", "https://example.com");
+        s.tabs.items[s.tabs.items.len - 1].has_favicon = true;
+    }
+    s.recomputeLayout();
+
+    var dl = DrawList.initRecording(testing.allocator);
+    defer dl.deinit();
+    dl.buildFrame(&s);
+    try testing.expect(dl.favicon_vertices.items.len <= 16 * 6);
+    try expectAllVerticesFinite(dl.favicon_vertices.items);
+}

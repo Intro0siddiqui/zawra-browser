@@ -1628,7 +1628,103 @@ def main():
             missing = [sym for sym in required if sym not in exported]
             assert not missing, f"Missing Find-in-Page ABI symbols in {wk_lib}: {missing}"
 
-        record("35. Find-in-Page WebKit ABI symbols exported (runtime trigger pending)", test_find_in_page_abi)
+        def test_find_in_page_runtime():
+            test_find_in_page_abi()
+            srv.routes["/find-gate.html"] = (
+                200,
+                "text/html",
+                "<!doctype html><html><body><p>ZAWRA_FIND_NEEDLE</p><p>ZAWRA_FIND_NEEDLE</p><p>ZAWRA_FIND_NEEDLE</p></body></html>",
+            )
+            rc_hit, out_hit = run_zawra(
+                ["--headless", "--frames=60", "--find=ZAWRA_FIND_NEEDLE", f"{base}/find-gate.html"],
+                profile=os.path.join(scratch, "find_hit"),
+            )
+            assert rc_hit == 0, f"find hit rc={rc_hit}"
+            check_no_crash(out_hit, "find-hit")
+            assert "[ZAWRA-FIND] found" in out_hit, f"expected [ZAWRA-FIND] found in output:\n{out_hit[-600:]}"
+
+            rc_miss, out_miss = run_zawra(
+                ["--headless", "--frames=60", "--find=NO_SUCH_ZAWRA_TOKEN_999", f"{base}/find-gate.html"],
+                profile=os.path.join(scratch, "find_miss"),
+            )
+            assert rc_miss == 0, f"find miss rc={rc_miss}"
+            check_no_crash(out_miss, "find-miss")
+            assert "[ZAWRA-FIND] failed" in out_miss, f"expected [ZAWRA-FIND] failed in output:\n{out_miss[-600:]}"
+
+        record("35. Find-in-Page ABI + runtime hit/miss (--find=)", test_find_in_page_runtime)
+
+        def test_service_worker_register_and_persist():
+            sw_profile = os.path.join(scratch, "sw_persist")
+            sw_events = []
+
+            def on_sw_report(req):
+                sw_events.append(req.path)
+                return (200, "text/plain", "ok")
+
+            srv.routes["/sw-report"] = on_sw_report
+            srv.routes["/sw.js"] = (
+                200,
+                "application/javascript",
+                """
+self.addEventListener('install', e => self.skipWaiting());
+self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', e => {
+  if (new URL(e.request.url).pathname === '/sw-intercepted') {
+    e.respondWith(new Response('ZAWRA_SW_OK', { headers: { 'Content-Type': 'text/plain' } }));
+  }
+});
+""",
+            )
+            srv.routes["/sw-test.html"] = (
+                200,
+                "text/html",
+                """<!doctype html><html><body><script>
+(async () => {
+  if (!('serviceWorker' in navigator)) {
+    await fetch('/sw-report?status=unsupported');
+    return;
+  }
+  try {
+    const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    await navigator.serviceWorker.ready;
+    const regs = await navigator.serviceWorker.getRegistrations();
+    await fetch('/sw-report?status=registered&count=' + regs.length);
+  } catch (e) {
+    await fetch('/sw-report?status=error&msg=' + encodeURIComponent(String(e)));
+  }
+})();
+</script></body></html>""",
+            )
+            rc1, out1 = run_zawra(
+                ["--headless", "--frames=80", f"{base}/sw-test.html"],
+                profile=sw_profile,
+            )
+            assert rc1 == 0, f"sw run1 rc={rc1}"
+            check_no_crash(out1, "sw-run1")
+            assert any("status=registered" in p for p in sw_events), f"SW registration did not succeed: {sw_events}"
+
+            # Cold restart verifying persisted registration via ZSWRegBridge / BrowserDB
+            sw_events.clear()
+            srv.routes["/sw-check.html"] = (
+                200,
+                "text/html",
+                """<!doctype html><html><body><script>
+(async () => {
+  const regs = await navigator.serviceWorker.getRegistrations();
+  const r = await fetch('/sw-intercepted').then(x => x.text()).catch(() => 'MISS');
+  await fetch('/sw-report?persisted=' + regs.length + '&body=' + encodeURIComponent(r));
+})();
+</script></body></html>""",
+            )
+            rc2, out2 = run_zawra(
+                ["--headless", "--frames=80", f"{base}/sw-check.html"],
+                profile=sw_profile,
+            )
+            assert rc2 == 0, f"sw run2 rc={rc2}"
+            check_no_crash(out2, "sw-run2")
+            assert any("persisted=1" in p for p in sw_events), f"SW did not persist across restart: {sw_events}"
+
+        record("36. Service Worker registration & cold-restart persistence", test_service_worker_register_and_persist)
 
         print(f"\nALL {len(results)} REGRESSION GATES PASSED")
         return 0

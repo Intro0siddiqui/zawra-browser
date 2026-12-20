@@ -38,3 +38,6 @@ zcode-bin/
 # Local secrets / diagnostics credentials
 .env
 .env.*
+
+# Offline PDFium WASM assets (fetched by tools/fetch_pdfium.sh)
+resources/pdfium/

@@ -839,9 +839,6 @@ std::optional<Vector<ServiceWorkerScripts>> SWRegistrationDatabase::updateRegist
         }
     }
 
-    for (auto& registrationKey : registrationsToDelete)
-        scriptStorage().clear(registrationKey);
-
     Vector<ServiceWorkerScripts> result;
     for (auto& data : registrationsToUpdate) {
         auto mainScript = scriptStorage().store(data.registration.key, data.scriptURL, data.script);

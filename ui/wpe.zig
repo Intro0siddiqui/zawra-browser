@@ -12,6 +12,7 @@ const zrt = @import("zrt");
 const wayland_bridge = @import("wpe/wayland_bridge.zig");
 const symbols = @import("wpe/symbols.zig");
 const portal = @import("wpe/portal.zig");
+const pdf_scheme = @import("wpe/pdf_scheme.zig");
 const keymap = @import("wpe/keymap.zig");
 const favicon = @import("wpe/favicon.zig");
 const profile_cache = @import("wpe/profile_cache.zig");
@@ -234,7 +235,7 @@ fn lookupHttpHeader(headers: ?*anyopaque, name: [*:0]const u8) ?[*:0]const u8 {
 }
 
 fn onDecidePolicy(
-    _: ?*anyopaque,
+    view: ?*anyopaque,
     decision: ?*anyopaque,
     decision_type: c_int,
     _: ?*anyopaque,
@@ -242,25 +243,51 @@ fn onDecidePolicy(
     const dec = decision orelse return 0;
     if (decision_type != WEBKIT_POLICY_DECISION_TYPE_RESPONSE) return 0;
 
-    // A Content-Disposition: attachment response corresponds to a download.
-    // Return FALSE otherwise so WebKit's default handler decides (use,
-    // ignore, or download for attachments it detects itself).
     const get_response = syms.webkit_response_policy_decision_get_response orelse return 0;
     const response = get_response(dec) orelse return 0;
-    const get_headers = syms.webkit_uri_response_get_http_headers orelse return 0;
-    const headers = get_headers(response) orelse return 0;
-    const disposition = lookupHttpHeader(headers, "Content-Disposition") orelse
-        lookupHttpHeader(headers, "content-disposition") orelse return 0;
 
-    const raw = std.mem.span(disposition);
-    const end = std.mem.indexOfScalar(u8, raw, ';') orelse raw.len;
-    const value = std.mem.trim(u8, raw[0..end], " \t");
-    if (!std.ascii.eqlIgnoreCase(value, "attachment")) return 0;
-
-    if (syms.webkit_policy_decision_download) |download| {
-        download(dec);
-        return 1;
+    // 1. Explicit Content-Disposition: attachment always downloads.
+    if (syms.webkit_uri_response_get_http_headers) |get_headers| {
+        if (get_headers(response)) |headers| {
+            if (lookupHttpHeader(headers, "Content-Disposition") orelse lookupHttpHeader(headers, "content-disposition")) |disposition| {
+                const raw = std.mem.span(disposition);
+                const end = std.mem.indexOfScalar(u8, raw, ';') orelse raw.len;
+                const value = std.mem.trim(u8, raw[0..end], " \t");
+                if (std.ascii.eqlIgnoreCase(value, "attachment")) {
+                    if (syms.webkit_policy_decision_download) |download| {
+                        download(dec);
+                        return 1;
+                    }
+                    return 0;
+                }
+            }
+        }
     }
+
+    // 2. Inline PDF responses (including file://*.pdf with null HTTP headers) route to zawra://pdf.
+    const mime_slice: []const u8 = if (syms.webkit_uri_response_get_mime_type) |get_mime| blk: {
+        break :blk if (get_mime(response)) |m| std.mem.span(m) else "";
+    } else "";
+    const uri_slice: []const u8 = if (syms.webkit_uri_response_get_uri) |get_uri| blk: {
+        break :blk if (get_uri(response)) |u| std.mem.span(u) else "";
+    } else "";
+
+    if (pdf_scheme.isInlinePdfResponse(mime_slice, uri_slice)) {
+        if (syms.webkit_policy_decision_ignore) |ignore_fn| {
+            var viewer_buf: [MAX_URL_LEN + 1:0]u8 = undefined;
+            if (pdf_scheme.buildViewerUrl(uri_slice, viewer_buf[0..MAX_URL_LEN])) |viewer_url| {
+                viewer_buf[viewer_url.len] = 0;
+                ignore_fn(dec);
+                if (view) |v| {
+                    if (syms.webkit_web_view_load_uri) |load_fn| {
+                        load_fn(v, @ptrCast(&viewer_buf));
+                    }
+                }
+                return 1;
+            }
+        }
+    }
+
     return 0;
 }
 
@@ -576,7 +603,7 @@ fn onLoadChanged(
                         if (syms.webkit_web_view_get_uri) |get_uri_fn| {
                             if (get_uri_fn(v)) |u| {
                                 const u_slice = std.mem.span(u);
-                                if (std.mem.startsWith(u8, u_slice, "zawra://") or std.mem.startsWith(u8, u_slice, "about:")) {
+                                if ((std.mem.startsWith(u8, u_slice, "zawra://") and !std.mem.startsWith(u8, u_slice, "zawra://pdf")) or std.mem.startsWith(u8, u_slice, "about:")) {
                                     is_non_internal = false;
                                 }
                             }
@@ -590,6 +617,7 @@ fn onLoadChanged(
         }
         syncPageMetadataForTab(tab_id, view);
     }
+    if (tab_id == active_tab_id and load_event == 3) active_tab_load_finished = true;
     const is_private_tab = if (tv) |t| t.is_private else false;
     if (load_event == 3 and !is_private_tab) {
         if (view) |v| {
@@ -763,6 +791,7 @@ pub fn init(
     if (glib_lib) |*glib| symbols.fillMissingSymbols(WpeSymbols, glib, &syms);
     if (gio_lib) |*gio| symbols.fillMissingSymbols(WpeSymbols, gio, &syms);
     portal.bindSymbols(&syms);
+    pdf_scheme.bindSymbols(&syms);
     downloads.bindSymbols(&syms);
     crash.bindActiveTabId(&active_tab_id);
 
@@ -853,6 +882,7 @@ pub fn init(
             set_cache(ctx, WEBKIT_CACHE_MODEL_DOCUMENT_BROWSER);
             std.debug.print("[ZAWRA-WPE] WebKitWebContext cache model set to DOCUMENT_BROWSER (2)\n", .{});
         }
+        pdf_scheme.registerScheme(ctx);
     }
 
     // 5. Initialize shared NetworkSession (favicons + global download-started listener)
@@ -865,6 +895,10 @@ pub fn init(
         if (data_z != null and cache_z != null) {
             profile_cache.makePath(data_z.?);
             profile_cache.makePath(cache_z.?);
+            var sw_path_buf: [600]u8 = undefined;
+            if (profile_cache.formatProfileSubpath(&sw_path_buf, "data/serviceworkers")) |sw_z| {
+                profile_cache.makePath(sw_z);
+            }
             if (new_ns(data_z.?.ptr, cache_z.?.ptr)) |ns| {
                 attachNetworkSession(ns, true);
             }
@@ -1048,17 +1082,20 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
                     if (syms.webkit_settings_set_feature_enabled) |set_feature_enabled_fn| {
                         if (get_all_features_fn()) |features| {
                             defer if (syms.webkit_feature_list_unref) |unref_fn| unref_fn(features);
-                            const opfs_features = [_][*:0]const u8{
+                            const runtime_features = [_][*:0]const u8{
                                 "StorageAPI",
                                 "StorageAPIEstimate",
                                 "FileSystem",
                                 "FileSystemHandleSerialization",
                                 "FileSystemWritableStream",
                                 "AccessHandle",
+                                "ServiceWorkers",
                             };
-                            for (opfs_features) |feature_id| {
+                            for (runtime_features) |feature_id| {
                                 if (find_feature_fn(features, feature_id)) |feat| {
                                     set_feature_enabled_fn(settings, feat, 1);
+                                } else {
+                                    std.debug.print("[ZAWRA-WPE] Runtime WebKitFeature not found: {s}\n", .{std.mem.span(feature_id)});
                                 }
                             }
                         }
@@ -1417,10 +1454,12 @@ pub fn pumpEvents() void {
         if (budget >= 256) break;
         if (getMonotonicNs() - start_ns >= max_budget_ns) break;
     }
+    portal.drainCompleted();
     checkSupervisorStatus();
 }
 
 pub fn pumpEventsSingle() c_int {
+    portal.drainCompleted();
     return gMainContextIteration(null, 0);
 }
 
@@ -1453,9 +1492,10 @@ fn ensureActiveTabView() ?*TabWebView {
 }
 
 pub fn loadUrl(url: []const u8) void {
-    if (std.mem.startsWith(u8, url, "zawra://") or std.mem.startsWith(u8, url, "about:")) {
+    if ((std.mem.startsWith(u8, url, "zawra://") and !std.mem.startsWith(u8, url, "zawra://pdf")) or std.mem.startsWith(u8, url, "about:")) {
         return;
     }
+    active_tab_load_finished = false;
     const tv = ensureActiveTabView() orelse return;
     const view = tv.web_view orelse return;
     const load_fn = syms.webkit_web_view_load_uri orelse return;
@@ -1617,16 +1657,44 @@ pub fn zoomReset() void {
 const WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE: u32 = 1 << 0;
 const WEBKIT_FIND_OPTIONS_WRAP_AROUND: u32 = 1 << 4;
 
+pub var active_tab_load_finished: bool = false;
 pub var test_find_search_count: u32 = 0;
 pub var test_find_next_count: u32 = 0;
 pub var test_find_prev_count: u32 = 0;
 pub var test_find_finish_count: u32 = 0;
+var last_connected_fc: ?*anyopaque = null;
+
+fn onFindFoundText(_: ?*anyopaque, match_count: c_uint, _: ?*anyopaque) callconv(.c) void {
+    std.debug.print("[ZAWRA-FIND] found match_count={d}\n", .{match_count});
+}
+
+fn onFindFailed(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    std.debug.print("[ZAWRA-FIND] failed\n", .{});
+}
+
+fn onFindCounted(_: ?*anyopaque, match_count: c_uint, _: ?*anyopaque) callconv(.c) void {
+    std.debug.print("[ZAWRA-FIND] counted match_count={d}\n", .{match_count});
+}
+
+fn ensureFindSignals(fc: *anyopaque) void {
+    if (last_connected_fc == @as(?*anyopaque, fc)) return;
+    const connect_sig = syms.g_signal_connect_data orelse return;
+    _ = connect_sig(fc, "found-text", @ptrCast(&onFindFoundText), null, null, 0);
+    _ = connect_sig(fc, "failed-to-find-text", @ptrCast(&onFindFailed), null, null, 0);
+    _ = connect_sig(fc, "counted-matches", @ptrCast(&onFindCounted), null, null, 0);
+    last_connected_fc = fc;
+}
+
+pub fn isActiveTabLoaded() bool {
+    return active_tab_load_finished;
+}
 
 pub fn findText(query: []const u8) void {
     test_find_search_count += 1;
     const view = activeWebViewPtr() orelse return;
     const get_fc = syms.webkit_web_view_get_find_controller orelse return;
     const fc = get_fc(view) orelse return;
+    ensureFindSignals(fc);
     if (query.len == 0) {
         if (syms.webkit_find_controller_search_finish) |finish_fn| {
             finish_fn(fc);
@@ -1638,7 +1706,11 @@ pub fn findText(query: []const u8) void {
     const copy_len = @min(query.len, 128);
     @memcpy(buf[0..copy_len], query[0..copy_len]);
     buf[copy_len] = 0;
-    search_fn(fc, &buf, WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE | WEBKIT_FIND_OPTIONS_WRAP_AROUND, 1000);
+    const flags = WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE | WEBKIT_FIND_OPTIONS_WRAP_AROUND;
+    if (syms.webkit_find_controller_count_matches) |count_fn| {
+        count_fn(fc, &buf, flags, 1000);
+    }
+    search_fn(fc, &buf, flags, 1000);
 }
 
 pub fn findNext() void {
@@ -1834,4 +1906,8 @@ test {
     _ = @import("wpe/downloads.zig");
     _ = @import("wpe/sieve_ffi.zig");
     _ = @import("wpe/crash.zig");
+}
+
+test {
+    _ = pdf_scheme;
 }

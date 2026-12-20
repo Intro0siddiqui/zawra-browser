@@ -130,7 +130,7 @@ fn onPointerEvent(event_type: u32, x: f32, y: f32, button: u32, state: u32) call
     if (global_shell_state) |shell| {
         const vp = shell.layout.viewport_rect;
         const active_tab = shell.getActiveTabConst();
-        const is_internal = if (active_tab) |tab| state_mod.isInternalPage(tab.getUrl()) else true;
+        const is_internal = if (active_tab) |tab| state_mod.isNativeInternalPage(tab.getUrl()) else true;
         const web_active = vp.contains(x, y) and !is_internal and !shell.history_open;
 
         // Event types: 0 = motion, 1 = button down, 2 = button up, 3 = axis/scroll
@@ -184,7 +184,7 @@ fn onScrollEvent(x: f32, y: f32, delta_x: f64, delta_y: f64, source: u32, time_m
     if (global_shell_state) |shell| {
         const vp = shell.layout.viewport_rect;
         const active_tab = shell.getActiveTabConst();
-        const is_internal = if (active_tab) |tab| state_mod.isInternalPage(tab.getUrl()) else true;
+        const is_internal = if (active_tab) |tab| state_mod.isNativeInternalPage(tab.getUrl()) else true;
         const web_active = vp.contains(x, y) and !is_internal and !shell.history_open;
         if (web_active) {
             const local_x: f64 = @floatCast(x - vp.x);
@@ -207,7 +207,7 @@ fn onKeyboardEvent(key: u32, state: u32, modifiers: u32) callconv(.c) void {
         // Forward keystrokes to WPE only when neither omnibar nor search_hud is focused and history drawer is closed
         if (shell.focus == .none and !shell.history_open) {
             const active_tab = shell.getActiveTabConst();
-            const is_internal = if (active_tab) |tab| state_mod.isInternalPage(tab.getUrl()) else true;
+            const is_internal = if (active_tab) |tab| state_mod.isNativeInternalPage(tab.getUrl()) else true;
             if (!is_internal) {
                 wpe.sendKeyboard(key, state, modifiers);
             }
@@ -303,7 +303,7 @@ fn onNewTabRequested(url: []const u8, is_private: bool) void {
     }
 }
 
-pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, target_url: ?[]const u8) !void {
+pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, target_url: ?[]const u8, initial_find: ?[]const u8) !void {
     // Defense in depth: both CLI parsers already reject these values via
     // parseShellDimension, but runShell is the shared choke point for every
     // caller, and a zero extent must never reach z-graphics/Vulkan.
@@ -382,7 +382,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         global_shell_state = null;
     }
 
-    const initial_is_internal = if (target_url) |url| state_mod.isInternalPage(url) else true;
+    const initial_is_internal = if (target_url) |url| state_mod.isNativeInternalPage(url) else true;
     const sub_x: i32 = 260;
     const sub_y: i32 = 0;
 
@@ -437,6 +437,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     std.debug.print("[ZAWRA-SHELL] UI Shell initialized successfully! Entering frame loop...\n", .{});
 
     var frame_count: usize = 0;
+    var pending_find: ?[]const u8 = initial_find;
     const is_limited = (max_frames != null);
     const limit = max_frames orelse 0;
     var current_hide_subsurface: bool = initial_is_internal;
@@ -508,7 +509,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             current_active_tab_ptr = active_tab_ptr;
             pointer_captured_by_web = false;
         }
-        const is_internal = if (active_tab) |tab| state_mod.isInternalPage(tab.getUrl()) else true;
+        const is_internal = if (active_tab) |tab| state_mod.isNativeInternalPage(tab.getUrl()) else true;
         const hide_subsurface = is_internal or shell_state.history_open;
         if (hide_subsurface != current_hide_subsurface) {
             pointer_captured_by_web = false;
@@ -532,6 +533,12 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         // so emit their [PERF-NAV] here, on the first frame shown.
         shell_state.flushPendingInternalNavPerf();
 
+        if (pending_find) |query| {
+            if (wpe.isActiveTabLoaded() or frame_count >= 25) {
+                wpe.findText(query);
+                pending_find = null;
+            }
+        }
         frame_count += 1;
         telemetry.loop_frames += 1;
         telemetry.maybeReport(getMonotonicNs());
@@ -591,6 +598,7 @@ fn printShellUsage() void {
         \\    --headless         Run without a Wayland window (WPE headless mode)
         \\    --smoke            Run a 10-frame smoke test and exit
         \\    --frames=<N>       Exit after N frame loop iterations
+        \\    --find=<QUERY>     Run Find-in-Page once page load finishes
         \\    --width=<W>        Initial viewport width (default: 1280)
         \\    --height=<H>       Initial viewport height (default: 800)
         \\
@@ -624,6 +632,7 @@ pub export fn Zawra_UI_Run(argc: c_int, argv: ?[*]const ?[*:0]const u8) c_int {
     var headless: bool = false;
     var max_frames: ?usize = null;
     var target_url: ?[]const u8 = null;
+    var initial_find: ?[]const u8 = null;
     var seen_double_dash: bool = false;
 
     if (argv) |args| {
@@ -658,6 +667,13 @@ pub export fn Zawra_UI_Run(argc: c_int, argv: ?[*]const ?[*:0]const u8) c_int {
                         std.debug.print("[ZAWRA-SHELL] Invalid value for --height=: '{s}' (expected integer 1..{d})\n", .{ arg, MAX_SHELL_DIMENSION });
                         return 1;
                     };
+                } else if (std.mem.startsWith(u8, arg, "--find=")) {
+                    const q = arg[7..];
+                    if (q.len == 0 or q.len > 128) {
+                        std.debug.print("[ZAWRA-SHELL] Invalid value for --find=: expected 1..128 bytes\n", .{});
+                        return 1;
+                    }
+                    initial_find = q;
                 } else if (std.mem.startsWith(u8, arg, "-")) {
                     std.debug.print("[ZAWRA-SHELL] Unknown option: {s}\n", .{arg});
                     return 1;
@@ -668,7 +684,7 @@ pub export fn Zawra_UI_Run(argc: c_int, argv: ?[*]const ?[*:0]const u8) c_int {
         }
     }
 
-    runShell(width, height, headless, max_frames, target_url) catch |err| {
+    runShell(width, height, headless, max_frames, target_url, initial_find) catch |err| {
         std.debug.print("[ZAWRA-SHELL] Error: {}\n", .{err});
         return 1;
     };
@@ -691,6 +707,7 @@ pub fn runShellFromArgs(init: std.process.Init.Minimal) !void {
     var max_frames: ?usize = null;
     var target_url_buf: [state_mod.MAX_URL_LEN]u8 = undefined;
     var target_url: ?[]const u8 = null;
+    var initial_find: ?[]const u8 = null;
     var seen_double_dash: bool = false;
 
     _ = args.next(); // skip exe name
@@ -724,6 +741,13 @@ pub fn runShellFromArgs(init: std.process.Init.Minimal) !void {
                 std.debug.print("[ZAWRA-SHELL] Invalid value for --height=: '{s}' (expected integer 1..{d})\n", .{ arg, MAX_SHELL_DIMENSION });
                 return error.InvalidDimension;
             };
+        } else if (std.mem.startsWith(u8, arg, "--find=")) {
+            const q = arg[7..];
+            if (q.len == 0 or q.len > 128) {
+                std.debug.print("[ZAWRA-SHELL] Invalid value for --find=: expected 1..128 bytes\n", .{});
+                return error.InvalidFindQuery;
+            }
+            initial_find = q;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             std.debug.print("[ZAWRA-SHELL] Unknown option: {s}\n", .{arg});
             return error.UnknownOption;
@@ -735,5 +759,5 @@ pub fn runShellFromArgs(init: std.process.Init.Minimal) !void {
         }
     }
 
-    try runShell(width, height, headless, max_frames, target_url);
+    try runShell(width, height, headless, max_frames, target_url, initial_find);
 }

@@ -56,6 +56,8 @@ typedef void* ConnectionHandle;
 
 NetEngineHandle net_engine_create();
 void net_engine_destroy(NetEngineHandle handle);
+int32_t net_session_set_proxy(NetEngineHandle handle, uint64_t session_id, int32_t mode, const char* http_proxy, const char* https_proxy, const char* no_proxy, const char* pac_script);
+int32_t net_session_clear_proxy(NetEngineHandle handle, uint64_t session_id);
 void net_engine_set_manage_cookies(NetEngineHandle handle, bool enable);
 
 struct ZNetHttpStreamCallbacks {
@@ -213,6 +215,52 @@ static NetEngineHandle sharedNetEngine()
     });
     return s_engine;
 }
+
+void applyZNetSessionProxySettings(uint64_t sessionId, const WebCore::ZawraNetworkProxySettings& settings)
+{
+    auto engine = sharedNetEngine();
+    if (!engine)
+        return;
+
+    using Mode = WebCore::ZawraNetworkProxySettings::Mode;
+    switch (settings.mode) {
+    case Mode::Default:
+        net_session_clear_proxy(engine, sessionId);
+        return;
+    case Mode::NoProxy:
+        net_session_set_proxy(engine, sessionId, 1, nullptr, nullptr, nullptr, nullptr);
+        return;
+    case Mode::Custom:
+    case Mode::Auto: {
+        CString httpProxy = settings.proxyMap.get("http"_s);
+        CString httpsProxy = settings.proxyMap.get("https"_s);
+        if (httpProxy.isNull() || httpProxy.isEmpty())
+            httpProxy = settings.defaultProxyURL;
+        if (httpsProxy.isNull() || httpsProxy.isEmpty())
+            httpsProxy = settings.defaultProxyURL;
+
+        StringBuilder ignoreBuilder;
+        for (size_t i = 0; i < settings.ignoreHosts.size(); ++i) {
+            if (i)
+                ignoreBuilder.append(',');
+            ignoreBuilder.append(String::fromUTF8(settings.ignoreHosts[i].span()));
+        }
+        CString noProxy = ignoreBuilder.toString().utf8();
+        int32_t modeInt = (settings.mode == Mode::Auto) ? 3 : 2;
+        net_session_set_proxy(
+            engine,
+            sessionId,
+            modeInt,
+            httpProxy.isEmpty() ? nullptr : httpProxy.data(),
+            httpsProxy.isEmpty() ? nullptr : httpsProxy.data(),
+            noProxy.isEmpty() ? nullptr : noProxy.data(),
+            nullptr
+        );
+        return;
+    }
+    }
+}
+
 
 static void applyStoredCookiesToRequest(NetworkSession* session, ResourceRequest& request)
 {

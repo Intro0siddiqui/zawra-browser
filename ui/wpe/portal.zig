@@ -3,7 +3,7 @@
 //! Handles WebKit `run-file-chooser` signals via `zrt.dialog.openFile`
 //! (XDG Desktop Portal on Linux, NSOpenPanel on macOS, GetOpenFileNameW on Windows)
 //! on a background worker thread and forwards selected paths back to
-//! `WebKitFileChooserRequest` on the main GLib loop via `g_idle_add`.
+//! `WebKitFileChooserRequest` on the main loop via a mutex-guarded completion queue (zero `g_idle_add`).
 
 const std = @import("std");
 const zrt = @import("zrt");
@@ -113,49 +113,72 @@ const FileChooserContext = struct {
     allocator: std.mem.Allocator,
     result: ?zrt.dialog.OpenFileResult = null,
     failed: bool = false,
+    next: ?*FileChooserContext = null,
 };
 
-fn onFileChooserCompleteIdle(user_data: ?*anyopaque) callconv(.c) c_int {
-    const raw = user_data orelse return 0; // G_SOURCE_REMOVE
-    const ctx: *FileChooserContext = @ptrCast(@alignCast(raw));
-    const allocator = ctx.allocator;
-    defer allocator.destroy(ctx);
-
-    if (ctx.failed or ctx.result == null) {
-        cancelAndUnrefFileChooser(ctx.syms, ctx.request);
-        return 0;
+const SpinLock = struct {
+    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    fn lock(self: *SpinLock) void {
+        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
     }
+    fn unlock(self: *SpinLock) void {
+        self.locked.store(false, .release);
+    }
+};
+var completed_mutex: SpinLock = .{};
+var completed_head: ?*FileChooserContext = null;
+var completed_tail: ?*FileChooserContext = null;
 
-    deliverFileChooserResult(ctx.syms, ctx.request, allocator, &ctx.result.?);
-    return 0; // G_SOURCE_REMOVE
+fn enqueueCompleted(ctx: *FileChooserContext) void {
+    ctx.next = null;
+    completed_mutex.lock();
+    defer completed_mutex.unlock();
+    if (completed_tail) |tail| {
+        tail.next = ctx;
+        completed_tail = ctx;
+    } else {
+        completed_head = ctx;
+        completed_tail = ctx;
+    }
+}
+
+/// Drain completed file-chooser dialogs on the main thread (replaces `g_idle_add`).
+pub fn drainCompleted() void {
+    var list: ?*FileChooserContext = null;
+    {
+        completed_mutex.lock();
+        defer completed_mutex.unlock();
+        list = completed_head;
+        completed_head = null;
+        completed_tail = null;
+    }
+    while (list) |ctx| {
+        list = ctx.next;
+        const allocator = ctx.allocator;
+        defer allocator.destroy(ctx);
+        if (ctx.failed or ctx.result == null) {
+            cancelAndUnrefFileChooser(ctx.syms, ctx.request);
+        } else {
+            deliverFileChooserResult(ctx.syms, ctx.request, allocator, &ctx.result.?);
+        }
+    }
 }
 
 fn fileChooserWorker(ctx: *FileChooserContext) void {
-    const idle_add = ctx.syms.g_idle_add orelse {
-        cancelAndUnrefFileChooser(ctx.syms, ctx.request);
-        ctx.allocator.destroy(ctx);
-        return;
-    };
-
     const res = zrt.dialog.openFile(ctx.allocator, .{
         .title = "Select File",
         .multiple = ctx.multiple,
     }) catch |err| {
         std.debug.print("[ZAWRA-PORTAL] zrt.dialog.openFile failed: {}\n", .{err});
         ctx.failed = true;
-        if (idle_add(&onFileChooserCompleteIdle, ctx) == 0) {
-            cancelAndUnrefFileChooser(ctx.syms, ctx.request);
-            ctx.allocator.destroy(ctx);
-        }
+        enqueueCompleted(ctx);
         return;
     };
 
     ctx.result = res;
-    if (idle_add(&onFileChooserCompleteIdle, ctx) == 0) {
-        if (ctx.result) |*r| r.deinit(ctx.allocator);
-        cancelAndUnrefFileChooser(ctx.syms, ctx.request);
-        ctx.allocator.destroy(ctx);
-    }
+    enqueueCompleted(ctx);
 }
 
 pub fn onRunFileChooser(
@@ -181,28 +204,26 @@ pub fn onRunFileChooser(
     const allocator = std.heap.c_allocator;
 
     // Run native file dialog on a background thread so the main Wayland/GLib loop
-    // stays responsive, then post completion back to the main thread via g_idle_add.
-    if (syms.g_idle_add != null) {
-        if (allocator.create(FileChooserContext)) |ctx| {
-            ctx.* = .{
-                .syms = syms,
-                .request = req,
-                .multiple = multiple,
-                .allocator = allocator,
-            };
-            if (std.Thread.spawn(.{}, fileChooserWorker, .{ctx})) |thread| {
-                thread.detach();
-                return 1;
-            } else |err| {
-                std.debug.print("[ZAWRA-PORTAL] failed to spawn file chooser thread ({}), falling back to sync\n", .{err});
-                allocator.destroy(ctx);
-            }
-        } else |_| {
-            std.debug.print("[ZAWRA-PORTAL] failed to allocate file chooser context, falling back to sync\n", .{});
+    // stays responsive, then enqueue completion for `drainCompleted()` on the main thread.
+    if (allocator.create(FileChooserContext)) |ctx| {
+        ctx.* = .{
+            .syms = syms,
+            .request = req,
+            .multiple = multiple,
+            .allocator = allocator,
+        };
+        if (std.Thread.spawn(.{}, fileChooserWorker, .{ctx})) |thread| {
+            thread.detach();
+            return 1;
+        } else |err| {
+            std.debug.print("[ZAWRA-PORTAL] failed to spawn file chooser thread ({}), falling back to sync\n", .{err});
+            allocator.destroy(ctx);
         }
+    } else |_| {
+        std.debug.print("[ZAWRA-PORTAL] failed to allocate file chooser context, falling back to sync\n", .{});
     }
 
-    // Graceful synchronous fallback when g_idle_add or thread spawn is unavailable.
+    // Graceful synchronous fallback when thread spawn is unavailable.
     var result = zrt.dialog.openFile(allocator, .{
         .title = "Select File",
         .multiple = multiple,
@@ -257,7 +278,8 @@ test "portal: onFileChooserCompleteIdle delivers selected files and cancels clea
             .allocator = alloc,
             .result = .{ .cancelled = false, .paths = paths },
         };
-        try std.testing.expectEqual(@as(c_int, 0), onFileChooserCompleteIdle(ctx));
+        enqueueCompleted(ctx);
+        drainCompleted();
         try std.testing.expectEqual(@as(usize, 1), MockState.select_calls);
         try std.testing.expectEqual(@as(usize, 0), MockState.cancel_calls);
         try std.testing.expectEqual(@as(usize, 1), MockState.unref_calls);
@@ -274,7 +296,8 @@ test "portal: onFileChooserCompleteIdle delivers selected files and cancels clea
             .allocator = alloc,
             .failed = true,
         };
-        try std.testing.expectEqual(@as(c_int, 0), onFileChooserCompleteIdle(ctx));
+        enqueueCompleted(ctx);
+        drainCompleted();
         try std.testing.expectEqual(@as(usize, 1), MockState.select_calls);
         try std.testing.expectEqual(@as(usize, 1), MockState.cancel_calls);
         try std.testing.expectEqual(@as(usize, 2), MockState.unref_calls);

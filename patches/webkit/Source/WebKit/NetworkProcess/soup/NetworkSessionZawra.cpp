@@ -25,6 +25,7 @@
 
 #include "config.h"
 #include "NetworkSessionZawra.h"
+#include "NetworkDataTaskZNet.h"
 
 #include "NetworkProcess.h"
 #include "NetworkSessionCreationParameters.h"
@@ -135,6 +136,7 @@ void NetworkSessionZawra::allowSpecificHTTPSCertificateForHost(const Certificate
 void NetworkSessionZawra::setProxySettings(const ZawraNetworkProxySettings& settings)
 {
     m_networkSession->setProxySettings(settings);
+    applyZNetSessionProxySettings(sessionID().toUInt64(), settings);
 }
 
 } // namespace WebKit

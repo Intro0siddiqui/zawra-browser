@@ -4,6 +4,7 @@
 #include "NetworkLoadParameters.h"
 #include <WebCore/Credential.h>
 #include <WebCore/ResourceResponse.h>
+#include <WebCore/ZawraNetworkProxySettings.h>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -17,6 +18,8 @@
 namespace WebKit {
 
 struct StreamContext;
+
+void applyZNetSessionProxySettings(uint64_t sessionId, const WebCore::ZawraNetworkProxySettings& settings);
 class Download;
 
 class NetworkDataTaskZNet final : public NetworkDataTask {

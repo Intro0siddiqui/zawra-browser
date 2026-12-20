@@ -54,7 +54,9 @@ pub const isBookmarksPage = url_nav.isBookmarksPage;
 pub const isDownloadsPage = url_nav.isDownloadsPage;
 pub const isSettingsPage = url_nav.isSettingsPage;
 pub const extractHost = url_nav.extractHost;
+pub const isPdfViewerPage = url_nav.isPdfViewerPage;
 pub const isInternalPage = url_nav.isInternalPage;
+pub const isNativeInternalPage = url_nav.isNativeInternalPage;
 pub const findUrlUserinfoEnd = url_nav.findUrlUserinfoEnd;
 pub const stripUrlUserinfo = url_nav.stripUrlUserinfo;
 pub const hasCommonFileExtension = url_nav.hasCommonFileExtension;
@@ -381,7 +383,7 @@ pub const ShellState = struct {
         const url = url_nav.normaliseSearchOrUrl(&norm_buf, input_url, self.search_engine);
         if (url.len == 0) return;
 
-        const is_internal = isInternalPage(url);
+        const is_internal = isNativeInternalPage(url);
         const is_hist = isHistoryPage(url);
         const is_bmark = isBookmarksPage(url);
         const is_dl = isDownloadsPage(url);

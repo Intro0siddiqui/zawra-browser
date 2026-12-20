@@ -136,13 +136,25 @@ pub const WpeSymbols = struct {
     webkit_find_controller_search_next: ?*const fn (?*anyopaque) callconv(.c) void = null,
     webkit_find_controller_search_previous: ?*const fn (?*anyopaque) callconv(.c) void = null,
     webkit_find_controller_search_finish: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_find_controller_count_matches: ?*const fn (?*anyopaque, [*:0]const u8, u32, u32) callconv(.c) void = null,
+    webkit_policy_decision_ignore: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_uri_response_get_mime_type: ?*const fn (?*anyopaque) callconv(.c) ?[*:0]const u8 = null,
+    webkit_uri_response_get_uri: ?*const fn (?*anyopaque) callconv(.c) ?[*:0]const u8 = null,
+    webkit_web_context_register_uri_scheme: ?*const fn (?*anyopaque, [*:0]const u8, ?*const anyopaque, ?*anyopaque, ?*const anyopaque) callconv(.c) void = null,
+    webkit_web_context_get_security_manager: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_security_manager_register_uri_scheme_as_secure: ?*const fn (?*anyopaque, [*:0]const u8) callconv(.c) void = null,
+    webkit_security_manager_register_uri_scheme_as_cors_enabled: ?*const fn (?*anyopaque, [*:0]const u8) callconv(.c) void = null,
+    webkit_uri_scheme_request_get_uri: ?*const fn (?*anyopaque) callconv(.c) ?[*:0]const u8 = null,
+    webkit_uri_scheme_request_finish: ?*const fn (?*anyopaque, ?*anyopaque, i64, ?[*:0]const u8) callconv(.c) void = null,
+    webkit_uri_scheme_request_finish_error: ?*const fn (?*anyopaque, ?*GError) callconv(.c) void = null,
+    g_memory_input_stream_new_from_data: ?*const fn (?*const anyopaque, isize, ?*const anyopaque) callconv(.c) ?*anyopaque = null,
+    g_error_new_literal: ?*const fn (u32, c_int, [*:0]const u8) callconv(.c) ?*GError = null,
     webkit_file_chooser_request_get_select_multiple: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
     webkit_file_chooser_request_select_files: ?*const fn (?*anyopaque, [*c]const [*c]const u8) callconv(.c) void = null,
     webkit_file_chooser_request_cancel: ?*const fn (?*anyopaque) callconv(.c) void = null,
     g_free: ?*const fn (?*anyopaque) callconv(.c) void = null,
     g_error_free: ?*const fn (?*GError) callconv(.c) void = null,
     g_main_context_iteration: ?*const fn (?*anyopaque, c_int) callconv(.c) c_int = null,
-    g_idle_add: ?*const fn (*const fn (?*anyopaque) callconv(.c) c_int, ?*anyopaque) callconv(.c) c_uint = null,
 };
 
 /// Opens the first shared library name from `names` that succeeds via `zrt.dynlib.Library.open`.
@@ -199,7 +211,8 @@ test "WpeSymbols comptime reflection and loadSymbols/fillMissingSymbols compile 
     try std.testing.expect(empty.wpe_display_wayland_new == null);
     try std.testing.expect(empty.wpe_display_headless_new == null);
     try std.testing.expect(empty.g_main_context_iteration == null);
-    try std.testing.expect(empty.g_idle_add == null);
+    try std.testing.expect(empty.webkit_web_context_register_uri_scheme == null);
+    try std.testing.expect(empty.webkit_find_controller_count_matches == null);
     try std.testing.expect(empty.webkit_web_view_evaluate_javascript == null);
     try std.testing.expect(empty.webkit_web_view_evaluate_javascript_finish == null);
     try std.testing.expect(empty.jsc_value_to_string == null);

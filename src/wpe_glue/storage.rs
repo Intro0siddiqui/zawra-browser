@@ -1895,7 +1895,9 @@ pub unsafe extern "C" fn Z_Hash_String(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_Free_Buffer(ptr: *mut u8, len: usize) {
     if !ptr.is_null() && len > 0 {
-        unsafe { let _ = Vec::from_raw_parts(ptr, len, len); }
+        unsafe {
+            let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len));
+        }
     }
 }
 
@@ -2862,7 +2864,11 @@ pub unsafe extern "C" fn Z_SWReg_GetRegistration(
                 Some(d) => d,
                 None => return NS_ERROR_FAILURE,
             };
-            let len = std::cmp::min(decoded.len(), result_buf_len as usize);
+            if decoded.len() > result_buf_len as usize {
+                unsafe { *result_written = 0; }
+                return NS_ERROR_FAILURE;
+            }
+            let len = decoded.len();
             unsafe {
                 std::ptr::copy_nonoverlapping(decoded.as_ptr(), result_buf, len);
                 *result_written = len as u32;
@@ -2870,6 +2876,25 @@ pub unsafe extern "C" fn Z_SWReg_GetRegistration(
             NS_OK
         }
     }
+}
+
+fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Delete a service worker registration by scope.
@@ -2927,13 +2952,17 @@ pub unsafe extern "C" fn Z_SWReg_GetAll(
             for entry in &entries {
                 if let Some(decoded) = decode_base64(entry.value.as_bytes()) {
                     if let Ok(s) = std::str::from_utf8(&decoded) {
-                        items.push(format!("\"{}\"", s));
+                        items.push(format!("\"{}\"", escape_json_string(s)));
                     }
                 }
             }
             let json = format!("[{}]", items.join(","));
             let bytes = json.as_bytes();
-            let len = std::cmp::min(bytes.len(), result_buf_len as usize);
+            if bytes.len() > result_buf_len as usize {
+                unsafe { *result_written = 0; }
+                return NS_ERROR_FAILURE;
+            }
+            let len = bytes.len();
             unsafe {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), result_buf, len);
                 *result_written = len as u32;
@@ -2969,7 +2998,7 @@ pub unsafe extern "C" fn Z_SWReg_GetAll_Dynamic(
             for entry in &entries {
                 if let Some(decoded) = decode_base64(entry.value.as_bytes()) {
                     if let Ok(s) = std::str::from_utf8(&decoded) {
-                        items.push(format!("\"{}\"", s));
+                        items.push(format!("\"{}\"", escape_json_string(s)));
                     }
                 }
             }

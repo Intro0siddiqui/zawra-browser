@@ -132,6 +132,7 @@ fn onFileChooserCompleteIdle(user_data: ?*anyopaque) callconv(.c) c_int {
 
 fn fileChooserWorker(ctx: *FileChooserContext) void {
     const idle_add = ctx.syms.g_idle_add orelse {
+        cancelAndUnrefFileChooser(ctx.syms, ctx.request);
         ctx.allocator.destroy(ctx);
         return;
     };
@@ -142,12 +143,19 @@ fn fileChooserWorker(ctx: *FileChooserContext) void {
     }) catch |err| {
         std.debug.print("[ZAWRA-PORTAL] zrt.dialog.openFile failed: {}\n", .{err});
         ctx.failed = true;
-        _ = idle_add(&onFileChooserCompleteIdle, ctx);
+        if (idle_add(&onFileChooserCompleteIdle, ctx) == 0) {
+            cancelAndUnrefFileChooser(ctx.syms, ctx.request);
+            ctx.allocator.destroy(ctx);
+        }
         return;
     };
 
     ctx.result = res;
-    _ = idle_add(&onFileChooserCompleteIdle, ctx);
+    if (idle_add(&onFileChooserCompleteIdle, ctx) == 0) {
+        if (ctx.result) |*r| r.deinit(ctx.allocator);
+        cancelAndUnrefFileChooser(ctx.syms, ctx.request);
+        ctx.allocator.destroy(ctx);
+    }
 }
 
 pub fn onRunFileChooser(

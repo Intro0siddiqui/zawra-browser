@@ -440,9 +440,10 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     const is_limited = (max_frames != null);
     const limit = max_frames orelse 0;
     var current_hide_subsurface: bool = initial_is_internal;
-    var current_vp_x: i32 = @intFromFloat(shell_state.layout.viewport_rect.x);
-    var current_vp_w: u32 = @intFromFloat(shell_state.layout.viewport_rect.w);
-    var current_vp_h: u32 = @intFromFloat(shell_state.layout.viewport_rect.h);
+    var current_active_tab_ptr: ?*const anyopaque = if (shell_state.getActiveTabConst()) |tab| @ptrCast(tab) else null;
+    var current_vp_x: i32 = @intFromFloat(@max(0.0, shell_state.layout.viewport_rect.x));
+    var current_vp_w: u32 = @intFromFloat(@max(0.0, shell_state.layout.viewport_rect.w));
+    var current_vp_h: u32 = @intFromFloat(@max(0.0, shell_state.layout.viewport_rect.h));
     var telemetry = LoopTelemetry.init(getMonotonicNs());
 
     while (!is_limited or frame_count < limit) {
@@ -500,9 +501,15 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
 
         // 3. Keep WebKit subsurface visibility synchronized with internal pages & drawer visibility
         const active_tab = shell_state.getActiveTabConst();
+        const active_tab_ptr: ?*const anyopaque = if (active_tab) |tab| @ptrCast(tab) else null;
+        if (active_tab_ptr != current_active_tab_ptr) {
+            current_active_tab_ptr = active_tab_ptr;
+            pointer_captured_by_web = false;
+        }
         const is_internal = if (active_tab) |tab| state_mod.isInternalPage(tab.getUrl()) else true;
         const hide_subsurface = is_internal or shell_state.history_open;
         if (hide_subsurface != current_hide_subsurface) {
+            pointer_captured_by_web = false;
             if (hide_subsurface and !current_hide_subsurface) {
                 wpe.detachSubsurfaceBuffer();
             }
@@ -635,7 +642,10 @@ pub export fn Zawra_UI_Run(argc: c_int, argv: ?[*]const ?[*:0]const u8) c_int {
                 } else if (std.mem.eql(u8, arg, "--smoke")) {
                     max_frames = 10;
                 } else if (std.mem.startsWith(u8, arg, "--frames=")) {
-                    max_frames = std.fmt.parseInt(usize, arg[9..], 10) catch null;
+                    max_frames = std.fmt.parseInt(usize, arg[9..], 10) catch {
+                        std.debug.print("[ZAWRA-SHELL] Invalid value for --frames=: '{s}' (expected non-negative integer)\n", .{arg});
+                        return 1;
+                    };
                 } else if (std.mem.startsWith(u8, arg, "--width=")) {
                     width = parseShellDimension(arg[8..]) orelse {
                         std.debug.print("[ZAWRA-SHELL] Invalid value for --width=: '{s}' (expected integer 1..{d})\n", .{ arg, MAX_SHELL_DIMENSION });
@@ -698,7 +708,10 @@ pub fn runShellFromArgs(init: std.process.Init.Minimal) !void {
         } else if (std.mem.eql(u8, arg, "--smoke")) {
             max_frames = 10;
         } else if (std.mem.startsWith(u8, arg, "--frames=")) {
-            max_frames = try std.fmt.parseInt(usize, arg[9..], 10);
+            max_frames = std.fmt.parseInt(usize, arg[9..], 10) catch {
+                std.debug.print("[ZAWRA-SHELL] Invalid value for --frames=: '{s}' (expected non-negative integer)\n", .{arg});
+                return error.InvalidFrames;
+            };
         } else if (std.mem.startsWith(u8, arg, "--width=")) {
             width = parseShellDimension(arg[8..]) orelse {
                 std.debug.print("[ZAWRA-SHELL] Invalid value for --width=: '{s}' (expected integer 1..{d})\n", .{ arg, MAX_SHELL_DIMENSION });

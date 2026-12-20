@@ -49,7 +49,7 @@ pub fn recomputeLayout(self: anytype) void {
     // Sidebar width is fixed at 260px matching official mockup (0px in headless mode)
     const sidebar_w: f32 = if (self.headless) 0.0 else if (self.sidebar_collapsed) 36.0 else 260.0;
     self.layout.sidebar_rect = Rect{ .x = 0, .y = 0, .w = sidebar_w, .h = h };
-    self.layout.viewport_rect = Rect{ .x = sidebar_w, .y = 0, .w = w - sidebar_w, .h = h };
+    self.layout.viewport_rect = Rect{ .x = sidebar_w, .y = 0, .w = @max(0.0, w - sidebar_w), .h = h };
 
     // 1. Window controls (12px diameter dots with 8px gap)
     const dot_y: f32 = 18.0;
@@ -254,11 +254,11 @@ pub fn recomputeLayout(self: anytype) void {
 
     // 10. History Page Layout (zawra://history viewport)
     const hp_x = sidebar_w + 50.0;
-    const hp_w = @min((w - sidebar_w) - 100.0, 760.0);
+    const hp_w = @max(0.0, @min((w - sidebar_w) - 100.0, 760.0));
     self.layout.history_page_title_pos = .{ hp_x, 50.0 };
     self.layout.history_page_subtitle_pos = .{ hp_x, 82.0 };
 
-    const hp_search_w = @min(hp_w - 220.0, 440.0);
+    const hp_search_w = @max(0.0, @min(hp_w - 220.0, 440.0));
     self.layout.history_page_search_rect = Rect{
         .x = hp_x,
         .y = 114.0,

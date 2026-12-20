@@ -103,10 +103,14 @@ void ProcessLauncher::launchProcess()
         ring2Str = g_strdup_printf("%" PRIu64, ringPair.ring2_id);
         g_setenv("ZAWRA_HAJR_RING1", ring1Str, TRUE);
         g_setenv("ZAWRA_HAJR_RING2", ring2Str, TRUE);
-        g_setenv("ZAWRA_HAJR_SIGNAL1", g_strdup_printf("%d", ringPair.signal1_fd), TRUE);
-        g_setenv("ZAWRA_HAJR_SIGNAL2", g_strdup_printf("%d", ringPair.signal2_fd), TRUE);
-        g_setenv("ZAWRA_HAJR_PARENT_PIDFD", g_strdup_printf("%d", parentPidFD), TRUE);
-        g_setenv("ZAWRA_HAJR_FDTRANSFER", g_strdup_printf("%d", fdTransferFds[1]), TRUE);
+        GUniquePtr<gchar> sig1Str(g_strdup_printf("%d", ringPair.signal1_fd));
+        GUniquePtr<gchar> sig2Str(g_strdup_printf("%d", ringPair.signal2_fd));
+        GUniquePtr<gchar> parentPidFDStr(g_strdup_printf("%d", parentPidFD));
+        GUniquePtr<gchar> fdTransferStr(g_strdup_printf("%d", fdTransferFds[1]));
+        g_setenv("ZAWRA_HAJR_SIGNAL1", sig1Str.get(), TRUE);
+        g_setenv("ZAWRA_HAJR_SIGNAL2", sig2Str.get(), TRUE);
+        g_setenv("ZAWRA_HAJR_PARENT_PIDFD", parentPidFDStr.get(), TRUE);
+        g_setenv("ZAWRA_HAJR_FDTRANSFER", fdTransferStr.get(), TRUE);
         fprintf(stderr, "[HAJR-CONN] launchProcess: processType=%s processIdentifier=%" PRIu64 " ring1=%" PRIu64 " ring2=%" PRIu64 " sig1=%d sig2=%d fdTransfer=%d parentPidFD=%d\n",
             processTypeName, (uint64_t)m_launchOptions.processIdentifier.toUInt64(), ringPair.ring1_id, ringPair.ring2_id,
             ringPair.signal1_fd, ringPair.signal2_fd, fdTransferFds[1], parentPidFD);
@@ -121,10 +125,14 @@ void ProcessLauncher::launchProcess()
         ring2Str = g_strdup_printf("%" PRIu64, ringPair.ring2_id);
         g_setenv("ZAWRA_HAJR_RING1", ring1Str, TRUE);
         g_setenv("ZAWRA_HAJR_RING2", ring2Str, TRUE);
-        g_setenv("ZAWRA_HAJR_SIGNAL1", g_strdup_printf("%d", ringPair.signal1_fd), TRUE);
-        g_setenv("ZAWRA_HAJR_SIGNAL2", g_strdup_printf("%d", ringPair.signal2_fd), TRUE);
-        g_setenv("ZAWRA_HAJR_PARENT_PIDFD", g_strdup_printf("%d", parentPidFD), TRUE);
-        g_setenv("ZAWRA_HAJR_FDTRANSFER", g_strdup_printf("%d", fdTransferFds[1]), TRUE);
+        GUniquePtr<gchar> sig1Str(g_strdup_printf("%d", ringPair.signal1_fd));
+        GUniquePtr<gchar> sig2Str(g_strdup_printf("%d", ringPair.signal2_fd));
+        GUniquePtr<gchar> parentPidFDStr(g_strdup_printf("%d", parentPidFD));
+        GUniquePtr<gchar> fdTransferStr(g_strdup_printf("%d", fdTransferFds[1]));
+        g_setenv("ZAWRA_HAJR_SIGNAL1", sig1Str.get(), TRUE);
+        g_setenv("ZAWRA_HAJR_SIGNAL2", sig2Str.get(), TRUE);
+        g_setenv("ZAWRA_HAJR_PARENT_PIDFD", parentPidFDStr.get(), TRUE);
+        g_setenv("ZAWRA_HAJR_FDTRANSFER", fdTransferStr.get(), TRUE);
         fprintf(stderr, "[HAJR-CONN] launchProcess: processType=%s processIdentifier=%" PRIu64 " ring1=%" PRIu64 " ring2=%" PRIu64 " sig1=%d sig2=%d fdTransfer=%d parentPidFD=%d\n",
             processTypeName, (uint64_t)m_launchOptions.processIdentifier.toUInt64(), ringPair.ring1_id, ringPair.ring2_id,
             ringPair.signal1_fd, ringPair.signal2_fd, fdTransferFds[1], parentPidFD);
@@ -140,10 +148,14 @@ void ProcessLauncher::launchProcess()
         ring2Str = g_strdup_printf("%" PRIu64, ringPair.ring2_id);
         g_setenv("ZAWRA_HAJR_RING1", ring1Str, TRUE);
         g_setenv("ZAWRA_HAJR_RING2", ring2Str, TRUE);
-        g_setenv("ZAWRA_HAJR_SIGNAL1", g_strdup_printf("%d", ringPair.signal1_fd), TRUE);
-        g_setenv("ZAWRA_HAJR_SIGNAL2", g_strdup_printf("%d", ringPair.signal2_fd), TRUE);
-        g_setenv("ZAWRA_HAJR_PARENT_PIDFD", g_strdup_printf("%d", parentPidFD), TRUE);
-        g_setenv("ZAWRA_HAJR_FDTRANSFER", g_strdup_printf("%d", fdTransferFds[1]), TRUE);
+        GUniquePtr<gchar> sig1Str(g_strdup_printf("%d", ringPair.signal1_fd));
+        GUniquePtr<gchar> sig2Str(g_strdup_printf("%d", ringPair.signal2_fd));
+        GUniquePtr<gchar> parentPidFDStr(g_strdup_printf("%d", parentPidFD));
+        GUniquePtr<gchar> fdTransferStr(g_strdup_printf("%d", fdTransferFds[1]));
+        g_setenv("ZAWRA_HAJR_SIGNAL1", sig1Str.get(), TRUE);
+        g_setenv("ZAWRA_HAJR_SIGNAL2", sig2Str.get(), TRUE);
+        g_setenv("ZAWRA_HAJR_PARENT_PIDFD", parentPidFDStr.get(), TRUE);
+        g_setenv("ZAWRA_HAJR_FDTRANSFER", fdTransferStr.get(), TRUE);
         fprintf(stderr, "[HAJR-CONN] launchProcess: processType=%s processIdentifier=%" PRIu64 " ring1=%" PRIu64 " ring2=%" PRIu64 " sig1=%d sig2=%d fdTransfer=%d parentPidFD=%d\n",
             processTypeName, (uint64_t)m_launchOptions.processIdentifier.toUInt64(), ringPair.ring1_id, ringPair.ring2_id,
             ringPair.signal1_fd, ringPair.signal2_fd, fdTransferFds[1], parentPidFD);
@@ -184,7 +196,8 @@ void ProcessLauncher::launchProcess()
 #define PR_SET_PTRACER_ANY ((unsigned long)-1)
 #endif
     prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
-    childPidFD = syscall(__NR_pidfd_open, m_processID, 0);
+    if (m_processID > 0)
+        childPidFD = syscall(__NR_pidfd_open, m_processID, 0);
 #endif
 
     if (m_processID > 0) {

@@ -168,6 +168,9 @@ fn handleTextInputEdit(input: anytype, key: u32, shift: bool) bool {
     if (key == 14 or key == 8) {
         if (input.len > 0) {
             input.len -= 1;
+            while (input.len > 0 and (input.buffer[input.len] & 0xC0) == 0x80) {
+                input.len -= 1;
+            }
             input.cursor_pos = input.len;
             return true;
         }
@@ -492,6 +495,9 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
         if (key == 14 or key == 8) {
             if (self.find_len > 0) {
                 self.find_len -= 1;
+                while (self.find_len > 0 and (self.find_buf[self.find_len] & 0xC0) == 0x80) {
+                    self.find_len -= 1;
+                }
                 wpe.findText(self.getFindText());
                 self.ui_dirty = true;
             }

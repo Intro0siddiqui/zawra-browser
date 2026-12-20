@@ -1116,11 +1116,11 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
         if (!is_headless_mode) {
             if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| f(top, vp_x, vp_y);
         }
-        if (syms.wpe_toplevel_resize) |f| f(top, @intCast(safe_w), @intCast(safe_h));
+        if (syms.wpe_toplevel_resize) |f| f(top, @intCast(@min(safe_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(safe_h, @as(u32, std.math.maxInt(c_int)))));
     }
     if (is_headless_mode) {
         if (tab_wpe_view) |v| {
-            if (syms.wpe_view_resized) |resized_view| resized_view(v, @intCast(safe_w), @intCast(safe_h));
+            if (syms.wpe_view_resized) |resized_view| resized_view(v, @intCast(@min(safe_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(safe_h, @as(u32, std.math.maxInt(c_int)))));
         }
     } else {
         wayland_bridge.setChildSurfaceDesync(tab_subsurface);
@@ -1256,10 +1256,10 @@ pub fn setActiveTab(tab_id: u32, show_subsurface: bool, vp_x: i32, vp_y: i32, vp
                 tv.last_y = vp_y;
             }
             if (tv.last_w != target_w or tv.last_h != target_h) {
-                if (syms.wpe_toplevel_resize) |f| f(top, @intCast(target_w), @intCast(target_h));
+                if (syms.wpe_toplevel_resize) |f| f(top, @intCast(@min(target_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(target_h, @as(u32, std.math.maxInt(c_int)))));
                 if (is_headless_mode) {
                     if (tv.wpe_view) |v| {
-                        if (syms.wpe_view_resized) |resized_view| resized_view(v, @intCast(target_w), @intCast(target_h));
+                        if (syms.wpe_view_resized) |resized_view| resized_view(v, @intCast(@min(target_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(target_h, @as(u32, std.math.maxInt(c_int)))));
                     }
                 } else {
                     applyEmptyInputRegionForSurface(tv.child_surface);
@@ -1272,7 +1272,7 @@ pub fn setActiveTab(tab_id: u32, show_subsurface: bool, vp_x: i32, vp_y: i32, vp
             tv.last_y = vp_y;
             if (tv.last_w != target_w or tv.last_h != target_h) {
                 if (tv.wpe_view) |v| {
-                    if (syms.wpe_view_resized) |resized_view| resized_view(v, @intCast(target_w), @intCast(target_h));
+                    if (syms.wpe_view_resized) |resized_view| resized_view(v, @intCast(@min(target_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(target_h, @as(u32, std.math.maxInt(c_int)))));
                 }
                 tv.last_w = target_w;
                 tv.last_h = target_h;
@@ -1682,13 +1682,13 @@ pub fn resize(width: u32, height: u32) void {
     const tv = findActiveTabView() orelse return;
     if (tv.toplevel) |top| {
         if (syms.wpe_toplevel_resize) |f| {
-            f(top, @intCast(safe_w), @intCast(safe_h));
+            f(top, @intCast(@min(safe_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(safe_h, @as(u32, std.math.maxInt(c_int)))));
         }
     }
     if (is_headless_mode) {
         if (tv.wpe_view) |v| {
             if (syms.wpe_view_resized) |resized_view| {
-                resized_view(v, @intCast(safe_w), @intCast(safe_h));
+                resized_view(v, @intCast(@min(safe_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(safe_h, @as(u32, std.math.maxInt(c_int)))));
             }
         }
     }

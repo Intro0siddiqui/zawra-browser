@@ -140,11 +140,13 @@ static gboolean hajrSourceDispatch(GSource* source, GSourceFunc callback, gpoint
     auto* hajrSource = reinterpret_cast<HajrSource*>(source);
     GIOCondition revents = static_cast<GIOCondition>(hajrSource->pollFd.revents);
     hajrSource->pollFd.revents = 0;
-    uint64_t val = 0;
-    ssize_t rc = read(hajrSource->pollFd.fd, &val, sizeof(val));
-    (void)rc;
-    if (callback)
-        callback(userData);
+    if (revents & G_IO_IN) {
+        uint64_t val = 0;
+        ssize_t rc = read(hajrSource->pollFd.fd, &val, sizeof(val));
+        (void)rc;
+        if (callback)
+            callback(userData);
+    }
     if (revents & (G_IO_HUP | G_IO_ERR))
         return G_SOURCE_REMOVE;
     return G_SOURCE_CONTINUE;

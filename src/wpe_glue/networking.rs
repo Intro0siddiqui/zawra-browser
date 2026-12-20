@@ -1314,8 +1314,10 @@ pub unsafe extern "C" fn Z_Net_SetRequestBody(
     let chan = unsafe { ZNetChannel::from_ptr(channel) };
     if body.is_null() || len == 0 {
         chan.set_body(None);
+    } else if len > isize::MAX as usize {
+        return ns_result::NS_ERROR_INVALID_ARG as i32;
     } else {
-        // SAFETY: body checked non-null and caller guarantees len valid bytes
+        // SAFETY: body checked non-null, len <= isize::MAX, and caller guarantees len valid bytes
         let slice = unsafe { std::slice::from_raw_parts(body, len) };
         chan.set_body(Some(slice.to_vec()));
     }

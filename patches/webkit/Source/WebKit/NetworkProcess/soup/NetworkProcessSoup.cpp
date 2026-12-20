@@ -27,7 +27,10 @@
 #include "config.h"
 #include "NetworkProcess.h"
 
-extern "C" void hajr_seal_process(unsigned int);
+#include <cstdio>
+#include <unistd.h>
+
+extern "C" int hajr_seal_process(unsigned int);
 extern "C" void hajr_seal_process_debug(unsigned int);
 
 #include "NetworkCache.h"
@@ -162,7 +165,10 @@ void NetworkProcess::platformInitializeNetworkProcess(const NetworkProcessCreati
     }
 #endif
 
-    hajr_seal_process(1); // HAJR_NETWORK_PROCESS
+    if (int rc = hajr_seal_process(1); rc != 0) { // HAJR_NETWORK_PROCESS
+        fprintf(stderr, "[HAJR] FATAL: hajr_seal_process(NETWORK) failed (rc=%d), aborting\n", rc);
+        _exit(1);
+    }
 }
 
 void NetworkProcess::setIgnoreTLSErrors(PAL::SessionID sessionID, bool ignoreTLSErrors)

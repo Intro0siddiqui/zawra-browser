@@ -27,7 +27,10 @@
 #include "config.h"
 #include "WebProcess.h"
 
-extern "C" void hajr_seal_process(unsigned int);
+#include <cstdio>
+#include <unistd.h>
+
+extern "C" int hajr_seal_process(unsigned int);
 
 #include "Logging.h"
 #include "SystemSettingsManager.h"
@@ -286,7 +289,10 @@ void WebProcess::platformInitializeWebProcess(WebProcessCreationParameters& para
         WebCore::PlatformScreen::updateSingletonProperties(WTF::move(parameters.screenProperties));
 #endif
 
-    hajr_seal_process(0); // HAJR_WEB_PROCESS
+    if (int rc = hajr_seal_process(0); rc != 0) { // HAJR_WEB_PROCESS
+        fprintf(stderr, "[HAJR] FATAL: hajr_seal_process(WEB) failed (rc=%d), aborting\n", rc);
+        _exit(1);
+    }
 }
 
 void WebProcess::platformSetWebsiteDataStoreParameters(WebProcessDataStoreParameters&&)

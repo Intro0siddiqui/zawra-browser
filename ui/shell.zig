@@ -312,6 +312,10 @@ fn injectKeyEvent(key: u32, state: u32, modifiers: u32) void {
     onKeyboardEvent(key, state, modifiers);
 }
 
+fn injectScrollEvent(x: f32, y: f32, delta_x: f64, delta_y: f64, source: u32, time_ms: u32, is_stop: u32) void {
+    onScrollEvent(x, y, delta_x, delta_y, source, time_ms, is_stop);
+}
+
 pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, target_url: ?[]const u8, initial_find: ?[]const u8, control_socket_path: ?[]const u8) !void {
     // Defense in depth: both CLI parsers already reject these values via
     // parseShellDimension, but runShell is the shared choke point for every
@@ -457,6 +461,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     const ctrl_callbacks = control_socket_mod.Callbacks{
         .on_pointer = &injectPointerEvent,
         .on_key = &injectKeyEvent,
+        .on_scroll = &injectScrollEvent,
     };
 
     std.debug.print("[ZAWRA-SHELL] UI Shell initialized successfully! Entering frame loop...\n", .{});

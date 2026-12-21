@@ -17,6 +17,7 @@ const RESP_BUF_LEN: usize = 32768;
 pub const Callbacks = struct {
     on_pointer: *const fn (event_type: u32, x: f32, y: f32, button: u32, state: u32) void,
     on_key: *const fn (key: u32, state: u32, modifiers: u32) void,
+    on_scroll: *const fn (x: f32, y: f32, delta_x: f64, delta_y: f64, source: u32, time_ms: u32, is_stop: u32) void,
 };
 
 const Client = struct {
@@ -319,6 +320,23 @@ pub const ControlSocket = struct {
                     }
                 }
             }
+            return formatOk(resp_buf, id_val);
+        } else if (std.mem.eql(u8, cmd, "scroll")) {
+            const x = getFloatField(root, "x") orelse return formatError(resp_buf, id_val, "missing_x");
+            const y = getFloatField(root, "y") orelse return formatError(resp_buf, id_val, "missing_y");
+            const dx: f64 = if (root.get("dx") != null) @floatCast(getFloatField(root, "dx") orelse return formatError(resp_buf, id_val, "invalid_dx")) else 0.0;
+            const dy: f64 = if (root.get("dy") != null) @floatCast(getFloatField(root, "dy") orelse return formatError(resp_buf, id_val, "invalid_dy")) else 0.0;
+            const source: u32 = if (root.get("source")) |sv| blk: {
+                const n = getIntFieldValue(sv) orelse return formatError(resp_buf, id_val, "invalid_source");
+                if (n < 0 or n > std.math.maxInt(u32)) return formatError(resp_buf, id_val, "invalid_source");
+                break :blk @intCast(n);
+            } else 0;
+            const is_stop: u32 = if (root.get("is_stop")) |sv| switch (sv) {
+                .bool => |b| if (b) 1 else 0,
+                .integer => |n| if (n != 0) 1 else 0,
+                else => return formatError(resp_buf, id_val, "invalid_is_stop"),
+            } else 0;
+            callbacks.on_scroll(x, y, dx, dy, source, 0, is_stop);
             return formatOk(resp_buf, id_val);
         } else if (std.mem.eql(u8, cmd, "quit")) {
             self.quit_requested = true;
@@ -656,12 +674,20 @@ fn formatState(buf: *[RESP_BUF_LEN]u8, id_val: ?std.json.Value, shell: anytype) 
         w.print(",\"active\":{},\"is_private\":{}}}", .{ tab.active, tab.is_private });
     }
     w.print(
-        "],\"sidebar_expanded\":{},\"omnibar_focused\":{},\"find_bar_open\":{},\"history_open\":{},\"viewport\":{{\"x\":{d:.2},\"y\":{d:.2},\"w\":{d:.2},\"h\":{d:.2}}}}}\n",
+        "],\"sidebar_expanded\":{},\"omnibar_focused\":{},\"find_bar_open\":{},\"find_query\":",
         .{
             !shell.sidebar_collapsed,
             shell.omnibar.focused or shell.focus == .omnibar,
             shell.find_open,
+        },
+    );
+    writeJsonEscapedString(&w, shell.find_buf[0..shell.find_len]);
+    w.print(
+        ",\"history_open\":{},\"can_go_back\":{},\"can_go_forward\":{},\"viewport\":{{\"x\":{d:.2},\"y\":{d:.2},\"w\":{d:.2},\"h\":{d:.2}}}}}\n",
+        .{
             shell.history_open,
+            shell.can_go_back,
+            shell.can_go_forward,
             vp.x,
             vp.y,
             vp.w,
@@ -701,7 +727,11 @@ const MockShell = struct {
     omnibar: MockOmnibar = .{},
     focus: MockFocus = .none,
     find_open: bool = false,
+    find_buf: [128]u8 = @splat(0),
+    find_len: usize = 0,
     history_open: bool = false,
+    can_go_back: bool = false,
+    can_go_forward: bool = false,
     layout: MockLayout = .{},
     allocator: std.mem.Allocator,
     last_nav: []const u8 = "",
@@ -739,6 +769,19 @@ var test_last_pointer_btn: u32 = 99;
 var test_key_count: usize = 0;
 var test_last_key: u32 = 0;
 var test_last_mod: u32 = 0;
+var test_scroll_count: usize = 0;
+var test_last_scroll_dy: f64 = 0.0;
+
+fn testOnScroll(x: f32, y: f32, delta_x: f64, delta_y: f64, source: u32, time_ms: u32, is_stop: u32) void {
+    _ = x;
+    _ = y;
+    _ = delta_x;
+    _ = source;
+    _ = time_ms;
+    _ = is_stop;
+    test_scroll_count += 1;
+    test_last_scroll_dy = delta_y;
+}
 
 fn testOnPointer(event_type: u32, x: f32, y: f32, button: u32, state: u32) void {
     _ = state;
@@ -778,6 +821,7 @@ test "control_socket commands and malformed input" {
     const cbs = Callbacks{
         .on_pointer = &testOnPointer,
         .on_key = &testOnKey,
+        .on_scroll = &testOnScroll,
     };
     var resp: [RESP_BUF_LEN]u8 = undefined;
 
@@ -808,6 +852,13 @@ test "control_socket commands and malformed input" {
     try std.testing.expectEqual(@as(usize, 4), test_key_count);
     try std.testing.expectEqual(@as(u32, 30), test_last_key);
     try std.testing.expectEqual(@as(u32, 1), test_last_mod);
+
+    // scroll
+    test_scroll_count = 0;
+    const scroll_resp = sock.handleCommandLine("{\"id\":31,\"cmd\":\"scroll\",\"x\":400,\"y\":300,\"dy\":120.5}", &resp, &shell, cbs);
+    try std.testing.expectEqualStrings("{\"id\":31,\"ok\":true}\n", scroll_resp);
+    try std.testing.expectEqual(@as(usize, 1), test_scroll_count);
+    try std.testing.expectEqual(@as(f64, 120.5), test_last_scroll_dy);
 
     // new_tab + close_tab
     const nt_resp = sock.handleCommandLine("{\"id\":4,\"cmd\":\"new_tab\"}", &resp, &shell, cbs);
@@ -849,7 +900,7 @@ test "control_socket AF_UNIX non-blocking bind, poll, unlink" {
         .title = "New Tab",
         .active = true,
     });
-    const cbs = Callbacks{ .on_pointer = &testOnPointer, .on_key = &testOnKey };
+    const cbs = Callbacks{ .on_pointer = &testOnPointer, .on_key = &testOnKey, .on_scroll = &testOnScroll };
     server.poll(&shell, cbs);
 
     // Connect a client socket, send ping, poll server, read response.

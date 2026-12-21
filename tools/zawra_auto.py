@@ -203,6 +203,17 @@ class ControlClient:
     def type_text(self, text: str) -> dict[str, Any]:
         return self.call("key", text=text)
 
+    def scroll(
+        self,
+        x: float,
+        y: float,
+        dx: float = 0.0,
+        dy: float = 0.0,
+        source: int = 0,
+        is_stop: bool = False,
+    ) -> dict[str, Any]:
+        return self.call("scroll", x=x, y=y, dx=dx, dy=dy, source=source, is_stop=is_stop)
+
     def quit(self) -> dict[str, Any]:
         return self.call("quit")
 

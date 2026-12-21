@@ -14,12 +14,31 @@ const PDF_VIEWER_JS = @embedFile("../assets/pdf_viewer.js");
 const MAX_LOCAL_PDF_BYTES: usize = 128 * 1024 * 1024;
 const MAX_PDFIUM_ASSET_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DOC_TOKENS: usize = 16;
+const MAX_PENDING_REMOTE_PDFS: usize = 8;
 
 const DocSlot = struct {
     in_use: bool = false,
     token: u64 = 0,
+    delete_on_evict: bool = false,
     path_len: usize = 0,
     path: [1024]u8 = undefined,
+};
+
+const PendingRemotePdf = struct {
+    in_use: bool = false,
+    tab_id: u32 = 0,
+    download_id: u64 = 0,
+    uri_len: usize = 0,
+    uri: [2048]u8 = undefined,
+    dest_len: usize = 0,
+    dest: [1024]u8 = undefined,
+    name_len: usize = 0,
+    name: [256]u8 = undefined,
+};
+
+pub const FinishedRemotePdf = struct {
+    tab_id: u32,
+    viewer_url: [:0]const u8,
 };
 
 var bound_syms: ?*const WpeSymbols = null;
@@ -36,29 +55,200 @@ const SpinLock = struct {
 };
 var doc_mutex: SpinLock = .{};
 var doc_slots: [MAX_DOC_TOKENS]DocSlot = @splat(.{});
+var pending_remote_pdfs: [MAX_PENDING_REMOTE_PDFS]PendingRemotePdf = @splat(.{});
 var next_token_id: u64 = 1;
 
 pub fn bindSymbols(s: ?*const WpeSymbols) void {
     bound_syms = s;
 }
 
-/// Register a local filesystem PDF path behind an opaque numeric token for `zawra://pdf/doc?id=<token>`.
-pub fn registerLocalPdfPath(path: []const u8) ?u64 {
-    if (path.len == 0 or path.len > 1024) return null;
+fn unlinkPathBestEffort(path: []const u8) void {
+    if (path.len == 0 or path.len >= 1025) return;
+    var zbuf: [1025]u8 = undefined;
+    @memcpy(zbuf[0..path.len], path);
+    zbuf[path.len] = 0;
+    _ = std.c.unlink(zbuf[0..path.len :0].ptr);
+}
+
+pub fn deinit() void {
     doc_mutex.lock();
     defer doc_mutex.unlock();
+    for (&doc_slots) |*slot| {
+        if (slot.in_use and slot.delete_on_evict) {
+            unlinkPathBestEffort(slot.path[0..@min(slot.path_len, slot.path.len)]);
+        }
+        slot.* = .{};
+    }
+    for (&pending_remote_pdfs) |*p| {
+        if (p.in_use and p.dest_len > 0) {
+            unlinkPathBestEffort(p.dest[0..@min(p.dest_len, p.dest.len)]);
+        }
+        p.* = .{};
+    }
+}
 
+fn registerLocalPdfPathInternal(path: []const u8, delete_on_evict: bool) ?u64 {
+    if (path.len == 0 or path.len > 1024) return null;
     const token = next_token_id;
     next_token_id +%= 1;
     if (next_token_id == 0) next_token_id = 1;
 
     const slot_idx: usize = @intCast((token - 1) % MAX_DOC_TOKENS);
     var slot = &doc_slots[slot_idx];
+    if (slot.in_use and slot.delete_on_evict) {
+        unlinkPathBestEffort(slot.path[0..@min(slot.path_len, slot.path.len)]);
+    }
     slot.in_use = true;
     slot.token = token;
+    slot.delete_on_evict = delete_on_evict;
     slot.path_len = path.len;
     @memcpy(slot.path[0..path.len], path);
     return token;
+}
+
+/// Register a local filesystem PDF path behind an opaque numeric token for `zawra://pdf/doc?id=<token>`.
+pub fn registerLocalPdfPath(path: []const u8) ?u64 {
+    doc_mutex.lock();
+    defer doc_mutex.unlock();
+    return registerLocalPdfPathInternal(path, false);
+}
+
+fn percentEncodeAppend(out_buf: []u8, start_pos: usize, input: []const u8) ?usize {
+    var pos = start_pos;
+    const hex = "0123456789ABCDEF";
+    for (input) |b| {
+        const unreserved = std.ascii.isAlphanumeric(b) or b == '-' or b == '_' or b == '.' or b == '~';
+        if (unreserved) {
+            if (pos + 1 >= out_buf.len) return null;
+            out_buf[pos] = b;
+            pos += 1;
+        } else {
+            if (pos + 3 >= out_buf.len) return null;
+            out_buf[pos] = '%';
+            out_buf[pos + 1] = hex[b >> 4];
+            out_buf[pos + 2] = hex[b & 0x0F];
+            pos += 3;
+        }
+    }
+    return pos;
+}
+
+/// Queue an inline HTTP/HTTPS PDF response to be streamed via WebKitDownload into a
+/// private temp file and opened same-origin at `zawra://pdf/?id=<token>` (avoiding CORS).
+pub fn registerPendingRemotePdf(uri: []const u8, tab_id: u32) bool {
+    if (uri.len == 0 or uri.len > 2048 or tab_id == 0) return false;
+    doc_mutex.lock();
+    defer doc_mutex.unlock();
+
+    for (&pending_remote_pdfs) |*p| {
+        if (!p.in_use) {
+            p.* = .{};
+            p.in_use = true;
+            p.tab_id = tab_id;
+            p.uri_len = uri.len;
+            @memcpy(p.uri[0..uri.len], uri);
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn attachPendingRemotePdf(uri: []const u8, download_id: u64) bool {
+    if (uri.len == 0 or download_id == 0) return false;
+    doc_mutex.lock();
+    defer doc_mutex.unlock();
+
+    for (&pending_remote_pdfs) |*p| {
+        if (p.in_use and p.download_id == 0 and p.uri_len == uri.len and std.mem.eql(u8, p.uri[0..p.uri_len], uri)) {
+            p.download_id = download_id;
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn isInlinePdfDownload(download_id: u64) bool {
+    if (download_id == 0) return false;
+    doc_mutex.lock();
+    defer doc_mutex.unlock();
+
+    for (&pending_remote_pdfs) |*p| {
+        if (p.in_use and p.download_id == download_id) return true;
+    }
+    return false;
+}
+
+pub fn setInlinePdfDownloadDest(download_id: u64, dest_path: []const u8, filename: []const u8) bool {
+    if (download_id == 0 or dest_path.len == 0 or dest_path.len > 1024) return false;
+    doc_mutex.lock();
+    defer doc_mutex.unlock();
+
+    for (&pending_remote_pdfs) |*p| {
+        if (p.in_use and p.download_id == download_id) {
+            p.dest_len = dest_path.len;
+            @memcpy(p.dest[0..dest_path.len], dest_path);
+            const copy_name = @min(filename.len, p.name.len);
+            p.name_len = copy_name;
+            if (copy_name > 0) @memcpy(p.name[0..copy_name], filename[0..copy_name]);
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn finishInlinePdfDownload(download_id: u64, out_url_buf: []u8) ?FinishedRemotePdf {
+    if (download_id == 0 or out_url_buf.len < 32) return null;
+    doc_mutex.lock();
+    defer doc_mutex.unlock();
+
+    for (&pending_remote_pdfs) |*p| {
+        if (p.in_use and p.download_id == download_id) {
+            const tab_id = p.tab_id;
+            const dest = p.dest[0..@min(p.dest_len, p.dest.len)];
+            const name = p.name[0..@min(p.name_len, p.name.len)];
+            defer p.* = .{};
+
+            if (dest.len == 0) return null;
+            const token = registerLocalPdfPathInternal(dest, true) orelse {
+                unlinkPathBestEffort(dest);
+                return null;
+            };
+            const head = std.fmt.bufPrint(out_url_buf[0 .. out_url_buf.len - 1], "zawra://pdf/?id={d}", .{token}) catch return null;
+            var pos = head.len;
+            if (name.len > 0) {
+                const name_prefix = "&name=";
+                if (pos + name_prefix.len < out_url_buf.len - 1) {
+                    @memcpy(out_url_buf[pos .. pos + name_prefix.len], name_prefix);
+                    if (percentEncodeAppend(out_url_buf[0 .. out_url_buf.len - 1], pos + name_prefix.len, name)) |new_pos| {
+                        pos = new_pos;
+                    }
+                }
+            }
+            out_url_buf[pos] = 0;
+            return .{
+                .tab_id = tab_id,
+                .viewer_url = out_url_buf[0..pos :0],
+            };
+        }
+    }
+    return null;
+}
+
+pub fn failInlinePdfDownload(download_id: u64) bool {
+    if (download_id == 0) return false;
+    doc_mutex.lock();
+    defer doc_mutex.unlock();
+
+    for (&pending_remote_pdfs) |*p| {
+        if (p.in_use and p.download_id == download_id) {
+            if (p.dest_len > 0) {
+                unlinkPathBestEffort(p.dest[0..@min(p.dest_len, p.dest.len)]);
+            }
+            p.* = .{};
+            return true;
+        }
+    }
+    return false;
 }
 
 pub fn lookupLocalPdfPath(token: u64, out_buf: []u8) ?[]const u8 {
@@ -229,17 +419,22 @@ fn readFileIntoCAlloc(path: []const u8, max_bytes: usize) ?[]u8 {
     const raw = std.c.malloc(size) orelse return null;
     const buf: [*]u8 = @ptrCast(raw);
     const slice = buf[0..@min(size, max_bytes)];
-    const read_n = std.c.fread(buf, 1, slice.len, fp);
-    if (read_n == 0) {
-        std.c.free(raw);
-        return null;
+    var total: usize = 0;
+    while (total < slice.len) {
+        const read_n = std.c.fread(buf + total, 1, slice.len - total, fp);
+        if (read_n == 0) {
+            std.c.free(raw);
+            return null;
+        }
+        total += read_n;
     }
-    return slice[0..@min(read_n, slice.len)];
+    return slice;
 }
 
 fn selfExeDirPath(out_buf: []u8) ?[]const u8 {
+    if (out_buf.len == 0) return null;
     const n = std.c.readlink("/proc/self/exe", out_buf.ptr, out_buf.len);
-    if (n <= 0) return null;
+    if (n <= 0 or @as(usize, @intCast(n)) >= out_buf.len) return null;
     const exe_path = out_buf[0..@intCast(n)];
     const slash = std.mem.lastIndexOfScalar(u8, exe_path, '/') orelse return null;
     return exe_path[0..slash];
@@ -364,4 +559,24 @@ test "pdf_scheme local token registration and lookup" {
     const found = lookupLocalPdfPath(tok, &buf).?;
     try std.testing.expectEqualStrings("/tmp/sample.pdf", found);
     try std.testing.expect(lookupLocalPdfPath(0, &buf) == null);
+}
+
+test "pdf_scheme remote PDF staging lifecycle avoids cross-origin fetch" {
+    defer deinit();
+    try std.testing.expect(registerPendingRemotePdf("https://example.com/report.pdf", 7));
+    try std.testing.expect(attachPendingRemotePdf("https://example.com/report.pdf", 999));
+    try std.testing.expect(isInlinePdfDownload(999));
+    try std.testing.expect(setInlinePdfDownloadDest(999, "/tmp/nonexistent-zawra-test.pdf", "report.pdf"));
+
+    var url_buf: [512]u8 = undefined;
+    const done = finishInlinePdfDownload(999, &url_buf).?;
+    try std.testing.expectEqual(@as(u32, 7), done.tab_id);
+    try std.testing.expect(std.mem.startsWith(u8, done.viewer_url, "zawra://pdf/?id="));
+    try std.testing.expect(std.mem.endsWith(u8, done.viewer_url, "&name=report.pdf"));
+    try std.testing.expect(!isInlinePdfDownload(999));
+
+    try std.testing.expect(registerPendingRemotePdf("https://example.com/fail.pdf", 8));
+    try std.testing.expect(attachPendingRemotePdf("https://example.com/fail.pdf", 1000));
+    try std.testing.expect(failInlinePdfDownload(1000));
+    try std.testing.expect(!isInlinePdfDownload(1000));
 }

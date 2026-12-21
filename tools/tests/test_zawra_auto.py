@@ -56,15 +56,26 @@ class MockControlServer:
                             "width": 1280,
                             "height": 720,
                             "active_tab": 0,
-                            "tabs": [{"index": 0, "url": "https://example.com"}],
+                            "tabs": [{
+                                "id": 1,
+                                "url": "https://example.com",
+                                "title": "Example",
+                                "active": True,
+                                "is_private": False,
+                            }],
                             "sidebar_expanded": False,
                             "omnibar_focused": False,
                             "find_bar_open": False,
+                            "find_query": "",
                             "history_open": False,
-                            "viewport": {"x": 0, "y": 48, "width": 1280, "height": 672},
+                            "can_go_back": False,
+                            "can_go_forward": False,
+                            "viewport": {"x": 0.0, "y": 48.0, "w": 1280.0, "h": 672.0},
                         }
                     elif cmd == "fail":
                         resp = {"id": req_id, "ok": False, "error": "boom"}
+                    elif cmd == "wrong_id":
+                        resp = {"id": 999999, "ok": True}
                     elif cmd == "eof":
                         return
                     else:
@@ -386,6 +397,38 @@ class TestZawraAuto(unittest.TestCase):
                 self.assertEqual(rc, 0)
             finally:
                 server.close()
+
+
+
+
+class SecurityAndScrollTests(unittest.TestCase):
+    def test_id_mismatch_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = os.path.join(td, "ctrl.sock")
+            srv = MockControlServer(sock_path)
+            try:
+                with zawra_auto.ControlClient(sock_path) as client:
+                    with self.assertRaises(zawra_auto.ZawraControlError):
+                        client.call("wrong_id")
+            finally:
+                srv.close()
+
+    def test_cli_scroll_command(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = os.path.join(td, "ctrl.sock")
+            srv = MockControlServer(sock_path)
+            try:
+                rc = zawra_auto.main([
+                    "--socket", sock_path,
+                    "--cmd", "scroll",
+                    "--x", "120", "--y", "240",
+                    "--dx", "1.5", "--dy", "-12.25",
+                ])
+                self.assertEqual(rc, 0)
+                self.assertEqual(srv.commands[-1]["cmd"], "scroll")
+                self.assertEqual(srv.commands[-1]["dy"], -12.25)
+            finally:
+                srv.close()
 
 
 if __name__ == "__main__":

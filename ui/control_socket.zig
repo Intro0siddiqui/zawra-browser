@@ -13,6 +13,11 @@ const MAX_PATH_LEN: usize = 107; // Linux sockaddr_un.sun_path is 108 bytes incl
 const MAX_CLIENTS: usize = 4;
 const READ_BUF_LEN: usize = 8192;
 const RESP_BUF_LEN: usize = 32768;
+const MAX_READS_PER_POLL: usize = 8;
+const MAX_CMDS_PER_POLL: usize = 16;
+
+extern "c" fn umask(mask: c.mode_t) c.mode_t;
+extern "c" fn chmod(path: [*:0]const u8, mode: c.mode_t) c_int;
 
 pub const Callbacks = struct {
     on_pointer: *const fn (event_type: u32, x: f32, y: f32, button: u32, state: u32) void,
@@ -24,6 +29,7 @@ const Client = struct {
     fd: c.fd_t = -1,
     read_buf: [READ_BUF_LEN]u8 = undefined,
     read_len: usize = 0,
+    discarding_line: bool = false,
 
     fn isActive(self: *const Client) bool {
         return self.fd >= 0;
@@ -35,6 +41,7 @@ const Client = struct {
             self.fd = -1;
         }
         self.read_len = 0;
+        self.discarding_line = false;
     }
 };
 
@@ -58,8 +65,21 @@ pub const ControlSocket = struct {
         self.path_buf[path.len] = 0;
         self.path_len = path.len;
 
-        // Remove stale socket file if present.
-        _ = c.unlink(&self.path_buf);
+        // Only unlink an existing path if lstat confirms it is a Unix domain socket.
+        var stx: std.os.linux.Statx = std.mem.zeroes(std.os.linux.Statx);
+        const st_rc = std.os.linux.statx(
+            std.os.linux.AT.FDCWD,
+            &self.path_buf,
+            std.os.linux.AT.SYMLINK_NOFOLLOW,
+            .{ .TYPE = true },
+            &stx,
+        );
+        if (std.os.linux.errno(st_rc) == .SUCCESS) {
+            if ((stx.mode & std.os.linux.S.IFMT) != std.os.linux.S.IFSOCK) {
+                return error.PathExistsNotSocket;
+            }
+            _ = c.unlink(&self.path_buf);
+        }
 
         const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
         if (fd < 0) return error.SocketCreateFailed;
@@ -73,10 +93,15 @@ pub const ControlSocket = struct {
         };
         @memcpy(addr.path[0..path.len], path);
 
-        if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) != 0) {
+        // Restrict socket permissions to owner-only (0600) atomically at bind time.
+        const prev_umask = umask(0o177);
+        const bind_rc = c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un));
+        _ = umask(prev_umask);
+        if (bind_rc != 0) {
             return error.SocketBindFailed;
         }
         errdefer _ = c.unlink(&self.path_buf);
+        _ = chmod(&self.path_buf, 0o600);
 
         if (c.listen(fd, 4) != 0) {
             return error.SocketListenFailed;
@@ -135,6 +160,7 @@ pub const ControlSocket = struct {
                 if (!slot.isActive()) {
                     slot.fd = client_fd;
                     slot.read_len = 0;
+                    slot.discarding_line = false;
                     stored = true;
                     break;
                 }
@@ -147,18 +173,30 @@ pub const ControlSocket = struct {
     }
 
     fn serviceClient(self: *ControlSocket, client: *Client, shell: anytype, callbacks: Callbacks) void {
-        while (true) {
+        var reads: usize = 0;
+        var cmds: usize = 0;
+        // Drain any buffered complete lines left from a previous capped poll first.
+        self.drainLines(client, shell, callbacks, &cmds);
+        if (!client.isActive()) return;
+
+        while (reads < MAX_READS_PER_POLL and cmds < MAX_CMDS_PER_POLL) {
             if (client.read_len >= client.read_buf.len) {
-                // Single command line exceeded bounded buffer: drop line with error.
-                _ = writeAllNonBlocking(client.fd, "{\"id\":null,\"ok\":false,\"error\":\"line_too_long\"}\n");
+                if (!client.discarding_line) {
+                    // Single command line exceeded bounded buffer: report once and discard until '\n'.
+                    if (!writeAllNonBlocking(client.fd, "{\"id\":null,\"ok\":false,\"error\":\"line_too_long\"}\n")) {
+                        client.close();
+                        return;
+                    }
+                    client.discarding_line = true;
+                }
                 client.read_len = 0;
-                break;
             }
             const dst = client.read_buf[client.read_len..];
             const n = c.read(client.fd, dst.ptr, dst.len);
             if (n > 0) {
+                reads += 1;
                 client.read_len += @intCast(n);
-                self.drainLines(client, shell, callbacks);
+                self.drainLines(client, shell, callbacks, &cmds);
                 if (!client.isActive()) return;
             } else if (n == 0) {
                 client.close();
@@ -173,14 +211,29 @@ pub const ControlSocket = struct {
         }
     }
 
-    fn drainLines(self: *ControlSocket, client: *Client, shell: anytype, callbacks: Callbacks) void {
-        while (client.read_len > 0) {
+    fn drainLines(self: *ControlSocket, client: *Client, shell: anytype, callbacks: Callbacks, cmds: *usize) void {
+        while (client.read_len > 0 and cmds.* < MAX_CMDS_PER_POLL) {
             const buf = client.read_buf[0..client.read_len];
+            if (client.discarding_line) {
+                if (std.mem.indexOfScalar(u8, buf, '\n')) |nl_idx| {
+                    const remaining = client.read_len - (nl_idx + 1);
+                    if (remaining > 0) {
+                        std.mem.copyForwards(u8, client.read_buf[0..remaining], client.read_buf[nl_idx + 1 .. client.read_len]);
+                    }
+                    client.read_len = remaining;
+                    client.discarding_line = false;
+                    continue;
+                }
+                client.read_len = 0;
+                break;
+            }
+
             const nl_idx = std.mem.indexOfScalar(u8, buf, '\n') orelse break;
             const raw_line = std.mem.trimEnd(u8, buf[0..nl_idx], "\r");
             const remaining = client.read_len - (nl_idx + 1);
 
             if (raw_line.len > 0) {
+                cmds.* += 1;
                 var resp_buf: [RESP_BUF_LEN]u8 = undefined;
                 const resp = self.handleCommandLine(raw_line, &resp_buf, shell, callbacks);
                 if (!writeAllNonBlocking(client.fd, resp)) {
@@ -324,8 +377,8 @@ pub const ControlSocket = struct {
         } else if (std.mem.eql(u8, cmd, "scroll")) {
             const x = getFloatField(root, "x") orelse return formatError(resp_buf, id_val, "missing_x");
             const y = getFloatField(root, "y") orelse return formatError(resp_buf, id_val, "missing_y");
-            const dx: f64 = if (root.get("dx") != null) @floatCast(getFloatField(root, "dx") orelse return formatError(resp_buf, id_val, "invalid_dx")) else 0.0;
-            const dy: f64 = if (root.get("dy") != null) @floatCast(getFloatField(root, "dy") orelse return formatError(resp_buf, id_val, "invalid_dy")) else 0.0;
+            const dx: f64 = if (root.get("dx") != null) (getFloat64Field(root, "dx") orelse return formatError(resp_buf, id_val, "invalid_dx")) else 0.0;
+            const dy: f64 = if (root.get("dy") != null) (getFloat64Field(root, "dy") orelse return formatError(resp_buf, id_val, "invalid_dy")) else 0.0;
             const source: u32 = if (root.get("source")) |sv| blk: {
                 const n = getIntFieldValue(sv) orelse return formatError(resp_buf, id_val, "invalid_source");
                 if (n < 0 or n > std.math.maxInt(u32)) return formatError(resp_buf, id_val, "invalid_source");
@@ -383,19 +436,18 @@ fn writeAllNonBlocking(fd: c.fd_t, data: []const u8) bool {
     var retries: usize = 0;
     while (written < data.len) {
         const rem = data[written..];
-        const n = c.write(fd, rem.ptr, rem.len);
-        if (n > 0) {
-            written += @intCast(n);
+        const rc = std.os.linux.sendto(fd, rem.ptr, rem.len, std.os.linux.MSG.NOSIGNAL, null, 0);
+        const err = std.os.linux.errno(rc);
+        if (err == .SUCCESS) {
+            if (rc == 0) return false;
+            written += rc;
             retries = 0;
-        } else if (n < 0) {
-            const err = c.errno(n);
-            if (err == .INTR) continue;
-            if (err == .AGAIN and retries < 8) {
-                retries += 1;
-                zrt.time.sleepNs(250_000);
-                continue;
-            }
-            return false;
+        } else if (err == .INTR) {
+            continue;
+        } else if (err == .AGAIN and retries < 8) {
+            retries += 1;
+            zrt.time.sleepNs(250_000);
+            continue;
         } else {
             return false;
         }
@@ -528,13 +580,22 @@ fn getIntFieldValue(val: std.json.Value) ?i64 {
     };
 }
 
-fn getFloatField(obj: std.json.ObjectMap, key: []const u8) ?f32 {
+fn getFloat64Field(obj: std.json.ObjectMap, key: []const u8) ?f64 {
     const val = obj.get(key) orelse return null;
-    return switch (val) {
+    const f: f64 = switch (val) {
         .integer => |i| @floatFromInt(i),
-        .float => |f| @floatCast(f),
-        else => null,
+        .float => |v| v,
+        else => return null,
     };
+    if (!std.math.isFinite(f)) return null;
+    return f;
+}
+
+fn getFloatField(obj: std.json.ObjectMap, key: []const u8) ?f32 {
+    const f64_val = getFloat64Field(obj, key) orelse return null;
+    const f32_val: f32 = @floatCast(f64_val);
+    if (!std.math.isFinite(f32_val)) return null;
+    return f32_val;
 }
 
 const BufWriter = struct {
@@ -574,7 +635,18 @@ const BufWriter = struct {
     }
 
     fn slice(self: *BufWriter) []const u8 {
+        return self.sliceWithId(null);
+    }
+
+    fn sliceWithId(self: *BufWriter, id_val: ?std.json.Value) []const u8 {
         if (self.overflowed) {
+            if (id_val != null) {
+                var fallback = BufWriter.init(self.buf);
+                fallback.writeAll("{\"id\":");
+                writeJsonId(&fallback, id_val);
+                fallback.writeAll(",\"ok\":false,\"error\":\"response_too_large\"}\n");
+                if (!fallback.overflowed) return fallback.buf[0..fallback.pos];
+            }
             return "{\"id\":null,\"ok\":false,\"error\":\"response_too_large\"}\n";
         }
         return self.buf[0..self.pos];
@@ -681,7 +753,7 @@ fn formatState(buf: *[RESP_BUF_LEN]u8, id_val: ?std.json.Value, shell: anytype) 
             shell.find_open,
         },
     );
-    writeJsonEscapedString(&w, shell.find_buf[0..shell.find_len]);
+    writeJsonEscapedString(&w, shell.find_buf[0..@min(shell.find_len, shell.find_buf.len)]);
     w.print(
         ",\"history_open\":{},\"can_go_back\":{},\"can_go_forward\":{},\"viewport\":{{\"x\":{d:.2},\"y\":{d:.2},\"w\":{d:.2},\"h\":{d:.2}}}}}\n",
         .{
@@ -694,7 +766,7 @@ fn formatState(buf: *[RESP_BUF_LEN]u8, id_val: ?std.json.Value, shell: anytype) 
             vp.h,
         },
     );
-    return w.slice();
+    return w.sliceWithId(id_val);
 }
 
 // ── Headless unit tests ──────────────────────────────────────────────────────
@@ -925,4 +997,73 @@ test "control_socket AF_UNIX non-blocking bind, poll, unlink" {
     try std.testing.expect(n > 0);
     const got = read_buf[0..@intCast(n)];
     try std.testing.expectEqualStrings("{\"id\":42,\"ok\":true,\"pong\":true}\n", got);
+}
+
+test "ControlSocket enforces 0600 mode, refuses non-socket unlink, and recovers after line_too_long" {
+    const pid = zrt.process.pid();
+    var reg_buf: [96]u8 = undefined;
+    const reg_path = try std.fmt.bufPrint(&reg_buf, "/tmp/zawra-ctrl-reg-{d}.txt", .{pid});
+    var reg_z: [97:0]u8 = @splat(0);
+    @memcpy(reg_z[0..reg_path.len], reg_path);
+    defer _ = c.unlink(&reg_z);
+
+    // Create a regular file at reg_path and verify ControlSocket.init refuses to unlink it.
+    {
+        const fp = c.fopen(&reg_z, "wb") orelse return error.TestUnexpectedResult;
+        _ = c.fclose(fp);
+    }
+    try std.testing.expectError(error.PathExistsNotSocket, ControlSocket.init(reg_path));
+
+    // Create a real control socket and verify mode 0600 and oversized-line discard recovery.
+    var sock_buf: [96]u8 = undefined;
+    const sock_path = try std.fmt.bufPrint(&sock_buf, "/tmp/zawra-ctrl-sec-{d}.sock", .{pid});
+    var ctrl = try ControlSocket.init(sock_path);
+    defer ctrl.deinit();
+
+    var stx: std.os.linux.Statx = std.mem.zeroes(std.os.linux.Statx);
+    const st_rc = std.os.linux.statx(std.os.linux.AT.FDCWD, &ctrl.path_buf, std.os.linux.AT.SYMLINK_NOFOLLOW, .{ .MODE = true }, &stx);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(st_rc));
+    try std.testing.expectEqual(@as(u16, 0o600), stx.mode & 0o777);
+
+    var shell = MockShell{ .allocator = std.testing.allocator };
+    defer shell.tabs.deinit(std.testing.allocator);
+    try shell.addNewTab();
+
+    const DummyCb = struct {
+        fn onPtr(_: u32, _: f32, _: f32, _: u32, _: u32) void {}
+        fn onKey(_: u32, _: u32, _: u32) void {}
+        fn onScr(_: f32, _: f32, _: f64, _: f64, _: u32, _: u32, _: u32) void {}
+    };
+    const cbs = Callbacks{
+        .on_pointer = &DummyCb.onPtr,
+        .on_key = &DummyCb.onKey,
+        .on_scroll = &DummyCb.onScr,
+    };
+
+    const cfd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    try std.testing.expect(cfd >= 0);
+    defer _ = c.close(cfd);
+
+    var addr: c.sockaddr.un = .{ .family = c.AF.UNIX, .path = @splat(0) };
+    @memcpy(addr.path[0..sock_path.len], sock_path);
+    try std.testing.expectEqual(@as(c_int, 0), c.connect(cfd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)));
+
+    // Send a 9000-byte oversized line followed by a valid ping command.
+    var big_line: [9001]u8 = @splat('a');
+    big_line[9000] = '\n';
+    _ = c.write(cfd, &big_line, big_line.len);
+    const ping = "{\"id\":77,\"cmd\":\"ping\"}\n";
+    _ = c.write(cfd, ping.ptr, ping.len);
+
+    var i: usize = 0;
+    while (i < 4) : (i += 1) {
+        ctrl.poll(&shell, cbs);
+    }
+
+    var rbuf: [1024]u8 = undefined;
+    const rn = c.read(cfd, &rbuf, rbuf.len);
+    try std.testing.expect(rn > 0);
+    const resp = rbuf[0..@intCast(rn)];
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\"error\":\"line_too_long\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\"id\":77,\"ok\":true,\"pong\":true") != null);
 }

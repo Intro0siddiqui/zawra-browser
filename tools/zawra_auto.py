@@ -28,6 +28,7 @@ from typing import Any, Callable, Optional, TypeVar
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024
 _OP_CONT = 0x0
 _OP_TEXT = 0x1
 _OP_BIN = 0x2
@@ -162,6 +163,16 @@ class ControlClient:
         if not isinstance(resp, dict):
             raise ZawraControlError(
                 f"Unexpected non-object response from control socket: {resp!r}"
+            )
+
+        resp_id = resp.get("id")
+        if resp_id != req_id:
+            if resp.get("ok") is False and resp_id is None:
+                err = resp.get("error") or f"Command {cmd!r} failed"
+                raise ZawraControlError(str(err), response=resp)
+            raise ZawraControlError(
+                f"Control socket response id mismatch for {cmd!r}: expected {req_id!r}, got {resp_id!r}",
+                response=resp,
             )
 
         if resp.get("ok") is False:
@@ -470,6 +481,12 @@ class InspectorClient:
         elif length == 127:
             (length,) = struct.unpack("!Q", self._recv_exact_locked(8))
 
+        if length > MAX_WS_MESSAGE_BYTES:
+            self._close_locked()
+            raise ZawraInspectorError(
+                f"WebSocket frame too large: {length} bytes (max {MAX_WS_MESSAGE_BYTES})"
+            )
+
         mask_key = self._recv_exact_locked(4) if masked else b""
         payload = self._recv_exact_locked(length) if length else b""
         if masked:
@@ -511,6 +528,11 @@ class InspectorClient:
             elif opcode == _OP_CONT:
                 if frag_opcode is None:
                     raise ZawraInspectorError("Protocol error: unexpected continuation frame")
+                if len(frag_buf) + len(payload) > MAX_WS_MESSAGE_BYTES:
+                    self._close_locked()
+                    raise ZawraInspectorError(
+                        f"Fragmented WebSocket message exceeded {MAX_WS_MESSAGE_BYTES} bytes"
+                    )
                 frag_buf.extend(payload)
                 if fin:
                     data = bytes(frag_buf)
@@ -728,6 +750,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "close_tab",
             "move",
             "click",
+            "scroll",
             "key",
             "type",
             "quit",
@@ -736,8 +759,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--url", help="URL for goto / new_tab")
     parser.add_argument("--index", type=int, help="Tab index for close_tab")
-    parser.add_argument("--x", type=float, help="X coordinate for move / click")
-    parser.add_argument("--y", type=float, help="Y coordinate for move / click")
+    parser.add_argument("--x", type=float, help="X coordinate for move / click / scroll")
+    parser.add_argument("--y", type=float, help="Y coordinate for move / click / scroll")
+    parser.add_argument("--dx", type=float, default=0.0, help="Horizontal delta for scroll")
+    parser.add_argument("--dy", type=float, default=0.0, help="Vertical delta for scroll")
+    parser.add_argument("--source", type=int, default=0, help="Scroll source for scroll")
+    parser.add_argument("--is-stop", action="store_true", help="Mark scroll as stop event")
     parser.add_argument("--button", type=int, default=1, help="Pointer button for click (default: 1)")
     parser.add_argument("--keysym", type=int, help="Keysym for key")
     parser.add_argument("--modifiers", type=int, default=0, help="Modifiers bitmask for key")
@@ -768,6 +795,17 @@ def main(argv: Optional[list[str]] = None) -> int:
             if args.x is None or args.y is None:
                 raise SystemExit("--x and --y are required for --cmd click")
             resp = client.click(args.x, args.y, button=args.button)
+        elif args.cmd == "scroll":
+            if args.x is None or args.y is None:
+                raise SystemExit("--x and --y are required for --cmd scroll")
+            resp = client.scroll(
+                args.x,
+                args.y,
+                dx=args.dx,
+                dy=args.dy,
+                source=args.source,
+                is_stop=args.is_stop,
+            )
         elif args.cmd == "key":
             if args.keysym is None:
                 raise SystemExit("--keysym is required for --cmd key")

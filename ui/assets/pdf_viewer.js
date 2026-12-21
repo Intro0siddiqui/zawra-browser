@@ -171,6 +171,7 @@ async function main() {
   const params = new URLSearchParams(location.search);
   const docId = params.get('id');
   const src = params.get('src');
+  const name = params.get('name');
   const target = docId ? `zawra://pdf/doc?id=${encodeURIComponent(docId)}` : src;
   if (!target) {
     showMessage('No PDF document specified. Open any <strong>.pdf</strong> URL or local file.');
@@ -189,7 +190,7 @@ async function main() {
     docPtr = pdfium.FPDF_LoadMemDocument(docBufPtr, bytes.length, 0);
     if (!docPtr) throw new Error('PDFium could not parse document (encrypted or invalid PDF)');
     pageCount = pdfium.FPDF_GetPageCount(docPtr);
-    document.title = (src ? src.split('/').pop() : 'Document') + ' — Zawra PDF';
+    document.title = (name || (src ? src.split('/').pop() : 'Document')) + ' — Zawra PDF';
     setStatus(`${pageCount} page${pageCount === 1 ? '' : 's'} · ${(bytes.length / 1024).toFixed(1)} KB`);
     rebuildLayout();
   } catch (err) {

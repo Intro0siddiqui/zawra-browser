@@ -235,11 +235,19 @@ fn lookupHttpHeader(headers: ?*anyopaque, name: [*:0]const u8) ?[*:0]const u8 {
     return @ptrCast(value);
 }
 
+fn onInlinePdfReady(tab_id: u32, viewer_url: [:0]const u8) void {
+    const tv = findTabView(tab_id) orelse return;
+    const wv = tv.web_view orelse return;
+    if (syms.webkit_web_view_load_uri) |load_fn| {
+        load_fn(wv, viewer_url.ptr);
+    }
+}
+
 fn onDecidePolicy(
     view: ?*anyopaque,
     decision: ?*anyopaque,
     decision_type: c_int,
-    _: ?*anyopaque,
+    user_data: ?*anyopaque,
 ) callconv(.c) c_int {
     const dec = decision orelse return 0;
     if (decision_type != WEBKIT_POLICY_DECISION_TYPE_RESPONSE) return 0;
@@ -274,6 +282,15 @@ fn onDecidePolicy(
     } else "";
 
     if (pdf_scheme.isInlinePdfResponse(mime_slice, uri_slice)) {
+        const tab_id = decodeTabId(user_data);
+        if (!std.mem.startsWith(u8, uri_slice, "file://")) {
+            if (syms.webkit_policy_decision_download) |download_fn| {
+                if (tab_id != 0 and pdf_scheme.registerPendingRemotePdf(uri_slice, tab_id)) {
+                    download_fn(dec);
+                    return 1;
+                }
+            }
+        }
         if (syms.webkit_policy_decision_ignore) |ignore_fn| {
             var viewer_buf: [MAX_URL_LEN + 1:0]u8 = undefined;
             if (pdf_scheme.buildViewerUrl(uri_slice, viewer_buf[0..MAX_URL_LEN])) |viewer_url| {
@@ -794,6 +811,7 @@ pub fn init(
     portal.bindSymbols(&syms);
     pdf_scheme.bindSymbols(&syms);
     downloads.bindSymbols(&syms);
+    downloads.setInlinePdfReadyCallback(&onInlinePdfReady);
     crash.bindActiveTabId(&active_tab_id);
 
     errdefer {
@@ -1446,13 +1464,17 @@ pub fn deinit() void {
     owns_network_session = false;
     ephemeral_network_session = null;
     download_started_handler_id = 0;
+    wpe_owns_custom_wl_display = false;
     initialized = false;
     is_headless_mode = false;
     console_debug_enabled = false;
     resetWebProcessCrashState();
     crash.bindActiveTabId(null);
     portal.bindSymbols(null);
+    downloads.setInlinePdfReadyCallback(null);
     downloads.bindSymbols(null);
+    pdf_scheme.deinit();
+    pdf_scheme.bindSymbols(null);
     syms = .{};
 }
 

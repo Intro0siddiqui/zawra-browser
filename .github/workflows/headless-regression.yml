@@ -105,7 +105,7 @@ jobs:
       - name: Probe zawra startup (debug output on failure)
         run: |
           vulkaninfo --summary 2>&1 | tail -n 20 || true
-          HOME=/tmp/zawra-probe /tmp/zawra-rel/zawra-linux-x86_64/run-zawra.sh --headless --smoke about:blank 2>&1 | tail -n 40 || true
+          HOME="$HOME/.zawra/probe" "$HOME/.zawra/rel/zawra-linux-x86_64/run-zawra.sh" --headless --smoke about:blank 2>&1 | tail -n 40 || true
 
       - name: Run headless regression gates
         run: python3 tools/ci_headless_regression.py "$HOME/.zawra/rel/zawra-linux-x86_64"

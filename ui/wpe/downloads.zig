@@ -6,13 +6,21 @@
 const std = @import("std");
 const zrt = @import("zrt");
 const symbols = @import("symbols.zig");
+const pdf_scheme = @import("pdf_scheme.zig");
 const WpeSymbols = symbols.WpeSymbols;
 const GError = symbols.GError;
 
+pub const InlinePdfReadyCallback = *const fn (tab_id: u32, viewer_url: [:0]const u8) void;
+
 var bound_syms: ?*const WpeSymbols = null;
+var inline_pdf_ready_callback: ?InlinePdfReadyCallback = null;
 
 pub fn bindSymbols(s: ?*const WpeSymbols) void {
     bound_syms = s;
+}
+
+pub fn setInlinePdfReadyCallback(cb: ?InlinePdfReadyCallback) void {
+    inline_pdf_ready_callback = cb;
 }
 
 pub const DownloadEventKind = enum(u8) {
@@ -119,6 +127,27 @@ fn onDownloadDecideDestination(
     var safe_name_buf: [256]u8 = undefined;
     const safe_name = sanitizeFilename(raw_name, &safe_name_buf);
 
+    const dl_id: u64 = @intFromPtr(dl);
+    if (pdf_scheme.isInlinePdfDownload(dl_id)) {
+        const alloc = std.heap.c_allocator;
+        const tmp_dir = zrt.dirs.tempDir(alloc) catch null;
+        defer if (tmp_dir) |t| alloc.free(t);
+        const base_dir = tmp_dir orelse "/tmp";
+        var dest_buf: [1024]u8 = undefined;
+        const dest_z = bufPrintZ(&dest_buf, "{s}/zawra-pdf-{d}-{x}.pdf", .{
+            base_dir,
+            zrt.process.pid(),
+            dl_id,
+        }) catch return 0;
+        if (pdf_scheme.setInlinePdfDownloadDest(dl_id, dest_z, safe_name)) {
+            if (syms.webkit_download_set_destination) |set_dest| {
+                set_dest(dl, dest_z.ptr);
+            }
+            return 1;
+        }
+        return 0;
+    }
+
     const alloc = std.heap.c_allocator;
     const dl_dir = zrt.dirs.downloadsDir(alloc) catch null;
     defer if (dl_dir) |d| alloc.free(d);
@@ -167,6 +196,7 @@ fn onDownloadReceivedData(
 ) callconv(.c) void {
     const syms = bound_syms orelse return;
     const dl = download orelse return;
+    if (pdf_scheme.isInlinePdfDownload(@intFromPtr(dl))) return;
     if (download_callback) |cb| {
         cb(DownloadEvent{
             .id = @intFromPtr(dl),
@@ -186,6 +216,13 @@ fn onDownloadFinished(
 ) callconv(.c) void {
     const syms = bound_syms orelse return;
     const dl = download orelse return;
+    var pdf_url_buf: [1024]u8 = undefined;
+    if (pdf_scheme.finishInlinePdfDownload(@intFromPtr(dl), &pdf_url_buf)) |ready| {
+        if (inline_pdf_ready_callback) |cb| {
+            cb(ready.tab_id, ready.viewer_url);
+        }
+        return;
+    }
     if (download_callback) |cb| {
         cb(DownloadEvent{
             .id = @intFromPtr(dl),
@@ -206,6 +243,7 @@ fn onDownloadFailed(
 ) callconv(.c) void {
     const syms = bound_syms orelse return;
     const dl = download orelse return;
+    if (pdf_scheme.failInlinePdfDownload(@intFromPtr(dl))) return;
     const err_msg = if (gerror) |ge| if (ge.message) |m| std.mem.span(m) else "Unknown error" else "Unknown error";
     std.debug.print("[ZAWRA-DOWNLOAD] Download failed: {s}\n", .{err_msg});
     if (download_callback) |cb| {
@@ -234,6 +272,7 @@ pub fn onDownloadStarted(
         _ = connect_sig(dl, "finished", @ptrCast(&onDownloadFinished), null, null, 0);
         _ = connect_sig(dl, "failed", @ptrCast(&onDownloadFailed), null, null, 0);
     }
+    if (pdf_scheme.attachPendingRemotePdf(getDownloadUri(dl), @intFromPtr(dl))) return;
     if (download_callback) |cb| {
         cb(DownloadEvent{
             .id = @intFromPtr(dl),

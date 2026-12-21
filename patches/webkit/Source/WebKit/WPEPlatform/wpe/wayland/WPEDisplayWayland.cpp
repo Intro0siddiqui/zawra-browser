@@ -443,6 +443,10 @@ static gboolean wpeDisplayWaylandSetup(WPEDisplayWayland* display, GError** erro
     priv->wlRegistry = wl_display_get_registry(priv->wlDisplay);
     wl_registry_add_listener(priv->wlRegistry, &registryListener, display);
     if (wl_display_roundtrip(priv->wlDisplay) < 0) {
+        if (priv->eventSource) {
+            g_source_destroy(priv->eventSource.get());
+            priv->eventSource = nullptr;
+        }
         if (priv->ownsWlDisplay)
             g_clear_pointer(&priv->wlDisplay, wl_display_disconnect);
         else

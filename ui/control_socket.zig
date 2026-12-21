@@ -1,0 +1,877 @@
+//! Opt-in, non-blocking Unix-domain newline-delimited JSON control socket
+//! for automated GUI and real-input testing of Zawra's Zig UI shell.
+//!
+//! Activated only when `--control-socket=<path>`, `--control-socket <path>`,
+//! or environment variable `ZAWRA_CONTROL_SOCKET` is set. Off by default.
+
+const std = @import("std");
+const zrt = @import("zrt");
+
+const c = std.c;
+
+const MAX_PATH_LEN: usize = 107; // Linux sockaddr_un.sun_path is 108 bytes incl. NUL
+const MAX_CLIENTS: usize = 4;
+const READ_BUF_LEN: usize = 8192;
+const RESP_BUF_LEN: usize = 32768;
+
+pub const Callbacks = struct {
+    on_pointer: *const fn (event_type: u32, x: f32, y: f32, button: u32, state: u32) void,
+    on_key: *const fn (key: u32, state: u32, modifiers: u32) void,
+};
+
+const Client = struct {
+    fd: c.fd_t = -1,
+    read_buf: [READ_BUF_LEN]u8 = undefined,
+    read_len: usize = 0,
+
+    fn isActive(self: *const Client) bool {
+        return self.fd >= 0;
+    }
+
+    fn close(self: *Client) void {
+        if (self.fd >= 0) {
+            _ = c.close(self.fd);
+            self.fd = -1;
+        }
+        self.read_len = 0;
+    }
+};
+
+pub const ControlSocket = struct {
+    listen_fd: c.fd_t = -1,
+    path_buf: [MAX_PATH_LEN + 1:0]u8 = @splat(0),
+    path_len: usize = 0,
+    clients: [MAX_CLIENTS]Client = @splat(.{}),
+    quit_requested: bool = false,
+
+    pub fn init(path: []const u8) !ControlSocket {
+        if (path.len == 0 or path.len > MAX_PATH_LEN) {
+            return error.InvalidSocketPath;
+        }
+        if (std.mem.indexOfScalar(u8, path, 0) != null) {
+            return error.InvalidSocketPath;
+        }
+
+        var self = ControlSocket{};
+        @memcpy(self.path_buf[0..path.len], path);
+        self.path_buf[path.len] = 0;
+        self.path_len = path.len;
+
+        // Remove stale socket file if present.
+        _ = c.unlink(&self.path_buf);
+
+        const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+        if (fd < 0) return error.SocketCreateFailed;
+        errdefer _ = c.close(fd);
+
+        try setNonBlockAndCloexec(fd);
+
+        var addr: c.sockaddr.un = .{
+            .family = c.AF.UNIX,
+            .path = @splat(0),
+        };
+        @memcpy(addr.path[0..path.len], path);
+
+        if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) != 0) {
+            return error.SocketBindFailed;
+        }
+        errdefer _ = c.unlink(&self.path_buf);
+
+        if (c.listen(fd, 4) != 0) {
+            return error.SocketListenFailed;
+        }
+
+        self.listen_fd = fd;
+        return self;
+    }
+
+    pub fn deinit(self: *ControlSocket) void {
+        for (&self.clients) |*client| {
+            client.close();
+        }
+        if (self.listen_fd >= 0) {
+            _ = c.close(self.listen_fd);
+            self.listen_fd = -1;
+        }
+        if (self.path_len > 0) {
+            _ = c.unlink(&self.path_buf);
+            self.path_len = 0;
+        }
+    }
+
+    pub fn getPath(self: *const ControlSocket) []const u8 {
+        return self.path_buf[0..self.path_len];
+    }
+
+    /// Non-blocking poll: accepts new clients and processes all complete
+    /// newline-delimited JSON commands currently buffered.
+    pub fn poll(self: *ControlSocket, shell: anytype, callbacks: Callbacks) void {
+        if (self.listen_fd < 0) return;
+        self.acceptPending();
+
+        for (&self.clients) |*client| {
+            if (!client.isActive()) continue;
+            self.serviceClient(client, shell, callbacks);
+        }
+    }
+
+    fn acceptPending(self: *ControlSocket) void {
+        while (true) {
+            const client_fd = c.accept(self.listen_fd, null, null);
+            if (client_fd < 0) {
+                const err = c.errno(client_fd);
+                if (err == .AGAIN or err == .INTR) break;
+                break;
+            }
+
+            setNonBlockAndCloexec(client_fd) catch {
+                _ = c.close(client_fd);
+                continue;
+            };
+
+            var stored = false;
+            for (&self.clients) |*slot| {
+                if (!slot.isActive()) {
+                    slot.fd = client_fd;
+                    slot.read_len = 0;
+                    stored = true;
+                    break;
+                }
+            }
+            if (!stored) {
+                _ = writeAllNonBlocking(client_fd, "{\"id\":null,\"ok\":false,\"error\":\"too_many_clients\"}\n");
+                _ = c.close(client_fd);
+            }
+        }
+    }
+
+    fn serviceClient(self: *ControlSocket, client: *Client, shell: anytype, callbacks: Callbacks) void {
+        while (true) {
+            if (client.read_len >= client.read_buf.len) {
+                // Single command line exceeded bounded buffer: drop line with error.
+                _ = writeAllNonBlocking(client.fd, "{\"id\":null,\"ok\":false,\"error\":\"line_too_long\"}\n");
+                client.read_len = 0;
+                break;
+            }
+            const dst = client.read_buf[client.read_len..];
+            const n = c.read(client.fd, dst.ptr, dst.len);
+            if (n > 0) {
+                client.read_len += @intCast(n);
+                self.drainLines(client, shell, callbacks);
+                if (!client.isActive()) return;
+            } else if (n == 0) {
+                client.close();
+                return;
+            } else {
+                const err = c.errno(n);
+                if (err == .AGAIN) break;
+                if (err == .INTR) continue;
+                client.close();
+                return;
+            }
+        }
+    }
+
+    fn drainLines(self: *ControlSocket, client: *Client, shell: anytype, callbacks: Callbacks) void {
+        while (client.read_len > 0) {
+            const buf = client.read_buf[0..client.read_len];
+            const nl_idx = std.mem.indexOfScalar(u8, buf, '\n') orelse break;
+            const raw_line = std.mem.trimEnd(u8, buf[0..nl_idx], "\r");
+            const remaining = client.read_len - (nl_idx + 1);
+
+            if (raw_line.len > 0) {
+                var resp_buf: [RESP_BUF_LEN]u8 = undefined;
+                const resp = self.handleCommandLine(raw_line, &resp_buf, shell, callbacks);
+                if (!writeAllNonBlocking(client.fd, resp)) {
+                    client.close();
+                    return;
+                }
+            }
+
+            if (remaining > 0) {
+                std.mem.copyForwards(u8, client.read_buf[0..remaining], client.read_buf[nl_idx + 1 .. client.read_len]);
+            }
+            client.read_len = remaining;
+        }
+    }
+
+    fn handleCommandLine(
+        self: *ControlSocket,
+        line: []const u8,
+        resp_buf: *[RESP_BUF_LEN]u8,
+        shell: anytype,
+        callbacks: Callbacks,
+    ) []const u8 {
+        var parsed = std.json.parseFromSlice(
+            std.json.Value,
+            std.heap.c_allocator,
+            line,
+            .{},
+        ) catch {
+            return formatError(resp_buf, null, "invalid_json");
+        };
+        defer parsed.deinit();
+
+        const root = switch (parsed.value) {
+            .object => |obj| obj,
+            else => return formatError(resp_buf, null, "expected_object"),
+        };
+
+        const id_val: ?std.json.Value = root.get("id");
+        const cmd_val = root.get("cmd") orelse return formatError(resp_buf, id_val, "missing_cmd");
+        const cmd = switch (cmd_val) {
+            .string => |s| s,
+            else => return formatError(resp_buf, id_val, "invalid_cmd"),
+        };
+
+        if (std.mem.eql(u8, cmd, "ping")) {
+            return formatPing(resp_buf, id_val);
+        } else if (std.mem.eql(u8, cmd, "state")) {
+            return formatState(resp_buf, id_val, shell);
+        } else if (std.mem.eql(u8, cmd, "navigate")) {
+            const url = getStringField(root, "url") orelse return formatError(resp_buf, id_val, "missing_url");
+            if (url.len == 0) return formatError(resp_buf, id_val, "empty_url");
+            shell.navigateToUrl(url);
+            return formatOk(resp_buf, id_val);
+        } else if (std.mem.eql(u8, cmd, "new_tab")) {
+            shell.addNewTab() catch return formatError(resp_buf, id_val, "new_tab_failed");
+            if (getStringField(root, "url")) |url| {
+                if (url.len > 0) {
+                    shell.navigateToUrl(url);
+                }
+            }
+            const tab_idx: usize = if (shell.tabs.items.len > 0) shell.tabs.items.len - 1 else 0;
+            const tab_id: u32 = if (shell.tabs.items.len > 0) shell.tabs.items[tab_idx].id else 0;
+            var w = BufWriter.init(resp_buf);
+            w.writeAll("{\"id\":");
+            writeJsonId(&w, id_val);
+            w.print(",\"ok\":true,\"tab_index\":{d},\"tab_id\":{d}}}\n", .{ tab_idx, tab_id });
+            return w.slice();
+        } else if (std.mem.eql(u8, cmd, "close_tab")) {
+            const idx: usize = if (root.get("index")) |idx_val| blk: {
+                const n = getIntFieldValue(idx_val) orelse return formatError(resp_buf, id_val, "invalid_index");
+                if (n < 0) return formatError(resp_buf, id_val, "index_out_of_bounds");
+                const u: usize = @intCast(n);
+                if (u >= shell.tabs.items.len) return formatError(resp_buf, id_val, "index_out_of_bounds");
+                break :blk u;
+            } else blk: {
+                var active_idx: ?usize = null;
+                for (shell.tabs.items, 0..) |tab, i| {
+                    if (tab.active) {
+                        active_idx = i;
+                        break;
+                    }
+                }
+                break :blk active_idx orelse {
+                    if (shell.tabs.items.len == 0) return formatError(resp_buf, id_val, "no_tabs");
+                    break :blk 0;
+                };
+            };
+            shell.closeTab(idx) catch return formatError(resp_buf, id_val, "close_tab_failed");
+            return formatOk(resp_buf, id_val);
+        } else if (std.mem.eql(u8, cmd, "pointer_move")) {
+            const x = getFloatField(root, "x") orelse return formatError(resp_buf, id_val, "missing_x");
+            const y = getFloatField(root, "y") orelse return formatError(resp_buf, id_val, "missing_y");
+            callbacks.on_pointer(0, x, y, 0, 0);
+            return formatOk(resp_buf, id_val);
+        } else if (std.mem.eql(u8, cmd, "pointer_click")) {
+            const x = getFloatField(root, "x") orelse return formatError(resp_buf, id_val, "missing_x");
+            const y = getFloatField(root, "y") orelse return formatError(resp_buf, id_val, "missing_y");
+            const button: u32 = if (root.get("button")) |bval| blk: {
+                const n = getIntFieldValue(bval) orelse return formatError(resp_buf, id_val, "invalid_button");
+                if (n < 0 or n > std.math.maxInt(u32)) return formatError(resp_buf, id_val, "invalid_button");
+                break :blk @intCast(n);
+            } else 1;
+            callbacks.on_pointer(0, x, y, 0, 0);
+            callbacks.on_pointer(1, x, y, button, 1);
+            callbacks.on_pointer(2, x, y, button, 0);
+            return formatOk(resp_buf, id_val);
+        } else if (std.mem.eql(u8, cmd, "key")) {
+            const maybe_keysym: ?u32 = if (root.get("keysym")) |kv| blk: {
+                const n = getIntFieldValue(kv) orelse return formatError(resp_buf, id_val, "invalid_keysym");
+                if (n < 0 or n > std.math.maxInt(u32)) return formatError(resp_buf, id_val, "invalid_keysym");
+                break :blk @intCast(n);
+            } else null;
+            const modifiers: u32 = if (root.get("modifiers")) |mv| blk: {
+                const n = getIntFieldValue(mv) orelse return formatError(resp_buf, id_val, "invalid_modifiers");
+                if (n < 0 or n > std.math.maxInt(u32)) return formatError(resp_buf, id_val, "invalid_modifiers");
+                break :blk @intCast(n);
+            } else 0;
+            const maybe_text = getStringField(root, "text");
+
+            if (maybe_keysym == null and (maybe_text == null or maybe_text.?.len == 0)) {
+                return formatError(resp_buf, id_val, "missing_keysym_or_text");
+            }
+
+            if (maybe_keysym) |ks| {
+                callbacks.on_key(ks, 1, modifiers);
+                callbacks.on_key(ks, 0, modifiers);
+            }
+            if (maybe_text) |txt| {
+                for (txt) |ch| {
+                    if (asciiToEvdev(ch)) |mapped| {
+                        const mod = if (mapped.shift) (modifiers | 1) else modifiers;
+                        callbacks.on_key(mapped.code, 1, mod);
+                        callbacks.on_key(mapped.code, 0, mod);
+                    } else if (ch >= 32 and ch <= 126) {
+                        callbacks.on_key(ch, 1, modifiers);
+                        callbacks.on_key(ch, 0, modifiers);
+                    }
+                }
+            }
+            return formatOk(resp_buf, id_val);
+        } else if (std.mem.eql(u8, cmd, "quit")) {
+            self.quit_requested = true;
+            return formatOk(resp_buf, id_val);
+        } else {
+            return formatError(resp_buf, id_val, "unknown_cmd");
+        }
+    }
+};
+
+pub fn resolveControlSocketPath(
+    allocator: std.mem.Allocator,
+    cli_path: ?[]const u8,
+) ?[]u8 {
+    if (cli_path) |p| {
+        if (p.len > 0) return allocator.dupe(u8, p) catch null;
+        return null;
+    }
+    const env_val = zrt.env.get(allocator, "ZAWRA_CONTROL_SOCKET") catch return null;
+    if (env_val) |p| {
+        if (p.len == 0) {
+            allocator.free(p);
+            return null;
+        }
+        return p;
+    }
+    return null;
+}
+
+fn setNonBlockAndCloexec(fd: c.fd_t) !void {
+    const fl = c.fcntl(fd, c.F.GETFL, @as(c_int, 0));
+    if (fl < 0) return error.FcntlFailed;
+    const o_nonblock: c_int = @bitCast(c.O{ .NONBLOCK = true });
+    if (c.fcntl(fd, c.F.SETFL, fl | o_nonblock) < 0) return error.FcntlFailed;
+
+    const fd_flags = c.fcntl(fd, c.F.GETFD, @as(c_int, 0));
+    if (fd_flags >= 0) {
+        _ = c.fcntl(fd, c.F.SETFD, fd_flags | c.FD_CLOEXEC);
+    }
+}
+
+fn writeAllNonBlocking(fd: c.fd_t, data: []const u8) bool {
+    var written: usize = 0;
+    var retries: usize = 0;
+    while (written < data.len) {
+        const rem = data[written..];
+        const n = c.write(fd, rem.ptr, rem.len);
+        if (n > 0) {
+            written += @intCast(n);
+            retries = 0;
+        } else if (n < 0) {
+            const err = c.errno(n);
+            if (err == .INTR) continue;
+            if (err == .AGAIN and retries < 8) {
+                retries += 1;
+                zrt.time.sleepNs(250_000);
+                continue;
+            }
+            return false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+const EvdevKey = struct {
+    code: u32,
+    shift: bool,
+};
+
+pub fn asciiToEvdev(ch: u8) ?EvdevKey {
+    return switch (ch) {
+        'a' => .{ .code = 30, .shift = false },
+        'b' => .{ .code = 48, .shift = false },
+        'c' => .{ .code = 46, .shift = false },
+        'd' => .{ .code = 32, .shift = false },
+        'e' => .{ .code = 18, .shift = false },
+        'f' => .{ .code = 33, .shift = false },
+        'g' => .{ .code = 34, .shift = false },
+        'h' => .{ .code = 35, .shift = false },
+        'i' => .{ .code = 23, .shift = false },
+        'j' => .{ .code = 36, .shift = false },
+        'k' => .{ .code = 37, .shift = false },
+        'l' => .{ .code = 38, .shift = false },
+        'm' => .{ .code = 50, .shift = false },
+        'n' => .{ .code = 49, .shift = false },
+        'o' => .{ .code = 24, .shift = false },
+        'p' => .{ .code = 25, .shift = false },
+        'q' => .{ .code = 16, .shift = false },
+        'r' => .{ .code = 19, .shift = false },
+        's' => .{ .code = 31, .shift = false },
+        't' => .{ .code = 20, .shift = false },
+        'u' => .{ .code = 22, .shift = false },
+        'v' => .{ .code = 47, .shift = false },
+        'w' => .{ .code = 17, .shift = false },
+        'x' => .{ .code = 45, .shift = false },
+        'y' => .{ .code = 21, .shift = false },
+        'z' => .{ .code = 44, .shift = false },
+        'A' => .{ .code = 30, .shift = true },
+        'B' => .{ .code = 48, .shift = true },
+        'C' => .{ .code = 46, .shift = true },
+        'D' => .{ .code = 32, .shift = true },
+        'E' => .{ .code = 18, .shift = true },
+        'F' => .{ .code = 33, .shift = true },
+        'G' => .{ .code = 34, .shift = true },
+        'H' => .{ .code = 35, .shift = true },
+        'I' => .{ .code = 23, .shift = true },
+        'J' => .{ .code = 36, .shift = true },
+        'K' => .{ .code = 37, .shift = true },
+        'L' => .{ .code = 38, .shift = true },
+        'M' => .{ .code = 50, .shift = true },
+        'N' => .{ .code = 49, .shift = true },
+        'O' => .{ .code = 24, .shift = true },
+        'P' => .{ .code = 25, .shift = true },
+        'Q' => .{ .code = 16, .shift = true },
+        'R' => .{ .code = 19, .shift = true },
+        'S' => .{ .code = 31, .shift = true },
+        'T' => .{ .code = 20, .shift = true },
+        'U' => .{ .code = 22, .shift = true },
+        'V' => .{ .code = 47, .shift = true },
+        'W' => .{ .code = 17, .shift = true },
+        'X' => .{ .code = 45, .shift = true },
+        'Y' => .{ .code = 21, .shift = true },
+        'Z' => .{ .code = 44, .shift = true },
+        '1' => .{ .code = 2, .shift = false },
+        '2' => .{ .code = 3, .shift = false },
+        '3' => .{ .code = 4, .shift = false },
+        '4' => .{ .code = 5, .shift = false },
+        '5' => .{ .code = 6, .shift = false },
+        '6' => .{ .code = 7, .shift = false },
+        '7' => .{ .code = 8, .shift = false },
+        '8' => .{ .code = 9, .shift = false },
+        '9' => .{ .code = 10, .shift = false },
+        '0' => .{ .code = 11, .shift = false },
+        '!' => .{ .code = 2, .shift = true },
+        '@' => .{ .code = 3, .shift = true },
+        '#' => .{ .code = 4, .shift = true },
+        '$' => .{ .code = 5, .shift = true },
+        '%' => .{ .code = 6, .shift = true },
+        '^' => .{ .code = 7, .shift = true },
+        '&' => .{ .code = 8, .shift = true },
+        '*' => .{ .code = 9, .shift = true },
+        '(' => .{ .code = 10, .shift = true },
+        ')' => .{ .code = 11, .shift = true },
+        '-' => .{ .code = 12, .shift = false },
+        '_' => .{ .code = 12, .shift = true },
+        '=' => .{ .code = 13, .shift = false },
+        '+' => .{ .code = 13, .shift = true },
+        '[' => .{ .code = 26, .shift = false },
+        '{' => .{ .code = 26, .shift = true },
+        ']' => .{ .code = 27, .shift = false },
+        '}' => .{ .code = 27, .shift = true },
+        ';' => .{ .code = 39, .shift = false },
+        ':' => .{ .code = 39, .shift = true },
+        '\'' => .{ .code = 40, .shift = false },
+        '"' => .{ .code = 40, .shift = true },
+        '`' => .{ .code = 41, .shift = false },
+        '~' => .{ .code = 41, .shift = true },
+        '\\' => .{ .code = 43, .shift = false },
+        '|' => .{ .code = 43, .shift = true },
+        ',' => .{ .code = 51, .shift = false },
+        '<' => .{ .code = 51, .shift = true },
+        '.' => .{ .code = 52, .shift = false },
+        '>' => .{ .code = 52, .shift = true },
+        '/' => .{ .code = 53, .shift = false },
+        '?' => .{ .code = 53, .shift = true },
+        ' ' => .{ .code = 57, .shift = false },
+        '\n', '\r' => .{ .code = 28, .shift = false },
+        '\t' => .{ .code = 15, .shift = false },
+        8 => .{ .code = 14, .shift = false },
+        27 => .{ .code = 1, .shift = false },
+        else => null,
+    };
+}
+
+fn getStringField(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn getIntFieldValue(val: std.json.Value) ?i64 {
+    return switch (val) {
+        .integer => |i| i,
+        else => null,
+    };
+}
+
+fn getFloatField(obj: std.json.ObjectMap, key: []const u8) ?f32 {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| @floatCast(f),
+        else => null,
+    };
+}
+
+const BufWriter = struct {
+    buf: []u8,
+    pos: usize = 0,
+    overflowed: bool = false,
+
+    fn init(buf: []u8) BufWriter {
+        return .{ .buf = buf };
+    }
+
+    fn writeAll(self: *BufWriter, bytes: []const u8) void {
+        if (self.overflowed or bytes.len > self.buf.len - self.pos) {
+            self.overflowed = true;
+            return;
+        }
+        @memcpy(self.buf[self.pos .. self.pos + bytes.len], bytes);
+        self.pos += bytes.len;
+    }
+
+    fn writeByte(self: *BufWriter, b: u8) void {
+        if (self.overflowed or self.pos >= self.buf.len) {
+            self.overflowed = true;
+            return;
+        }
+        self.buf[self.pos] = b;
+        self.pos += 1;
+    }
+
+    fn print(self: *BufWriter, comptime fmt: []const u8, args: anytype) void {
+        if (self.overflowed) return;
+        const written = std.fmt.bufPrint(self.buf[self.pos..], fmt, args) catch {
+            self.overflowed = true;
+            return;
+        };
+        self.pos += written.len;
+    }
+
+    fn slice(self: *BufWriter) []const u8 {
+        if (self.overflowed) {
+            return "{\"id\":null,\"ok\":false,\"error\":\"response_too_large\"}\n";
+        }
+        return self.buf[0..self.pos];
+    }
+};
+
+pub fn writeJsonEscapedString(w: *BufWriter, s: []const u8) void {
+    w.writeByte('"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => w.writeAll("\\\""),
+            '\\' => w.writeAll("\\\\"),
+            '\n' => w.writeAll("\\n"),
+            '\r' => w.writeAll("\\r"),
+            '\t' => w.writeAll("\\t"),
+            0x08 => w.writeAll("\\b"),
+            0x0C => w.writeAll("\\f"),
+            0x00...0x07, 0x0B, 0x0E...0x1F => w.print("\\u{x:0>4}", .{ch}),
+            else => w.writeByte(ch),
+        }
+    }
+    w.writeByte('"');
+}
+
+fn writeJsonId(w: *BufWriter, id_val: ?std.json.Value) void {
+    const val = id_val orelse {
+        w.writeAll("null");
+        return;
+    };
+    switch (val) {
+        .integer => |i| w.print("{d}", .{i}),
+        .string => |s| writeJsonEscapedString(w, s),
+        .bool => |b| w.writeAll(if (b) "true" else "false"),
+        .null => w.writeAll("null"),
+        else => w.writeAll("null"),
+    }
+}
+
+fn formatOk(buf: *[RESP_BUF_LEN]u8, id_val: ?std.json.Value) []const u8 {
+    var w = BufWriter.init(buf);
+    w.writeAll("{\"id\":");
+    writeJsonId(&w, id_val);
+    w.writeAll(",\"ok\":true}\n");
+    return w.slice();
+}
+
+fn formatPing(buf: *[RESP_BUF_LEN]u8, id_val: ?std.json.Value) []const u8 {
+    var w = BufWriter.init(buf);
+    w.writeAll("{\"id\":");
+    writeJsonId(&w, id_val);
+    w.writeAll(",\"ok\":true,\"pong\":true}\n");
+    return w.slice();
+}
+
+fn formatError(buf: *[RESP_BUF_LEN]u8, id_val: ?std.json.Value, err_msg: []const u8) []const u8 {
+    var w = BufWriter.init(buf);
+    w.writeAll("{\"id\":");
+    writeJsonId(&w, id_val);
+    w.writeAll(",\"ok\":false,\"error\":");
+    writeJsonEscapedString(&w, err_msg);
+    w.writeAll("}\n");
+    return w.slice();
+}
+
+fn formatState(buf: *[RESP_BUF_LEN]u8, id_val: ?std.json.Value, shell: anytype) []const u8 {
+    var active_tab_idx: ?usize = null;
+    for (shell.tabs.items, 0..) |tab, i| {
+        if (tab.active) {
+            active_tab_idx = i;
+            break;
+        }
+    }
+    if (active_tab_idx == null and shell.tabs.items.len > 0) {
+        active_tab_idx = 0;
+    }
+
+    const vp = shell.layout.viewport_rect;
+    var w = BufWriter.init(buf);
+    w.writeAll("{\"id\":");
+    writeJsonId(&w, id_val);
+    w.print(",\"ok\":true,\"width\":{d},\"height\":{d},\"active_tab\":", .{
+        shell.window_width,
+        shell.window_height,
+    });
+    if (active_tab_idx) |idx| {
+        w.print("{d}", .{idx});
+    } else {
+        w.writeAll("null");
+    }
+    w.writeAll(",\"tabs\":[");
+    for (shell.tabs.items, 0..) |*tab, i| {
+        if (i > 0) w.writeByte(',');
+        w.print("{{\"id\":{d},\"url\":", .{tab.id});
+        writeJsonEscapedString(&w, tab.getUrl());
+        w.writeAll(",\"title\":");
+        writeJsonEscapedString(&w, tab.getTitle());
+        w.print(",\"active\":{},\"is_private\":{}}}", .{ tab.active, tab.is_private });
+    }
+    w.print(
+        "],\"sidebar_expanded\":{},\"omnibar_focused\":{},\"find_bar_open\":{},\"history_open\":{},\"viewport\":{{\"x\":{d:.2},\"y\":{d:.2},\"w\":{d:.2},\"h\":{d:.2}}}}}\n",
+        .{
+            !shell.sidebar_collapsed,
+            shell.omnibar.focused or shell.focus == .omnibar,
+            shell.find_open,
+            shell.history_open,
+            vp.x,
+            vp.y,
+            vp.w,
+            vp.h,
+        },
+    );
+    return w.slice();
+}
+
+// ── Headless unit tests ──────────────────────────────────────────────────────
+
+const MockRect = struct { x: f32 = 260, y: f32 = 0, w: f32 = 1020, h: f32 = 800 };
+const MockTab = struct {
+    id: u32,
+    url: []const u8,
+    title: []const u8,
+    active: bool,
+    is_private: bool = false,
+
+    pub fn getUrl(self: *const MockTab) []const u8 {
+        return self.url;
+    }
+    pub fn getTitle(self: *const MockTab) []const u8 {
+        return self.title;
+    }
+};
+const MockFocus = enum { none, omnibar, search_hud };
+const MockOmnibar = struct { focused: bool = false };
+const MockLayout = struct { viewport_rect: MockRect = .{} };
+
+const MockShell = struct {
+    window_width: u32 = 1280,
+    window_height: u32 = 800,
+    tabs: std.ArrayList(MockTab) = .empty,
+    next_tab_id: u32 = 1,
+    sidebar_collapsed: bool = false,
+    omnibar: MockOmnibar = .{},
+    focus: MockFocus = .none,
+    find_open: bool = false,
+    history_open: bool = false,
+    layout: MockLayout = .{},
+    allocator: std.mem.Allocator,
+    last_nav: []const u8 = "",
+
+    fn navigateToUrl(self: *MockShell, url: []const u8) void {
+        self.last_nav = url;
+        if (self.tabs.items.len > 0) {
+            self.tabs.items[0].url = url;
+        }
+    }
+
+    fn addNewTab(self: *MockShell) !void {
+        for (self.tabs.items) |*t| t.active = false;
+        try self.tabs.append(self.allocator, .{
+            .id = self.next_tab_id,
+            .url = "zawra://start",
+            .title = "New Tab",
+            .active = true,
+        });
+        self.next_tab_id += 1;
+    }
+
+    fn closeTab(self: *MockShell, idx: usize) !void {
+        if (idx >= self.tabs.items.len) return error.OutOfBounds;
+        _ = self.tabs.orderedRemove(idx);
+        if (self.tabs.items.len > 0) self.tabs.items[0].active = true;
+    }
+};
+
+var test_pointer_count: usize = 0;
+var test_last_pointer_type: u32 = 99;
+var test_last_pointer_x: f32 = -1;
+var test_last_pointer_y: f32 = -1;
+var test_last_pointer_btn: u32 = 99;
+var test_key_count: usize = 0;
+var test_last_key: u32 = 0;
+var test_last_mod: u32 = 0;
+
+fn testOnPointer(event_type: u32, x: f32, y: f32, button: u32, state: u32) void {
+    _ = state;
+    test_pointer_count += 1;
+    test_last_pointer_type = event_type;
+    test_last_pointer_x = x;
+    test_last_pointer_y = y;
+    test_last_pointer_btn = button;
+}
+
+fn testOnKey(key: u32, state: u32, modifiers: u32) void {
+    _ = state;
+    test_key_count += 1;
+    test_last_key = key;
+    test_last_mod = modifiers;
+}
+
+test "control_socket JSON escaping" {
+    var buf: [256]u8 = undefined;
+    var w = BufWriter.init(&buf);
+    writeJsonEscapedString(&w, "a\"b\\c\n\t\x01");
+    try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\n\\t\\u0001\"", w.slice());
+}
+
+test "control_socket commands and malformed input" {
+    var shell = MockShell{ .allocator = std.testing.allocator };
+    defer shell.tabs.deinit(std.testing.allocator);
+    try shell.tabs.append(std.testing.allocator, .{
+        .id = 1,
+        .url = "https://example.com/\"q\"",
+        .title = "Title\nLine",
+        .active = true,
+    });
+    shell.next_tab_id = 2;
+
+    var sock = ControlSocket{};
+    const cbs = Callbacks{
+        .on_pointer = &testOnPointer,
+        .on_key = &testOnKey,
+    };
+    var resp: [RESP_BUF_LEN]u8 = undefined;
+
+    // ping
+    const ping_resp = sock.handleCommandLine("{\"id\":1,\"cmd\":\"ping\"}", &resp, &shell, cbs);
+    try std.testing.expectEqualStrings("{\"id\":1,\"ok\":true,\"pong\":true}\n", ping_resp);
+
+    // state
+    const state_resp = sock.handleCommandLine("{\"id\":\"s1\",\"cmd\":\"state\"}", &resp, &shell, cbs);
+    try std.testing.expect(std.mem.indexOf(u8, state_resp, "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state_resp, "\"url\":\"https://example.com/\\\"q\\\"\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state_resp, "\"title\":\"Title\\nLine\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state_resp, "\"sidebar_expanded\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state_resp, "\"viewport\":{\"x\":260.00,\"y\":0.00,\"w\":1020.00,\"h\":800.00}") != null);
+
+    // pointer_click
+    test_pointer_count = 0;
+    const click_resp = sock.handleCommandLine("{\"id\":2,\"cmd\":\"pointer_click\",\"x\":100.5,\"y\":200.25}", &resp, &shell, cbs);
+    try std.testing.expectEqualStrings("{\"id\":2,\"ok\":true}\n", click_resp);
+    try std.testing.expectEqual(@as(usize, 3), test_pointer_count);
+    try std.testing.expectEqual(@as(u32, 2), test_last_pointer_type);
+    try std.testing.expectEqual(@as(u32, 1), test_last_pointer_btn);
+
+    // key with text
+    test_key_count = 0;
+    const key_resp = sock.handleCommandLine("{\"id\":3,\"cmd\":\"key\",\"text\":\"aA\"}", &resp, &shell, cbs);
+    try std.testing.expectEqualStrings("{\"id\":3,\"ok\":true}\n", key_resp);
+    try std.testing.expectEqual(@as(usize, 4), test_key_count);
+    try std.testing.expectEqual(@as(u32, 30), test_last_key);
+    try std.testing.expectEqual(@as(u32, 1), test_last_mod);
+
+    // new_tab + close_tab
+    const nt_resp = sock.handleCommandLine("{\"id\":4,\"cmd\":\"new_tab\"}", &resp, &shell, cbs);
+    try std.testing.expect(std.mem.indexOf(u8, nt_resp, "\"ok\":true,\"tab_index\":1,\"tab_id\":2") != null);
+    try std.testing.expectEqual(@as(usize, 2), shell.tabs.items.len);
+
+    const ct_resp = sock.handleCommandLine("{\"id\":5,\"cmd\":\"close_tab\",\"index\":1}", &resp, &shell, cbs);
+    try std.testing.expectEqualStrings("{\"id\":5,\"ok\":true}\n", ct_resp);
+    try std.testing.expectEqual(@as(usize, 1), shell.tabs.items.len);
+
+    // malformed JSON & unknown command
+    const bad_resp = sock.handleCommandLine("{not json", &resp, &shell, cbs);
+    try std.testing.expectEqualStrings("{\"id\":null,\"ok\":false,\"error\":\"invalid_json\"}\n", bad_resp);
+
+    const unk_resp = sock.handleCommandLine("{\"id\":9,\"cmd\":\"bogus\"}", &resp, &shell, cbs);
+    try std.testing.expectEqualStrings("{\"id\":9,\"ok\":false,\"error\":\"unknown_cmd\"}\n", unk_resp);
+
+    // quit
+    try std.testing.expect(!sock.quit_requested);
+    const quit_resp = sock.handleCommandLine("{\"id\":10,\"cmd\":\"quit\"}", &resp, &shell, cbs);
+    try std.testing.expectEqualStrings("{\"id\":10,\"ok\":true}\n", quit_resp);
+    try std.testing.expect(sock.quit_requested);
+}
+
+test "control_socket AF_UNIX non-blocking bind, poll, unlink" {
+    var path_buf: [64]u8 = undefined;
+    const pid = c.getpid();
+    const sock_path = try std.fmt.bufPrint(&path_buf, "/tmp/zawra-ctrl-test-{d}.sock", .{pid});
+
+    var server = try ControlSocket.init(sock_path);
+    defer server.deinit();
+
+    // Verify poll with no clients does not block.
+    var shell = MockShell{ .allocator = std.testing.allocator };
+    defer shell.tabs.deinit(std.testing.allocator);
+    try shell.tabs.append(std.testing.allocator, .{
+        .id = 1,
+        .url = "zawra://start",
+        .title = "New Tab",
+        .active = true,
+    });
+    const cbs = Callbacks{ .on_pointer = &testOnPointer, .on_key = &testOnKey };
+    server.poll(&shell, cbs);
+
+    // Connect a client socket, send ping, poll server, read response.
+    const client_fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    try std.testing.expect(client_fd >= 0);
+    defer _ = c.close(client_fd);
+
+    var addr: c.sockaddr.un = .{
+        .family = c.AF.UNIX,
+        .path = @splat(0),
+    };
+    @memcpy(addr.path[0..sock_path.len], sock_path);
+    try std.testing.expectEqual(@as(c_int, 0), c.connect(client_fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)));
+
+    const req = "{\"id\":42,\"cmd\":\"ping\"}\n";
+    _ = c.write(client_fd, req.ptr, req.len);
+
+    server.poll(&shell, cbs);
+
+    var read_buf: [256]u8 = undefined;
+    const n = c.read(client_fd, &read_buf, read_buf.len);
+    try std.testing.expect(n > 0);
+    const got = read_buf[0..@intCast(n)];
+    try std.testing.expectEqualStrings("{\"id\":42,\"ok\":true,\"pong\":true}\n", got);
+}

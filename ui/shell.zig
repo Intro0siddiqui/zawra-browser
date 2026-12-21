@@ -4,6 +4,7 @@ const zgraphics = @import("lib");
 const state_mod = @import("state.zig");
 const renderer_mod = @import("renderer.zig");
 const wpe = @import("wpe.zig");
+const control_socket_mod = @import("control_socket.zig");
 
 pub fn installFatalSignalHandler() void {
     const alloc = std.heap.c_allocator;
@@ -303,7 +304,15 @@ fn onNewTabRequested(url: []const u8, is_private: bool) void {
     }
 }
 
-pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, target_url: ?[]const u8, initial_find: ?[]const u8) !void {
+fn injectPointerEvent(event_type: u32, x: f32, y: f32, button: u32, state: u32) void {
+    onPointerEvent(event_type, x, y, button, state);
+}
+
+fn injectKeyEvent(key: u32, state: u32, modifiers: u32) void {
+    onKeyboardEvent(key, state, modifiers);
+}
+
+pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, target_url: ?[]const u8, initial_find: ?[]const u8, control_socket_path: ?[]const u8) !void {
     // Defense in depth: both CLI parsers already reject these values via
     // parseShellDimension, but runShell is the shared choke point for every
     // caller, and a zero extent must never reach z-graphics/Vulkan.
@@ -434,6 +443,22 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         shell_state.restoreSession();
     }
 
+    const ctrl_sock_path_owned = control_socket_mod.resolveControlSocketPath(allocator, control_socket_path);
+    defer if (ctrl_sock_path_owned) |p| allocator.free(p);
+    var ctrl_sock: ?control_socket_mod.ControlSocket = if (ctrl_sock_path_owned) |p| blk: {
+        const cs = control_socket_mod.ControlSocket.init(p) catch |err| {
+            std.debug.print("[ZAWRA-SHELL] WARNING: Failed to open control socket '{s}': {}\n", .{ p, err });
+            break :blk null;
+        };
+        std.debug.print("[ZAWRA-SHELL] Control socket listening on {s}\n", .{cs.getPath()});
+        break :blk cs;
+    } else null;
+    defer if (ctrl_sock) |*cs| cs.deinit();
+    const ctrl_callbacks = control_socket_mod.Callbacks{
+        .on_pointer = &injectPointerEvent,
+        .on_key = &injectKeyEvent,
+    };
+
     std.debug.print("[ZAWRA-SHELL] UI Shell initialized successfully! Entering frame loop...\n", .{});
 
     var frame_count: usize = 0;
@@ -454,6 +479,15 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         const pump_start_ns = getMonotonicNs();
         wpe.pumpEvents();
         telemetry.recordPump(getMonotonicNs() - pump_start_ns);
+
+        // 1b. Poll opt-in non-blocking control socket (if enabled)
+        if (ctrl_sock) |*cs| {
+            cs.poll(&shell_state, ctrl_callbacks);
+            if (cs.quit_requested) {
+                std.debug.print("[ZAWRA-SHELL] Quit requested via control socket; exiting cleanly.\n", .{});
+                break;
+            }
+        }
 
         if (effective_headless and wpe.hasWebProcessCrashed()) {
             std.debug.print("[ZAWRA-SHELL] Headless WPEWebProcess crashed; stopping frame loop.\n", .{});
@@ -601,6 +635,7 @@ fn printShellUsage() void {
         \\    --find=<QUERY>     Run Find-in-Page once page load finishes
         \\    --width=<W>        Initial viewport width (default: 1280)
         \\    --height=<H>       Initial viewport height (default: 800)
+        \\    --control-socket=<PATH>  Enable non-blocking Unix JSON control socket
         \\
     ;
     zrt.process.writeStdout(usage) catch {};
@@ -633,6 +668,7 @@ pub export fn Zawra_UI_Run(argc: c_int, argv: ?[*]const ?[*:0]const u8) c_int {
     var max_frames: ?usize = null;
     var target_url: ?[]const u8 = null;
     var initial_find: ?[]const u8 = null;
+    var control_socket_path: ?[]const u8 = null;
     var seen_double_dash: bool = false;
 
     if (argv) |args| {
@@ -674,6 +710,15 @@ pub export fn Zawra_UI_Run(argc: c_int, argv: ?[*]const ?[*:0]const u8) c_int {
                         return 1;
                     }
                     initial_find = q;
+                } else if (std.mem.startsWith(u8, arg, "--control-socket=")) {
+                    control_socket_path = arg[17..];
+                } else if (std.mem.eql(u8, arg, "--control-socket")) {
+                    if (i + 1 >= count or args[i + 1] == null) {
+                        std.debug.print("[ZAWRA-SHELL] Missing path for --control-socket\n", .{});
+                        return 1;
+                    }
+                    i += 1;
+                    control_socket_path = std.mem.span(args[i].?);
                 } else if (std.mem.startsWith(u8, arg, "-")) {
                     std.debug.print("[ZAWRA-SHELL] Unknown option: {s}\n", .{arg});
                     return 1;
@@ -684,7 +729,7 @@ pub export fn Zawra_UI_Run(argc: c_int, argv: ?[*]const ?[*:0]const u8) c_int {
         }
     }
 
-    runShell(width, height, headless, max_frames, target_url, initial_find) catch |err| {
+    runShell(width, height, headless, max_frames, target_url, initial_find, control_socket_path) catch |err| {
         std.debug.print("[ZAWRA-SHELL] Error: {}\n", .{err});
         return 1;
     };
@@ -708,6 +753,7 @@ pub fn runShellFromArgs(init: std.process.Init.Minimal) !void {
     var target_url_buf: [state_mod.MAX_URL_LEN]u8 = undefined;
     var target_url: ?[]const u8 = null;
     var initial_find: ?[]const u8 = null;
+    var control_socket_path: ?[]const u8 = null;
     var seen_double_dash: bool = false;
 
     _ = args.next(); // skip exe name
@@ -748,6 +794,13 @@ pub fn runShellFromArgs(init: std.process.Init.Minimal) !void {
                 return error.InvalidFindQuery;
             }
             initial_find = q;
+        } else if (std.mem.startsWith(u8, arg, "--control-socket=")) {
+            control_socket_path = arg[17..];
+        } else if (std.mem.eql(u8, arg, "--control-socket")) {
+            control_socket_path = args.next() orelse {
+                std.debug.print("[ZAWRA-SHELL] Missing path for --control-socket\n", .{});
+                return error.InvalidControlSocket;
+            };
         } else if (std.mem.startsWith(u8, arg, "-")) {
             std.debug.print("[ZAWRA-SHELL] Unknown option: {s}\n", .{arg});
             return error.UnknownOption;
@@ -759,5 +812,5 @@ pub fn runShellFromArgs(init: std.process.Init.Minimal) !void {
         }
     }
 
-    try runShell(width, height, headless, max_frames, target_url, initial_find);
+    try runShell(width, height, headless, max_frames, target_url, initial_find, control_socket_path);
 }

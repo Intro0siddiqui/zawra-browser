@@ -108,6 +108,7 @@ var active_subsurface_allowed: bool = false;
 
 // Shared process-wide Wayland + WPE + WebKit handles
 var wl_display_handle: ?*anyopaque = null;
+var wpe_owns_custom_wl_display: bool = false;
 var wl_compositor_handle: ?*anyopaque = null;
 var wl_subcompositor_handle: ?*anyopaque = null;
 var parent_surface_handle: ?*anyopaque = null;
@@ -826,10 +827,20 @@ pub fn init(
         std.debug.print("[ZAWRA-WPE] Attached Wayland handles: disp={?*anyopaque}, surf={?*anyopaque}, subcomp={?*anyopaque}, comp={?*anyopaque}\n", .{ wl_display, wl_surface, wl_subcompositor, wl_compositor });
 
         // 1. Configure parent surface for subsurface attachment
-        // Sole-reader contract: once WPEDisplayWayland connects to wl_display, its GLib GSource
-        // becomes the sole reader/dispatcher on wl_display; callers must not call ZG_PollEvents.
-        if (syms.wpe_display_wayland_set_custom_wl_display) |f| f(wl_display);
-        if (syms.wpe_toplevel_wayland_set_parent_surface) |f| f(wl_surface, wl_subcompositor, x, y);
+        // Sole-reader contract: only skip ZG_PollEvents when WPEDisplayWayland actually
+        // accepts our wl_display and attaches its GLib GSource to it.
+        if (syms.wpe_display_wayland_set_custom_wl_display) |f| {
+            f(wl_display);
+            wpe_owns_custom_wl_display = true;
+        } else {
+            wpe_owns_custom_wl_display = false;
+            std.debug.print("[ZAWRA-WPE] WARNING: wpe_display_wayland_set_custom_wl_display missing; z-graphics retains wl_display polling\n", .{});
+        }
+        if (syms.wpe_toplevel_wayland_set_parent_surface) |f| {
+            f(wl_surface, wl_subcompositor, x, y);
+        } else {
+            std.debug.print("[ZAWRA-WPE] WARNING: wpe_toplevel_wayland_set_parent_surface missing; subsurface parenting unavailable\n", .{});
+        }
 
         // 2. Initialize Wayland WPE display
         const display_new_fn = syms.wpe_display_wayland_new orelse return error.MissingSymbol;
@@ -1443,6 +1454,10 @@ pub fn deinit() void {
     portal.bindSymbols(null);
     downloads.bindSymbols(null);
     syms = .{};
+}
+
+pub fn ownsCustomWaylandDisplay() bool {
+    return wpe_owns_custom_wl_display;
 }
 
 pub fn pumpEvents() void {

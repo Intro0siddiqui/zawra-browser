@@ -465,7 +465,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         if (!effective_headless) {
             if (window) |win| {
                 const wl_start_ns = getMonotonicNs();
-                if (!wpe.isInitialized()) {
+                if (!wpe.isInitialized() or !wpe.ownsCustomWaylandDisplay()) {
                     zgraphics.ZG_PollEvents(win);
                 } else {
                     zgraphics.ZG_Flush(win);

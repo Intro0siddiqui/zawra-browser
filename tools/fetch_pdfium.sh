@@ -7,7 +7,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-$REPO_ROOT/resources/pdfium}"
 VERSION="2.15.1"
 TARBALL_URL="https://registry.npmjs.org/@embedpdf/pdfium/-/pdfium-${VERSION}.tgz"
-EXPECTED_SHA512="a831f88049064904f488cfbd3b1e99b72f2be807bce1056d6dd0ca4f8b2f90460b2587c76a09073353b36250ea361033a125182ee24e4cdd313393ff0efbd7c5"
+EXPECTED_SHA512="a831f88049064904f488cfb4ec7a66dcbcafa01ecf1056d6dd0ca4ebe2cf90460b2587c76a09073353b36250ead840ce849460bb291393374c393dffc36ef1e5"
 
 if [[ -f "$OUT_DIR/pdfium.wasm" && -f "$OUT_DIR/index.browser.js" ]]; then
     echo "[fetch_pdfium] Already present in $OUT_DIR"

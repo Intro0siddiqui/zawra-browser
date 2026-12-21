@@ -585,6 +585,73 @@ fetch('/ev?ssdom=' + encodeURIComponent(document.cookie));
                 )
                 return
 
+            if path == "/find-gate.html":
+                html = b"<!doctype html><html><body><p>ZAWRA_FIND_NEEDLE</p><p>ZAWRA_FIND_NEEDLE</p><p>ZAWRA_FIND_NEEDLE</p></body></html>"
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
+            if path.startswith("/sw-report"):
+                with self.lock:
+                    self.events.append(path)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok")
+                return
+
+            if path == "/sw.js":
+                js = b"""
+self.addEventListener('install', e => self.skipWaiting());
+self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', e => {
+  if (new URL(e.request.url).pathname === '/sw-intercepted') {
+    e.respondWith(new Response('ZAWRA_SW_OK', { headers: { 'Content-Type': 'text/plain' } }));
+  }
+});
+"""
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/javascript\r\nContent-Length: {len(js)}\r\n\r\n".encode()
+                    + js
+                )
+                return
+
+            if path == "/sw-test.html":
+                html = b"""<!doctype html><html><body><script>
+(async () => {
+  if (!('serviceWorker' in navigator)) {
+    await fetch('/sw-report?status=unsupported');
+    return;
+  }
+  try {
+    const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    await navigator.serviceWorker.ready;
+    const regs = await navigator.serviceWorker.getRegistrations();
+    await fetch('/sw-report?status=registered&count=' + regs.length);
+  } catch (e) {
+    await fetch('/sw-report?status=error&msg=' + encodeURIComponent(String(e)));
+  }
+})();
+</script></body></html>"""
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
+            if path == "/sw-check.html":
+                html = b"""<!doctype html><html><body><script>
+(async () => {
+  const regs = await navigator.serviceWorker.getRegistrations();
+  const r = await fetch('/sw-intercepted').then(x => x.text()).catch(() => 'MISS');
+  await fetch('/sw-report?persisted=' + regs.length + '&body=' + encodeURIComponent(r));
+})();
+</script></body></html>"""
+                conn.sendall(
+                    f"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {len(html)}\r\n\r\n".encode()
+                    + html
+                )
+                return
+
             if path == "/av.html":
                 html = b"""<!doctype html><title>av</title>
 <audio id="a"></audio>
@@ -1630,22 +1697,19 @@ def main():
 
         def test_find_in_page_runtime():
             test_find_in_page_abi()
-            srv.routes["/find-gate.html"] = (
-                200,
-                "text/html",
-                "<!doctype html><html><body><p>ZAWRA_FIND_NEEDLE</p><p>ZAWRA_FIND_NEEDLE</p><p>ZAWRA_FIND_NEEDLE</p></body></html>",
-            )
-            rc_hit, out_hit = run_zawra(
-                ["--headless", "--frames=60", "--find=ZAWRA_FIND_NEEDLE", f"{base}/find-gate.html"],
-                profile=os.path.join(scratch, "find_hit"),
+            rc_hit, out_hit, _ = run_zawra(
+                run_sh,
+                ["--headless", "--frames=60", "--find=ZAWRA_FIND_NEEDLE", f"http://127.0.0.1:{srv.port}/find-gate.html"],
+                {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "find_hit")},
             )
             assert rc_hit == 0, f"find hit rc={rc_hit}"
             check_no_crash(out_hit, "find-hit")
             assert "[ZAWRA-FIND] found" in out_hit, f"expected [ZAWRA-FIND] found in output:\n{out_hit[-600:]}"
 
-            rc_miss, out_miss = run_zawra(
-                ["--headless", "--frames=60", "--find=NO_SUCH_ZAWRA_TOKEN_999", f"{base}/find-gate.html"],
-                profile=os.path.join(scratch, "find_miss"),
+            rc_miss, out_miss, _ = run_zawra(
+                run_sh,
+                ["--headless", "--frames=60", "--find=NO_SUCH_ZAWRA_TOKEN_999", f"http://127.0.0.1:{srv.port}/find-gate.html"],
+                {"ZAWRA_PROFILE_DIR": os.path.join(scratch, "find_miss")},
             )
             assert rc_miss == 0, f"find miss rc={rc_miss}"
             check_no_crash(out_miss, "find-miss")
@@ -1655,74 +1719,32 @@ def main():
 
         def test_service_worker_register_and_persist():
             sw_profile = os.path.join(scratch, "sw_persist")
-            sw_events = []
-
-            def on_sw_report(req):
-                sw_events.append(req.path)
-                return (200, "text/plain", "ok")
-
-            srv.routes["/sw-report"] = on_sw_report
-            srv.routes["/sw.js"] = (
-                200,
-                "application/javascript",
-                """
-self.addEventListener('install', e => self.skipWaiting());
-self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
-self.addEventListener('fetch', e => {
-  if (new URL(e.request.url).pathname === '/sw-intercepted') {
-    e.respondWith(new Response('ZAWRA_SW_OK', { headers: { 'Content-Type': 'text/plain' } }));
-  }
-});
-""",
-            )
-            srv.routes["/sw-test.html"] = (
-                200,
-                "text/html",
-                """<!doctype html><html><body><script>
-(async () => {
-  if (!('serviceWorker' in navigator)) {
-    await fetch('/sw-report?status=unsupported');
-    return;
-  }
-  try {
-    const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
-    await navigator.serviceWorker.ready;
-    const regs = await navigator.serviceWorker.getRegistrations();
-    await fetch('/sw-report?status=registered&count=' + regs.length);
-  } catch (e) {
-    await fetch('/sw-report?status=error&msg=' + encodeURIComponent(String(e)));
-  }
-})();
-</script></body></html>""",
-            )
-            rc1, out1 = run_zawra(
-                ["--headless", "--frames=80", f"{base}/sw-test.html"],
-                profile=sw_profile,
+            with srv.lock:
+                srv.events.clear()
+            rc1, out1, _ = run_zawra(
+                run_sh,
+                ["--headless", "--frames=80", f"http://127.0.0.1:{srv.port}/sw-test.html"],
+                {"ZAWRA_PROFILE_DIR": sw_profile},
             )
             assert rc1 == 0, f"sw run1 rc={rc1}"
             check_no_crash(out1, "sw-run1")
-            assert any("status=registered" in p for p in sw_events), f"SW registration did not succeed: {sw_events}"
+            with srv.lock:
+                sw_events1 = [e for e in srv.events if e.startswith("/sw-report")]
+            assert any("status=registered" in p for p in sw_events1), f"SW registration did not succeed: {sw_events1}"
 
             # Cold restart verifying persisted registration via ZSWRegBridge / BrowserDB
-            sw_events.clear()
-            srv.routes["/sw-check.html"] = (
-                200,
-                "text/html",
-                """<!doctype html><html><body><script>
-(async () => {
-  const regs = await navigator.serviceWorker.getRegistrations();
-  const r = await fetch('/sw-intercepted').then(x => x.text()).catch(() => 'MISS');
-  await fetch('/sw-report?persisted=' + regs.length + '&body=' + encodeURIComponent(r));
-})();
-</script></body></html>""",
-            )
-            rc2, out2 = run_zawra(
-                ["--headless", "--frames=80", f"{base}/sw-check.html"],
-                profile=sw_profile,
+            with srv.lock:
+                srv.events.clear()
+            rc2, out2, _ = run_zawra(
+                run_sh,
+                ["--headless", "--frames=80", f"http://127.0.0.1:{srv.port}/sw-check.html"],
+                {"ZAWRA_PROFILE_DIR": sw_profile},
             )
             assert rc2 == 0, f"sw run2 rc={rc2}"
             check_no_crash(out2, "sw-run2")
-            assert any("persisted=1" in p for p in sw_events), f"SW did not persist across restart: {sw_events}"
+            with srv.lock:
+                sw_events2 = [e for e in srv.events if e.startswith("/sw-report")]
+            assert any("persisted=1" in p for p in sw_events2), f"SW did not persist across restart: {sw_events2}"
 
         record("36. Service Worker registration & cold-restart persistence", test_service_worker_register_and_persist)
 

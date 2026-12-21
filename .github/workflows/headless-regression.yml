@@ -58,8 +58,9 @@ jobs:
       # handles both bundle and system libs correctly.
       ZAWRA_USE_HOST_LOADER: "1"
       # Redirect GStreamer media temp files (WebKit-Media-XXXXXX) away from host /var/tmp.
-      TMPDIR: /tmp
-      XDG_CACHE_HOME: /tmp/zawra-cache
+      # Must stay outside /tmp because Hajr mounts a private tmpfs over /tmp in child processes.
+      TMPDIR: /home/runner/.zawra/tmp
+      XDG_CACHE_HOME: /home/runner/.zawra/cache
     steps:
       - uses: actions/checkout@v4
 
@@ -80,14 +81,14 @@ jobs:
           fi
           test -n "$TAG" && test "$TAG" != "null" || { echo "No testing-headless-* release found to test against" >&2; exit 1; }
           echo "Testing release: $TAG"
-          mkdir -p /tmp/zawra-rel
+          mkdir -p "$HOME/.zawra/rel" "$HOME/.zawra/tmp" "$HOME/.zawra/cache"
           gh release download "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             -p 'zawra-*linux-x86_64*.tar.gz' \
-            --dir /tmp/zawra-rel
-          TARBALL="$(ls /tmp/zawra-rel/zawra-*linux-x86_64*.tar.gz | head -n 1)"
+            --dir "$HOME/.zawra/rel"
+          TARBALL="$(ls "$HOME/.zawra/rel"/zawra-*linux-x86_64*.tar.gz | head -n 1)"
           test -f "$TARBALL" || { echo "No matching Linux x86_64 tarball found in $TAG" >&2; exit 1; }
-          tar -xzf "$TARBALL" -C /tmp/zawra-rel
+          tar -xzf "$TARBALL" -C "$HOME/.zawra/rel"
 
       - name: Fontconfig + software Vulkan (headless surface)
         run: |
@@ -107,4 +108,4 @@ jobs:
           HOME=/tmp/zawra-probe /tmp/zawra-rel/zawra-linux-x86_64/run-zawra.sh --headless --smoke about:blank 2>&1 | tail -n 40 || true
 
       - name: Run headless regression gates
-        run: python3 tools/ci_headless_regression.py /tmp/zawra-rel/zawra-linux-x86_64
+        run: python3 tools/ci_headless_regression.py "$HOME/.zawra/rel/zawra-linux-x86_64"

@@ -762,7 +762,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             // the main thread may consult before the policy semaphore is signalled.
             {
                 std::lock_guard<std::mutex> lock(ctx->task->m_responseMutex);
-                ctx->task->m_response = response->isolatedCopy();
+                ctx->task->m_response = ResourceResponse::fromCrossThreadData(response->crossThreadData());
             }
 
             // Drop ZNetFetcher stack references to shared StringImpls before dispatching response to main thread.

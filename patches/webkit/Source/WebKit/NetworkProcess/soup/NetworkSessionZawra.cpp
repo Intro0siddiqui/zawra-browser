@@ -25,7 +25,7 @@
 
 #include "config.h"
 #include "NetworkSessionZawra.h"
-#include "NetworkDataTaskZNet.h"
+#include "../znet/NetworkDataTaskZNet.h"
 
 #include "NetworkProcess.h"
 #include "NetworkSessionCreationParameters.h"

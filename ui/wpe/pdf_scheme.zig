@@ -205,20 +205,41 @@ fn finishNotFound(syms: *const WpeSymbols, req: *anyopaque, message: [*:0]const 
     finishStatic(syms, req, "Not found", "text/plain; charset=utf-8");
 }
 
+extern "c" fn fseek(stream: *std.c.FILE, offset: c_long, whence: c_int) c_int;
+extern "c" fn ftell(stream: *std.c.FILE) c_long;
+extern "c" fn getcwd(buf: [*]u8, size: usize) ?[*]u8;
+
 fn readFileIntoCAlloc(path: []const u8, max_bytes: usize) ?[]u8 {
-    const file = std.fs.openFileAbsolute(path, .{}) catch return null;
-    defer file.close();
-    const stat = file.stat() catch return null;
-    if (stat.size == 0 or stat.size > max_bytes) return null;
-    const size: usize = @intCast(stat.size);
+    var path_z_buf: [1025]u8 = undefined;
+    if (path.len >= path_z_buf.len) return null;
+    @memcpy(path_z_buf[0..path.len], path);
+    path_z_buf[path.len] = 0;
+
+    const fp = std.c.fopen(path_z_buf[0..path.len :0].ptr, "rb") orelse return null;
+    defer _ = std.c.fclose(fp);
+    if (fseek(fp, 0, std.c.SEEK.END) != 0) return null;
+    const end_pos = ftell(fp);
+    if (end_pos <= 0 or end_pos > max_bytes) return null;
+    if (fseek(fp, 0, std.c.SEEK.SET) != 0) return null;
+
+    const size: usize = @intCast(end_pos);
     const raw = std.c.malloc(size) orelse return null;
     const buf: [*]u8 = @ptrCast(raw);
     const slice = buf[0..@min(size, max_bytes)];
-    const read_n = file.readAll(slice) catch {
+    const read_n = std.c.fread(buf, 1, slice.len, fp);
+    if (read_n == 0) {
         std.c.free(raw);
         return null;
-    };
+    }
     return slice[0..@min(read_n, slice.len)];
+}
+
+fn selfExeDirPath(out_buf: []u8) ?[]const u8 {
+    const n = std.c.readlink("/proc/self/exe", out_buf.ptr, out_buf.len);
+    if (n <= 0) return null;
+    const exe_path = out_buf[0..@intCast(n)];
+    const slash = std.mem.lastIndexOfScalar(u8, exe_path, '/') orelse return null;
+    return exe_path[0..slash];
 }
 
 fn readPdfiumAsset(filename: []const u8) ?[]u8 {
@@ -232,25 +253,26 @@ fn readPdfiumAsset(filename: []const u8) ?[]u8 {
     }
 
     var exe_buf: [1024]u8 = undefined;
-    if (std.fs.selfExeDirPath(&exe_buf)) |exe_dir| {
+    if (selfExeDirPath(&exe_buf)) |exe_dir| {
         const candidates = [_][]const u8{
             "{s}/resources/pdfium/{s}",
             "{s}/../share/zawra/pdfium/{s}",
             "{s}/../resources/pdfium/{s}",
         };
-        for (candidates) |fmt| {
+        inline for (candidates) |fmt| {
             if (std.fmt.bufPrint(&path_buf, fmt, .{ exe_dir, filename })) |p| {
                 if (readFileIntoCAlloc(p, MAX_PDFIUM_ASSET_BYTES)) |data| return data;
             } else |_| {}
         }
-    } else |_| {}
+    }
 
     var cwd_buf: [1024]u8 = undefined;
-    if (std.fs.cwd().realpath("resources/pdfium", &cwd_buf)) |res_dir| {
-        if (std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ res_dir, filename })) |p| {
+    if (getcwd(&cwd_buf, cwd_buf.len)) |cwd_ptr| {
+        const res_dir = std.mem.span(@as([*:0]const u8, @ptrCast(cwd_ptr)));
+        if (std.fmt.bufPrint(&path_buf, "{s}/resources/pdfium/{s}", .{ res_dir, filename })) |p| {
             if (readFileIntoCAlloc(p, MAX_PDFIUM_ASSET_BYTES)) |data| return data;
         } else |_| {}
-    } else |_| {}
+    }
 
     return null;
 }

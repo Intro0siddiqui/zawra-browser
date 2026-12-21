@@ -675,6 +675,9 @@ export WEBKIT_INJECTED_BUNDLE_PATH="${BUNDLE_DIR}/lib"
 if [[ -d "${BUNDLE_DIR}/share/icu" ]]; then
     export ICU_DATA="${BUNDLE_DIR}/share/icu"
 fi
+if [[ -d "${BUNDLE_DIR}/bin/resources/pdfium" ]]; then
+    export ZAWRA_PDFIUM_DIR="${ZAWRA_PDFIUM_DIR:-${BUNDLE_DIR}/bin/resources/pdfium}"
+fi
 if [[ -f "${BUNDLE_DIR}/share/wpe-webkit-2.0/inspector.gresource" ]]; then
     export WEBKIT_INSPECTOR_RESOURCES_PATH="${WEBKIT_INSPECTOR_RESOURCES_PATH:-${BUNDLE_DIR}/share/wpe-webkit-2.0}"
 fi

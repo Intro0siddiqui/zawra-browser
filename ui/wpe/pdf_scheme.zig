@@ -10,6 +10,7 @@ const symbols = @import("symbols.zig");
 const WpeSymbols = symbols.WpeSymbols;
 
 const PDF_VIEWER_HTML = @embedFile("../assets/pdf_viewer.html");
+const PDF_VIEWER_JS = @embedFile("../assets/pdf_viewer.js");
 const MAX_LOCAL_PDF_BYTES: usize = 128 * 1024 * 1024;
 const MAX_PDFIUM_ASSET_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DOC_TOKENS: usize = 16;
@@ -132,6 +133,7 @@ pub fn buildViewerUrl(uri: []const u8, out_buf: []u8) ?[]const u8 {
 
 pub const Route = union(enum) {
     viewer_html,
+    viewer_js,
     pdfium_js,
     pdfium_wasm,
     local_doc: u64,
@@ -148,6 +150,7 @@ pub fn classifyUri(uri: []const u8) Route {
     if (path.len == 0 or std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html")) {
         return .viewer_html;
     }
+    if (std.mem.eql(u8, path, "/viewer.js")) return .viewer_js;
     if (std.mem.eql(u8, path, "/pdfium.browser.js")) return .pdfium_js;
     if (std.mem.eql(u8, path, "/pdfium.wasm")) return .pdfium_wasm;
     if (std.mem.eql(u8, path, "/doc")) {
@@ -256,6 +259,7 @@ fn readPdfiumAsset(filename: []const u8) ?[]u8 {
     if (selfExeDirPath(&exe_buf)) |exe_dir| {
         const candidates = [_][]const u8{
             "{s}/resources/pdfium/{s}",
+            "{s}/../bin/resources/pdfium/{s}",
             "{s}/../share/zawra/pdfium/{s}",
             "{s}/../resources/pdfium/{s}",
         };
@@ -289,6 +293,7 @@ pub fn onZawraUriSchemeRequest(request_ptr: ?*anyopaque, _: ?*anyopaque) callcon
 
     switch (classifyUri(uri)) {
         .viewer_html => finishStatic(syms, req, PDF_VIEWER_HTML, "text/html; charset=utf-8"),
+        .viewer_js => finishStatic(syms, req, PDF_VIEWER_JS, "application/javascript; charset=utf-8"),
         .pdfium_js => {
             if (readPdfiumAsset("index.browser.js")) |data| {
                 finishOwnedBytes(syms, req, data, "application/javascript; charset=utf-8");

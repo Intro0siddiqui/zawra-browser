@@ -9,6 +9,7 @@ pub const downloads_mod = @import("state/downloads.zig");
 pub const settings_mod = @import("state/settings.zig");
 pub const bookmarks_history_mod = @import("state/bookmarks_history.zig");
 pub const tabs_mod = @import("state/tabs.zig");
+pub const session = @import("state/session.zig");
 
 // Storage FFI re-exports
 pub const ZawraHistoryEntry = storage_ffi.ZawraHistoryEntry;

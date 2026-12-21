@@ -180,10 +180,50 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_blackbox_tests.step);
 
+    const session_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("state/session.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_session_tests = b.addRunArtifact(session_tests);
+
+    const context_menu_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("wpe/context_menu.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_context_menu_tests = b.addRunArtifact(context_menu_tests);
+
+    const permissions_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("wpe/permissions.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_permissions_tests = b.addRunArtifact(permissions_tests);
+
+    const userscripts_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("wpe/userscripts.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_userscripts_tests = b.addRunArtifact(userscripts_tests);
+
     const test_headless_step = b.step("test-headless", "Run headless UI unit & blackbox tests without Wayland/Vulkan/shaders");
     test_headless_step.dependOn(&run_state_tests.step);
     test_headless_step.dependOn(&run_wpe_tests.step);
     test_headless_step.dependOn(&run_blackbox_tests.step);
     test_headless_step.dependOn(&run_renderer_tests.step);
     test_headless_step.dependOn(&run_control_socket_tests.step);
+    test_headless_step.dependOn(&run_session_tests.step);
+    test_headless_step.dependOn(&run_context_menu_tests.step);
+    test_headless_step.dependOn(&run_permissions_tests.step);
+    test_headless_step.dependOn(&run_userscripts_tests.step);
 }

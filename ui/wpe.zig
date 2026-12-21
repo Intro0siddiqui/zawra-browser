@@ -20,6 +20,10 @@ const downloads = @import("wpe/downloads.zig");
 pub const sieve_ffi = @import("wpe/sieve_ffi.zig");
 const crash = @import("wpe/crash.zig");
 const url_util = @import("url_util.zig");
+const session_state = @import("state/session.zig");
+pub const context_menu = @import("wpe/context_menu.zig");
+pub const permissions = @import("wpe/permissions.zig");
+pub const userscripts = @import("wpe/userscripts.zig");
 
 // Keep in sync with MAX_URL_LEN in state.zig (shared URL capacity).
 const MAX_URL_LEN: usize = 16384;
@@ -227,6 +231,7 @@ fn onLoadFailed(
 // 0 = WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION
 // 1 = WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION
 // 2 = WEBKIT_POLICY_DECISION_TYPE_RESPONSE
+const WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION: c_int = 0;
 const WEBKIT_POLICY_DECISION_TYPE_RESPONSE: c_int = 2;
 
 fn lookupHttpHeader(headers: ?*anyopaque, name: [*:0]const u8) ?[*:0]const u8 {
@@ -250,6 +255,25 @@ fn onDecidePolicy(
     user_data: ?*anyopaque,
 ) callconv(.c) c_int {
     const dec = decision orelse return 0;
+    if (decision_type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
+        const get_nav = syms.webkit_navigation_policy_decision_get_navigation_action orelse return 0;
+        const get_req = syms.webkit_navigation_action_get_request orelse return 0;
+        const get_uri = syms.webkit_uri_request_get_uri orelse return 0;
+        const nav = get_nav(dec) orelse return 0;
+        const req = get_req(nav) orelse return 0;
+        const uri_c = get_uri(req) orelse return 0;
+        const nav_uri = std.mem.span(uri_c);
+        if (session_state.isExternalProtocol(nav_uri)) {
+            if (!builtin.is_test) {
+                session_state.openExternalUri(nav_uri) catch {};
+            }
+            if (syms.webkit_policy_decision_ignore) |ignore_fn| {
+                ignore_fn(dec);
+            }
+            return 1;
+        }
+        return 0;
+    }
     if (decision_type != WEBKIT_POLICY_DECISION_TYPE_RESPONSE) return 0;
 
     const get_response = syms.webkit_response_policy_decision_get_response orelse return 0;

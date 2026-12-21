@@ -130,6 +130,7 @@ pub const WpeSymbols = struct {
     webkit_memory_pressure_settings_set_poll_interval: ?*const fn (?*anyopaque, f64) callconv(.c) void = null,
     webkit_network_session_set_memory_pressure_settings: ?*const fn (?*anyopaque) callconv(.c) void = null,
     webkit_network_session_new_ephemeral: ?*const fn () callconv(.c) ?*anyopaque = null,
+    webkit_navigation_policy_decision_get_navigation_action: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
     webkit_navigation_action_get_request: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
     webkit_web_view_get_find_controller: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
     webkit_find_controller_search: ?*const fn (?*anyopaque, [*:0]const u8, u32, u32) callconv(.c) void = null,

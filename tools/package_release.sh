@@ -626,22 +626,29 @@ if [[ ${needs_browserdb} -eq 1 && ! -e "${LIB_DIR}/libbrowserdb.so" ]]; then
     exit 1
 fi
 
-# Patch RPATH on bundled binaries and shared libraries so packaged releases resolve $ORIGIN libs cleanly
+# Patch RUNPATH on bundled binaries and shared libraries so packaged releases
+# resolve $ORIGIN libs (including transitive deps like libffi.so.7 pulled in by
+# libgobject-2.0.so*, libwayland-client.so*, and libWPEWebKit-2.0.so*) cleanly
+# without LD_LIBRARY_PATH or leaked build-host RPATH entries.
+patch_elf_runpath() {
+    local target="$1"
+    local new_rpath="$2"
+    LC_ALL=C head -c 4 "${target}" 2>/dev/null | grep -aq $'\x7fELF' || return 0
+    patchelf --remove-rpath "${target}"
+    patchelf --set-rpath "${new_rpath}" "${target}"
+}
+
 if command -v patchelf >/dev/null 2>&1; then
-    echo "==> Patching RPATH on bundled ELF binaries and shared libraries..."
+    echo "==> Patching RUNPATH on bundled ELF binaries and shared libraries..."
     shopt -s nullglob dotglob
     for bin_entry in "${BIN_DIR}"/* "${BIN_DIR}"/.*.bin; do
         [[ -f "${bin_entry}" && ! -L "${bin_entry}" ]] || continue
-        if LC_ALL=C head -c 4 "${bin_entry}" 2>/dev/null | grep -aq $'\x7fELF'; then
-            patchelf --set-rpath '$ORIGIN/../lib' "${bin_entry}"
-        fi
+        patch_elf_runpath "${bin_entry}" '$ORIGIN/../lib'
     done
     shopt -u dotglob
     for bundled_lib in "${LIB_DIR}"/*.so*; do
         [[ -f "${bundled_lib}" && ! -L "${bundled_lib}" ]] || continue
-        if LC_ALL=C head -c 4 "${bundled_lib}" 2>/dev/null | grep -aq $'\x7fELF'; then
-            patchelf --set-rpath '$ORIGIN' "${bundled_lib}"
-        fi
+        patch_elf_runpath "${bundled_lib}" '$ORIGIN'
     done
     # GStreamer plugins live one level deeper (lib/gstreamer-1.0) and dlopen
     # against lib/ at runtime; without an RPATH they only resolve through
@@ -649,12 +656,32 @@ if command -v patchelf >/dev/null 2>&1; then
     if [[ -d "${GST_PLUGIN_DIR}" ]]; then
         for gst_plugin in "${GST_PLUGIN_DIR}"/*.so; do
             [[ -f "${gst_plugin}" && ! -L "${gst_plugin}" ]] || continue
-            if LC_ALL=C head -c 4 "${gst_plugin}" 2>/dev/null | grep -aq $'\x7fELF'; then
-                patchelf --set-rpath '$ORIGIN/..' "${gst_plugin}"
-            fi
+            patch_elf_runpath "${gst_plugin}" '$ORIGIN/..'
         done
     fi
     shopt -u nullglob
+
+    # Verify no leaked build-host RPATH/RUNPATH remains on any patched ELF.
+    if command -v readelf >/dev/null 2>&1; then
+        leaked_rpath_count=0
+        shopt -s nullglob dotglob
+        for check_elf in "${BIN_DIR}"/* "${BIN_DIR}"/.*.bin "${LIB_DIR}"/*.so* "${GST_PLUGIN_DIR}"/*.so; do
+            [[ -f "${check_elf}" && ! -L "${check_elf}" ]] || continue
+            LC_ALL=C head -c 4 "${check_elf}" 2>/dev/null | grep -aq $'\x7fELF' || continue
+            rpath_lines="$(readelf -d "${check_elf}" 2>/dev/null | grep -E '\((RPATH|RUNPATH)\)' || true)"
+            if [[ -n "${rpath_lines}" ]] && grep -qE '/home/|'"${ROOT_DIR}"'|'"${WEBKIT_DIR}" <<<"${rpath_lines}"; then
+                echo "Error: leaked build-host RPATH/RUNPATH in ${check_elf}: ${rpath_lines}" >&2
+                leaked_rpath_count=$((leaked_rpath_count + 1))
+            fi
+        done
+        shopt -u nullglob dotglob
+        if [[ ${leaked_rpath_count} -gt 0 ]]; then
+            echo "Error: ${leaked_rpath_count} bundled ELF(s) still contain leaked build-host RPATH/RUNPATH entries." >&2
+            exit 1
+        fi
+    fi
+else
+    echo "Warning: patchelf not found; bundled ELFs may retain build-host RPATH and fail to resolve transitive libs (e.g. libffi.so.7) without LD_LIBRARY_PATH." >&2
 fi
 
 # ------------------------------------------------------------------------------

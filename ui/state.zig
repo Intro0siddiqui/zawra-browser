@@ -76,6 +76,32 @@ pub const DOWNLOADS_STORAGE_HEADER = downloads_mod.DOWNLOADS_STORAGE_HEADER;
 pub const DOWNLOADS_RESTORE_LIMIT = downloads_mod.DOWNLOADS_RESTORE_LIMIT;
 pub const DOWNLOADS_SAVE_INTERVAL_NS = downloads_mod.DOWNLOADS_SAVE_INTERVAL_NS;
 
+pub const CONTEXT_MENU_WIDTH: f32 = 216.0;
+pub const CONTEXT_MENU_ROW_HEIGHT: f32 = 28.0;
+
+pub const PromptOverlayRects = struct {
+    card_rect: Rect,
+    allow_rect: Rect,
+    deny_rect: Rect,
+};
+
+pub fn computePromptRects(vp: Rect) PromptOverlayRects {
+    const card_w: f32 = @min(440.0, @max(260.0, vp.w - 32.0));
+    const card_h: f32 = 96.0;
+    const card_x: f32 = vp.x + (vp.w - card_w) * 0.5;
+    const card_y: f32 = vp.y + 16.0;
+    const btn_w: f32 = 84.0;
+    const btn_h: f32 = 28.0;
+    const btn_y: f32 = card_y + card_h - btn_h - 12.0;
+    const deny_x: f32 = card_x + card_w - btn_w - 14.0;
+    const allow_x: f32 = deny_x - btn_w - 10.0;
+    return .{
+        .card_rect = .{ .x = card_x, .y = card_y, .w = card_w, .h = card_h },
+        .allow_rect = .{ .x = allow_x, .y = btn_y, .w = btn_w, .h = btn_h },
+        .deny_rect = .{ .x = deny_x, .y = btn_y, .w = btn_w, .h = btn_h },
+    };
+}
+
 pub const ShellState = struct {
     window_width: u32 = 1280,
     window_height: u32 = 800,
@@ -174,6 +200,19 @@ pub const ShellState = struct {
     can_go_back: bool = false,
     can_go_forward: bool = false,
 
+    // Daily-driver session UX, context menu, and permission/auth/TLS prompt state
+    closed_tabs: session.ClosedTabStack = .{},
+    zoom_store: session.ZoomStore = .{},
+    hover_preview: session.HoverPreview = .{},
+    context_menu: wpe.context_menu.ContextMenuState = .{},
+    context_menu_hovered_idx: ?usize = null,
+    permission_store: wpe.permissions.PermissionStore = .{},
+    pending_permission: wpe.permissions.PendingPermission = .{},
+    pending_auth: wpe.permissions.PendingAuth = .{},
+    pending_tls: wpe.permissions.PendingTlsError = .{},
+    prompt_allow_hovered: bool = false,
+    prompt_deny_hovered: bool = false,
+
     mouse_x: f32 = 0,
     mouse_y: f32 = 0,
     frame_count: u32 = 0,
@@ -242,6 +281,9 @@ pub const ShellState = struct {
     }
 
     pub fn deinit(self: *ShellState) void {
+        _ = self.pending_permission.cancel(&wpe.resolvePermissionRequest, &wpe.unrefGObject);
+        _ = self.pending_auth.cancel(&wpe.cancelAuthRequest, &wpe.unrefGObject);
+        _ = self.pending_tls.cancel();
         self.downloads.deinit(self.allocator);
         self.bookmarks.deinit(self.allocator);
         self.bookmarks_arena.deinit();
@@ -274,6 +316,232 @@ pub const ShellState = struct {
 
     pub fn closeTab(self: *ShellState, index: usize) !void {
         return tabs_mod.closeTab(self, index);
+    }
+
+    pub fn reopenClosedTab(self: *ShellState) !void {
+        const entry = self.closed_tabs.pop() orelse return;
+        const url = entry.getUrl();
+        if (url.len == 0) return;
+        const title = entry.getTitle();
+        try self.addTab(if (title.len > 0) title else url, url);
+        if (self.tabs.items.len > 0) {
+            self.setActiveTab(self.tabs.items.len - 1);
+        }
+        self.ui_dirty = true;
+    }
+
+    pub fn applySavedZoomForUrl(self: *ShellState, url: []const u8) void {
+        const origin = session.extractOrigin(url);
+        if (origin.len == 0) return;
+        const saved = self.zoom_store.getZoom(url);
+        wpe.setZoomLevel(@floatCast(saved));
+    }
+
+    pub fn zoomInActiveOrigin(self: *ShellState) void {
+        wpe.zoomIn();
+        if (self.getActiveTabConst()) |tab| {
+            const origin = session.extractOrigin(tab.getUrl());
+            if (origin.len > 0) {
+                self.zoom_store.setZoom(tab.getUrl(), @floatCast(wpe.getZoomLevel()));
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    pub fn zoomOutActiveOrigin(self: *ShellState) void {
+        wpe.zoomOut();
+        if (self.getActiveTabConst()) |tab| {
+            const origin = session.extractOrigin(tab.getUrl());
+            if (origin.len > 0) {
+                self.zoom_store.setZoom(tab.getUrl(), @floatCast(wpe.getZoomLevel()));
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    pub fn zoomResetActiveOrigin(self: *ShellState) void {
+        wpe.zoomReset();
+        if (self.getActiveTabConst()) |tab| {
+            const origin = session.extractOrigin(tab.getUrl());
+            if (origin.len > 0) {
+                self.zoom_store.resetZoom(tab.getUrl());
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    pub fn setHoverPreviewUrl(self: *ShellState, maybe_url: ?[]const u8) void {
+        if (maybe_url) |url| {
+            if (url.len == 0) {
+                if (self.hover_preview.isVisible()) {
+                    self.hover_preview.clear();
+                    self.ui_dirty = true;
+                }
+                return;
+            }
+            if (!self.hover_preview.isVisible() or !std.mem.eql(u8, self.hover_preview.get(), url)) {
+                self.hover_preview.set(url);
+                self.ui_dirty = true;
+            }
+        } else if (self.hover_preview.isVisible()) {
+            self.hover_preview.clear();
+            self.ui_dirty = true;
+        }
+    }
+
+    pub fn openContextMenu(
+        self: *ShellState,
+        x: f32,
+        y: f32,
+        link_uri: []const u8,
+        image_uri: []const u8,
+        has_selection: bool,
+    ) void {
+        self.context_menu.openForHit(
+            x,
+            y,
+            link_uri,
+            image_uri,
+            has_selection,
+            self.can_go_back,
+            self.can_go_forward,
+        );
+        const win_w: f32 = @floatFromInt(self.window_width);
+        const win_h: f32 = @floatFromInt(self.window_height);
+        const menu_h: f32 = @as(f32, @floatFromInt(self.context_menu.activeItems().len)) * CONTEXT_MENU_ROW_HEIGHT;
+        if (self.context_menu.x + CONTEXT_MENU_WIDTH > win_w) {
+            self.context_menu.x = @max(0.0, win_w - CONTEXT_MENU_WIDTH - 4.0);
+        }
+        if (self.context_menu.y + menu_h > win_h) {
+            self.context_menu.y = @max(0.0, win_h - menu_h - 4.0);
+        }
+        self.context_menu_hovered_idx = null;
+        self.ui_dirty = true;
+    }
+
+    pub fn dismissContextMenu(self: *ShellState) void {
+        if (!self.context_menu.open) return;
+        self.context_menu.close();
+        self.context_menu_hovered_idx = null;
+        self.ui_dirty = true;
+    }
+
+    pub fn executeContextAction(self: *ShellState, action: wpe.context_menu.ContextAction) void {
+        var link_buf: [wpe.context_menu.MAX_URI_LEN]u8 = undefined;
+        const link_slice = self.context_menu.linkUri();
+        const link_len = @min(link_slice.len, link_buf.len);
+        if (link_len > 0) @memcpy(link_buf[0..link_len], link_slice[0..link_len]);
+        const saved_link = link_buf[0..link_len];
+
+        self.dismissContextMenu();
+
+        switch (action) {
+            .back => {
+                wpe.goBack();
+                self.syncNavState();
+            },
+            .forward => {
+                wpe.goForward();
+                self.syncNavState();
+            },
+            .reload => {
+                wpe.reload();
+                self.syncNavState();
+            },
+            .open_link_new_tab => {
+                if (saved_link.len > 0) {
+                    self.addTab(saved_link, saved_link) catch |err| {
+                        std.debug.print("[ZAWRA-STATE] open_link_new_tab failed: {}\n", .{err});
+                        return;
+                    };
+                    if (self.tabs.items.len > 0) {
+                        self.setActiveTab(self.tabs.items.len - 1);
+                    }
+                }
+            },
+            .copy_link, .save_image, .copy_text, .inspect => {},
+        }
+        self.ui_dirty = true;
+    }
+
+    pub fn hasPendingPrompt(self: *const ShellState) bool {
+        return self.pending_permission.in_use or self.pending_auth.in_use or self.pending_tls.in_use;
+    }
+
+    pub fn beginPermissionPrompt(
+        self: *ShellState,
+        tab_id: u32,
+        kind: wpe.permissions.PermissionKind,
+        origin: []const u8,
+        request_ptr: ?*anyopaque,
+    ) void {
+        const existing = self.permission_store.lookup(origin, kind);
+        if (existing == .allow or existing == .deny) {
+            if (request_ptr) |ptr| {
+                wpe.resolvePermissionRequest(ptr, existing == .allow);
+                wpe.unrefGObject(ptr);
+            }
+            return;
+        }
+        if (self.pending_permission.in_use) {
+            _ = self.pending_permission.cancel(&wpe.resolvePermissionRequest, &wpe.unrefGObject);
+        }
+        self.pending_permission.begin(tab_id, kind, origin, request_ptr);
+        self.prompt_allow_hovered = false;
+        self.prompt_deny_hovered = false;
+        self.ui_dirty = true;
+    }
+
+    pub fn beginAuthPrompt(
+        self: *ShellState,
+        tab_id: u32,
+        host: []const u8,
+        realm: []const u8,
+        port: u16,
+        is_proxy: bool,
+        request_ptr: ?*anyopaque,
+    ) void {
+        if (self.pending_auth.in_use) {
+            _ = self.pending_auth.cancel(&wpe.cancelAuthRequest, &wpe.unrefGObject);
+        }
+        self.pending_auth.begin(tab_id, host, realm, port, is_proxy, request_ptr);
+        self.prompt_allow_hovered = false;
+        self.prompt_deny_hovered = false;
+        self.ui_dirty = true;
+    }
+
+    pub fn beginTlsErrorPrompt(
+        self: *ShellState,
+        tab_id: u32,
+        host: []const u8,
+        uri: []const u8,
+        tls_errors: u32,
+    ) void {
+        self.pending_tls.begin(tab_id, host, uri, tls_errors);
+        self.prompt_allow_hovered = false;
+        self.prompt_deny_hovered = false;
+        self.ui_dirty = true;
+    }
+
+    pub fn resolveActivePrompt(self: *ShellState, allow: bool) void {
+        if (self.pending_permission.in_use) {
+            var origin_buf: [wpe.permissions.MAX_ORIGIN_LEN]u8 = undefined;
+            const orig = self.pending_permission.originSlice();
+            const olen = @min(orig.len, origin_buf.len);
+            if (olen > 0) @memcpy(origin_buf[0..olen], orig[0..olen]);
+            const kind = self.pending_permission.kind;
+            _ = self.pending_permission.resolve(allow, &wpe.resolvePermissionRequest, &wpe.unrefGObject);
+            if (olen > 0) {
+                _ = self.permission_store.set(origin_buf[0..olen], kind, if (allow) .allow else .deny);
+            }
+        } else if (self.pending_auth.in_use) {
+            _ = self.pending_auth.cancel(&wpe.cancelAuthRequest, &wpe.unrefGObject);
+        } else if (self.pending_tls.in_use) {
+            _ = self.pending_tls.resolve();
+        }
+        self.prompt_allow_hovered = false;
+        self.prompt_deny_hovered = false;
+        self.ui_dirty = true;
     }
 
     pub fn switchToTab(self: *ShellState, index: usize) void {
@@ -626,4 +894,74 @@ test {
     _ = @import("state/bookmarks_history.zig");
     _ = @import("state/tabs.zig");
     _ = @import("tests/state_tests.zig");
+}
+
+test "Ctrl+Shift+T reopens last closed non-private tab and ignores private tabs" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    try state.addTab("Example", "https://example.com");
+    try state.closeTab(1);
+    try std.testing.expectEqual(@as(usize, 1), state.tabs.items.len);
+    try std.testing.expectEqual(@as(usize, 1), state.closed_tabs.count());
+
+    // Simulate Shift down + Ctrl+Shift+T (evdev KEY_T = 20)
+    state.handleKey(42, true, false);
+    state.handleKey(20, true, true);
+    state.handleKey(42, false, false);
+
+    try std.testing.expectEqual(@as(usize, 2), state.tabs.items.len);
+    try std.testing.expectEqualStrings("https://example.com", state.getActiveTabConst().?.getUrl());
+}
+
+test "Per-origin zoom persists across tab switches and resets on Ctrl+0" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    wpe.setZoomLevel(1.0);
+    state.navigateToUrl("https://alpha.example/page");
+    state.zoomInActiveOrigin();
+    try std.testing.expectApproxEqAbs(@as(f32, 1.1), state.zoom_store.getZoom("https://alpha.example"), 0.01);
+
+    try state.addTab("Beta", "https://beta.example/");
+    state.setActiveTab(1);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), wpe.getZoomLevel(), 0.01);
+
+    state.setActiveTab(0);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.1), wpe.getZoomLevel(), 0.02);
+
+    state.zoomResetActiveOrigin();
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), state.zoom_store.getZoom("https://alpha.example"), 0.01);
+}
+
+test "Context menu hit-test executes open_link_new_tab and Escape dismisses prompts" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    state.openContextMenu(300.0, 200.0, "https://docs.example/guide", "", false);
+    try std.testing.expect(state.context_menu.open);
+    // Click first row ("Open Link in New Tab")
+    state.handleMouseDown(320.0, 210.0);
+    try std.testing.expect(!state.context_menu.open);
+    try std.testing.expectEqual(@as(usize, 2), state.tabs.items.len);
+    try std.testing.expectEqualStrings("https://docs.example/guide", state.getActiveTabConst().?.getUrl());
+
+    // Permission prompt remembers Allow decision
+    state.beginPermissionPrompt(1, .notifications, "https://docs.example", null);
+    try std.testing.expect(state.hasPendingPrompt());
+    const pr = computePromptRects(state.layout.viewport_rect);
+    state.handleMouseDown(pr.allow_rect.x + 10.0, pr.allow_rect.y + 10.0);
+    try std.testing.expect(!state.hasPendingPrompt());
+    // Subsequent prompt for same origin+kind auto-resolves without opening banner
+    state.beginPermissionPrompt(1, .notifications, "https://docs.example", null);
+    try std.testing.expect(!state.hasPendingPrompt());
+
+    // TLS error prompt dismisses cleanly on Escape
+    state.beginTlsErrorPrompt(1, "https://bad.example", "https://bad.example/", 1);
+    try std.testing.expect(state.hasPendingPrompt());
+    state.handleKey(1, true, false);
+    try std.testing.expect(!state.hasPendingPrompt());
 }

@@ -346,3 +346,34 @@ test "DrawList: favicon quads cap cleanly at 16 atlas slots" {
     try testing.expect(dl.favicon_vertices.items.len <= 16 * 6);
     try expectAllVerticesFinite(dl.favicon_vertices.items);
 }
+
+test "DrawList renders hover preview, permission prompt, and context menu overlays" {
+    const allocator = std.testing.allocator;
+    var state = try state_mod.ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    // Switch to a web URL so hover preview renders
+    state.navigateToUrl("https://example.com");
+    state.setHoverPreviewUrl("https://example.com/target");
+    state.beginPermissionPrompt(1, .camera, "https://example.com", null);
+    state.openContextMenu(400.0, 260.0, "https://example.com/link", "", true);
+
+    var dl = DrawList.initRecording(allocator);
+    defer dl.deinit();
+    dl.buildFrame(&state);
+
+    var saw_hover = false;
+    var saw_prompt = false;
+    var saw_ctx_item = false;
+    for (dl.commands.items) |cmd| {
+        if (cmd == .text) {
+            const s = cmd.text.textSlice();
+            if (std.mem.indexOf(u8, s, "https://example.com/target") != null) saw_hover = true;
+            if (std.mem.indexOf(u8, s, "Allow Camera Access?") != null) saw_prompt = true;
+            if (std.mem.indexOf(u8, s, "Open Link in New Tab") != null) saw_ctx_item = true;
+        }
+    }
+    try std.testing.expect(saw_hover);
+    try std.testing.expect(saw_prompt);
+    try std.testing.expect(saw_ctx_item);
+}

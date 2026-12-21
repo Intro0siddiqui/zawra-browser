@@ -131,8 +131,11 @@ fn onPointerEvent(event_type: u32, x: f32, y: f32, button: u32, state: u32) call
     if (global_shell_state) |shell| {
         const vp = shell.layout.viewport_rect;
         const active_tab = shell.getActiveTabConst();
+        shell.mouse_x = x;
+        shell.mouse_y = y;
         const is_internal = if (active_tab) |tab| state_mod.isNativeInternalPage(tab.getUrl()) else true;
-        const web_active = vp.contains(x, y) and !is_internal and !shell.history_open;
+        const overlay_active = shell.history_open or shell.context_menu.open or shell.hasPendingPrompt();
+        const web_active = vp.contains(x, y) and !is_internal and !overlay_active;
 
         // Event types: 0 = motion, 1 = button down, 2 = button up, 3 = axis/scroll
         if (event_type == 1) {
@@ -296,6 +299,36 @@ fn onDownloadEvent(ev: wpe.DownloadEvent) void {
     }
 }
 
+fn onWpeHover(maybe_uri: ?[]const u8) void {
+    if (global_shell_state) |shell| {
+        shell.setHoverPreviewUrl(maybe_uri);
+    }
+}
+
+fn onWpeContextMenu(link_uri: []const u8, image_uri: []const u8, has_selection: bool) void {
+    if (global_shell_state) |shell| {
+        shell.openContextMenu(shell.mouse_x, shell.mouse_y, link_uri, image_uri, has_selection);
+    }
+}
+
+fn onWpePermission(tab_id: u32, kind: wpe.permissions.PermissionKind, origin: []const u8, request_ptr: ?*anyopaque) void {
+    if (global_shell_state) |shell| {
+        shell.beginPermissionPrompt(tab_id, kind, origin, request_ptr);
+    }
+}
+
+fn onWpeAuthPrompt(tab_id: u32, host: []const u8, realm: []const u8, port: u16, is_proxy: bool, request_ptr: ?*anyopaque) void {
+    if (global_shell_state) |shell| {
+        shell.beginAuthPrompt(tab_id, host, realm, port, is_proxy, request_ptr);
+    }
+}
+
+fn onWpeTlsError(tab_id: u32, host: []const u8, uri: []const u8, tls_errors: u32) void {
+    if (global_shell_state) |shell| {
+        shell.beginTlsErrorPrompt(tab_id, host, uri, tls_errors);
+    }
+}
+
 fn onNewTabRequested(url: []const u8, is_private: bool) void {
     if (global_shell_state) |shell| {
         shell.openUrlInNewTab(url, is_private) catch |err| {
@@ -383,7 +416,18 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     wpe.setFaviconCallback(&onFaviconReceived);
     wpe.setDownloadCallback(&onDownloadEvent);
     wpe.setNewTabCallback(&onNewTabRequested);
+    wpe.setHoverCallback(&onWpeHover);
+    wpe.setContextMenuCallback(&onWpeContextMenu);
+    wpe.setPermissionCallback(&onWpePermission);
+    wpe.setAuthPromptCallback(&onWpeAuthPrompt);
+    wpe.setTlsErrorCallback(&onWpeTlsError);
+    _ = wpe.loadUserscriptsFromProfile();
     defer {
+        wpe.setTlsErrorCallback(null);
+        wpe.setAuthPromptCallback(null);
+        wpe.setPermissionCallback(null);
+        wpe.setContextMenuCallback(null);
+        wpe.setHoverCallback(null);
         wpe.setNewTabCallback(null);
         wpe.setDownloadCallback(null);
         wpe.setFaviconCallback(null);
@@ -549,7 +593,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             pointer_captured_by_web = false;
         }
         const is_internal = if (active_tab) |tab| state_mod.isNativeInternalPage(tab.getUrl()) else true;
-        const hide_subsurface = is_internal or shell_state.history_open;
+        const hide_subsurface = is_internal or shell_state.history_open or shell_state.context_menu.open or shell_state.hasPendingPrompt();
         if (hide_subsurface != current_hide_subsurface) {
             pointer_captured_by_web = false;
             if (hide_subsurface and !current_hide_subsurface) {

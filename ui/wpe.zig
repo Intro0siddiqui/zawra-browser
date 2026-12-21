@@ -93,7 +93,7 @@ pub const TabWebView = struct {
     toplevel: ?*anyopaque = null,
     child_surface: ?*anyopaque = null,
     subsurface: ?*anyopaque = null,
-    signal_handler_ids: [10]c_ulong = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    signal_handler_ids: [14]c_ulong = @splat(0),
     visible: bool = false,
     pending_first_commit: bool = false,
     has_loaded: bool = false,
@@ -265,7 +265,7 @@ fn onDecidePolicy(
         const nav_uri = std.mem.span(uri_c);
         if (session_state.isExternalProtocol(nav_uri)) {
             if (!builtin.is_test) {
-                session_state.openExternalUri(nav_uri) catch {};
+                _ = session_state.openExternalUri(nav_uri);
             }
             if (syms.webkit_policy_decision_ignore) |ignore_fn| {
                 ignore_fn(dec);
@@ -333,20 +333,318 @@ fn onDecidePolicy(
     return 0;
 }
 
+pub const HoverCallback = *const fn (maybe_uri: ?[]const u8) void;
+var hover_callback: ?HoverCallback = null;
+
+pub fn setHoverCallback(cb: ?HoverCallback) void {
+    hover_callback = cb;
+}
+
+pub const ContextMenuCallback = *const fn (
+    link_uri: []const u8,
+    image_uri: []const u8,
+    has_selection: bool,
+) void;
+var context_menu_callback: ?ContextMenuCallback = null;
+
+pub fn setContextMenuCallback(cb: ?ContextMenuCallback) void {
+    context_menu_callback = cb;
+}
+
+pub const PermissionCallback = *const fn (
+    tab_id: u32,
+    kind: permissions.PermissionKind,
+    origin: []const u8,
+    request_ptr: ?*anyopaque,
+) void;
+var permission_callback: ?PermissionCallback = null;
+
+pub fn setPermissionCallback(cb: ?PermissionCallback) void {
+    permission_callback = cb;
+}
+
+pub const AuthPromptCallback = *const fn (
+    tab_id: u32,
+    host: []const u8,
+    realm: []const u8,
+    port: u16,
+    is_proxy: bool,
+    request_ptr: ?*anyopaque,
+) void;
+var auth_prompt_callback: ?AuthPromptCallback = null;
+
+pub fn setAuthPromptCallback(cb: ?AuthPromptCallback) void {
+    auth_prompt_callback = cb;
+}
+
+pub const TlsErrorCallback = *const fn (
+    tab_id: u32,
+    host: []const u8,
+    uri: []const u8,
+    tls_errors: u32,
+) void;
+var tls_error_callback: ?TlsErrorCallback = null;
+
+pub fn setTlsErrorCallback(cb: ?TlsErrorCallback) void {
+    tls_error_callback = cb;
+}
+
+pub fn resolvePermissionRequest(req: ?*anyopaque, allow: bool) callconv(.c) void {
+    const ptr = req orelse return;
+    if (allow) {
+        if (syms.webkit_permission_request_allow) |f| f(ptr);
+    } else {
+        if (syms.webkit_permission_request_deny) |f| f(ptr);
+    }
+}
+
+pub fn cancelAuthRequest(req: ?*anyopaque) callconv(.c) void {
+    const ptr = req orelse return;
+    if (syms.webkit_authentication_request_cancel) |f| f(ptr);
+}
+
+pub fn unrefGObject(ptr: ?*anyopaque) callconv(.c) void {
+    const p = ptr orelse return;
+    if (syms.g_object_unref) |f| f(p);
+}
+
+fn onMouseTargetChanged(
+    _: ?*anyopaque,
+    hit_test_result: ?*anyopaque,
+    _: c_uint,
+    _: ?*anyopaque,
+) callconv(.c) void {
+    const cb = hover_callback orelse return;
+    const htr = hit_test_result orelse {
+        cb(null);
+        return;
+    };
+    if (syms.webkit_hit_test_result_context_is_link) |is_link| {
+        if (is_link(htr) != 0) {
+            if (syms.webkit_hit_test_result_get_link_uri) |get_uri| {
+                if (get_uri(htr)) |u| {
+                    cb(std.mem.span(u));
+                    return;
+                }
+            }
+        }
+    }
+    cb(null);
+}
+
+fn onContextMenu(
+    _: ?*anyopaque,
+    _: ?*anyopaque,
+    hit_test_result: ?*anyopaque,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    const cb = context_menu_callback orelse return 0;
+    var link_uri: []const u8 = "";
+    var image_uri: []const u8 = "";
+    var has_selection = false;
+    if (hit_test_result) |htr| {
+        if (syms.webkit_hit_test_result_context_is_link) |is_link| {
+            if (is_link(htr) != 0) {
+                if (syms.webkit_hit_test_result_get_link_uri) |get_uri| {
+                    if (get_uri(htr)) |u| link_uri = std.mem.span(u);
+                }
+            }
+        }
+        if (syms.webkit_hit_test_result_context_is_image) |is_img| {
+            if (is_img(htr) != 0) {
+                if (syms.webkit_hit_test_result_get_image_uri) |get_uri| {
+                    if (get_uri(htr)) |u| image_uri = std.mem.span(u);
+                }
+            }
+        }
+        if (syms.webkit_hit_test_result_context_is_selection) |is_sel| {
+            has_selection = is_sel(htr) != 0;
+        }
+    }
+    cb(link_uri, image_uri, has_selection);
+    return 1;
+}
+
+fn onPermissionRequest(
+    view: ?*anyopaque,
+    request: ?*anyopaque,
+    user_data: ?*anyopaque,
+) callconv(.c) c_int {
+    const req = request orelse return 0;
+    if (permission_callback) |cb| {
+        if (syms.g_object_ref) |ref_fn| {
+            _ = ref_fn(req);
+            var origin: []const u8 = "";
+            if (view) |v| {
+                if (syms.webkit_web_view_get_uri) |get_uri| {
+                    if (get_uri(v)) |u| origin = session_state.extractOrigin(std.mem.span(u));
+                }
+            }
+            cb(decodeTabId(user_data), .geolocation, origin, req);
+            return 1;
+        }
+    }
+    if (syms.webkit_permission_request_deny) |deny_fn| {
+        deny_fn(req);
+        return 1;
+    }
+    return 0;
+}
+
+fn onLoadFailedWithTlsErrors(
+    _: ?*anyopaque,
+    failing_uri: ?[*:0]const u8,
+    _: ?*anyopaque,
+    tls_errors: c_uint,
+    user_data: ?*anyopaque,
+) callconv(.c) c_int {
+    const cb = tls_error_callback orelse return 0;
+    const uri = if (failing_uri) |u| std.mem.span(u) else "";
+    const origin = session_state.extractOrigin(uri);
+    cb(decodeTabId(user_data), origin, uri, @intCast(tls_errors));
+    return 1;
+}
+
 fn onAuthenticate(
     _: ?*anyopaque,
     request: ?*anyopaque,
-    _: ?*anyopaque,
+    user_data: ?*anyopaque,
 ) callconv(.c) c_int {
     const req = request orelse return 0;
-    // The shell has no credential prompt (headless or not). Decline the
-    // challenge so the 401/407 response proceeds to the page instead of
-    // leaving the network request stalled forever waiting for a decision.
+    if (!is_headless_mode) {
+        if (auth_prompt_callback) |cb| {
+            if (syms.g_object_ref) |ref_fn| {
+                _ = ref_fn(req);
+                const host: []const u8 = if (syms.webkit_authentication_request_get_host) |f|
+                    (if (f(req)) |h| std.mem.span(h) else "")
+                else
+                    "";
+                const realm: []const u8 = if (syms.webkit_authentication_request_get_realm) |f|
+                    (if (f(req)) |r| std.mem.span(r) else "")
+                else
+                    "";
+                const port_raw: c_uint = if (syms.webkit_authentication_request_get_port) |f| f(req) else 0;
+                const port: u16 = @intCast(@min(port_raw, std.math.maxInt(u16)));
+                const is_proxy = if (syms.webkit_authentication_request_is_for_proxy) |f| f(req) != 0 else false;
+                cb(decodeTabId(user_data), host, realm, port, is_proxy, req);
+                return 1;
+            }
+        }
+    }
+    // Decline challenge in headless mode or when no UI auth callback is wired so
+    // the 401/407 response proceeds instead of stalling forever.
     if (syms.webkit_authentication_request_cancel) |cancel| {
         cancel(req);
         return 1;
     }
     return 0;
+}
+
+var loaded_userscripts: []userscripts.LoadedScript = &.{};
+
+pub fn getLoadedUserscriptCount() usize {
+    return loaded_userscripts.len;
+}
+
+pub fn loadUserscriptsFromDir(dir_path: []const u8) usize {
+    if (loaded_userscripts.len > 0) {
+        userscripts.deinitScripts(std.heap.c_allocator, loaded_userscripts);
+        loaded_userscripts = &.{};
+    }
+    loaded_userscripts = userscripts.loadFromDir(std.heap.c_allocator, dir_path) catch &.{};
+    if (loaded_userscripts.len > 0) {
+        std.debug.print("[ZAWRA-WPE] Loaded {d} userscript(s)/userstyle(s) from {s}\n", .{ loaded_userscripts.len, dir_path });
+        for (&tab_views) |*tv| {
+            if (tv.in_use) {
+                if (tv.web_view) |wv| injectUserscriptsIntoView(wv);
+            }
+        }
+    }
+    return loaded_userscripts.len;
+}
+
+pub fn loadUserscriptsFromProfile() usize {
+    var path_buf: [512]u8 = undefined;
+    if (zrt.env.get("ZAWRA_PROFILE_DIR")) |pdir| {
+        const path = std.fmt.bufPrint(&path_buf, "{s}/userscripts", .{pdir}) catch return 0;
+        return loadUserscriptsFromDir(path);
+    }
+    if (zrt.env.get("HOME")) |home| {
+        const path = std.fmt.bufPrint(&path_buf, "{s}/.zawra/userscripts", .{home}) catch return 0;
+        return loadUserscriptsFromDir(path);
+    }
+    return 0;
+}
+
+fn dupeZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
+    const buf = try allocator.allocSentinel(u8, s.len, 0);
+    if (s.len > 0) @memcpy(buf[0..s.len], s);
+    return buf;
+}
+
+fn injectUserscriptsIntoView(wv: ?*anyopaque) void {
+    if (loaded_userscripts.len == 0) return;
+    const view = wv orelse return;
+    const get_ucm = syms.webkit_web_view_get_user_content_manager orelse return;
+    const ucm = get_ucm(view) orelse return;
+
+    for (loaded_userscripts) |*script| {
+        const src_z = dupeZ(std.heap.c_allocator, script.source) catch continue;
+        defer std.heap.c_allocator.free(src_z);
+
+        // Build null-terminated allowlist/blocklist C string arrays if patterns exist.
+        var allow_ptrs: [userscripts.MAX_MATCH_PATTERNS + 1]?[*:0]const u8 = @splat(null);
+        var allow_allocs: [userscripts.MAX_MATCH_PATTERNS]?[:0]u8 = @splat(null);
+        defer for (allow_allocs) |maybe_s| if (maybe_s) |s| std.heap.c_allocator.free(s);
+        var allow_count: usize = 0;
+        for (0..script.meta.match_count) |i| {
+            const pat = script.meta.match_patterns[i].slice();
+            if (dupeZ(std.heap.c_allocator, pat)) |z| {
+                allow_allocs[allow_count] = z;
+                allow_ptrs[allow_count] = z.ptr;
+                allow_count += 1;
+            } else |_| {}
+        }
+        const allow_arg: ?*const ?[*:0]const u8 = if (allow_count > 0) &allow_ptrs[0] else null;
+
+        var block_ptrs: [userscripts.MAX_EXCLUDE_PATTERNS + 1]?[*:0]const u8 = @splat(null);
+        var block_allocs: [userscripts.MAX_EXCLUDE_PATTERNS]?[:0]u8 = @splat(null);
+        defer for (block_allocs) |maybe_s| if (maybe_s) |s| std.heap.c_allocator.free(s);
+        var block_count: usize = 0;
+        for (0..script.meta.exclude_count) |i| {
+            const pat = script.meta.exclude_patterns[i].slice();
+            if (dupeZ(std.heap.c_allocator, pat)) |z| {
+                block_allocs[block_count] = z;
+                block_ptrs[block_count] = z.ptr;
+                block_count += 1;
+            } else |_| {}
+        }
+        const block_arg: ?*const ?[*:0]const u8 = if (block_count > 0) &block_ptrs[0] else null;
+
+        // WebKitUserContentInjectedFrames: 0 = ALL_FRAMES, 1 = TOP_FRAME
+        const frames: c_int = 1;
+        switch (script.kind) {
+            .js => {
+                // WebKitUserScriptInjectionTime: 0 = START, 1 = END
+                const inj_time: c_int = if (script.meta.run_at == .document_start) 0 else 1;
+                if (syms.webkit_user_script_new) |new_fn| {
+                    if (new_fn(src_z.ptr, frames, inj_time, allow_arg, block_arg)) |us| {
+                        if (syms.webkit_user_content_manager_add_script) |add_fn| add_fn(ucm, us);
+                        if (syms.webkit_user_script_unref) |unref_fn| unref_fn(us);
+                    }
+                }
+            },
+            .css => {
+                // WebKitUserStyleLevel: 0 = USER
+                if (syms.webkit_user_style_sheet_new) |new_fn| {
+                    if (new_fn(src_z.ptr, frames, 0, allow_arg, block_arg)) |css| {
+                        if (syms.webkit_user_content_manager_add_style_sheet) |add_fn| add_fn(ucm, css);
+                        if (syms.webkit_user_style_sheet_unref) |unref_fn| unref_fn(css);
+                    }
+                }
+            },
+        }
+    }
 }
 
 pub const MetadataCallback = *const fn (tab_id: u32, maybe_uri: ?[]const u8, maybe_title: ?[]const u8) void;
@@ -1158,7 +1456,7 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
         }
     }
 
-    var sig_ids: [10]c_ulong = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var sig_ids: [14]c_ulong = @splat(0);
     if (syms.g_signal_connect_data) |connect_sig| {
         const ud: ?*anyopaque = @ptrFromInt(@as(usize, tab_id));
         sig_ids[0] = connect_sig(wv, "web-process-terminated", @ptrCast(&crash.onWebProcessTerminated), ud, null, 0);
@@ -1171,7 +1469,12 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
         sig_ids[7] = connect_sig(wv, "run-file-chooser", @ptrCast(&portal.onRunFileChooser), ud, null, 0);
         sig_ids[8] = connect_sig(wv, "decide-policy", @ptrCast(&onDecidePolicy), ud, null, 0);
         sig_ids[9] = connect_sig(wv, "authenticate", @ptrCast(&onAuthenticate), ud, null, 0);
+        sig_ids[10] = connect_sig(wv, "mouse-target-changed", @ptrCast(&onMouseTargetChanged), ud, null, 0);
+        sig_ids[11] = connect_sig(wv, "context-menu", @ptrCast(&onContextMenu), ud, null, 0);
+        sig_ids[12] = connect_sig(wv, "permission-request", @ptrCast(&onPermissionRequest), ud, null, 0);
+        sig_ids[13] = connect_sig(wv, "load-failed-with-tls-errors", @ptrCast(&onLoadFailedWithTlsErrors), ud, null, 0);
     }
+    injectUserscriptsIntoView(wv);
 
     if (!is_private and network_session == null) {
         if (syms.webkit_web_view_get_network_session) |get_ns| {
@@ -1405,6 +1708,10 @@ fn addCookieToWebKit(
 }
 
 pub fn deinit() void {
+    if (loaded_userscripts.len > 0) {
+        userscripts.deinitScripts(std.heap.c_allocator, loaded_userscripts);
+        loaded_userscripts = &.{};
+    }
     var has_any_tab = false;
     for (&tab_views) |*tv| {
         if (tv.in_use) {

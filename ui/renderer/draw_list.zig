@@ -446,6 +446,134 @@ pub const DrawList = struct {
                 .text_offset = .{ 16.0, 11.0 },
             });
         }
+
+        // 5. Link Hover Preview Pill (bottom-left of viewport)
+        if (state.hover_preview.isVisible() and !is_internal) {
+            self.renderHoverPreview(state);
+        }
+
+        // 6. Permission / HTTP Auth / TLS Error Prompt Banner (top-center of viewport)
+        if (state.hasPendingPrompt()) {
+            self.renderPromptOverlay(state);
+        }
+
+        // 7. Context Menu Popup (clamped inside window bounds)
+        if (state.context_menu.open) {
+            self.renderContextMenu(state);
+        }
+    }
+
+    fn renderHoverPreview(self: *DrawList, state: *const state_mod.ShellState) void {
+        const url = state.hover_preview.get();
+        if (url.len == 0) return;
+        const clamped = widgets.clampText(url, 56);
+        const vp = state.layout.viewport_rect;
+        const pill_w: f32 = @min(vp.w - 24.0, @max(120.0, @as(f32, @floatFromInt(clamped.len)) * 6.5 + 24.0));
+        const pill_h: f32 = 24.0;
+        const pill_rect = state_mod.Rect{
+            .x = vp.x + 10.0,
+            .y = vp.y + vp.h - pill_h - 10.0,
+            .w = pill_w,
+            .h = pill_h,
+        };
+        self.drawRoundedRect(pill_rect, 6.0, .{ 0.043, 0.063, 0.106, 0.94 }, 1.0, state_mod.Color.border_pill);
+        self.drawText(clamped, pill_rect.x + 10.0, pill_rect.y + 5.0, state_mod.Color.text_main, 0.72);
+    }
+
+    fn renderPromptOverlay(self: *DrawList, state: *const state_mod.ShellState) void {
+        const pr = state_mod.computePromptRects(state.layout.viewport_rect);
+        const accent = if (state.pending_tls.in_use) state_mod.Color.dot_close else state_mod.Color.accent_amber;
+        self.drawDropShadow(pr.card_rect, 10.0, 4.0, 12.0, 0.6);
+        self.drawGlassCard(pr.card_rect, 10.0, .{ 0.055, 0.078, 0.129, 0.98 }, 1.5, accent);
+
+        var title: []const u8 = "Permission Request";
+        var detail: []const u8 = "";
+        var allow_label: []const u8 = "Allow";
+        var deny_label: []const u8 = "Deny";
+
+        if (state.pending_permission.in_use) {
+            title = switch (state.pending_permission.kind) {
+                .geolocation => "Allow Location Access?",
+                .camera => "Allow Camera Access?",
+                .microphone => "Allow Microphone Access?",
+                .notifications => "Allow Notifications?",
+                .clipboard => "Allow Clipboard Access?",
+                .media_key_system => "Allow Protected Media?",
+                .device_info => "Allow Device Access?",
+            };
+            detail = state.pending_permission.originSlice();
+        } else if (state.pending_auth.in_use) {
+            title = if (state.pending_auth.is_proxy) "Proxy Authentication Required" else "Authentication Required";
+            detail = state.pending_auth.hostSlice();
+            allow_label = "Dismiss";
+            deny_label = "Cancel";
+        } else if (state.pending_tls.in_use) {
+            title = "TLS Certificate Warning";
+            detail = state.pending_tls.hostSlice();
+            allow_label = "Continue";
+            deny_label = "Go Back";
+        }
+
+        self.drawText(title, pr.card_rect.x + 16.0, pr.card_rect.y + 14.0, state_mod.Color.text_white, 0.9);
+        if (detail.len > 0) {
+            self.drawText(widgets.clampText(detail, 46), pr.card_rect.x + 16.0, pr.card_rect.y + 36.0, state_mod.Color.text_muted, 0.74);
+        }
+
+        widgets.drawButton(self, pr.allow_rect, allow_label, state.prompt_allow_hovered, .{
+            .radius = 6.0,
+            .bg = state_mod.Color.active_bg,
+            .hover_bg = state_mod.Color.hover_bg,
+            .border = accent,
+            .hover_border = accent,
+            .text_color = state_mod.Color.text_gold,
+            .text_scale = 0.78,
+            .text_offset = .{ 16.0, 6.0 },
+        });
+        widgets.drawButton(self, pr.deny_rect, deny_label, state.prompt_deny_hovered, .{
+            .radius = 6.0,
+            .bg = state_mod.Color.pill_bg,
+            .hover_bg = state_mod.Color.tab_close_hover_bg,
+            .border = state_mod.Color.border_subtle,
+            .hover_border = state_mod.Color.border_pill,
+            .text_color = state_mod.Color.text_white,
+            .text_scale = 0.78,
+            .text_offset = .{ 18.0, 6.0 },
+        });
+    }
+
+    fn renderContextMenu(self: *DrawList, state: *const state_mod.ShellState) void {
+        const items = state.context_menu.activeItems();
+        if (items.len == 0) return;
+        const menu_w = state_mod.CONTEXT_MENU_WIDTH;
+        const row_h = state_mod.CONTEXT_MENU_ROW_HEIGHT;
+        const menu_rect = state_mod.Rect{
+            .x = state.context_menu.x,
+            .y = state.context_menu.y,
+            .w = menu_w,
+            .h = @as(f32, @floatFromInt(items.len)) * row_h,
+        };
+        self.drawDropShadow(menu_rect, 8.0, 3.0, 10.0, 0.6);
+        self.drawRoundedRect(menu_rect, 8.0, .{ 0.043, 0.063, 0.106, 0.98 }, 1.2, state_mod.Color.border_pill);
+
+        for (items, 0..) |item, i| {
+            const row_rect = state_mod.Rect{
+                .x = menu_rect.x + 3.0,
+                .y = menu_rect.y + @as(f32, @floatFromInt(i)) * row_h + 2.0,
+                .w = menu_w - 6.0,
+                .h = row_h - 4.0,
+            };
+            const is_hov = item.enabled and (state.context_menu_hovered_idx != null and state.context_menu_hovered_idx.? == i);
+            if (is_hov) {
+                self.drawRoundedRect(row_rect, 5.0, state_mod.Color.active_bg, 1.0, state_mod.Color.accent_amber);
+            }
+            const text_col = if (!item.enabled)
+                state_mod.Color.text_muted
+            else if (is_hov)
+                state_mod.Color.text_gold
+            else
+                state_mod.Color.text_white;
+            self.drawText(widgets.clampText(item.label, 26), row_rect.x + 10.0, row_rect.y + 5.0, text_col, 0.78);
+        }
     }
 
     fn renderSidebarCollapsed(self: *DrawList, state: *const state_mod.ShellState) void {

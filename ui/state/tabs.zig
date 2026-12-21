@@ -142,6 +142,9 @@ pub fn closeTab(self: anytype, index: usize) !void {
     if (index >= self.tabs.items.len) return;
     const closed_tab_id = self.tabs.items[index].id;
     const was_active = self.tabs.items[index].active;
+    if (!self.tabs.items[index].is_private and !isStartPage(self.tabs.items[index].getUrl())) {
+        self.closed_tabs.push(self.tabs.items[index].getUrl(), self.tabs.items[index].getTitle());
+    }
     wpe.destroyTabView(closed_tab_id);
     _ = self.tabs.orderedRemove(index);
 
@@ -186,6 +189,7 @@ pub fn setActiveTab(self: anytype, index: usize) void {
                 self.focus = .none;
                 self.recordLastWebDomain(tab.getUrl());
                 wpe.setActiveTab(tab.id, !self.history_open, vp.x, vp.y, vp.w, vp.h);
+                self.applySavedZoomForUrl(tab.getUrl());
                 if (wpe.isInitialized() and !wpe.tabHasLoaded(tab.id)) {
                     wpe.loadUrl(tab.getUrl());
                 }

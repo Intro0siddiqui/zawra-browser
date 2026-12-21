@@ -211,6 +211,18 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
 
     if (!is_down) return;
 
+    // Escape dismisses open context menu or pending permission/auth/TLS prompt first
+    if (key == 1 or key == 27) {
+        if (self.context_menu.open) {
+            self.dismissContextMenu();
+            return;
+        }
+        if (self.hasPendingPrompt()) {
+            self.resolveActivePrompt(false);
+            return;
+        }
+    }
+
     // Reload shortcut: Ctrl+R (evdev KEY_R 19) or F5 (evdev 63)
     // Shift modifier triggers reloadBypassCache()
     if ((is_ctrl and key == 19) or key == 63) {
@@ -285,6 +297,14 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
         return;
     }
 
+    // Ctrl+Shift+T reopens most recently closed tab (Linux evdev KEY_T = 20)
+    if (is_ctrl and self.shift_pressed and key == 20) {
+        self.reopenClosedTab() catch |err| {
+            std.debug.print("[ZAWRA-STATE] Ctrl+Shift+T reopenClosedTab failed: {}\n", .{err});
+        };
+        return;
+    }
+
     // Ctrl+T opens new tab (zawra://start) and focuses omnibar (or search HUD if collapsed)
     if (is_ctrl and key == 20) {
         self.ui_dirty = true;
@@ -346,20 +366,17 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
         return;
     }
 
-    // Page zoom: Ctrl++ (KEY_EQUAL=13, KEY_KPPLUS=78), Ctrl+- (KEY_MINUS=12, KEY_KPMINUS=74), Ctrl+0 (KEY_0=11, KEY_KP0=82)
+    // Page zoom (persisted per origin): Ctrl++ / Ctrl+- / Ctrl+0
     if (is_ctrl and (key == 13 or key == 78)) {
-        wpe.zoomIn();
-        self.ui_dirty = true;
+        self.zoomInActiveOrigin();
         return;
     }
     if (is_ctrl and (key == 12 or key == 74)) {
-        wpe.zoomOut();
-        self.ui_dirty = true;
+        self.zoomOutActiveOrigin();
         return;
     }
     if (is_ctrl and (key == 11 or key == 82)) {
-        wpe.zoomReset();
-        self.ui_dirty = true;
+        self.zoomResetActiveOrigin();
         return;
     }
 
@@ -690,6 +707,33 @@ pub fn handleMouseMove(self: anytype, mx: f32, my: f32) void {
         }
     }
 
+    if (self.context_menu.open) {
+        const items = self.context_menu.activeItems();
+        var next_idx: ?usize = null;
+        if (mx >= self.context_menu.x and mx < self.context_menu.x + 216.0 and my >= self.context_menu.y) {
+            const rel_y = my - self.context_menu.y;
+            const total_h = @as(f32, @floatFromInt(items.len)) * 28.0;
+            if (rel_y < total_h) {
+                const idx: usize = @intFromFloat(@floor(rel_y / 28.0));
+                if (idx < items.len and items[idx].enabled) next_idx = idx;
+            }
+        }
+        if (next_idx != self.context_menu_hovered_idx) {
+            self.context_menu_hovered_idx = next_idx;
+            hover_changed = true;
+        }
+    }
+    if (self.hasPendingPrompt()) {
+        const pr = @import("../state.zig").computePromptRects(self.layout.viewport_rect);
+        const allow_h = pr.allow_rect.contains(mx, my);
+        const deny_h = pr.deny_rect.contains(mx, my);
+        if (allow_h != self.prompt_allow_hovered or deny_h != self.prompt_deny_hovered) {
+            self.prompt_allow_hovered = allow_h;
+            self.prompt_deny_hovered = deny_h;
+            hover_changed = true;
+        }
+    }
+
     if (hover_changed) {
         self.ui_dirty = true;
     }
@@ -698,6 +742,33 @@ pub fn handleMouseMove(self: anytype, mx: f32, my: f32) void {
 pub fn handleMouseDown(self: anytype, mx: f32, my: f32) void {
     const SearchEngineT = @TypeOf(self.search_engine);
     self.ui_dirty = true;
+
+    // Context menu intercepts clicks when open (execute hit item or dismiss on outside click)
+    if (self.context_menu.open) {
+        const state_ns = @import("../state.zig");
+        if (self.context_menu.hitTestItem(mx, my, state_ns.CONTEXT_MENU_WIDTH, state_ns.CONTEXT_MENU_ROW_HEIGHT)) |action| {
+            self.executeContextAction(action);
+        } else {
+            self.dismissContextMenu();
+        }
+        return;
+    }
+
+    // Permission / HTTP Auth / TLS error prompt intercepts Allow/Deny clicks
+    if (self.hasPendingPrompt()) {
+        const pr = @import("../state.zig").computePromptRects(self.layout.viewport_rect);
+        if (pr.allow_rect.contains(mx, my)) {
+            self.resolveActivePrompt(true);
+            return;
+        }
+        if (pr.deny_rect.contains(mx, my)) {
+            self.resolveActivePrompt(false);
+            return;
+        }
+        if (pr.card_rect.contains(mx, my)) {
+            return;
+        }
+    }
 
     // Collapse/Expand button click in footer (always active)
     if (self.layout.collapse_btn_rect.contains(mx, my)) {

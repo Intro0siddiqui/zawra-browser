@@ -265,6 +265,12 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
         return;
     }
 
+    // Ctrl+M toggles mute on the active tab (Linux evdev KEY_M = 50)
+    if (is_ctrl and key == 50) {
+        _ = self.toggleActiveTabMute();
+        return;
+    }
+
     // Ctrl+B toggles sidebar collapse (Linux evdev KEY_B = 48)
     if (is_ctrl and key == 48) {
         self.toggleSidebar();

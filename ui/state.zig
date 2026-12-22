@@ -272,6 +272,8 @@ pub const ShellState = struct {
         state.focus = .search_hud;
 
         state.loadSettings();
+        state.loadZoomOverrides();
+        state.loadPermissions();
         state.loadRecentHistory();
         state.loadBookmarks();
         state.loadDownloads();
@@ -283,7 +285,7 @@ pub const ShellState = struct {
     pub fn deinit(self: *ShellState) void {
         _ = self.pending_permission.cancel(&wpe.resolvePermissionRequest, &wpe.unrefGObject);
         _ = self.pending_auth.cancel(&wpe.cancelAuthRequest, &wpe.unrefGObject);
-        _ = self.pending_tls.cancel();
+        _ = self.pending_tls.resolveWithUnref(&wpe.unrefGObject);
         self.downloads.deinit(self.allocator);
         self.bookmarks.deinit(self.allocator);
         self.bookmarks_arena.deinit();
@@ -343,6 +345,7 @@ pub const ShellState = struct {
             const origin = session.extractOrigin(tab.getUrl());
             if (origin.len > 0) {
                 self.zoom_store.setZoom(tab.getUrl(), @floatCast(wpe.getZoomLevel()));
+                self.saveZoomOverrides();
             }
         }
         self.ui_dirty = true;
@@ -354,6 +357,7 @@ pub const ShellState = struct {
             const origin = session.extractOrigin(tab.getUrl());
             if (origin.len > 0) {
                 self.zoom_store.setZoom(tab.getUrl(), @floatCast(wpe.getZoomLevel()));
+                self.saveZoomOverrides();
             }
         }
         self.ui_dirty = true;
@@ -365,6 +369,7 @@ pub const ShellState = struct {
             const origin = session.extractOrigin(tab.getUrl());
             if (origin.len > 0) {
                 self.zoom_store.resetZoom(tab.getUrl());
+                self.saveZoomOverrides();
             }
         }
         self.ui_dirty = true;
@@ -538,7 +543,21 @@ pub const ShellState = struct {
         uri: []const u8,
         tls_errors: u32,
     ) void {
-        self.pending_tls.begin(tab_id, host, uri, tls_errors);
+        self.beginTlsErrorPromptWithCert(tab_id, host, uri, tls_errors, null);
+    }
+
+    pub fn beginTlsErrorPromptWithCert(
+        self: *ShellState,
+        tab_id: u32,
+        host: []const u8,
+        uri: []const u8,
+        tls_errors: u32,
+        cert_ptr: ?*anyopaque,
+    ) void {
+        if (self.pending_tls.in_use) {
+            _ = self.pending_tls.resolveWithUnref(&wpe.unrefGObject);
+        }
+        self.pending_tls.beginWithCert(tab_id, host, uri, tls_errors, cert_ptr);
         self.prompt_allow_hovered = false;
         self.prompt_deny_hovered = false;
         self.ui_dirty = true;
@@ -554,15 +573,104 @@ pub const ShellState = struct {
             _ = self.pending_permission.resolve(allow, &wpe.resolvePermissionRequest, &wpe.unrefGObject);
             if (olen > 0) {
                 _ = self.permission_store.set(origin_buf[0..olen], kind, if (allow) .allow else .deny);
+                self.savePermissions();
             }
         } else if (self.pending_auth.in_use) {
             _ = self.pending_auth.cancel(&wpe.cancelAuthRequest, &wpe.unrefGObject);
         } else if (self.pending_tls.in_use) {
-            _ = self.pending_tls.resolve();
+            var host_buf: [wpe.permissions.MAX_HOST_LEN]u8 = undefined;
+            const h = self.pending_tls.hostSlice();
+            const hlen = @min(h.len, host_buf.len);
+            if (hlen > 0) @memcpy(host_buf[0..hlen], h[0..hlen]);
+            var uri_buf: [wpe.permissions.MAX_URI_LEN]u8 = undefined;
+            const u = self.pending_tls.uriSlice();
+            const ulen = @min(u.len, uri_buf.len);
+            if (ulen > 0) @memcpy(uri_buf[0..ulen], u[0..ulen]);
+            const cert_ptr = self.pending_tls.certificate_ptr;
+            const allowed = allow and hlen > 0 and wpe.allowTlsCertificateForHost(host_buf[0..hlen], cert_ptr);
+            _ = self.pending_tls.resolveWithUnref(&wpe.unrefGObject);
+            if (allowed and ulen > 0) {
+                wpe.loadUrl(uri_buf[0..ulen]);
+            }
         }
         self.prompt_allow_hovered = false;
         self.prompt_deny_hovered = false;
         self.ui_dirty = true;
+    }
+
+    pub fn saveZoomOverrides(self: *ShellState) void {
+        settings_mod.saveZoomOverrides(self);
+    }
+
+    pub fn loadZoomOverrides(self: *ShellState) void {
+        settings_mod.loadZoomOverrides(self);
+    }
+
+    pub fn savePermissions(self: *ShellState) void {
+        settings_mod.savePermissions(self);
+    }
+
+    pub fn loadPermissions(self: *ShellState) void {
+        settings_mod.loadPermissions(self);
+    }
+
+    pub fn toggleTabMute(self: *ShellState, index: usize) bool {
+        if (index >= self.tabs.items.len) return false;
+        const muted = tabs_mod.toggleTabMute(self, index);
+        wpe.setTabMuted(self.tabs.items[index].id, muted);
+        return muted;
+    }
+
+    pub fn toggleActiveTabMute(self: *ShellState) bool {
+        for (self.tabs.items, 0..) |tab, i| {
+            if (tab.active) return self.toggleTabMute(i);
+        }
+        return false;
+    }
+
+    pub fn toggleTabPin(self: *ShellState, index: usize) usize {
+        return tabs_mod.toggleTabPin(self, index);
+    }
+
+    pub fn duplicateTab(self: *ShellState, index: usize) !void {
+        return tabs_mod.duplicateTab(self, index);
+    }
+
+    pub fn handleMiddleClick(self: *ShellState, mx: f32, my: f32) void {
+        for (self.tabs.items, 0..) |_, i| {
+            if (i < self.layout.tab_count and self.layout.tab_rects[i].contains(mx, my)) {
+                self.closeTab(i) catch |err| {
+                    std.debug.print("[ZAWRA-STATE] middle-click closeTab failed: {}\n", .{err});
+                };
+                return;
+            }
+        }
+    }
+
+    pub fn cancelDownloadById(self: *ShellState, download_id: u32) bool {
+        const ok = wpe.cancelDownload(download_id);
+        for (self.downloads.items) |*item| {
+            if (@as(u32, @truncate(item.id)) == download_id and item.status == .in_progress) {
+                item.status = .failed;
+                self.ui_dirty = true;
+                break;
+            }
+        }
+        return ok;
+    }
+
+    pub fn openCompletedDownload(self: *const ShellState, index: usize) bool {
+        if (index >= self.downloads.items.len) return false;
+        const item = &self.downloads.items[index];
+        if (item.status != .completed) return false;
+        return wpe.openDownloadFile(item.getDestination());
+    }
+
+    pub fn showCompletedDownloadInFolder(self: *const ShellState, index: usize) bool {
+        if (index >= self.downloads.items.len) return false;
+        const item = &self.downloads.items[index];
+        if (item.status != .completed) return false;
+        return wpe.showDownloadInFolder(item.getDestination());
     }
 
     pub fn switchToTab(self: *ShellState, index: usize) void {
@@ -1015,4 +1123,37 @@ test "Context menu dispatches copy_link, save_image, copy_text, and inspect" {
     state.openContextMenu(300.0, 200.0, "", "", false);
     state.executeContextAction(.inspect);
     try std.testing.expectEqual(insp_before + 1, wpe.test_inspector_open_count);
+}
+
+test "Ctrl+M toggles active tab mute and middle-click closes sidebar tab" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    try state.addTab("Music", "https://music.example");
+    state.setActiveTab(1);
+    const mute_before = wpe.test_mute_toggle_count;
+
+    // Ctrl+M (evdev KEY_M = 50)
+    state.handleKey(50, true, true);
+    try std.testing.expect(state.tabs.items[1].is_muted);
+    try std.testing.expectEqual(mute_before + 1, wpe.test_mute_toggle_count);
+
+    // Middle-click on tab 1 rect closes it
+    const r = state.layout.tab_rects[1];
+    state.handleMiddleClick(r.x + 10.0, r.y + 10.0);
+    try std.testing.expectEqual(@as(usize, 1), state.tabs.items.len);
+}
+
+test "TLS prompt Continue calls allowTlsCertificateForHost and clears pending state" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    const before = wpe.test_tls_allow_count;
+    state.beginTlsErrorPromptWithCert(1, "selfsigned.example", "https://selfsigned.example/", 1, null);
+    try std.testing.expect(state.hasPendingPrompt());
+    state.resolveActivePrompt(true);
+    try std.testing.expect(!state.hasPendingPrompt());
+    try std.testing.expectEqual(before + 1, wpe.test_tls_allow_count);
 }

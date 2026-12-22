@@ -216,3 +216,81 @@ pub fn cycleSearchEngine(self: anytype) void {
     };
     setSearchEngine(self, next);
 }
+
+pub const ZOOM_STORAGE_KEY: [*:0]const u8 = "zoom_overrides";
+pub const PERMISSIONS_STORAGE_KEY: [*:0]const u8 = "site_permissions";
+
+pub fn saveZoomOverrides(self: anytype) void {
+    var buf_z: [4096:0]u8 = undefined;
+    const serialized = self.zoom_store.serialize(buf_z[0..buf_z.len]);
+    buf_z[serialized.len] = 0;
+    const value: [:0]const u8 = buf_z[0..serialized.len :0];
+    _ = settingSetStorage(ZOOM_STORAGE_KEY, value.ptr);
+}
+
+pub fn loadZoomOverrides(self: anytype) void {
+    var out_len: usize = 0;
+    const ptr = settingGetStorage(ZOOM_STORAGE_KEY, &out_len) orelse return;
+    defer freeStorageBuffer(ptr, out_len);
+    if (out_len == 0) return;
+    _ = self.zoom_store.deserialize(ptr[0..out_len]);
+}
+
+pub fn savePermissions(self: anytype) void {
+    var buf_z: [8192:0]u8 = undefined;
+    const serialized = self.permission_store.serialize(buf_z[0..buf_z.len]);
+    buf_z[serialized.len] = 0;
+    const value: [:0]const u8 = buf_z[0..serialized.len :0];
+    _ = settingSetStorage(PERMISSIONS_STORAGE_KEY, value.ptr);
+}
+
+pub fn loadPermissions(self: anytype) void {
+    var out_len: usize = 0;
+    const ptr = settingGetStorage(PERMISSIONS_STORAGE_KEY, &out_len) orelse return;
+    defer freeStorageBuffer(ptr, out_len);
+    if (out_len == 0) return;
+    _ = self.permission_store.deserialize(ptr[0..out_len]);
+}
+
+test "zoom overrides save and load round-trip" {
+    const session = @import("session.zig");
+    storage_ffi.resetMockTier1Storage();
+    defer storage_ffi.resetMockTier1Storage();
+
+    const DummyState = struct {
+        zoom_store: session.ZoomStore = .{},
+    };
+
+    var src = DummyState{};
+    src.zoom_store.setZoom("https://a.example/page", 1.25);
+    src.zoom_store.setZoom("https://b.example/path", 0.8);
+    saveZoomOverrides(&src);
+
+    var dst = DummyState{};
+    loadZoomOverrides(&dst);
+    try std.testing.expectEqual(@as(usize, 2), dst.zoom_store.count());
+    try std.testing.expectApproxEqAbs(@as(f32, 1.25), dst.zoom_store.getZoom("https://a.example/other"), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), dst.zoom_store.getZoom("https://b.example/"), 0.01);
+}
+
+test "site permissions save and load round-trip" {
+    const permissions = @import("../wpe/permissions.zig");
+    storage_ffi.resetMockTier1Storage();
+    defer storage_ffi.resetMockTier1Storage();
+
+    const DummyState = struct {
+        permission_store: permissions.PermissionStore = .{},
+    };
+
+    var src = DummyState{};
+    try std.testing.expect(src.permission_store.set("https://a.example", .camera, .allow));
+    try std.testing.expect(src.permission_store.set("https://b.example", .microphone, .deny));
+    savePermissions(&src);
+
+    var dst = DummyState{};
+    loadPermissions(&dst);
+    try std.testing.expectEqual(@as(usize, 2), dst.permission_store.count());
+    try std.testing.expectEqual(permissions.PermissionDecision.allow, dst.permission_store.lookup("https://a.example", .camera));
+    try std.testing.expectEqual(permissions.PermissionDecision.deny, dst.permission_store.lookup("https://b.example", .microphone));
+    try std.testing.expectEqual(permissions.PermissionDecision.prompt, dst.permission_store.lookup("https://a.example", .geolocation));
+}

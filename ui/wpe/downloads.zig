@@ -4,6 +4,7 @@
 //! sanitizing suggested filenames and deduplicating destination paths.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zrt = @import("zrt");
 const symbols = @import("symbols.zig");
 const pdf_scheme = @import("pdf_scheme.zig");
@@ -12,8 +13,181 @@ const GError = symbols.GError;
 
 pub const InlinePdfReadyCallback = *const fn (tab_id: u32, viewer_url: [:0]const u8) void;
 
+pub const MAX_ACTIVE_DOWNLOADS: usize = 64;
+const MAX_OPEN_PATH_LEN: usize = 4096;
+
+pub var test_cancel_download_count: u32 = 0;
+pub var test_open_download_count: u32 = 0;
+pub var test_show_folder_count: u32 = 0;
+
 var bound_syms: ?*const WpeSymbols = null;
 var inline_pdf_ready_callback: ?InlinePdfReadyCallback = null;
+
+const ActiveDownloadLock = struct {
+    locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    fn lock(self: *ActiveDownloadLock) void {
+        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+    fn unlock(self: *ActiveDownloadLock) void {
+        self.locked.store(false, .release);
+    }
+};
+
+const ActiveDownloadEntry = struct {
+    in_use: bool = false,
+    id: u32 = 0,
+    dl_ptr: ?*anyopaque = null,
+};
+
+var active_downloads_lock: ActiveDownloadLock = .{};
+var active_downloads: [MAX_ACTIVE_DOWNLOADS]ActiveDownloadEntry = @splat(.{});
+
+fn trackActiveDownload(download_id: u32, dl_ptr: ?*anyopaque) void {
+    const ptr = dl_ptr orelse return;
+    active_downloads_lock.lock();
+    defer active_downloads_lock.unlock();
+
+    for (&active_downloads) |*entry| {
+        if (entry.in_use and entry.id == download_id) {
+            entry.dl_ptr = ptr;
+            return;
+        }
+    }
+    for (&active_downloads) |*entry| {
+        if (!entry.in_use) {
+            entry.* = .{
+                .in_use = true,
+                .id = download_id,
+                .dl_ptr = ptr,
+            };
+            return;
+        }
+    }
+}
+
+fn untrackActiveDownload(download_id: u32) void {
+    active_downloads_lock.lock();
+    defer active_downloads_lock.unlock();
+
+    for (&active_downloads) |*entry| {
+        if (entry.in_use and entry.id == download_id) {
+            entry.* = .{};
+            return;
+        }
+    }
+}
+
+fn lookupActiveDownload(download_id: u32) ?*anyopaque {
+    active_downloads_lock.lock();
+    defer active_downloads_lock.unlock();
+
+    for (&active_downloads) |*entry| {
+        if (entry.in_use and entry.id == download_id) {
+            return entry.dl_ptr;
+        }
+    }
+    return null;
+}
+
+/// Cancel an active WebKit download by its tracked `download_id`.
+/// Returns `true` if an active download entry was found and cancel was dispatched.
+pub fn cancelDownload(download_id: u32) bool {
+    const dl = lookupActiveDownload(download_id) orelse return false;
+    test_cancel_download_count += 1;
+    if (bound_syms) |syms| {
+        if (syms.webkit_download_cancel) |cancel_fn| {
+            cancel_fn(dl);
+        }
+    }
+    return true;
+}
+
+fn isValidOpenPath(path: []const u8) bool {
+    if (path.len == 0 or path.len >= MAX_OPEN_PATH_LEN) return false;
+    for (path) |ch| {
+        if (ch < 0x20 or ch == 0x7f) return false;
+    }
+    return true;
+}
+
+fn parentDirectory(path: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| {
+        if (slash == 0) return "/";
+        return path[0..slash];
+    }
+    return path;
+}
+
+fn spawnXdgOpenDetached(target: []const u8) bool {
+    if (builtin.os.tag != .linux) return false;
+
+    var target_z: [MAX_OPEN_PATH_LEN]u8 = undefined;
+    if (target.len == 0 or target.len >= target_z.len) return false;
+    @memcpy(target_z[0..target.len], target);
+    target_z[target.len] = 0;
+
+    const c_open = struct {
+        extern "c" fn fork() c_int;
+        extern "c" fn open(pathname: [*:0]const u8, flags: c_int) c_int;
+        extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
+        extern "c" fn close(fd: c_int) c_int;
+        extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+        extern "c" fn _exit(status: c_int) noreturn;
+        extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
+    };
+
+    const O_RDWR: c_int = 2;
+    const O_CLOEXEC: c_int = 0o2000000;
+
+    const pid = c_open.fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        // Double-fork so xdg-open runs detached without blocking UI or leaving zombies.
+        const gpid = c_open.fork();
+        if (gpid < 0) c_open._exit(127);
+        if (gpid > 0) c_open._exit(0);
+
+        const devnull = c_open.open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (devnull >= 0) {
+            _ = c_open.dup2(devnull, 0);
+            _ = c_open.dup2(devnull, 1);
+            _ = c_open.dup2(devnull, 2);
+            if (devnull > 2) _ = c_open.close(devnull);
+        }
+
+        const argv = [_:null]?[*:0]const u8{
+            "xdg-open",
+            @ptrCast(&target_z),
+            null,
+        };
+        _ = c_open.execvp("xdg-open", &argv);
+        c_open._exit(127);
+    }
+
+    var status: c_int = 0;
+    _ = c_open.waitpid(pid, &status, 0);
+    return true;
+}
+
+/// Open a downloaded file using `xdg-open` (detached) after validating the path.
+pub fn openDownloadFile(path: []const u8) bool {
+    if (!isValidOpenPath(path)) return false;
+    test_open_download_count += 1;
+    if (builtin.is_test) return true;
+    return spawnXdgOpenDetached(path);
+}
+
+/// Show a downloaded file's containing directory using `xdg-open` (detached).
+/// Falls back to `path` itself when no `/` separator is present.
+pub fn showDownloadInFolder(path: []const u8) bool {
+    if (!isValidOpenPath(path)) return false;
+    const dir = parentDirectory(path);
+    test_show_folder_count += 1;
+    if (builtin.is_test) return true;
+    return spawnXdgOpenDetached(dir);
+}
 
 pub fn bindSymbols(s: ?*const WpeSymbols) void {
     bound_syms = s;
@@ -216,6 +390,7 @@ fn onDownloadFinished(
 ) callconv(.c) void {
     const syms = bound_syms orelse return;
     const dl = download orelse return;
+    untrackActiveDownload(@truncate(@intFromPtr(dl)));
     var pdf_url_buf: [1024]u8 = undefined;
     if (pdf_scheme.finishInlinePdfDownload(@intFromPtr(dl), &pdf_url_buf)) |ready| {
         if (inline_pdf_ready_callback) |cb| {
@@ -243,6 +418,7 @@ fn onDownloadFailed(
 ) callconv(.c) void {
     const syms = bound_syms orelse return;
     const dl = download orelse return;
+    untrackActiveDownload(@truncate(@intFromPtr(dl)));
     if (pdf_scheme.failInlinePdfDownload(@intFromPtr(dl))) return;
     const err_msg = if (gerror) |ge| if (ge.message) |m| std.mem.span(m) else "Unknown error" else "Unknown error";
     std.debug.print("[ZAWRA-DOWNLOAD] Download failed: {s}\n", .{err_msg});
@@ -266,6 +442,7 @@ pub fn onDownloadStarted(
 ) callconv(.c) void {
     const syms = bound_syms orelse return;
     const dl = download orelse return;
+    trackActiveDownload(@truncate(@intFromPtr(dl)), dl);
     if (syms.g_signal_connect_data) |connect_sig| {
         _ = connect_sig(dl, "decide-destination", @ptrCast(&onDownloadDecideDestination), null, null, 0);
         _ = connect_sig(dl, "received-data", @ptrCast(&onDownloadReceivedData), null, null, 0);
@@ -292,4 +469,73 @@ test "sanitizeFilename strips path separators and traversal" {
     try std.testing.expectEqualStrings("archive.tar.gz", sanitizeFilename("/tmp/dir/archive.tar.gz", &buf));
     try std.testing.expectEqualStrings("download", sanitizeFilename("../../..", &buf));
     try std.testing.expectEqualStrings("download", sanitizeFilename("", &buf));
+}
+
+test "openDownloadFile and showDownloadInFolder validate paths and update counters" {
+    test_open_download_count = 0;
+    test_show_folder_count = 0;
+
+    // Valid paths
+    try std.testing.expect(openDownloadFile("/home/user/Downloads/report.pdf"));
+    try std.testing.expectEqual(@as(u32, 1), test_open_download_count);
+
+    try std.testing.expect(showDownloadInFolder("/home/user/Downloads/report.pdf"));
+    try std.testing.expectEqual(@as(u32, 1), test_show_folder_count);
+
+    // Fallback when no '/' is present
+    try std.testing.expect(showDownloadInFolder("report.pdf"));
+    try std.testing.expectEqual(@as(u32, 2), test_show_folder_count);
+
+    // Parent directory helper checks
+    try std.testing.expectEqualStrings("/home/user/Downloads", parentDirectory("/home/user/Downloads/report.pdf"));
+    try std.testing.expectEqualStrings("/", parentDirectory("/report.pdf"));
+    try std.testing.expectEqualStrings("report.pdf", parentDirectory("report.pdf"));
+
+    // Empty and control-byte rejection
+    try std.testing.expect(!openDownloadFile(""));
+    try std.testing.expect(!openDownloadFile("/tmp/bad\nfile.pdf"));
+    try std.testing.expect(!openDownloadFile("/tmp/bad\x00file.pdf"));
+    try std.testing.expect(!openDownloadFile("/tmp/bad\x7ffile.pdf"));
+    try std.testing.expectEqual(@as(u32, 1), test_open_download_count);
+
+    try std.testing.expect(!showDownloadInFolder(""));
+    try std.testing.expect(!showDownloadInFolder("/tmp/bad\rfile.pdf"));
+    try std.testing.expect(!showDownloadInFolder("/tmp/bad\tfile.pdf"));
+    try std.testing.expectEqual(@as(u32, 2), test_show_folder_count);
+}
+
+test "cancelDownload dispatches webkit_download_cancel and tracks active downloads" {
+    const Hooks = struct {
+        var cancel_calls: u32 = 0;
+        var last_ptr: ?*anyopaque = null;
+        fn onCancel(ptr: ?*anyopaque) callconv(.c) void {
+            cancel_calls += 1;
+            last_ptr = ptr;
+        }
+    };
+
+    var mock_syms: WpeSymbols = .{
+        .webkit_download_cancel = Hooks.onCancel,
+    };
+    bindSymbols(&mock_syms);
+    defer bindSymbols(null);
+
+    test_cancel_download_count = 0;
+    try std.testing.expect(!cancelDownload(999));
+    try std.testing.expectEqual(@as(u32, 0), test_cancel_download_count);
+
+    var dummy_dl: u8 = 0;
+    const dl_ptr: ?*anyopaque = @ptrCast(&dummy_dl);
+    const dl_id: u32 = 42;
+    trackActiveDownload(dl_id, dl_ptr);
+    defer untrackActiveDownload(dl_id);
+
+    try std.testing.expect(cancelDownload(dl_id));
+    try std.testing.expectEqual(@as(u32, 1), test_cancel_download_count);
+    try std.testing.expectEqual(@as(u32, 1), Hooks.cancel_calls);
+    try std.testing.expectEqual(dl_ptr, Hooks.last_ptr);
+
+    untrackActiveDownload(dl_id);
+    try std.testing.expect(!cancelDownload(dl_id));
+    try std.testing.expectEqual(@as(u32, 1), test_cancel_download_count);
 }

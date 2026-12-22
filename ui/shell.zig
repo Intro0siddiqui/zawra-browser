@@ -147,7 +147,11 @@ fn onPointerEvent(event_type: u32, x: f32, y: f32, button: u32, state: u32) call
                 wpe.sendPointer(event_type, local_x, local_y, button, state);
             } else {
                 pointer_captured_by_web = false;
-                shell.handleMouseDown(x, y);
+                if (button == 274) {
+                    shell.handleMiddleClick(x, y);
+                } else {
+                    shell.handleMouseDown(x, y);
+                }
                 if (shell.focus != .none) {
                     wpe.setFocus(false);
                 }
@@ -323,9 +327,9 @@ fn onWpeAuthPrompt(tab_id: u32, host: []const u8, realm: []const u8, port: u16, 
     }
 }
 
-fn onWpeTlsError(tab_id: u32, host: []const u8, uri: []const u8, tls_errors: u32) void {
+fn onWpeTlsError(tab_id: u32, host: []const u8, uri: []const u8, tls_errors: u32, cert_ptr: ?*anyopaque) void {
     if (global_shell_state) |shell| {
-        shell.beginTlsErrorPrompt(tab_id, host, uri, tls_errors);
+        shell.beginTlsErrorPromptWithCert(tab_id, host, uri, tls_errors, cert_ptr);
     }
 }
 

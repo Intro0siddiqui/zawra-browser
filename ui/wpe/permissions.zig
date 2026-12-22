@@ -48,6 +48,18 @@ pub const PermissionKind = enum {
     }
 };
 
+/// Classify a WebKit permission request GType name into a `PermissionKind`.
+/// Defaults to `.geolocation` for unknown or unrecognized type names.
+pub fn classifyPermissionTypeName(type_name: []const u8) PermissionKind {
+    if (std.mem.eql(u8, type_name, "WebKitGeolocationPermissionRequest")) return .geolocation;
+    if (std.mem.eql(u8, type_name, "WebKitNotificationPermissionRequest")) return .notifications;
+    if (std.mem.eql(u8, type_name, "WebKitUserMediaPermissionRequest")) return .camera;
+    if (std.mem.eql(u8, type_name, "WebKitClipboardPermissionRequest")) return .clipboard;
+    if (std.mem.eql(u8, type_name, "WebKitMediaKeySystemPermissionRequest")) return .media_key_system;
+    if (std.mem.eql(u8, type_name, "WebKitDeviceInfoPermissionRequest")) return .device_info;
+    return .geolocation;
+}
+
 pub const PermissionDecision = enum {
     prompt,
     allow,
@@ -387,6 +399,7 @@ pub const PendingTlsError = struct {
     uri_len: usize = 0,
     uri: [MAX_URI_LEN]u8 = @splat(0),
     tls_errors: u32 = 0,
+    certificate_ptr: ?*anyopaque = null,
 
     pub fn hostSlice(self: *const PendingTlsError) []const u8 {
         return self.host[0..@min(self.host_len, self.host.len)];
@@ -396,12 +409,13 @@ pub const PendingTlsError = struct {
         return self.uri[0..@min(self.uri_len, self.uri.len)];
     }
 
-    pub fn begin(
+    pub fn beginWithCert(
         self: *PendingTlsError,
         tab_id: u32,
         host: []const u8,
         uri: []const u8,
         tls_errors: u32,
+        cert_ptr: ?*anyopaque,
     ) void {
         self.* = .{};
         self.in_use = true;
@@ -409,12 +423,31 @@ pub const PendingTlsError = struct {
         self.host_len = copyBounded(&self.host, host);
         self.uri_len = copyBounded(&self.uri, uri);
         self.tls_errors = tls_errors;
+        self.certificate_ptr = cert_ptr;
+    }
+
+    pub fn begin(
+        self: *PendingTlsError,
+        tab_id: u32,
+        host: []const u8,
+        uri: []const u8,
+        tls_errors: u32,
+    ) void {
+        self.beginWithCert(tab_id, host, uri, tls_errors, null);
+    }
+
+    pub fn resolveWithUnref(self: *PendingTlsError, unref_fn: ?UnrefFn) bool {
+        if (!self.in_use) return false;
+        const cert = self.certificate_ptr;
+        self.* = .{};
+        if (cert) |ptr| {
+            if (unref_fn) |unref| unref(ptr);
+        }
+        return true;
     }
 
     pub fn resolve(self: *PendingTlsError) bool {
-        if (!self.in_use) return false;
-        self.* = .{};
-        return true;
+        return self.resolveWithUnref(null);
     }
 
     pub fn cancel(self: *PendingTlsError) bool {
@@ -566,4 +599,53 @@ test "permissions: pending permission, auth, and TLS lifecycle" {
     try std.testing.expectEqual(@as(u32, 0x02), tls.tls_errors);
     try std.testing.expect(tls.cancel());
     try std.testing.expect(!tls.in_use);
+}
+
+test "permissions: classifyPermissionTypeName maps known GType names and defaults unknown" {
+    try std.testing.expectEqual(PermissionKind.geolocation, classifyPermissionTypeName("WebKitGeolocationPermissionRequest"));
+    try std.testing.expectEqual(PermissionKind.notifications, classifyPermissionTypeName("WebKitNotificationPermissionRequest"));
+    try std.testing.expectEqual(PermissionKind.camera, classifyPermissionTypeName("WebKitUserMediaPermissionRequest"));
+    try std.testing.expectEqual(PermissionKind.clipboard, classifyPermissionTypeName("WebKitClipboardPermissionRequest"));
+    try std.testing.expectEqual(PermissionKind.media_key_system, classifyPermissionTypeName("WebKitMediaKeySystemPermissionRequest"));
+    try std.testing.expectEqual(PermissionKind.device_info, classifyPermissionTypeName("WebKitDeviceInfoPermissionRequest"));
+    try std.testing.expectEqual(PermissionKind.geolocation, classifyPermissionTypeName("WebKitUnknownPermissionRequest"));
+    try std.testing.expectEqual(PermissionKind.geolocation, classifyPermissionTypeName(""));
+}
+
+test "permissions: PendingTlsError beginWithCert and resolveWithUnref" {
+    const Hooks = struct {
+        var unref_calls: usize = 0;
+        var last_ptr: ?*anyopaque = null;
+        fn onUnref(ptr: ?*anyopaque) callconv(.c) void {
+            unref_calls += 1;
+            last_ptr = ptr;
+        }
+    };
+
+    var dummy_cert: u8 = 0;
+    const cert_ptr: ?*anyopaque = @ptrCast(&dummy_cert);
+
+    var tls: PendingTlsError = .{};
+    try std.testing.expect(!tls.resolveWithUnref(Hooks.onUnref));
+    try std.testing.expectEqual(@as(usize, 0), Hooks.unref_calls);
+
+    tls.beginWithCert(9, "selfsigned.example", "https://selfsigned.example/", 0x01, cert_ptr);
+    try std.testing.expect(tls.in_use);
+    try std.testing.expectEqual(@as(u32, 9), tls.tab_id);
+    try std.testing.expectEqualStrings("selfsigned.example", tls.hostSlice());
+    try std.testing.expectEqualStrings("https://selfsigned.example/", tls.uriSlice());
+    try std.testing.expectEqual(@as(u32, 0x01), tls.tls_errors);
+    try std.testing.expectEqual(cert_ptr, tls.certificate_ptr);
+
+    try std.testing.expect(tls.resolveWithUnref(Hooks.onUnref));
+    try std.testing.expect(!tls.in_use);
+    try std.testing.expectEqual(@as(?*anyopaque, null), tls.certificate_ptr);
+    try std.testing.expectEqual(@as(usize, 1), Hooks.unref_calls);
+    try std.testing.expectEqual(cert_ptr, Hooks.last_ptr);
+
+    // begin() delegates with null cert_ptr and does not invoke unref
+    tls.begin(10, "expired2.example", "https://expired2.example/", 0x02);
+    try std.testing.expectEqual(@as(?*anyopaque, null), tls.certificate_ptr);
+    try std.testing.expect(tls.resolveWithUnref(Hooks.onUnref));
+    try std.testing.expectEqual(@as(usize, 1), Hooks.unref_calls);
 }

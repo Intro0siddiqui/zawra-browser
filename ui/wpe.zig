@@ -40,6 +40,9 @@ pub const DownloadEvent = downloads.DownloadEvent;
 pub const DownloadCallback = downloads.DownloadCallback;
 pub const setDownloadCallback = downloads.setDownloadCallback;
 pub const sanitizeFilename = downloads.sanitizeFilename;
+pub const cancelDownload = downloads.cancelDownload;
+pub const openDownloadFile = downloads.openDownloadFile;
+pub const showDownloadInFolder = downloads.showDownloadInFolder;
 pub const sieveIsDomainEnabled = sieve_ffi.sieveIsDomainEnabled;
 pub const sieveSetDomainEnabled = sieve_ffi.sieveSetDomainEnabled;
 pub const hasWebProcessCrashed = crash.hasWebProcessCrashed;
@@ -382,6 +385,7 @@ pub const TlsErrorCallback = *const fn (
     host: []const u8,
     uri: []const u8,
     tls_errors: u32,
+    cert_ptr: ?*anyopaque,
 ) void;
 var tls_error_callback: ?TlsErrorCallback = null;
 
@@ -480,7 +484,13 @@ fn onPermissionRequest(
                     if (get_uri(v)) |u| origin = session_state.extractOrigin(std.mem.span(u));
                 }
             }
-            cb(decodeTabId(user_data), .geolocation, origin, req);
+            var kind: permissions.PermissionKind = .geolocation;
+            if (syms.g_type_name_from_instance) |get_type_name| {
+                if (get_type_name(req)) |c_name| {
+                    kind = permissions.classifyPermissionTypeName(std.mem.span(c_name));
+                }
+            }
+            cb(decodeTabId(user_data), kind, origin, req);
             return 1;
         }
     }
@@ -494,15 +504,50 @@ fn onPermissionRequest(
 fn onLoadFailedWithTlsErrors(
     _: ?*anyopaque,
     failing_uri: ?[*:0]const u8,
-    _: ?*anyopaque,
+    certificate: ?*anyopaque,
     tls_errors: c_uint,
     user_data: ?*anyopaque,
 ) callconv(.c) c_int {
     const cb = tls_error_callback orelse return 0;
     const uri = if (failing_uri) |u| std.mem.span(u) else "";
     const origin = session_state.extractOrigin(uri);
-    cb(decodeTabId(user_data), origin, uri, @intCast(tls_errors));
+    const host_port = if (std.mem.indexOf(u8, origin, "://")) |sep| origin[sep + 3 ..] else origin;
+    const host = if (std.mem.lastIndexOfScalar(u8, host_port, ':')) |colon| blk: {
+        break :blk if (std.mem.indexOfScalar(u8, host_port, ']') == null) host_port[0..colon] else host_port;
+    } else host_port;
+    var cert_ref: ?*anyopaque = null;
+    if (certificate) |cert| {
+        if (syms.g_object_ref) |ref_fn| {
+            cert_ref = ref_fn(cert);
+        }
+    }
+    cb(decodeTabId(user_data), if (host.len > 0) host else session_state.extractOrigin(uri), uri, @intCast(tls_errors), cert_ref);
     return 1;
+}
+
+pub var test_tls_allow_count: u32 = 0;
+pub var test_mute_toggle_count: u32 = 0;
+
+pub fn allowTlsCertificateForHost(host: []const u8, cert_ptr: ?*anyopaque) bool {
+    if (host.len == 0) return false;
+    test_tls_allow_count += 1;
+    if (builtin.is_test) return true;
+    const cert = cert_ptr orelse return false;
+    const ns = network_session orelse return false;
+    const allow_fn = syms.webkit_network_session_allow_tls_certificate_for_host orelse return false;
+    const host_z = dupeZ(std.heap.c_allocator, host) catch return false;
+    defer std.heap.c_allocator.free(host_z);
+    allow_fn(ns, cert, host_z.ptr);
+    return true;
+}
+
+pub fn setTabMuted(tab_id: u32, muted: bool) void {
+    test_mute_toggle_count += 1;
+    const tv = findTabView(tab_id) orelse return;
+    const wv = tv.web_view orelse return;
+    if (syms.webkit_web_view_set_is_muted) |set_muted| {
+        set_muted(wv, if (muted) 1 else 0);
+    }
 }
 
 fn onAuthenticate(

@@ -23,6 +23,9 @@ pub const TabItem = struct {
     hovered: bool = false,
     close_hovered: bool = false,
     has_favicon: bool = false,
+    is_pinned: bool = false,
+    is_muted: bool = false,
+    is_playing_audio: bool = false,
     favicon_gen: u32 = 0,
     favicon_rgba: [32 * 32 * 4]u8 = @splat(0),
 
@@ -233,4 +236,236 @@ pub fn setWindowSize(self: anytype, width: u32, height: u32) void {
     self.window_height = height;
     self.ui_dirty = true;
     self.recomputeLayout();
+}
+
+pub fn toggleTabMute(self: anytype, index: usize) bool {
+    if (index >= self.tabs.items.len) return false;
+    self.tabs.items[index].is_muted = !self.tabs.items[index].is_muted;
+    self.ui_dirty = true;
+    return self.tabs.items[index].is_muted;
+}
+
+pub fn toggleTabPin(self: anytype, index: usize) usize {
+    if (index >= self.tabs.items.len) return index;
+    const tab = self.tabs.items[index];
+    const new_pinned = !tab.is_pinned;
+
+    // Count other pinned tabs so pinned tabs stay grouped at the front:
+    // - pinning places the tab right after existing pinned tabs
+    // - unpinning places the tab right after remaining pinned tabs
+    var target: usize = 0;
+    for (self.tabs.items, 0..) |item, i| {
+        if (i != index and item.is_pinned) {
+            target += 1;
+        }
+    }
+
+    var moved = tab;
+    moved.is_pinned = new_pinned;
+
+    if (target < index) {
+        var i = index;
+        while (i > target) : (i -= 1) {
+            self.tabs.items[i] = self.tabs.items[i - 1];
+        }
+    } else if (target > index) {
+        var i = index;
+        while (i < target) : (i += 1) {
+            self.tabs.items[i] = self.tabs.items[i + 1];
+        }
+    }
+    self.tabs.items[target] = moved;
+
+    self.ui_dirty = true;
+    self.recomputeLayout();
+    self.saveSession();
+    return target;
+}
+
+pub fn duplicateTab(self: anytype, index: usize) !void {
+    if (index >= self.tabs.items.len) return;
+    const src = &self.tabs.items[index];
+    const is_private = src.is_private;
+
+    var url_buf: [MAX_URL_LEN]u8 = @splat(0);
+    const src_url = src.getUrl();
+    const url_len = @min(src_url.len, url_buf.len);
+    @memcpy(url_buf[0..url_len], src_url[0..url_len]);
+
+    var title_buf: [128]u8 = @splat(0);
+    const src_title = src.getTitle();
+    const title_len = @min(src_title.len, title_buf.len);
+    @memcpy(title_buf[0..title_len], src_title[0..title_len]);
+
+    try openUrlInNewTab(self, url_buf[0..url_len], is_private);
+    if (self.tabs.items.len > 0) {
+        self.tabs.items[self.tabs.items.len - 1].setTitle(title_buf[0..title_len]);
+    }
+    self.ui_dirty = true;
+}
+
+const MockTabState = struct {
+    allocator: std.mem.Allocator,
+    tabs: std.ArrayList(TabItem),
+    next_tab_id: u32 = 1,
+    ui_dirty: bool = false,
+    layout_count: usize = 0,
+    save_count: usize = 0,
+    last_nav_len: usize = 0,
+    last_nav_buf: [MAX_URL_LEN]u8 = @splat(0),
+    focus: enum { none, search_hud } = .none,
+    history_open: bool = false,
+    layout: struct {
+        viewport_rect: struct { x: f32, y: f32, w: f32, h: f32 } = .{ .x = 0, .y = 0, .w = 800, .h = 600 },
+    } = .{},
+    omnibar: struct {
+        buf: [MAX_URL_LEN]u8 = @splat(0),
+        len: usize = 0,
+        pub fn setText(o: *@This(), text: []const u8) void {
+            const n = @min(text.len, o.buf.len);
+            @memcpy(o.buf[0..n], text[0..n]);
+            o.len = n;
+        }
+    } = .{},
+    closed_tabs: struct {
+        count: usize = 0,
+        pub fn push(c: *@This(), _: []const u8, _: []const u8) void {
+            c.count += 1;
+        }
+    } = .{},
+
+    fn init(allocator: std.mem.Allocator) MockTabState {
+        return .{
+            .allocator = allocator,
+            .tabs = .empty,
+        };
+    }
+
+    fn deinit(s: *MockTabState) void {
+        s.tabs.deinit(s.allocator);
+    }
+
+    pub fn recomputeLayout(s: *MockTabState) void {
+        s.layout_count += 1;
+    }
+
+    pub fn saveSession(s: *MockTabState) void {
+        s.save_count += 1;
+    }
+
+    pub fn navigateToUrl(s: *MockTabState, url: []const u8) void {
+        const n = @min(url.len, s.last_nav_buf.len);
+        @memcpy(s.last_nav_buf[0..n], url[0..n]);
+        s.last_nav_len = n;
+        if (s.tabs.items.len > 0) {
+            s.tabs.items[s.tabs.items.len - 1].setUrl(url);
+        }
+    }
+
+    pub fn loadRecentHistory(_: *MockTabState) void {}
+    pub fn loadBookmarks(_: *MockTabState) void {}
+    pub fn refreshSettingsState(_: *MockTabState) void {}
+    pub fn recordLastWebDomain(_: *MockTabState, _: []const u8) void {}
+    pub fn applySavedZoomForUrl(_: *MockTabState, _: []const u8) void {}
+    pub fn syncNavState(_: *MockTabState) void {}
+    pub fn refreshBookmarkStatus(_: *MockTabState) void {}
+};
+
+test "TabItem ergonomics defaults" {
+    const tab = TabItem{ .id = 42 };
+    try std.testing.expect(!tab.is_pinned);
+    try std.testing.expect(!tab.is_muted);
+    try std.testing.expect(!tab.is_playing_audio);
+}
+
+test "toggleTabMute flips state and bounds-checks" {
+    var st = MockTabState.init(std.testing.allocator);
+    defer st.deinit();
+
+    // Out-of-bounds on empty list
+    try std.testing.expect(!toggleTabMute(&st, 0));
+    try std.testing.expect(!st.ui_dirty);
+
+    try st.tabs.append(st.allocator, .{ .id = 1 });
+    try std.testing.expect(toggleTabMute(&st, 0));
+    try std.testing.expect(st.tabs.items[0].is_muted);
+    try std.testing.expect(st.ui_dirty);
+
+    st.ui_dirty = false;
+    try std.testing.expect(!toggleTabMute(&st, 0));
+    try std.testing.expect(!st.tabs.items[0].is_muted);
+    try std.testing.expect(st.ui_dirty);
+
+    // Out-of-bounds past end
+    st.ui_dirty = false;
+    try std.testing.expect(!toggleTabMute(&st, 5));
+    try std.testing.expect(!st.ui_dirty);
+}
+
+test "toggleTabPin groups pinned tabs at front and unpins cleanly" {
+    var st = MockTabState.init(std.testing.allocator);
+    defer st.deinit();
+
+    // Out-of-bounds returns original index
+    try std.testing.expectEqual(@as(usize, 3), toggleTabPin(&st, 3));
+
+    try st.tabs.append(st.allocator, .{ .id = 10 });
+    try st.tabs.append(st.allocator, .{ .id = 20 });
+    try st.tabs.append(st.allocator, .{ .id = 30 });
+    try st.tabs.append(st.allocator, .{ .id = 40 });
+
+    // Pin tab 30 (index 2) -> moves to index 0
+    try std.testing.expectEqual(@as(usize, 0), toggleTabPin(&st, 2));
+    try std.testing.expectEqual(@as(u32, 30), st.tabs.items[0].id);
+    try std.testing.expect(st.tabs.items[0].is_pinned);
+    try std.testing.expectEqual(@as(u32, 10), st.tabs.items[1].id);
+    try std.testing.expectEqual(@as(u32, 20), st.tabs.items[2].id);
+    try std.testing.expectEqual(@as(u32, 40), st.tabs.items[3].id);
+    try std.testing.expect(st.ui_dirty);
+    try std.testing.expectEqual(@as(usize, 1), st.layout_count);
+    try std.testing.expectEqual(@as(usize, 1), st.save_count);
+
+    // Pin tab 40 (index 3) -> moves to index 1 (right after pinned tab 30)
+    try std.testing.expectEqual(@as(usize, 1), toggleTabPin(&st, 3));
+    try std.testing.expectEqual(@as(u32, 30), st.tabs.items[0].id);
+    try std.testing.expectEqual(@as(u32, 40), st.tabs.items[1].id);
+    try std.testing.expect(st.tabs.items[1].is_pinned);
+    try std.testing.expectEqual(@as(u32, 10), st.tabs.items[2].id);
+    try std.testing.expectEqual(@as(u32, 20), st.tabs.items[3].id);
+
+    // Unpin tab 30 (index 0) -> moves to index 1 (right after remaining pinned tab 40)
+    try std.testing.expectEqual(@as(usize, 1), toggleTabPin(&st, 0));
+    try std.testing.expectEqual(@as(u32, 40), st.tabs.items[0].id);
+    try std.testing.expect(st.tabs.items[0].is_pinned);
+    try std.testing.expectEqual(@as(u32, 30), st.tabs.items[1].id);
+    try std.testing.expect(!st.tabs.items[1].is_pinned);
+    try std.testing.expectEqual(@as(u32, 10), st.tabs.items[2].id);
+    try std.testing.expectEqual(@as(u32, 20), st.tabs.items[3].id);
+
+    // Closing a pinned tab still works cleanly
+    try closeTab(&st, 0);
+    try std.testing.expectEqual(@as(usize, 3), st.tabs.items.len);
+    try std.testing.expectEqual(@as(u32, 30), st.tabs.items[0].id);
+}
+
+test "duplicateTab copies url, title, and privacy state" {
+    var st = MockTabState.init(std.testing.allocator);
+    defer st.deinit();
+
+    // Out-of-bounds is a no-op
+    try duplicateTab(&st, 0);
+    try std.testing.expectEqual(@as(usize, 0), st.tabs.items.len);
+
+    var src = TabItem{ .id = 1, .is_private = true };
+    src.setUrl("https://example.com/page");
+    src.setTitle("Example Page");
+    try st.tabs.append(st.allocator, src);
+
+    st.ui_dirty = false;
+    try duplicateTab(&st, 0);
+    try std.testing.expectEqual(@as(usize, 2), st.tabs.items.len);
+    try std.testing.expectEqualStrings("https://example.com/page", st.tabs.items[1].getUrl());
+    try std.testing.expectEqualStrings("Example Page", st.tabs.items[1].getTitle());
+    try std.testing.expect(st.tabs.items[1].is_private);
+    try std.testing.expect(st.ui_dirty);
 }

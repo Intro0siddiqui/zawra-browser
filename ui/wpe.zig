@@ -1985,6 +1985,127 @@ pub var test_zoom_in_count: u32 = 0;
 pub var test_zoom_out_count: u32 = 0;
 pub var test_zoom_reset_count: u32 = 0;
 
+pub var test_download_uri_count: u32 = 0;
+pub var test_last_download_uri_buf: [1024]u8 = @splat(0);
+pub var test_last_download_uri_len: usize = 0;
+pub var test_copy_selection_count: u32 = 0;
+pub var test_clipboard_copy_count: u32 = 0;
+pub var test_last_clipboard_buf: [1024]u8 = @splat(0);
+pub var test_last_clipboard_len: usize = 0;
+pub var test_inspector_open_count: u32 = 0;
+
+pub fn getTestLastDownloadUri() []const u8 {
+    return test_last_download_uri_buf[0..test_last_download_uri_len];
+}
+
+pub fn getTestLastClipboard() []const u8 {
+    return test_last_clipboard_buf[0..test_last_clipboard_len];
+}
+
+fn hasControlBytes(s: []const u8) bool {
+    for (s) |c| {
+        if (c < 0x20 or c == 0x7f) return true;
+    }
+    return false;
+}
+
+pub fn downloadUri(uri: []const u8) bool {
+    if (uri.len == 0 or hasControlBytes(uri)) return false;
+    test_download_uri_count += 1;
+    const n = @min(uri.len, test_last_download_uri_buf.len);
+    @memcpy(test_last_download_uri_buf[0..n], uri[0..n]);
+    test_last_download_uri_len = n;
+
+    const view = activeWebViewPtr() orelse return builtin.is_test;
+    const dl_fn = syms.webkit_web_view_download_uri orelse return false;
+    const uri_z = dupeZ(std.heap.c_allocator, uri) catch return false;
+    defer std.heap.c_allocator.free(uri_z);
+    if (dl_fn(view, uri_z.ptr)) |dl| {
+        unrefGObject(dl);
+        return true;
+    }
+    return false;
+}
+
+pub fn copySelection() void {
+    test_copy_selection_count += 1;
+    const view = activeWebViewPtr() orelse return;
+    if (syms.webkit_web_view_execute_editing_command) |exec_fn| {
+        exec_fn(view, "Copy");
+    }
+}
+
+pub fn copyTextToClipboard(text: []const u8) bool {
+    if (text.len == 0) return false;
+    test_clipboard_copy_count += 1;
+    const n = @min(text.len, test_last_clipboard_buf.len);
+    @memcpy(test_last_clipboard_buf[0..n], text[0..n]);
+    test_last_clipboard_len = n;
+
+    if (builtin.is_test) return true;
+    if (builtin.os.tag != .linux) return false;
+
+    const c_clip = struct {
+        extern "c" fn pipe2(fds: *[2]c_int, flags: c_int) c_int;
+        extern "c" fn fork() c_int;
+        extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
+        extern "c" fn close(fd: c_int) c_int;
+        extern "c" fn write(fd: c_int, data: [*]const u8, count: usize) isize;
+        extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+        extern "c" fn _exit(status: c_int) noreturn;
+        extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
+    };
+
+    const O_CLOEXEC: c_int = 0o2000000;
+    var fds: [2]c_int = .{ -1, -1 };
+    if (c_clip.pipe2(&fds, O_CLOEXEC) != 0) return false;
+
+    const pid = c_clip.fork();
+    if (pid < 0) {
+        _ = c_clip.close(fds[0]);
+        _ = c_clip.close(fds[1]);
+        return false;
+    }
+    if (pid == 0) {
+        // Double-fork so wl-copy can stay resident serving Wayland paste requests without becoming a zombie.
+        const gpid = c_clip.fork();
+        if (gpid < 0) c_clip._exit(127);
+        if (gpid > 0) c_clip._exit(0);
+
+        _ = c_clip.close(fds[1]);
+        _ = c_clip.dup2(fds[0], 0);
+        _ = c_clip.close(fds[0]);
+
+        const wl_argv = [_:null]?[*:0]const u8{ "wl-copy", null };
+        _ = c_clip.execvp("wl-copy", &wl_argv);
+        const xclip_argv = [_:null]?[*:0]const u8{ "xclip", "-selection", "clipboard", null };
+        _ = c_clip.execvp("xclip", &xclip_argv);
+        c_clip._exit(127);
+    }
+
+    _ = c_clip.close(fds[0]);
+    var written: usize = 0;
+    while (written < text.len) {
+        const rc = c_clip.write(fds[1], text.ptr + written, text.len - written);
+        if (rc <= 0) break;
+        written += @intCast(rc);
+    }
+    _ = c_clip.close(fds[1]);
+    var status: c_int = 0;
+    _ = c_clip.waitpid(pid, &status, 0);
+    return written == text.len;
+}
+
+pub fn openInspector() void {
+    test_inspector_open_count += 1;
+    const view = activeWebViewPtr() orelse return;
+    const get_insp = syms.webkit_web_view_get_inspector orelse return;
+    const show_insp = syms.webkit_web_inspector_show orelse return;
+    if (get_insp(view)) |insp| {
+        show_insp(insp);
+    }
+}
+
 pub fn getZoomLevel() f64 {
     if (activeWebViewPtr()) |view| {
         if (syms.webkit_web_view_get_zoom_level) |get_fn| {

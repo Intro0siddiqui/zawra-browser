@@ -433,6 +433,12 @@ pub const ShellState = struct {
         if (link_len > 0) @memcpy(link_buf[0..link_len], link_slice[0..link_len]);
         const saved_link = link_buf[0..link_len];
 
+        var img_buf: [wpe.context_menu.MAX_URI_LEN]u8 = undefined;
+        const img_slice = self.context_menu.imageUri();
+        const img_len = @min(img_slice.len, img_buf.len);
+        if (img_len > 0) @memcpy(img_buf[0..img_len], img_slice[0..img_len]);
+        const saved_img = img_buf[0..img_len];
+
         self.dismissContextMenu();
 
         switch (action) {
@@ -459,7 +465,22 @@ pub const ShellState = struct {
                     }
                 }
             },
-            .copy_link, .save_image, .copy_text, .inspect => {},
+            .copy_link => {
+                if (saved_link.len > 0) {
+                    _ = wpe.copyTextToClipboard(saved_link);
+                }
+            },
+            .save_image => {
+                if (saved_img.len > 0) {
+                    _ = wpe.downloadUri(saved_img);
+                }
+            },
+            .copy_text => {
+                wpe.copySelection();
+            },
+            .inspect => {
+                wpe.openInspector();
+            },
         }
         self.ui_dirty = true;
     }
@@ -964,4 +985,34 @@ test "Context menu hit-test executes open_link_new_tab and Escape dismisses prom
     try std.testing.expect(state.hasPendingPrompt());
     state.handleKey(1, true, false);
     try std.testing.expect(!state.hasPendingPrompt());
+}
+
+test "Context menu dispatches copy_link, save_image, copy_text, and inspect" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    const clip_before = wpe.test_clipboard_copy_count;
+    const dl_before = wpe.test_download_uri_count;
+    const copy_before = wpe.test_copy_selection_count;
+    const insp_before = wpe.test_inspector_open_count;
+
+    state.openContextMenu(300.0, 200.0, "https://example.com/link", "https://example.com/pic.png", true);
+    state.executeContextAction(.copy_link);
+    try std.testing.expectEqual(clip_before + 1, wpe.test_clipboard_copy_count);
+    try std.testing.expectEqualStrings("https://example.com/link", wpe.getTestLastClipboard());
+    try std.testing.expect(!state.context_menu.open);
+
+    state.openContextMenu(300.0, 200.0, "", "https://example.com/pic.png", false);
+    state.executeContextAction(.save_image);
+    try std.testing.expectEqual(dl_before + 1, wpe.test_download_uri_count);
+    try std.testing.expectEqualStrings("https://example.com/pic.png", wpe.getTestLastDownloadUri());
+
+    state.openContextMenu(300.0, 200.0, "", "", true);
+    state.executeContextAction(.copy_text);
+    try std.testing.expectEqual(copy_before + 1, wpe.test_copy_selection_count);
+
+    state.openContextMenu(300.0, 200.0, "", "", false);
+    state.executeContextAction(.inspect);
+    try std.testing.expectEqual(insp_before + 1, wpe.test_inspector_open_count);
 }

@@ -505,7 +505,7 @@ pub const DrawList = struct {
         } else if (state.pending_auth.in_use) {
             title = if (state.pending_auth.is_proxy) "Proxy Authentication Required" else "Authentication Required";
             detail = state.pending_auth.hostSlice();
-            allow_label = "Dismiss";
+            allow_label = "Sign In";
             deny_label = "Cancel";
         } else if (state.pending_tls.in_use) {
             title = "TLS Certificate Warning";
@@ -515,7 +515,17 @@ pub const DrawList = struct {
         }
 
         self.drawText(title, pr.card_rect.x + 16.0, pr.card_rect.y + 14.0, state_mod.Color.text_white, 0.9);
-        if (detail.len > 0) {
+        if (state.pending_auth.in_use) {
+            var line_buf: [96]u8 = undefined;
+            const user_prefix = if (state.auth_input.active_field == .username) "> User: " else "  User: ";
+            const pass_prefix = if (state.auth_input.active_field == .password) "> Pass: " else "  Pass: ";
+            const user_txt = std.fmt.bufPrint(&line_buf, "{s}{s}", .{ user_prefix, widgets.clampText(state.auth_input.username(), 28) }) catch user_prefix;
+            self.drawText(user_txt, pr.card_rect.x + 16.0, pr.card_rect.y + 34.0, state_mod.Color.text_main, 0.72);
+            var mask_buf: [32]u8 = @splat('*');
+            const mask_len = @min(state.auth_input.password().len, mask_buf.len);
+            const pass_txt = std.fmt.bufPrint(&line_buf, "{s}{s}", .{ pass_prefix, mask_buf[0..mask_len] }) catch pass_prefix;
+            self.drawText(pass_txt, pr.card_rect.x + 16.0, pr.card_rect.y + 50.0, state_mod.Color.text_muted, 0.72);
+        } else if (detail.len > 0) {
             self.drawText(widgets.clampText(detail, 46), pr.card_rect.x + 16.0, pr.card_rect.y + 36.0, state_mod.Color.text_muted, 0.74);
         }
 

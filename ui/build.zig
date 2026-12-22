@@ -216,6 +216,33 @@ pub fn build(b: *std.Build) void {
     });
     const run_userscripts_tests = b.addRunArtifact(userscripts_tests);
 
+    const print_view_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("wpe/print_view.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_print_view_tests = b.addRunArtifact(print_view_tests);
+
+    const clipboard_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("state/clipboard.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_clipboard_tests = b.addRunArtifact(clipboard_tests);
+
+    const adblock_bridge_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("wpe/adblock_bridge.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_adblock_bridge_tests = b.addRunArtifact(adblock_bridge_tests);
+
     const test_headless_step = b.step("test-headless", "Run headless UI unit & blackbox tests without Wayland/Vulkan/shaders");
     test_headless_step.dependOn(&run_state_tests.step);
     test_headless_step.dependOn(&run_wpe_tests.step);
@@ -226,4 +253,7 @@ pub fn build(b: *std.Build) void {
     test_headless_step.dependOn(&run_context_menu_tests.step);
     test_headless_step.dependOn(&run_permissions_tests.step);
     test_headless_step.dependOn(&run_userscripts_tests.step);
+    test_headless_step.dependOn(&run_print_view_tests.step);
+    test_headless_step.dependOn(&run_clipboard_tests.step);
+    test_headless_step.dependOn(&run_adblock_bridge_tests.step);
 }

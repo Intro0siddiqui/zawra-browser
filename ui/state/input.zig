@@ -1,6 +1,7 @@
 const std = @import("std");
 const wpe = @import("../wpe.zig");
 const types = @import("types.zig");
+const clipboard = @import("clipboard.zig");
 
 const MAX_URL_LEN: usize = types.MAX_URL_LEN;
 
@@ -28,6 +29,17 @@ pub fn syncHoverRects(self: anytype, mx: f32, my: f32, comptime bindings: anytyp
     }
     if (changed) {
         self.ui_dirty = true;
+    }
+}
+
+fn appendTextToInput(input: anytype, text: []const u8) void {
+    const avail = if (input.len < input.buffer.len) input.buffer.len - input.len else 0;
+    const n = @min(text.len, avail);
+    if (n == 0) return;
+    @memcpy(input.buffer[input.len .. input.len + n], text[0..n]);
+    input.len += n;
+    if (@hasField(@TypeOf(input.*), "cursor_pos")) {
+        input.cursor_pos = input.len;
     }
 }
 
@@ -223,6 +235,34 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
         }
     }
 
+    // Route keyboard input into HTTP auth credential prompt when active
+    if (self.pending_auth.in_use) {
+        // Tab (evdev KEY_TAB = 15) switches between username and password
+        if (key == 15 or key == '\t') {
+            self.auth_input.toggleField();
+            self.ui_dirty = true;
+            return;
+        }
+        // Enter (evdev KEY_ENTER = 28) submits credentials
+        if (key == 28 or key == '\r' or key == '\n') {
+            self.resolveActivePrompt(true);
+            return;
+        }
+        // Backspace (evdev KEY_BACKSPACE = 14)
+        if (key == 14 or key == 8 or key == 127) {
+            self.auth_input.backspace();
+            self.ui_dirty = true;
+            return;
+        }
+        if (!is_ctrl) {
+            if (evdevToAscii(key, self.shift_pressed)) |ch| {
+                self.auth_input.appendChar(ch);
+                self.ui_dirty = true;
+            }
+        }
+        return;
+    }
+
     // Reload shortcut: Ctrl+R (evdev KEY_R 19) or F5 (evdev 63)
     // Shift modifier triggers reloadBypassCache()
     if ((is_ctrl and key == 19) or key == 63) {
@@ -268,6 +308,58 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
     // Ctrl+M toggles mute on the active tab (Linux evdev KEY_M = 50)
     if (is_ctrl and key == 50) {
         _ = self.toggleActiveTabMute();
+        return;
+    }
+
+    // Ctrl+U opens view-source:<url> in a new tab (Linux evdev KEY_U = 22)
+    if (is_ctrl and key == 22) {
+        self.openViewSourceForActiveTab();
+        return;
+    }
+
+    // Ctrl+P prints active web page via window.print() (Linux evdev KEY_P = 25)
+    if (is_ctrl and key == 25) {
+        _ = wpe.printActivePage();
+        return;
+    }
+
+    // Ctrl+V pastes sanitized clipboard text into focused shell text input (Linux evdev KEY_V = 47)
+    if (is_ctrl and key == 47 and self.focus != .none) {
+        var raw_buf: [2048]u8 = undefined;
+        if (clipboard.readClipboardText(&raw_buf)) |raw| {
+            var clean_buf: [2048]u8 = undefined;
+            const clean = clipboard.sanitizeSingleLinePaste(raw, &clean_buf);
+            if (clean.len > 0) {
+                switch (self.focus) {
+                    .omnibar => {
+                        appendTextToInput(&self.omnibar, clean);
+                        self.updateAutocomplete();
+                    },
+                    .search_hud => {
+                        appendTextToInput(&self.search_hud_input, clean);
+                    },
+                    .find_bar => {
+                        const avail = if (self.find_len < self.find_buf.len) self.find_buf.len - self.find_len else 0;
+                        const n = @min(clean.len, avail);
+                        if (n > 0) {
+                            @memcpy(self.find_buf[self.find_len .. self.find_len + n], clean[0..n]);
+                            self.find_len += n;
+                        }
+                        wpe.findText(self.getFindText());
+                    },
+                    .history_search => {
+                        appendTextToInput(&self.history_search_input, clean);
+                        self.recomputeLayout();
+                    },
+                    .bookmarks_search => {
+                        appendTextToInput(&self.bookmarks_search_input, clean);
+                        self.recomputeLayout();
+                    },
+                    .none => {},
+                }
+                self.ui_dirty = true;
+            }
+        }
         return;
     }
 
@@ -621,6 +713,17 @@ pub fn handleMouseMove(self: anytype, mx: f32, my: f32) void {
         }
     }
 
+    // Tab drag-to-reorder when dragging a sidebar tab card
+    if (self.dragging_tab_idx) |from_idx| {
+        for (self.tabs.items, 0..) |_, i| {
+            if (i < self.layout.tab_count and i != from_idx and self.layout.tab_rects[i].contains(mx, my)) {
+                self.dragging_tab_idx = self.moveTab(from_idx, i);
+                hover_changed = true;
+                break;
+            }
+        }
+    }
+
     // Check tab cards and [x] close button hover
     for (self.tabs.items, 0..) |*tab, i| {
         if (i < self.layout.tab_count) {
@@ -916,6 +1019,7 @@ pub fn handleMouseDown(self: anytype, mx: f32, my: f32) void {
                 }
                 if (self.layout.tab_rects[i].contains(mx, my)) {
                     self.setActiveTab(i);
+                    self.dragging_tab_idx = i;
                     return;
                 }
             }
@@ -1076,6 +1180,7 @@ pub fn handleMouseDown(self: anytype, mx: f32, my: f32) void {
 }
 
 pub fn handleMouseUp(self: anytype, mx: f32, my: f32) void {
+    self.dragging_tab_idx = null;
     self.ui_dirty = true;
     _ = mx;
     _ = my;

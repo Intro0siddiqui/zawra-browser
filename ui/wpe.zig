@@ -24,6 +24,8 @@ const session_state = @import("state/session.zig");
 pub const context_menu = @import("wpe/context_menu.zig");
 pub const permissions = @import("wpe/permissions.zig");
 pub const userscripts = @import("wpe/userscripts.zig");
+pub const print_view = @import("wpe/print_view.zig");
+pub const adblock_bridge = @import("wpe/adblock_bridge.zig");
 
 // Keep in sync with MAX_URL_LEN in state.zig (shared URL capacity).
 const MAX_URL_LEN: usize = 16384;
@@ -96,7 +98,7 @@ pub const TabWebView = struct {
     toplevel: ?*anyopaque = null,
     child_surface: ?*anyopaque = null,
     subsurface: ?*anyopaque = null,
-    signal_handler_ids: [14]c_ulong = @splat(0),
+    signal_handler_ids: [16]c_ulong = @splat(0),
     visible: bool = false,
     pending_first_commit: bool = false,
     has_loaded: bool = false,
@@ -402,6 +404,64 @@ pub fn resolvePermissionRequest(req: ?*anyopaque, allow: bool) callconv(.c) void
     }
 }
 
+pub const FullscreenCallback = *const fn (entering: bool) void;
+var fullscreen_callback: ?FullscreenCallback = null;
+
+pub fn setFullscreenCallback(cb: ?FullscreenCallback) void {
+    fullscreen_callback = cb;
+}
+
+fn onEnterFullscreen(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+    if (fullscreen_callback) |cb| cb(true);
+    return 0;
+}
+
+fn onLeaveFullscreen(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+    if (fullscreen_callback) |cb| cb(false);
+    return 0;
+}
+
+pub var test_auth_submit_count: usize = 0;
+pub var test_print_count: usize = 0;
+
+pub fn authenticateRequest(req: ?*anyopaque, user: []const u8, pass: []const u8) bool {
+    if (builtin.is_test) {
+        test_auth_submit_count += 1;
+        return user.len > 0 or pass.len > 0;
+    }
+    const ptr = req orelse return false;
+    const cred_new = syms.webkit_credential_new orelse return false;
+    const auth_fn = syms.webkit_authentication_request_authenticate orelse return false;
+
+    var user_z: [129]u8 = @splat(0);
+    var pass_z: [129]u8 = @splat(0);
+    defer @memset(&pass_z, 0);
+
+    const ulen = @min(user.len, 128);
+    const plen = @min(pass.len, 128);
+    if (ulen > 0) @memcpy(user_z[0..ulen], user[0..ulen]);
+    if (plen > 0) @memcpy(pass_z[0..plen], pass[0..plen]);
+    user_z[ulen] = 0;
+    pass_z[plen] = 0;
+
+    // WEBKIT_CREDENTIAL_PERSISTENCE_FOR_SESSION = 1
+    const cred = cred_new(@ptrCast(&user_z), @ptrCast(&pass_z), 1) orelse return false;
+    auth_fn(ptr, cred);
+    if (syms.webkit_credential_free) |free_fn| free_fn(cred);
+    return true;
+}
+
+pub fn printActivePage() bool {
+    if (builtin.is_test) {
+        test_print_count += 1;
+        return true;
+    }
+    const view = global_web_view orelse return false;
+    const eval_js = syms.webkit_web_view_evaluate_javascript orelse return false;
+    eval_js(view, "window.print();", -1, null, null, null, null, null);
+    return true;
+}
+
 pub fn cancelAuthRequest(req: ?*anyopaque) callconv(.c) void {
     const ptr = req orelse return;
     if (syms.webkit_authentication_request_cancel) |f| f(ptr);
@@ -619,6 +679,28 @@ pub fn loadUserscriptsFromProfile() usize {
         return loadUserscriptsFromDir(path);
     }
     return 0;
+}
+
+pub fn loadAdblockListsFromProfile() adblock_bridge.LoadSummary {
+    var path_buf: [512]u8 = undefined;
+    const dir_path: []const u8 = blk: {
+        if (zrt.env.get("ZAWRA_PROFILE_DIR")) |pdir| {
+            break :blk std.fmt.bufPrint(&path_buf, "{s}/adblock", .{pdir}) catch return .{};
+        }
+        if (zrt.env.get("HOME")) |home| {
+            break :blk std.fmt.bufPrint(&path_buf, "{s}/.zawra/adblock", .{home}) catch return .{};
+        }
+        return .{};
+    };
+    const summary = adblock_bridge.loadFilterListsFromDir(std.heap.c_allocator, dir_path);
+    if (summary.files_loaded > 0) {
+        std.debug.print("[ZAWRA-WPE] Loaded {d} adblock rule(s) from {d} list(s) in {s}\n", .{
+            summary.rules_loaded,
+            summary.files_loaded,
+            dir_path,
+        });
+    }
+    return summary;
 }
 
 fn dupeZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
@@ -1501,7 +1583,7 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
         }
     }
 
-    var sig_ids: [14]c_ulong = @splat(0);
+    var sig_ids: [16]c_ulong = @splat(0);
     if (syms.g_signal_connect_data) |connect_sig| {
         const ud: ?*anyopaque = @ptrFromInt(@as(usize, tab_id));
         sig_ids[0] = connect_sig(wv, "web-process-terminated", @ptrCast(&crash.onWebProcessTerminated), ud, null, 0);
@@ -1518,6 +1600,8 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
         sig_ids[11] = connect_sig(wv, "context-menu", @ptrCast(&onContextMenu), ud, null, 0);
         sig_ids[12] = connect_sig(wv, "permission-request", @ptrCast(&onPermissionRequest), ud, null, 0);
         sig_ids[13] = connect_sig(wv, "load-failed-with-tls-errors", @ptrCast(&onLoadFailedWithTlsErrors), ud, null, 0);
+        sig_ids[14] = connect_sig(wv, "enter-fullscreen", @ptrCast(&onEnterFullscreen), ud, null, 0);
+        sig_ids[15] = connect_sig(wv, "leave-fullscreen", @ptrCast(&onLeaveFullscreen), ud, null, 0);
     }
     injectUserscriptsIntoView(wv);
 

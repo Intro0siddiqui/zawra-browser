@@ -309,6 +309,12 @@ fn onWpeHover(maybe_uri: ?[]const u8) void {
     }
 }
 
+fn onWpeFullscreen(entering: bool) void {
+    if (global_shell_state) |shell| {
+        shell.onFullscreenChanged(entering);
+    }
+}
+
 fn onWpeContextMenu(link_uri: []const u8, image_uri: []const u8, has_selection: bool) void {
     if (global_shell_state) |shell| {
         shell.openContextMenu(shell.mouse_x, shell.mouse_y, link_uri, image_uri, has_selection);
@@ -425,8 +431,11 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     wpe.setPermissionCallback(&onWpePermission);
     wpe.setAuthPromptCallback(&onWpeAuthPrompt);
     wpe.setTlsErrorCallback(&onWpeTlsError);
+    wpe.setFullscreenCallback(&onWpeFullscreen);
     _ = wpe.loadUserscriptsFromProfile();
+    _ = wpe.loadAdblockListsFromProfile();
     defer {
+        wpe.setFullscreenCallback(null);
         wpe.setTlsErrorCallback(null);
         wpe.setAuthPromptCallback(null);
         wpe.setPermissionCallback(null);

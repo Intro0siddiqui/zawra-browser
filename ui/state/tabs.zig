@@ -282,6 +282,46 @@ pub fn toggleTabPin(self: anytype, index: usize) usize {
     return target;
 }
 
+pub fn moveTab(self: anytype, from_index: usize, to_index: usize) usize {
+    const len = self.tabs.items.len;
+    if (from_index >= len or to_index >= len or from_index == to_index) {
+        return from_index;
+    }
+
+    var pinned_count: usize = 0;
+    for (self.tabs.items) |item| {
+        if (item.is_pinned) {
+            pinned_count += 1;
+        }
+    }
+
+    const moving_pinned = self.tabs.items[from_index].is_pinned;
+    const min_target: usize = if (moving_pinned) 0 else pinned_count;
+    const max_target: usize = if (moving_pinned) pinned_count - 1 else len - 1;
+    const target = std.math.clamp(to_index, min_target, max_target);
+
+    if (target == from_index) return from_index;
+
+    const moved = self.tabs.items[from_index];
+    if (target < from_index) {
+        var i = from_index;
+        while (i > target) : (i -= 1) {
+            self.tabs.items[i] = self.tabs.items[i - 1];
+        }
+    } else {
+        var i = from_index;
+        while (i < target) : (i += 1) {
+            self.tabs.items[i] = self.tabs.items[i + 1];
+        }
+    }
+    self.tabs.items[target] = moved;
+
+    self.ui_dirty = true;
+    self.recomputeLayout();
+    self.saveSession();
+    return target;
+}
+
 pub fn duplicateTab(self: anytype, index: usize) !void {
     if (index >= self.tabs.items.len) return;
     const src = &self.tabs.items[index];
@@ -468,4 +508,78 @@ test "duplicateTab copies url, title, and privacy state" {
     try std.testing.expectEqualStrings("Example Page", st.tabs.items[1].getTitle());
     try std.testing.expect(st.tabs.items[1].is_private);
     try std.testing.expect(st.ui_dirty);
+}
+
+test "moveTab reorders within unpinned and pinned groups and clamps boundary" {
+    var st = MockTabState.init(std.testing.allocator);
+    defer st.deinit();
+
+    // Empty / out-of-bounds no-ops
+    try std.testing.expectEqual(@as(usize, 0), moveTab(&st, 0, 1));
+    try std.testing.expect(!st.ui_dirty);
+    try std.testing.expectEqual(@as(usize, 0), st.layout_count);
+    try std.testing.expectEqual(@as(usize, 0), st.save_count);
+
+    try st.tabs.append(st.allocator, .{ .id = 1, .is_pinned = true });
+    try st.tabs.append(st.allocator, .{ .id = 2, .is_pinned = true });
+    try st.tabs.append(st.allocator, .{ .id = 10 });
+    try st.tabs.append(st.allocator, .{ .id = 20 });
+    try st.tabs.append(st.allocator, .{ .id = 30 });
+
+    // Same-index and out-of-bounds are no-ops
+    try std.testing.expectEqual(@as(usize, 2), moveTab(&st, 2, 2));
+    try std.testing.expectEqual(@as(usize, 2), moveTab(&st, 2, 9));
+    try std.testing.expectEqual(@as(usize, 9), moveTab(&st, 9, 1));
+    try std.testing.expect(!st.ui_dirty);
+
+    // Move unpinned forward: index 2 (id 10) -> index 4
+    try std.testing.expectEqual(@as(usize, 4), moveTab(&st, 2, 4));
+    try std.testing.expectEqual(@as(u32, 20), st.tabs.items[2].id);
+    try std.testing.expectEqual(@as(u32, 30), st.tabs.items[3].id);
+    try std.testing.expectEqual(@as(u32, 10), st.tabs.items[4].id);
+    try std.testing.expect(st.ui_dirty);
+    try std.testing.expectEqual(@as(usize, 1), st.layout_count);
+    try std.testing.expectEqual(@as(usize, 1), st.save_count);
+
+    // Move unpinned backward: index 4 (id 10) -> index 3
+    try std.testing.expectEqual(@as(usize, 3), moveTab(&st, 4, 3));
+    try std.testing.expectEqual(@as(u32, 20), st.tabs.items[2].id);
+    try std.testing.expectEqual(@as(u32, 10), st.tabs.items[3].id);
+    try std.testing.expectEqual(@as(u32, 30), st.tabs.items[4].id);
+
+    // Move pinned forward: index 0 (id 1) -> index 1
+    try std.testing.expectEqual(@as(usize, 1), moveTab(&st, 0, 1));
+    try std.testing.expectEqual(@as(u32, 2), st.tabs.items[0].id);
+    try std.testing.expectEqual(@as(u32, 1), st.tabs.items[1].id);
+
+    // Move pinned backward: index 1 (id 1) -> index 0
+    try std.testing.expectEqual(@as(usize, 0), moveTab(&st, 1, 0));
+    try std.testing.expectEqual(@as(u32, 1), st.tabs.items[0].id);
+    try std.testing.expectEqual(@as(u32, 2), st.tabs.items[1].id);
+
+    // Clamp pinned moving into unpinned range: index 0 (id 1) -> 4 clamps to 1
+    try std.testing.expectEqual(@as(usize, 1), moveTab(&st, 0, 4));
+    try std.testing.expectEqual(@as(u32, 2), st.tabs.items[0].id);
+    try std.testing.expectEqual(@as(u32, 1), st.tabs.items[1].id);
+    try std.testing.expect(st.tabs.items[0].is_pinned);
+    try std.testing.expect(st.tabs.items[1].is_pinned);
+    try std.testing.expectEqual(@as(u32, 20), st.tabs.items[2].id);
+
+    // Clamp unpinned moving into pinned range: index 4 (id 30) -> 0 clamps to 2
+    try std.testing.expectEqual(@as(usize, 2), moveTab(&st, 4, 0));
+    try std.testing.expectEqual(@as(u32, 2), st.tabs.items[0].id);
+    try std.testing.expectEqual(@as(u32, 1), st.tabs.items[1].id);
+    try std.testing.expectEqual(@as(u32, 30), st.tabs.items[2].id);
+    try std.testing.expect(!st.tabs.items[2].is_pinned);
+    try std.testing.expectEqual(@as(u32, 20), st.tabs.items[3].id);
+    try std.testing.expectEqual(@as(u32, 10), st.tabs.items[4].id);
+
+    // Unpinned at boundary clamping to pinned index is a no-op
+    st.ui_dirty = false;
+    const prev_layout = st.layout_count;
+    const prev_save = st.save_count;
+    try std.testing.expectEqual(@as(usize, 2), moveTab(&st, 2, 0));
+    try std.testing.expect(!st.ui_dirty);
+    try std.testing.expectEqual(prev_layout, st.layout_count);
+    try std.testing.expectEqual(prev_save, st.save_count);
 }

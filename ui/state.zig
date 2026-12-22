@@ -10,6 +10,7 @@ pub const settings_mod = @import("state/settings.zig");
 pub const bookmarks_history_mod = @import("state/bookmarks_history.zig");
 pub const tabs_mod = @import("state/tabs.zig");
 pub const session = @import("state/session.zig");
+pub const clipboard = @import("state/clipboard.zig");
 
 // Storage FFI re-exports
 pub const ZawraHistoryEntry = storage_ffi.ZawraHistoryEntry;
@@ -209,6 +210,9 @@ pub const ShellState = struct {
     permission_store: wpe.permissions.PermissionStore = .{},
     pending_permission: wpe.permissions.PendingPermission = .{},
     pending_auth: wpe.permissions.PendingAuth = .{},
+    auth_input: wpe.print_view.AuthCredentialsInput = .{},
+    fullscreen: wpe.print_view.FullscreenState = .{},
+    dragging_tab_idx: ?usize = null,
     pending_tls: wpe.permissions.PendingTlsError = .{},
     prompt_allow_hovered: bool = false,
     prompt_deny_hovered: bool = false,
@@ -284,6 +288,7 @@ pub const ShellState = struct {
 
     pub fn deinit(self: *ShellState) void {
         _ = self.pending_permission.cancel(&wpe.resolvePermissionRequest, &wpe.unrefGObject);
+        self.auth_input.clear();
         _ = self.pending_auth.cancel(&wpe.cancelAuthRequest, &wpe.unrefGObject);
         _ = self.pending_tls.resolveWithUnref(&wpe.unrefGObject);
         self.downloads.deinit(self.allocator);
@@ -530,6 +535,7 @@ pub const ShellState = struct {
         if (self.pending_auth.in_use) {
             _ = self.pending_auth.cancel(&wpe.cancelAuthRequest, &wpe.unrefGObject);
         }
+        self.auth_input.clear();
         self.pending_auth.begin(tab_id, host, realm, port, is_proxy, request_ptr);
         self.prompt_allow_hovered = false;
         self.prompt_deny_hovered = false;
@@ -576,7 +582,16 @@ pub const ShellState = struct {
                 self.savePermissions();
             }
         } else if (self.pending_auth.in_use) {
-            _ = self.pending_auth.cancel(&wpe.cancelAuthRequest, &wpe.unrefGObject);
+            if (allow and wpe.authenticateRequest(
+                self.pending_auth.request_ptr,
+                self.auth_input.username(),
+                self.auth_input.password(),
+            )) {
+                _ = self.pending_auth.resolve(&wpe.unrefGObject);
+            } else {
+                _ = self.pending_auth.cancel(&wpe.cancelAuthRequest, &wpe.unrefGObject);
+            }
+            self.auth_input.clear();
         } else if (self.pending_tls.in_use) {
             var host_buf: [wpe.permissions.MAX_HOST_LEN]u8 = undefined;
             const h = self.pending_tls.hostSlice();
@@ -634,6 +649,41 @@ pub const ShellState = struct {
 
     pub fn duplicateTab(self: *ShellState, index: usize) !void {
         return tabs_mod.duplicateTab(self, index);
+    }
+
+    pub fn moveTab(self: *ShellState, from_index: usize, to_index: usize) usize {
+        return tabs_mod.moveTab(self, from_index, to_index);
+    }
+
+    pub fn onFullscreenChanged(self: *ShellState, entering: bool) void {
+        if (entering) {
+            const next_collapsed = self.fullscreen.enter(self.sidebar_collapsed);
+            if (self.sidebar_collapsed != next_collapsed) {
+                self.sidebar_collapsed = next_collapsed;
+                self.recomputeLayout();
+            }
+        } else {
+            if (self.fullscreen.exit()) |restored_collapsed| {
+                if (self.sidebar_collapsed != restored_collapsed) {
+                    self.sidebar_collapsed = restored_collapsed;
+                    self.recomputeLayout();
+                }
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    pub fn openViewSourceForActiveTab(self: *ShellState) void {
+        const active = self.getActiveTabConst() orelse return;
+        var vs_buf: [MAX_URL_LEN]u8 = undefined;
+        const vs_url = wpe.print_view.buildViewSourceUrl(active.getUrl(), &vs_buf) orelse return;
+        self.addTab("Source", vs_url) catch |err| {
+            std.debug.print("[ZAWRA-STATE] openViewSourceForActiveTab failed: {}\n", .{err});
+            return;
+        };
+        if (self.tabs.items.len > 0) {
+            self.setActiveTab(self.tabs.items.len - 1);
+        }
     }
 
     pub fn handleMiddleClick(self: *ShellState, mx: f32, my: f32) void {
@@ -1156,4 +1206,96 @@ test "TLS prompt Continue calls allowTlsCertificateForHost and clears pending st
     state.resolveActivePrompt(true);
     try std.testing.expect(!state.hasPendingPrompt());
     try std.testing.expectEqual(before + 1, wpe.test_tls_allow_count);
+}
+
+test "Ctrl+U opens view-source tab and Ctrl+P triggers printActivePage" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    try state.addTab("Example", "https://example.com/page");
+    state.setActiveTab(1);
+    const tabs_before = state.tabs.items.len;
+
+    // Ctrl+U (evdev KEY_U = 22)
+    state.handleKey(22, true, true);
+    try std.testing.expectEqual(tabs_before + 1, state.tabs.items.len);
+    const active = state.getActiveTabConst().?;
+    try std.testing.expectEqualStrings("view-source:https://example.com/page", active.getUrl());
+
+    // Ctrl+P (evdev KEY_P = 25)
+    const print_before = wpe.test_print_count;
+    state.handleKey(25, true, true);
+    try std.testing.expectEqual(print_before + 1, wpe.test_print_count);
+}
+
+test "Ctrl+V pastes sanitized clipboard text into focused omnibar" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    clipboard.setTestClipboard("https://ziglang.org\n/download");
+    state.focus = .omnibar;
+    state.omnibar.focused = true;
+    state.omnibar.setText("");
+
+    // Ctrl+V (evdev KEY_V = 47)
+    state.handleKey(47, true, true);
+    try std.testing.expectEqualStrings("https://ziglang.org /download", state.omnibar.getText());
+}
+
+test "PendingAuth accepts username/password typing, submits on Enter, and zeroizes password" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    const submit_before = wpe.test_auth_submit_count;
+    state.beginAuthPrompt(1, "auth.example.com", "Admin", 443, false, null);
+    try std.testing.expect(state.pending_auth.in_use);
+
+    // Type 'a' (30), 'b' (48), Tab (15), 'c' (46), 'd' (32), Backspace (14), 'e' (18), Enter (28)
+    state.handleKey(30, true, false);
+    state.handleKey(48, true, false);
+    try std.testing.expectEqualStrings("ab", state.auth_input.username());
+    state.handleKey(15, true, false);
+    state.handleKey(46, true, false);
+    state.handleKey(32, true, false);
+    state.handleKey(14, true, false);
+    state.handleKey(18, true, false);
+    try std.testing.expectEqualStrings("ce", state.auth_input.password());
+
+    state.handleKey(28, true, false);
+    try std.testing.expect(!state.pending_auth.in_use);
+    try std.testing.expectEqual(submit_before + 1, wpe.test_auth_submit_count);
+    try std.testing.expectEqual(@as(usize, 0), state.auth_input.password().len);
+    for (state.auth_input.password_buf) |b| {
+        try std.testing.expectEqual(@as(u8, 0), b);
+    }
+}
+
+test "fullscreen collapses sidebar and restores previous collapse state on exit" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    try std.testing.expect(!state.sidebar_collapsed);
+    state.onFullscreenChanged(true);
+    try std.testing.expect(state.fullscreen.is_fullscreen);
+    try std.testing.expect(state.sidebar_collapsed);
+
+    state.onFullscreenChanged(false);
+    try std.testing.expect(!state.fullscreen.is_fullscreen);
+    try std.testing.expect(!state.sidebar_collapsed);
+}
+
+test "ShellState.moveTab reorders tabs via tabs_mod.moveTab" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    try state.addTab("Alpha", "https://a.example");
+    try state.addTab("Beta", "https://b.example");
+    const moved = state.moveTab(2, 1);
+    try std.testing.expectEqual(@as(usize, 1), moved);
+    try std.testing.expectEqualStrings("https://b.example", state.tabs.items[1].getUrl());
 }

@@ -27,28 +27,37 @@
 #include "AuthenticationChallengeProxy.h"
 #include "AuthenticationDecisionListener.h"
 #include "DownloadProxy.h"
+#include "DrawingAreaProxy.h"
 #include "FrameInfoData.h"
 #include "GeolocationPermissionRequestProxy.h"
 #include "PageLoadState.h"
 #include "RunJavaScriptParameters.h"
 #include "UserMediaPermissionRequestProxy.h"
 #include "WebBackForwardList.h"
+#include "WebEvent.h"
+#include "WebEventModifier.h"
 #include "WebFindOptions.h"
 #include "WebFramePolicyListenerProxy.h"
 #include "WebFrameProxy.h"
 #include "WebHitTestResultData.h"
 #include "WebInspectorUIProxy.h"
+#include "WebKeyboardEvent.h"
+#include "WebMouseEvent.h"
 #include "WebPageProxy.h"
 #include "WebPreferences.h"
 #include "WebProcessPool.h"
 #include "WebURLSchemeHandler.h"
 #include "WebURLSchemeTask.h"
 #include "WebUserContentControllerProxy.h"
+#include "WebWheelEvent.h"
 #include "WebsiteDataStore.h"
 #include "WebsiteDataStoreConfiguration.h"
+#include <WebCore/ActivityState.h>
 #include <WebCore/CertificateInfo.h>
 #include <WebCore/Credential.h>
 #include <WebCore/ExceptionDetails.h>
+#include <WebCore/FloatSize.h>
+#include <WebCore/IntPoint.h>
 #include <WebCore/IntSize.h>
 #include <WebCore/MediaProducer.h>
 #include <WebCore/ResourceError.h>
@@ -60,6 +69,8 @@
 #include <WebCore/UserStyleSheetTypes.h>
 #include <pal/SessionID.h>
 #include <wtf/CompletionHandler.h>
+#include <wtf/MonotonicTime.h>
+#include <wtf/OptionSet.h>
 #include <wtf/RefCounted.h>
 #include <wtf/RefPtr.h>
 #include <wtf/RunLoop.h>
@@ -71,6 +82,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -142,10 +154,68 @@ static OptionSet<WebKit::FindOptions> toWebKitFindOptions(uint32_t options)
     return result;
 }
 
+static OptionSet<WebKit::WebEventModifier> toWebEventModifiers(uint32_t modifiers)
+{
+    OptionSet<WebKit::WebEventModifier> result;
+    if (modifiers & ZAWRA_MOD_SHIFT)
+        result.add(WebKit::WebEventModifier::ShiftKey);
+    if (modifiers & ZAWRA_MOD_ALT)
+        result.add(WebKit::WebEventModifier::AltKey);
+    if (modifiers & ZAWRA_MOD_CTRL)
+        result.add(WebKit::WebEventModifier::ControlKey);
+    if (modifiers & ZAWRA_MOD_META)
+        result.add(WebKit::WebEventModifier::MetaKey);
+    return result;
+}
+
+static WebKit::WebMouseEventButton toWebMouseEventButton(uint32_t button)
+{
+    switch (button) {
+    case 1:
+        return WebKit::WebMouseEventButton::Left;
+    case 2:
+        return WebKit::WebMouseEventButton::Middle;
+    case 3:
+        return WebKit::WebMouseEventButton::Right;
+    default:
+        return WebKit::WebMouseEventButton::None;
+    }
+}
+
+static unsigned short toWebMouseEventButtons(uint32_t button, ZawraPointerEventKind kind)
+{
+    if (kind == ZAWRA_POINTER_BUTTON_UP)
+        return 0;
+    switch (button) {
+    case 1:
+        return 1; // Left
+    case 2:
+        return 4; // Middle
+    case 3:
+        return 2; // Right
+    default:
+        return 0;
+    }
+}
+
+static OptionSet<WebCore::ActivityState> computeActivityState(bool visible, bool focused)
+{
+    OptionSet<WebCore::ActivityState> state;
+    if (visible) {
+        state.add(WebCore::ActivityState::IsVisible);
+        state.add(WebCore::ActivityState::IsInWindow);
+    }
+    if (focused) {
+        state.add(WebCore::ActivityState::IsFocused);
+        state.add(WebCore::ActivityState::WindowIsActive);
+    }
+    return state;
+}
+
 static void* registerPermission(WTF::CompletionHandler<void(bool)>&& resolver)
 {
     auto entry = std::make_unique<PendingPermission>();
-    entry->resolve = WTF::move(resolver);
+    entry->resolve = std::move(resolver);
     void* handle = entry.get();
     std::lock_guard<std::mutex> lock(g_registryMutex);
     g_pendingPermissions.emplace(handle, std::move(entry));
@@ -230,7 +300,7 @@ private:
 
         WTF::String mime = contentType ? WTF::String::fromUTF8(contentType) : WTF::String::fromLatin1("application/octet-stream");
         WebCore::ResourceResponse response(task.request().url(), mime, static_cast<long long>(bodyLen), WTF::String::fromLatin1("UTF-8"));
-        task.didReceiveResponse(WTF::move(response));
+        task.didReceiveResponse(std::move(response));
         if (body && bodyLen > 0)
             task.didReceiveData(WebCore::SharedBuffer::create(std::span<const uint8_t>(body, bodyLen)));
         task.didComplete({ });
@@ -283,6 +353,9 @@ struct ZawraPageHandle {
     std::string activeFindQuery;
     uint32_t activeFindOptions { ZAWRA_FIND_NONE };
     uint32_t activeFindMaxMatches { 0 };
+    uint32_t width { 0 };
+    uint32_t height { 0 };
+    double scaleFactor { 1.0 };
     uint32_t viewportWidth { 0 };
     uint32_t viewportHeight { 0 };
     int32_t subsurfaceX { 0 };
@@ -725,7 +798,7 @@ private:
         dispatchPermissionRequest(
             ZAWRA_PERMISSION_GEOLOCATION,
             toStdString(frameInfo.securityOrigin.toString()),
-            WTF::move(completionHandler));
+            std::move(completionHandler));
     }
 
     void decidePolicyForUserMediaPermissionRequest(
@@ -740,7 +813,7 @@ private:
             : ZAWRA_PERMISSION_CAMERA;
         auto origin = toStdString(userMediaDocumentOrigin.securityOrigin().toString());
         Ref<WebKit::UserMediaPermissionRequestProxy> protectedRequest(request);
-        dispatchPermissionRequest(kind, origin, [protectedRequest = WTF::move(protectedRequest)](bool allow) mutable {
+        dispatchPermissionRequest(kind, origin, [protectedRequest = std::move(protectedRequest)](bool allow) mutable {
             if (allow)
                 protectedRequest->allow();
             else
@@ -756,7 +829,7 @@ private:
         dispatchPermissionRequest(
             ZAWRA_PERMISSION_NOTIFICATIONS,
             toStdString(origin.securityOrigin().toString()),
-            WTF::move(completionHandler));
+            std::move(completionHandler));
     }
 
     void mouseDidMoveOverElement(
@@ -785,7 +858,7 @@ private:
             return;
         }
 
-        void* requestHandle = registerPermission(WTF::move(completion));
+        void* requestHandle = registerPermission(std::move(completion));
         ZawraPermissionDecision decision = m_handle->callbacks.on_permission_request(
             m_handle,
             kind,
@@ -890,7 +963,7 @@ ZAWRA_API ZawraEngineContext* zawra_engine_create(const ZawraEngineConfig* confi
             : WTF::String::fromUTF8(engine->profileDir.c_str());
         auto storeConfig = WebKit::WebsiteDataStoreConfiguration::createWithBaseDirectories(baseCache, baseData);
         engine->dataStore = WebKit::WebsiteDataStore::create(
-            WTF::move(storeConfig),
+            std::move(storeConfig),
             PAL::SessionID::generatePersistentSessionID());
     }
 
@@ -1003,8 +1076,11 @@ ZAWRA_API ZawraPageHandle* zawra_page_create(
     handle->engine = engine;
     if (config) {
         handle->config = *config;
+        handle->width = config->width;
+        handle->height = config->height;
         handle->viewportWidth = config->width;
         handle->viewportHeight = config->height;
+        handle->scaleFactor = (config->device_scale_factor > 0.0) ? config->device_scale_factor : 1.0;
         if (config->user_agent)
             handle->userAgent = config->user_agent;
     } else {
@@ -1032,7 +1108,7 @@ ZAWRA_API ZawraPageHandle* zawra_page_create(
     handle->userContentController = WebKit::WebUserContentControllerProxy::create();
     pageConfig->setUserContentController(handle->userContentController.get());
 
-    handle->page = engine->processPool->createWebPage(WTF::move(pageConfig));
+    handle->page = engine->processPool->createWebPage(std::move(pageConfig));
     if (!handle->page) {
         std::fprintf(stderr, "[ZAWRA-PAGE-API] Failed to create WebPageProxy\n");
         return nullptr;
@@ -1050,6 +1126,9 @@ ZAWRA_API ZawraPageHandle* zawra_page_create(
 
     if (handle->config.initial_zoom_level > 0.0)
         handle->page->setPageZoomFactor(handle->config.initial_zoom_level);
+
+    if (handle->scaleFactor > 0.0)
+        handle->page->setIntrinsicDeviceScaleFactor(static_cast<float>(handle->scaleFactor));
 
     for (const auto& [scheme, handler] : engine->schemeHandlers) {
         if (handler)
@@ -1118,10 +1197,23 @@ ZAWRA_API int32_t zawra_page_resize(ZawraPageHandle* page, uint32_t width, uint3
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_resize called with null page\n");
         return ZAWRA_ERROR_INVALID_ARG;
     }
+
+    page->width = width;
+    page->height = height;
     page->viewportWidth = width;
     page->viewportHeight = height;
     page->config.width = width;
     page->config.height = height;
+
+    if (page->config.device_scale_factor > 0.0
+        && std::fabs(page->config.device_scale_factor - page->scaleFactor) > 1e-6) {
+        page->scaleFactor = page->config.device_scale_factor;
+        page->page->setIntrinsicDeviceScaleFactor(static_cast<float>(page->scaleFactor));
+    }
+
+    if (auto* drawingArea = page->page->drawingArea())
+        drawingArea->setSize(WebCore::IntSize(static_cast<int>(width), static_cast<int>(height)));
+    page->page->viewStateDidChange(computeActivityState(page->visible, page->focused));
     return ZAWRA_OK;
 }
 
@@ -1131,7 +1223,13 @@ ZAWRA_API int32_t zawra_page_set_visible(ZawraPageHandle* page, bool visible)
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_set_visible called with null page\n");
         return ZAWRA_ERROR_INVALID_ARG;
     }
+
+    auto previousState = computeActivityState(page->visible, page->focused);
     page->visible = visible;
+    auto newState = computeActivityState(page->visible, page->focused);
+    auto changed = previousState ^ newState;
+    if (changed)
+        page->page->activityStateDidChange(changed);
     return ZAWRA_OK;
 }
 
@@ -1141,7 +1239,13 @@ ZAWRA_API int32_t zawra_page_set_focus(ZawraPageHandle* page, bool focused)
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_set_focus called with null page\n");
         return ZAWRA_ERROR_INVALID_ARG;
     }
+
+    auto previousState = computeActivityState(page->visible, page->focused);
     page->focused = focused;
+    auto newState = computeActivityState(page->visible, page->focused);
+    auto changed = previousState ^ newState;
+    if (changed)
+        page->page->activityStateDidChange(changed);
     return ZAWRA_OK;
 }
 
@@ -1190,7 +1294,7 @@ ZAWRA_API int32_t zawra_page_load_uri(ZawraPageHandle* page, const char* uri)
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_load_uri invalid URL: %s\n", uri);
         return ZAWRA_ERROR_INVALID_ARG;
     }
-    page->page->loadRequest(WTF::move(targetUrl));
+    page->page->loadRequest(std::move(targetUrl));
     return ZAWRA_OK;
 }
 
@@ -1207,7 +1311,7 @@ ZAWRA_API int32_t zawra_page_load_html(
     auto buffer = WebCore::SharedBuffer::create(
         std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(html), htmlLen));
     WTF::String base = base_uri ? fromCStr(base_uri) : WTF::String::fromLatin1("about:blank");
-    page->page->loadData(WTF::move(buffer), "text/html"_s, "UTF-8"_s, base);
+    page->page->loadData(std::move(buffer), "text/html"_s, "UTF-8"_s, base);
     return ZAWRA_OK;
 }
 
@@ -1387,7 +1491,7 @@ ZAWRA_API int32_t zawra_page_run_javascript(
         : fromCStr(script);
 
     WebKit::RunJavaScriptParameters params {
-        WTF::move(source),
+        std::move(source),
         JSC::SourceTaintedOrigin::Untainted,
         URL(),
         false,
@@ -1399,7 +1503,7 @@ ZAWRA_API int32_t zawra_page_run_javascript(
     auto world = API::ContentWorld::pageContentWorldSingleton();
     bool wantsResult = callback != nullptr;
     page->page->runJavaScriptInFrameInScriptWorld(
-        WTF::move(params),
+        std::move(params),
         std::nullopt,
         world.get(),
         wantsResult,
@@ -1468,48 +1572,149 @@ ZAWRA_API int32_t zawra_page_open_inspector(ZawraPageHandle* page)
 
 ZAWRA_API int32_t zawra_page_send_key_event(
     ZawraPageHandle* page,
-    uint32_t /*keycode*/,
-    ZawraKeyEventState /*state*/,
-    uint32_t /*modifiers*/,
-    uint32_t /*time_ms*/)
+    uint32_t keycode,
+    ZawraKeyEventState state,
+    uint32_t modifiers,
+    uint32_t time_ms)
 {
     if (!page || !page->page) {
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_send_key_event called with null page\n");
         return ZAWRA_ERROR_INVALID_ARG;
     }
+
+    WebKit::WebEventType eventType = WebKit::WebEventType::KeyDown;
+    if (state == ZAWRA_KEY_PRESSED) {
+        eventType = WebKit::WebEventType::KeyDown;
+    } else if (state == ZAWRA_KEY_RELEASED) {
+        eventType = WebKit::WebEventType::KeyUp;
+    } else {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_send_key_event invalid state=%d\n", static_cast<int>(state));
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+
+    WTF::String text;
+    if (state == ZAWRA_KEY_PRESSED && keycode >= 0x20 && keycode <= 0x7E) {
+        char asciiChar = static_cast<char>(keycode);
+        text = WTF::String::fromLatin1(std::span<const char>(&asciiChar, 1));
+    }
+    WTF::String keyIdentifier = WTF::String::number(keycode);
+    auto timestamp = MonotonicTime::fromRawSeconds(static_cast<double>(time_ms) / 1000.0);
+
+    WebKit::WebKeyboardEvent event(
+        WebKit::WebEventIdentifier::generate(),
+        eventType,
+        text,
+        text,
+        keyIdentifier,
+        keyIdentifier,
+        keyIdentifier,
+        static_cast<int>(keycode),
+        static_cast<int>(keycode),
+        static_cast<int>(keycode),
+        false /* isAutoRepeat */,
+        false /* isKeypad */,
+        false /* isSystemKey */,
+        toWebEventModifiers(modifiers),
+        timestamp);
+    page->page->handleKeyboardEvent(event);
     return ZAWRA_OK;
 }
 
 ZAWRA_API int32_t zawra_page_send_pointer_event(
     ZawraPageHandle* page,
-    ZawraPointerEventKind /*kind*/,
-    double /*x*/,
-    double /*y*/,
-    uint32_t /*button*/,
-    uint32_t /*modifiers*/,
-    uint32_t /*time_ms*/)
+    ZawraPointerEventKind kind,
+    double x,
+    double y,
+    uint32_t button,
+    uint32_t modifiers,
+    uint32_t time_ms)
 {
     if (!page || !page->page) {
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_send_pointer_event called with null page\n");
         return ZAWRA_ERROR_INVALID_ARG;
     }
+
+    WebKit::WebEventType eventType = WebKit::WebEventType::MouseMove;
+    int clickCount = 0;
+    switch (kind) {
+    case ZAWRA_POINTER_MOVE:
+        eventType = WebKit::WebEventType::MouseMove;
+        break;
+    case ZAWRA_POINTER_BUTTON_DOWN:
+        eventType = WebKit::WebEventType::MouseDown;
+        clickCount = 1;
+        break;
+    case ZAWRA_POINTER_BUTTON_UP:
+        eventType = WebKit::WebEventType::MouseUp;
+        clickCount = 1;
+        break;
+    case ZAWRA_POINTER_SCROLL:
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_send_pointer_event received ZAWRA_POINTER_SCROLL; use zawra_page_send_scroll_event\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    default:
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_send_pointer_event invalid kind=%d\n", static_cast<int>(kind));
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+
+    WebCore::IntPoint position(static_cast<int>(x), static_cast<int>(y));
+    auto timestamp = MonotonicTime::fromRawSeconds(static_cast<double>(time_ms) / 1000.0);
+
+    WebKit::WebMouseEvent event(
+        WebKit::WebEventIdentifier::generate(),
+        eventType,
+        toWebMouseEventButton(button),
+        toWebMouseEventButtons(button, kind),
+        position,
+        position,
+        0.0f /* deltaX */,
+        0.0f /* deltaY */,
+        0.0f /* deltaZ */,
+        clickCount,
+        toWebEventModifiers(modifiers),
+        timestamp,
+        0.0 /* force */,
+        WebKit::WebMouseEventSyntheticClickType::NoTap);
+    page->page->handleMouseEvent(event);
     return ZAWRA_OK;
 }
 
 ZAWRA_API int32_t zawra_page_send_scroll_event(
     ZawraPageHandle* page,
-    double /*x*/,
-    double /*y*/,
-    double /*delta_x*/,
-    double /*delta_y*/,
+    double x,
+    double y,
+    double delta_x,
+    double delta_y,
     uint32_t /*source*/,
-    uint32_t /*time_ms*/,
-    bool /*is_stop*/)
+    uint32_t time_ms,
+    bool is_stop)
 {
     if (!page || !page->page) {
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_send_scroll_event called with null page\n");
         return ZAWRA_ERROR_INVALID_ARG;
     }
+
+    WebCore::IntPoint position(static_cast<int>(x), static_cast<int>(y));
+    WebCore::FloatSize delta(static_cast<float>(delta_x), static_cast<float>(delta_y));
+    WebCore::FloatSize wheelTicks(static_cast<float>(delta_x), static_cast<float>(delta_y));
+    auto timestamp = MonotonicTime::fromRawSeconds(static_cast<double>(time_ms) / 1000.0);
+    auto phase = is_stop
+        ? WebKit::WebWheelEvent::Phase::PhaseEnded
+        : WebKit::WebWheelEvent::Phase::PhaseChanged;
+
+    WebKit::WebWheelEvent event(
+        WebKit::WebEventIdentifier::generate(),
+        WebKit::WebEventType::Wheel,
+        position,
+        position,
+        delta,
+        wheelTicks,
+        WebKit::WebWheelEvent::ScrollByPixelWheelEvent,
+        OptionSet<WebKit::WebEventModifier> { },
+        timestamp,
+        true /* hasPreciseScrollingDeltas */,
+        phase,
+        WebKit::WebWheelEvent::Phase::PhaseNone);
+    page->page->handleWheelEvent(event);
     return ZAWRA_OK;
 }
 
@@ -1588,23 +1793,23 @@ ZAWRA_API int32_t zawra_page_add_userscript(
             ? WebCore::UserScriptInjectionTime::DocumentEnd
             : WebCore::UserScriptInjectionTime::DocumentStart;
         auto userScript = WebCore::UserScript(
-            WTF::move(source),
+            std::move(source),
             URL(),
-            WTF::move(allowList),
-            WTF::move(excludeList),
+            std::move(allowList),
+            std::move(excludeList),
             injectionTime,
             frames,
             WebCore::WaitForNotificationBeforeInjecting::No);
-        page->userContentController->addUserScript(API::UserScript::create(WTF::move(userScript), world.get()));
+        page->userContentController->addUserScript(API::UserScript::create(std::move(userScript), world.get()));
     } else if (spec->kind == ZAWRA_USER_SCRIPT_CSS) {
         auto userStyleSheet = WebCore::UserStyleSheet(
-            WTF::move(source),
+            std::move(source),
             URL(),
-            WTF::move(allowList),
-            WTF::move(excludeList),
+            std::move(allowList),
+            std::move(excludeList),
             frames,
             WebCore::UserStyleUserLevel);
-        page->userContentController->addUserStyleSheet(API::UserStyleSheet::create(WTF::move(userStyleSheet), world.get()));
+        page->userContentController->addUserStyleSheet(API::UserStyleSheet::create(std::move(userStyleSheet), world.get()));
     } else {
         std::fprintf(stderr, "[ZAWRA-PAGE-API] Unknown ZawraUserScriptKind %d\n", static_cast<int>(spec->kind));
         return ZAWRA_ERROR_INVALID_ARG;
@@ -1641,7 +1846,7 @@ ZAWRA_API int32_t zawra_page_download_uri(ZawraPageHandle* page, const char* uri
     }
     auto download = page->engine->dataStore->download(
         page->page.get(),
-        WebCore::ResourceRequest(WTF::move(targetUrl)));
+        WebCore::ResourceRequest(std::move(targetUrl)));
     emitDownloadStarted(page, download.get());
     return ZAWRA_OK;
 }

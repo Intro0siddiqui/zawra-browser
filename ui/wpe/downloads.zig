@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const zrt = @import("zrt");
 const symbols = @import("symbols.zig");
 const pdf_scheme = @import("pdf_scheme.zig");
+const engine_ctrl = if (builtin.is_test) struct {} else @import("../engine/controller.zig");
 const WpeSymbols = symbols.WpeSymbols;
 const GError = symbols.GError;
 
@@ -180,7 +181,7 @@ pub fn setDownloadCallback(cb: ?DownloadCallback) void {
     download_callback = cb;
 }
 
-pub fn sanitizeFilename(suggested: []const u8, out_buf: []u8) []const u8 {
+fn sanitizeFilenameZig(suggested: []const u8, out_buf: []u8) []const u8 {
     if (out_buf.len == 0) return "";
     // Take only the trailing path component after '/' or '\'
     var base = suggested;
@@ -214,6 +215,35 @@ pub fn sanitizeFilename(suggested: []const u8, out_buf: []u8) []const u8 {
         std.mem.copyForwards(u8, out_buf[0..cleaned.len], cleaned);
     }
     return out_buf[0..cleaned.len];
+}
+
+pub fn sanitizeFilename(suggested: []const u8, out_buf: []u8) []const u8 {
+    if (out_buf.len == 0) return "";
+    if (comptime builtin.is_test) {
+        return sanitizeFilenameZig(suggested, out_buf);
+    }
+    if (std.mem.indexOfScalar(u8, suggested, 0) != null) {
+        std.log.err(
+            "[ZAWRA-DOWNLOAD] sanitizeFilename: suggested filename contains interior NUL byte; falling back to pure-Zig sanitizer",
+            .{},
+        );
+        return sanitizeFilenameZig(suggested, out_buf);
+    }
+    var suggested_z_buf: [1024]u8 = undefined;
+    const suggested_z = bufPrintZ(&suggested_z_buf, "{s}", .{suggested}) catch |err| {
+        std.log.err(
+            "[ZAWRA-DOWNLOAD] sanitizeFilename: failed to NUL-terminate suggested filename (len={d}): {}; falling back to pure-Zig sanitizer",
+            .{ suggested.len, err },
+        );
+        return sanitizeFilenameZig(suggested, out_buf);
+    };
+    return engine_ctrl.sanitizeFilename(suggested_z.ptr, out_buf) catch |err| {
+        std.log.err(
+            "[ZAWRA-DOWNLOAD] engine_ctrl.sanitizeFilename failed (len={d}, out_cap={d}): {}; falling back to pure-Zig sanitizer",
+            .{ suggested.len, out_buf.len, err },
+        );
+        return sanitizeFilenameZig(suggested, out_buf);
+    };
 }
 
 fn getDownloadUri(download: ?*anyopaque) []const u8 {

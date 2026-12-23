@@ -5,6 +5,36 @@
 //! evaluates URL match/exclude patterns with pure Zig glob matching.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const engine_ctrl = if (builtin.is_test) struct {} else struct {
+    pub const NS_OK: i32 = 0;
+
+    pub const ControllerBridgeError = error{
+        FfiFailure,
+    };
+
+    pub extern "c" fn Z_Ctrl_MatchUserscriptPattern(
+        pattern: ?[*:0]const u8,
+        url: ?[*:0]const u8,
+        out_matched: ?*bool,
+    ) i32;
+
+    pub fn matchUserscriptPattern(
+        pattern: [*:0]const u8,
+        url: [*:0]const u8,
+    ) ControllerBridgeError!bool {
+        var out_matched: bool = false;
+        const rc = Z_Ctrl_MatchUserscriptPattern(pattern, url, &out_matched);
+        if (rc != NS_OK) {
+            std.log.err(
+                "[ZAWRA-CTRL] Z_Ctrl_MatchUserscriptPattern failed: rc=0x{x}",
+                .{@as(u32, @bitCast(rc))},
+            );
+            return ControllerBridgeError.FfiFailure;
+        }
+        return out_matched;
+    }
+};
 
 pub const MAX_SCRIPTS: usize = 32;
 pub const MAX_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
@@ -258,14 +288,14 @@ fn schemeMatches(pattern_scheme: []const u8, url_scheme: []const u8) bool {
     return eqlIgnoreCase(pattern_scheme, url_scheme);
 }
 
-/// Evaluates whether `pattern` matches `url`.
-/// Supports:
-/// - `<all_urls>` (http, https, ws, wss, ftp, file)
-/// - Chrome/Userscript match patterns (`*://*.example.com/*`, scheme/host/path wildcards)
-/// - Glob fallback for `@include` patterns without `://`
-pub fn matchesPattern(pattern: []const u8, url: []const u8) bool {
-    if (pattern.len == 0 or url.len == 0) return false;
+fn bufPrintZ(buf: []u8, src: []const u8) error{NoSpaceLeft}![:0]u8 {
+    if (src.len >= buf.len) return error.NoSpaceLeft;
+    @memcpy(buf[0..src.len], src);
+    buf[src.len] = 0;
+    return buf[0..src.len :0];
+}
 
+fn matchesPatternZig(pattern: []const u8, url: []const u8) bool {
     if (std.mem.eql(u8, pattern, "<all_urls>")) {
         const parsed = splitUrl(url) orelse return false;
         return eqlIgnoreCase(parsed.scheme, "http") or
@@ -284,6 +314,53 @@ pub fn matchesPattern(pattern: []const u8, url: []const u8) bool {
     }
 
     return wildcardMatch(pattern, url, false);
+}
+
+/// Evaluates whether `pattern` matches `url`.
+/// Supports:
+/// - `<all_urls>` (http, https, ws, wss, ftp, file)
+/// - Chrome/Userscript match patterns (`*://*.example.com/*`, scheme/host/path wildcards)
+/// - Glob fallback for `@include` patterns without `://`
+pub fn matchesPattern(pattern: []const u8, url: []const u8) bool {
+    if (pattern.len == 0 or url.len == 0) return false;
+
+    if (comptime builtin.is_test) {
+        return matchesPatternZig(pattern, url);
+    }
+
+    if (std.mem.indexOfScalar(u8, pattern, 0) != null or std.mem.indexOfScalar(u8, url, 0) != null) {
+        std.log.err(
+            "[ZAWRA-USERSCRIPTS] matchesPattern: pattern or URL contains interior NUL byte; falling back to pure-Zig matcher",
+            .{},
+        );
+        return matchesPatternZig(pattern, url);
+    }
+
+    var pattern_z_buf: [MAX_PATTERN_LEN + 1]u8 = undefined;
+    const pattern_z = bufPrintZ(&pattern_z_buf, pattern) catch |err| {
+        std.log.err(
+            "[ZAWRA-USERSCRIPTS] matchesPattern: failed to NUL-terminate pattern (len={d}): {}; falling back to pure-Zig matcher",
+            .{ pattern.len, err },
+        );
+        return matchesPatternZig(pattern, url);
+    };
+
+    var url_z_buf: [4096]u8 = undefined;
+    const url_z = bufPrintZ(&url_z_buf, url) catch |err| {
+        std.log.err(
+            "[ZAWRA-USERSCRIPTS] matchesPattern: failed to NUL-terminate url (len={d}): {}; falling back to pure-Zig matcher",
+            .{ url.len, err },
+        );
+        return matchesPatternZig(pattern, url);
+    };
+
+    return engine_ctrl.matchUserscriptPattern(pattern_z.ptr, url_z.ptr) catch |err| {
+        std.log.err(
+            "[ZAWRA-USERSCRIPTS] engine_ctrl.matchUserscriptPattern failed (pattern_len={d}, url_len={d}): {}; falling back to pure-Zig matcher",
+            .{ pattern.len, url.len, err },
+        );
+        return matchesPatternZig(pattern, url);
+    };
 }
 
 /// Returns `true` if `meta` should be injected into `url`.

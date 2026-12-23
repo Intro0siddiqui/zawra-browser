@@ -176,9 +176,19 @@ pub fn build(b: *std.Build) void {
     });
     const run_control_socket_tests = b.addRunArtifact(control_socket_tests);
 
+    const page_api_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("engine/page.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_page_api_tests = b.addRunArtifact(page_api_tests);
+
     const test_step = b.step("test", "Run UI unit tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_blackbox_tests.step);
+    test_step.dependOn(&run_page_api_tests.step);
 
     const session_tests_mod = b.createModule(.{
         .root_source_file = b.path("state/session.zig"),
@@ -252,4 +262,5 @@ pub fn build(b: *std.Build) void {
     test_headless_step.dependOn(&run_userscripts_tests.step);
     test_headless_step.dependOn(&run_print_view_tests.step);
     test_headless_step.dependOn(&run_clipboard_tests.step);
+    test_headless_step.dependOn(&run_page_api_tests.step);
 }

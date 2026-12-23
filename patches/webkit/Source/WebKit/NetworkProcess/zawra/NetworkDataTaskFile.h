@@ -46,12 +46,16 @@ class Download;
 // files and directory listings (via WebKitDirectoryInputStream) with
 // single-range Range: support.
 //
-// Implementation note: file I/O runs on a dedicated worker thread with
-// synchronous GIO calls. The former main-loop design used GIO async file
-// operations, whose thread-pool thread ("pool-0") calls getrandom(2) -
-// a syscall the Hajr seccomp filter kills (SIGSYS) in the sealed network
-// process. WTF::Thread worker threads (same mechanism as
-// NetworkDataTaskZNet) are not affected.
+// Implementation note: file I/O runs on a dedicated worker thread using
+// cross-platform z-runtime `zrt_fs_*` C ABI calls (`zrt_fs_stat_path`,
+// `zrt_fs_open_read_nofollow`, `zrt_fs_seek`, `zrt_fs_read`, `zrt_fs_close`).
+// The former main-loop design used GIO async file operations, whose
+// thread-pool thread ("pool-0") calls getrandom(2) - a syscall the Hajr
+// seccomp filter kills (SIGSYS) in the sealed network process. WTF::Thread
+// worker threads (same mechanism as NetworkDataTaskZNet) are not affected.
+// Directory listings still fall back to `g_file_enumerate_children` /
+// `WebKitDirectoryInputStream` (and `m_cancellable`) until `zrt_fs_list_dir`
+// is added to z-runtime.
 class NetworkDataTaskFile final : public NetworkDataTask {
 public:
     static Ref<NetworkDataTask> create(NetworkSession& session, NetworkDataTaskClient& client, const NetworkLoadParameters& parameters)
@@ -80,7 +84,8 @@ private:
     void finishWithErrorOnMainThread(WebCore::ResourceError&&);
     void finishSuccessfullyOnMainThread();
 
-    GRefPtr<GFile> m_file;
+    String m_filePath;
+    // Retained solely for the directory listing fallback (`g_file_enumerate_children`).
     GRefPtr<GCancellable> m_cancellable;
     WebCore::ResourceResponse m_response;
     std::atomic<State> m_state { State::Suspended };

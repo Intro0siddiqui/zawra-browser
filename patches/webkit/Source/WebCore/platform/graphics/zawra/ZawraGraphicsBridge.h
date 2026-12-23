@@ -22,10 +22,34 @@ struct ZawraGraphicsDMABufInfo {
     };
 };
 
+enum class ZawraSurfaceKind : uint32_t {
+    None = 0,
+    LinuxDMABuf = 1,
+    MacOSIOSurface = 2,
+    WindowsHandle = 3,
+};
+
+struct ZawraGraphicsSurfaceInfo {
+    ZawraSurfaceKind kind { ZawraSurfaceKind::None };
+    uint32_t width { 0 };
+    uint32_t height { 0 };
+    uint32_t stride { 0 };
+    uint32_t offset { 0 };
+    uint32_t format { 0 };
+    uint64_t modifier { 0 };
+    union {
+        int fd;
+        uint32_t iosurfaceId;
+        void* win32Handle;
+    } handle { -1 };
+};
+
 extern "C" {
 bool ZG_ExportSurfaceDMABuf(void* surface, void* info);
 bool ZG_BindWpeDMABuf(void* surface, int fd, uint32_t width, uint32_t height);
 int ZG_ExportSurfaceFD(void* handle);
+uint32_t ZG_GetExternalSurfaceKind();
+void* ZG_ImportTextureSurface(void* handle, const ZawraGraphicsSurfaceInfo* info);
 void* ZG_CreateFramebuffer(void* handle, void* colorTexture, uint32_t width, uint32_t height, void* depthStencilRb);
 void ZG_DestroyFramebuffer(void* handle, void* fb);
 void* ZG_CreateRenderbuffer(void* handle, uint32_t format, uint32_t width, uint32_t height);
@@ -44,6 +68,8 @@ void* ZG_ImportTextureDMABuf(void* handle, const ZawraGraphicsDMABufInfo* info);
 namespace WebCore {
 
 using ZawraGraphicsDMABufInfo = ::ZawraGraphicsDMABufInfo;
+using ZawraSurfaceKind = ::ZawraSurfaceKind;
+using ZawraGraphicsSurfaceInfo = ::ZawraGraphicsSurfaceInfo;
 
 class ZawraGraphicsBridge {
     WTF_MAKE_NONCOPYABLE(ZawraGraphicsBridge);
@@ -58,6 +84,8 @@ public:
     int exportCompositorFD();
     bool hasCompositor() const { return m_surfaceHandle != nullptr || m_hostFD >= 0; }
     bool exportDMABuf(ZawraGraphicsDMABufInfo* info);
+    bool exportSurface(ZawraGraphicsSurfaceInfo* info);
+    ZawraSurfaceKind surfaceKind() const;
     int compositorWidth() const { return m_compositorWidth; }
     int compositorHeight() const { return m_compositorHeight; }
     int hostFD() const { return m_hostFD; }

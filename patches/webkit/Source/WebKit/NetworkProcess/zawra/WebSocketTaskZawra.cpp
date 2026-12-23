@@ -40,7 +40,7 @@
 #include <WebCore/ResourceResponse.h>
 #include <WebCore/ThreadableWebSocketChannel.h>
 #include <WebCore/ZawraNetworkSession.h>
-#include <pal/crypto/CryptoDigest.h>
+#include <cstdio>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/glib/GRefPtr.h>
 #include <wtf/glib/GUniquePtr.h>
@@ -49,6 +49,13 @@
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringBuilder.h>
 #include <wtf/text/StringToIntegerConversion.h>
+
+extern "C" {
+ssize_t net_ws_build_handshake(const uint8_t* hostPtr, size_t hostLen, const uint8_t* pathPtr, size_t pathLen, const uint8_t* keyPtr, size_t keyLen, uint8_t* outBuf, size_t outCap);
+int32_t net_ws_verify_accept(const uint8_t* keyPtr, size_t keyLen, const uint8_t* acceptPtr, size_t acceptLen);
+ssize_t net_ws_encode_frame(uint8_t opcode, uint8_t fin, const uint8_t* payloadPtr, size_t payloadLen, const uint8_t* maskKeyPtr, uint8_t* outBuf, size_t outCap);
+ssize_t net_ws_decode_frame(const uint8_t* inPtr, size_t inLen, uint8_t* outOpcode, uint8_t* outFin, uint8_t* outPayloadPtr, size_t outPayloadCap, size_t* outPayloadLen);
+}
 
 namespace WebKit {
 using namespace WebCore;
@@ -253,17 +260,27 @@ void WebSocketTask::sendHandshakeRequest()
             channel->didSendHandshakeRequest(WTF::move(handshakeRequest));
     }
 
-    StringBuilder builder;
-    builder.append("GET "_s);
     String path = url.path().isEmpty() ? "/"_s : url.path().toString();
-    if (url.hasQuery())
-        builder.append(path, '?', url.query());
-    else
-        builder.append(path);
-    builder.append(" HTTP/1.1\r\n"_s);
-    builder.append("Host: "_s, hostHeader);
-    builder.append("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "_s, m_websocketKey, "\r\nSec-WebSocket-Version: 13\r\n"_s);
+    String requestPath = url.hasQuery() ? makeString(path, '?', url.query()) : path;
+    CString hostUtf8 = hostHeader.utf8();
+    CString pathUtf8 = requestPath.utf8();
+    CString keyUtf8 = m_websocketKey.utf8();
 
+    Vector<uint8_t> requestBytes(hostUtf8.length() + pathUtf8.length() + keyUtf8.length() + 256);
+    ssize_t builtLen = net_ws_build_handshake(
+        reinterpret_cast<const uint8_t*>(hostUtf8.data()), hostUtf8.length(),
+        reinterpret_cast<const uint8_t*>(pathUtf8.data()), pathUtf8.length(),
+        reinterpret_cast<const uint8_t*>(keyUtf8.data()), keyUtf8.length(),
+        requestBytes.mutableSpan().data(), requestBytes.size());
+    if (builtLen <= 0) {
+        fprintf(stderr, "[ZAWRA-WS] net_ws_build_handshake failed: host=%s path=%s rc=%zd\n",
+            hostUtf8.data(), pathUtf8.data(), builtLen);
+        didFail(makeString("WebSocket handshake build failed: "_s, static_cast<long long>(builtLen)));
+        return;
+    }
+    requestBytes.shrink(static_cast<size_t>(builtLen));
+
+    StringBuilder extraHeaders;
     String protocolList;
     for (auto& subprotocol : m_protocolParameter.split(',')) {
         auto trimmed = subprotocol.trim(isASCIIWhitespace<char16_t>);
@@ -274,7 +291,7 @@ void WebSocketTask::sendHandshakeRequest()
         protocolList = makeString(protocolList, trimmed);
     }
     if (!protocolList.isEmpty())
-        builder.append("Sec-WebSocket-Protocol: "_s, protocolList, "\r\n"_s);
+        extraHeaders.append("Sec-WebSocket-Protocol: "_s, protocolList, "\r\n"_s);
 
     for (auto& field : m_request.httpHeaderFields()) {
         StringView key(field.key);
@@ -282,14 +299,19 @@ void WebSocketTask::sendHandshakeRequest()
             || headerNameEquals(key, "sec-websocket-key"_s) || headerNameEquals(key, "sec-websocket-version"_s)
             || headerNameEquals(key, "sec-websocket-protocol"_s) || headerNameEquals(key, "content-length"_s))
             continue;
-        builder.append(field.key, ": "_s, field.value, "\r\n"_s);
+        extraHeaders.append(field.key, ": "_s, field.value, "\r\n"_s);
     }
-    builder.append("\r\n"_s);
 
-    CString utf8 = builder.toString().utf8();
-    Vector<uint8_t> requestBytes;
-    requestBytes.append(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(utf8.data()), utf8.length()));
-    queueWrite(WTF::move(requestBytes));
+    if (!extraHeaders.isEmpty() && requestBytes.size() >= 2) {
+        // Insert extra headers before the terminating "\r\n" emitted by net_ws_build_handshake.
+        requestBytes.shrink(requestBytes.size() - 2);
+        CString extraUtf8 = extraHeaders.toString().utf8();
+        requestBytes.append(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(extraUtf8.data()), extraUtf8.length()));
+        requestBytes.append(static_cast<uint8_t>('\r'));
+        requestBytes.append(static_cast<uint8_t>('\n'));
+    }
+
+    queueWrite(std::move(requestBytes));
 
     readMore();
 }
@@ -440,21 +462,20 @@ void WebSocketTask::processHandshakeBytes()
         }
     }
 
-    // Validate the upgrade response (RFC 6455 section 4.2.2).
-    String expectedAccept;
-    {
-        auto digest = PAL::Crypto::CryptoDigest::create(PAL::Crypto::CryptoDigest::Algorithm::SHA_1);
-        String input = makeString(m_websocketKey, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"_s);
-        CString utf8 = input.utf8();
-        digest->addBytes(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(utf8.data()), utf8.length()));
-        expectedAccept = base64EncodeToString(digest->computeHash().span());
-    }
-
+    // Validate the upgrade response (RFC 6455 section 4.2.2) via z-net.
     String accept = headerValue(headers, "sec-websocket-accept"_s).trim(isASCIIWhitespace<char16_t>);
+    CString keyUtf8 = m_websocketKey.utf8();
+    CString acceptUtf8 = accept.utf8();
+    int32_t acceptResult = net_ws_verify_accept(
+        reinterpret_cast<const uint8_t*>(keyUtf8.data()), keyUtf8.length(),
+        reinterpret_cast<const uint8_t*>(acceptUtf8.data()), acceptUtf8.length());
+    if (acceptResult < 0)
+        fprintf(stderr, "[ZAWRA-WS] net_ws_verify_accept error: rc=%d\n", acceptResult);
+
     bool valid = statusCode == 101
         && headerValueContainsToken(headers, "upgrade"_s, "websocket"_s)
         && headerValueContainsToken(headers, "connection"_s, "upgrade"_s)
-        && accept == expectedAccept;
+        && acceptResult == 1;
 
     if (!valid) {
         ensureHandshakeResponseSent(ResourceResponse(m_handshakeResponse));
@@ -482,68 +503,26 @@ bool WebSocketTask::processOneFrame()
     if (m_receiveBuffer.size() < 2)
         return false;
 
-    uint8_t firstByte = m_receiveBuffer[0];
-    bool fin = firstByte & 0x80;
-    uint8_t rsv = firstByte & 0x70;
-    uint8_t opcode = firstByte & 0x0f;
-    uint8_t secondByte = m_receiveBuffer[1];
-    bool masked = secondByte & 0x80;
-    uint64_t payloadLength = secondByte & 0x7f;
-    size_t headerLength = 2;
-
-    if (payloadLength == 126) {
-        if (m_receiveBuffer.size() < 4)
-            return false;
-        payloadLength = (static_cast<uint64_t>(m_receiveBuffer[2]) << 8) | m_receiveBuffer[3];
-        headerLength = 4;
-    } else if (payloadLength == 127) {
-        if (m_receiveBuffer.size() < 10)
-            return false;
-        payloadLength = 0;
-        for (int i = 0; i < 8; ++i)
-            payloadLength = (payloadLength << 8) | m_receiveBuffer[2 + i];
-        headerLength = 10;
-    }
-
-    if (masked)
-        headerLength += 4;
-    if (m_receiveBuffer.size() < headerLength + payloadLength)
+    uint8_t opcode = 0;
+    uint8_t finByte = 0;
+    size_t payloadLen = 0;
+    Vector<uint8_t> payload(m_receiveBuffer.size());
+    ssize_t consumed = net_ws_decode_frame(
+        m_receiveBuffer.span().data(), m_receiveBuffer.size(),
+        &opcode, &finByte,
+        payload.mutableSpan().data(), payload.size(), &payloadLen);
+    if (consumed == 0)
         return false;
-
-    if (rsv != 0) {
-        didFail("WebSocket protocol error: reserved bits set"_s);
-        return false;
-    }
-    if (masked) {
-        didFail("WebSocket protocol error: masked server frame"_s);
-        return false;
-    }
-    if (opcode >= 0x8 && payloadLength > 125) {
-        didFail("WebSocket protocol error: control frame payload too large"_s);
-        return false;
-    }
-    if (payloadLength > 512ull * 1024 * 1024) {
-        didFail("WebSocket protocol error: frame too large"_s);
+    if (consumed < 0) {
+        fprintf(stderr, "[ZAWRA-WS] net_ws_decode_frame error: bufLen=%zu rc=%zd\n",
+            m_receiveBuffer.size(), consumed);
+        didFail(makeString("WebSocket protocol error: frame decode failed ("_s, static_cast<long long>(consumed), ')'));
         return false;
     }
 
-    Vector<uint8_t> payload;
-    payload.reserveInitialCapacity(static_cast<size_t>(payloadLength));
-    const uint8_t* payloadData = m_receiveBuffer.span().data() + headerLength;
-    if (masked) {
-        const uint8_t* maskKey = payloadData - 4;
-        for (uint64_t i = 0; i < payloadLength; ++i)
-            payload.append(payloadData[i] ^ maskKey[i % 4]);
-    } else
-        payload.append(std::span<const uint8_t>(payloadData, static_cast<size_t>(payloadLength)));
-
-    m_receiveBuffer.removeAt(0, headerLength + static_cast<size_t>(payloadLength));
-
-    bool isControlFrame = opcode >= 0x8;
-    if (isControlFrame && !fin) {
-        didFail("WebSocket protocol error: fragmented control frame"_s);
-        return false;
-    }
+    bool fin = finByte != 0;
+    payload.shrink(payloadLen);
+    m_receiveBuffer.removeAt(0, static_cast<size_t>(consumed));
 
     switch (opcode) {
     case 0x8: { // Close.
@@ -619,34 +598,28 @@ bool WebSocketTask::processOneFrame()
 
 void WebSocketTask::sendFrame(uint8_t opcode, std::span<const uint8_t> payload)
 {
-    Vector<uint8_t> frame;
-    frame.reserveInitialCapacity(payload.size() + 14);
-    frame.append(static_cast<uint8_t>(0x80 | opcode));
-
-    uint64_t length = payload.size();
-    if (length < 126)
-        frame.append(static_cast<uint8_t>(0x80 | length));
-    else if (length <= 0xffff) {
-        frame.append(static_cast<uint8_t>(0x80 | 126));
-        frame.append(static_cast<uint8_t>((length >> 8) & 0xff));
-        frame.append(static_cast<uint8_t>(length & 0xff));
-    } else {
-        frame.append(static_cast<uint8_t>(0x80 | 127));
-        for (int shift = 56; shift >= 0; shift -= 8)
-            frame.append(static_cast<uint8_t>((length >> shift) & 0xff));
-    }
-
     uint8_t maskKey[4];
     guint32 randomValue = g_random_int();
     memcpy(maskKey, &randomValue, sizeof(maskKey));
-    frame.append(std::span<const uint8_t>(maskKey, 4));
 
-    size_t maskOffset = frame.size();
-    frame.append(payload);
-    for (size_t i = 0; i < payload.size(); ++i)
-        frame[maskOffset + i] ^= maskKey[i % 4];
+    Vector<uint8_t> frame(payload.size() + 14);
+    ssize_t written = net_ws_encode_frame(
+        opcode,
+        1,
+        payload.data(),
+        payload.size(),
+        maskKey,
+        frame.mutableSpan().data(),
+        frame.size());
+    if (written <= 0) {
+        fprintf(stderr, "[ZAWRA-WS] net_ws_encode_frame failed: opcode=%u payloadLen=%zu rc=%zd\n",
+            static_cast<unsigned>(opcode), payload.size(), written);
+        didFail(makeString("WebSocket frame encode failed: "_s, static_cast<long long>(written)));
+        return;
+    }
 
-    queueWrite(WTF::move(frame));
+    frame.shrink(static_cast<size_t>(written));
+    queueWrite(std::move(frame));
 }
 
 void WebSocketTask::queueWrite(Vector<uint8_t>&& frame)

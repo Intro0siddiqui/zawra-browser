@@ -39,11 +39,11 @@ class NetworkSocketChannel;
 struct SessionSet;
 
 // Zawra-native WebSocket client task (replaces WebSocketTaskSoup).
-// Handshake, framing, masking and TLS are implemented directly on GIO
-// (GSocketClient + GTlsClientConnection) with async operations on the
-// network-process main run loop. z-net's raw connection FFI was not used:
-// it negotiates h2-first ALPN (incompatible with RFC 6455 handshakes) and
-// exposes no WebSocket framing/session API.
+// RFC 6455 handshake construction, Sec-WebSocket-Accept validation, masked
+// client frame encoding, and strict server frame decoding are delegated to
+// z-net's sans-I/O `net_ws_*` C ABI. Async TCP/TLS transport remains on GIO
+// (GSocketClient + GTlsClientConnection) until z-net exposes an HTTP/1.1-ALPN
+// `net_ws_connect` transport API.
 class WebSocketTask : public ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr<WebSocketTask> {
     WTF_MAKE_TZONE_ALLOCATED(WebSocketTask);
 public:

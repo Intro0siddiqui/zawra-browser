@@ -31,12 +31,14 @@
 #include "NetworkProcess.h"
 #include "WebErrors.h"
 #include "WebKitDirectoryInputStream.h"
+#include "z_runtime.h"
 #include <WebCore/HTTPHeaderNames.h>
 #include <WebCore/HTTPParsers.h>
 #include <WebCore/HTTPStatusCodes.h>
 #include <WebCore/MIMETypeRegistry.h>
 #include <WebCore/ResourceRequest.h>
 #include <WebCore/SharedBuffer.h>
+#include <cinttypes>
 #include <cstdio>
 #include <pal/text/TextEncoding.h>
 #include <utility>
@@ -53,7 +55,7 @@ NetworkDataTaskFile::NetworkDataTaskFile(NetworkSession& session, NetworkDataTas
     , m_shouldPreconnectOnly(parameters.shouldPreconnectOnly)
 {
     if (parameters.request.url().protocolIsFile())
-        m_file = adoptGRef(g_file_new_for_path(parameters.request.url().fileSystemPath().utf8().data()));
+        m_filePath = parameters.request.url().fileSystemPath();
 }
 
 NetworkDataTaskFile::~NetworkDataTaskFile()
@@ -164,7 +166,7 @@ static bool parseSingleRange(const String& rangeHeader, int64_t fileSize, int64_
 
 void NetworkDataTaskFile::startFetch()
 {
-    if (!m_file) {
+    if (m_filePath.isEmpty()) {
         // Non-file, non-HTTP schemes reach this task only for file://
         // routing failures; fail like libsoup did for unsupported schemes.
         RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }] {
@@ -173,72 +175,96 @@ void NetworkDataTaskFile::startFetch()
         return;
     }
 
-    // NOTE: explicit attribute list (not "*") - wildcard queries make GIO
-    // call listxattr(2), which the Hajr seccomp filter kills (SIGSYS) in
-    // the sealed network process.
-    GUniqueOutPtr<GError> error;
-    GRefPtr<GFileInfo> info = adoptGRef(g_file_query_info(m_file.get(), "standard::type,standard::size", G_FILE_QUERY_INFO_NONE, m_cancellable.get(), &error.outPtr()));
-    if (!info && error && !g_error_matches(error.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED))
-        fprintf(stderr, "[ZAWRA-FILE] g_file_query_info failed for url=%s: %s (code=%d)\n", firstRequest().url().string().utf8().data(), error->message ? error->message : "unknown", error->code);
-    bool isDirectory = info && g_file_info_get_file_type(info.get()) == G_FILE_TYPE_DIRECTORY;
-    bool isRegularFile = info && g_file_info_get_file_type(info.get()) == G_FILE_TYPE_REGULAR;
+    auto pathUtf8 = m_filePath.utf8();
+    ZrtFileStat statInfo {};
+    int32_t statStatus = zrt_fs_stat_path(pathUtf8.data(), pathUtf8.length(), &statInfo);
+    if (statStatus != ZRT_OK) {
+        if (!m_isCancelled.load())
+            fprintf(stderr, "[ZAWRA-FILE] zrt_fs_stat_path failed for url=%s: status=%d\n", firstRequest().url().string().utf8().data(), statStatus);
+        RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, statStatus] {
+            finishWithErrorOnMainThread(ResourceError("WebKitNetworkError"_s, statStatus, firstRequest().url(), "Failed to stat file"_s));
+        });
+        return;
+    }
 
-    // Reject FIFOs and other special files (devices, sockets) before
-    // g_file_read(): opening/reading them can block forever. A null info
-    // (e.g. missing file) keeps the existing error path below.
-    if (info && !isDirectory && !isRegularFile) {
+    bool isDirectory = statInfo.is_dir != 0;
+    bool isRegularFile = statInfo.is_regular != 0;
+
+    // Reject FIFOs, symlinks, and other special files (devices, sockets) before
+    // opening: opening/reading special files can block forever.
+    if (!isDirectory && !isRegularFile) {
+        fprintf(stderr, "[ZAWRA-FILE] Unsupported file type for url=%s (is_symlink=%u)\n", firstRequest().url().string().utf8().data(), statInfo.is_symlink);
         RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }] {
             finishWithErrorOnMainThread(ResourceError("WebKitNetworkError"_s, 0, firstRequest().url(), "Unsupported file type"_s));
         });
         return;
     }
 
-    if (info) {
-        m_response.setURL(URL { firstRequest().url() });
-        if (isDirectory) {
-            m_response.setMimeType("text/html"_s);
-            m_response.setExpectedContentLength(-1);
-        } else {
-            // Extension-based mime type only: querying GIO's content-type
-            // attribute triggers listxattr(2) (killed by Hajr seccomp).
-            String mimeType = MIMETypeRegistry::mimeTypeForPath(m_response.url().path());
-            m_response.setMimeType(std::move(mimeType));
-            if (m_response.mimeType().startsWith("text/"_s))
-                m_response.setTextEncodingName("UTF-8"_s);
-            m_response.setExpectedContentLength(g_file_info_get_size(info.get()));
+    int64_t fileSize = static_cast<int64_t>(statInfo.size);
+    m_response.setURL(URL { firstRequest().url() });
+    if (isDirectory) {
+        m_response.setMimeType("text/html"_s);
+        m_response.setExpectedContentLength(-1);
+    } else {
+        // Extension-based mime type only: querying GIO's content-type
+        // attribute triggers listxattr(2) (killed by Hajr seccomp).
+        String mimeType = MIMETypeRegistry::mimeTypeForPath(m_response.url().path());
+        m_response.setMimeType(std::move(mimeType));
+        if (m_response.mimeType().startsWith("text/"_s))
+            m_response.setTextEncodingName("UTF-8"_s);
+        m_response.setExpectedContentLength(fileSize);
+    }
+
+    struct ZrtFileGuard {
+        ZrtFile* file { nullptr };
+        ~ZrtFileGuard()
+        {
+            if (file)
+                zrt_fs_close(file);
+        }
+    };
+    ZrtFileGuard fileGuard;
+    // Retained solely for directory HTML generation until `zrt_fs_list_dir` is added to z-runtime.
+    GRefPtr<GInputStream> dirInputStream;
+
+    if (isDirectory) {
+        GRefPtr<GFile> dirFile = adoptGRef(g_file_new_for_path(pathUtf8.data()));
+        GUniqueOutPtr<GError> operationError;
+        GRefPtr<GFileEnumerator> enumerator = adoptGRef(g_file_enumerate_children(dirFile.get(), "standard::name,standard::display-name,standard::type,standard::size,time::modified", G_FILE_QUERY_INFO_NONE, m_cancellable.get(), &operationError.outPtr()));
+        if (enumerator)
+            dirInputStream = webkitDirectoryInputStreamNew(std::move(enumerator), firstRequest().url().string().utf8());
+
+        if (operationError) {
+            if (!g_error_matches(operationError.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED))
+                fprintf(stderr, "[ZAWRA-FILE] g_file_enumerate_children failed for url=%s: %s (code=%d)\n", firstRequest().url().string().utf8().data(), operationError->message ? operationError->message : "unknown", operationError->code);
+            ResourceError resourceError(String::fromLatin1(g_quark_to_string(operationError->domain)), operationError->code, firstRequest().url(), String::fromUTF8(operationError->message));
+            RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, resourceError = std::move(resourceError)]() mutable {
+                finishWithErrorOnMainThread(std::move(resourceError));
+            });
+            return;
+        }
+        if (!dirInputStream) {
+            fprintf(stderr, "[ZAWRA-FILE] Failed to open directory input stream without GError for url=%s\n", firstRequest().url().string().utf8().data());
+            RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }] {
+                finishWithErrorOnMainThread(ResourceError("WebKitNetworkError"_s, 0, firstRequest().url(), "Failed to open directory stream"_s));
+            });
+            return;
+        }
+    } else {
+        int32_t openStatus = zrt_fs_open_read_nofollow(pathUtf8.data(), pathUtf8.length(), &fileGuard.file);
+        if (openStatus != ZRT_OK || !fileGuard.file) {
+            if (!m_isCancelled.load())
+                fprintf(stderr, "[ZAWRA-FILE] zrt_fs_open_read_nofollow failed for url=%s: status=%d\n", firstRequest().url().string().utf8().data(), openStatus);
+            RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, openStatus] {
+                finishWithErrorOnMainThread(ResourceError("WebKitNetworkError"_s, openStatus, firstRequest().url(), "Failed to open file"_s));
+            });
+            return;
         }
     }
 
-    GRefPtr<GInputStream> inputStream;
-    GUniqueOutPtr<GError> operationError;
-    if (isDirectory) {
-        GRefPtr<GFileEnumerator> enumerator = adoptGRef(g_file_enumerate_children(m_file.get(), "standard::name,standard::display-name,standard::type,standard::size,time::modified", G_FILE_QUERY_INFO_NONE, m_cancellable.get(), &operationError.outPtr()));
-        if (enumerator)
-            inputStream = webkitDirectoryInputStreamNew(std::move(enumerator), firstRequest().url().string().utf8());
-    } else
-        inputStream = adoptGRef(G_INPUT_STREAM(g_file_read(m_file.get(), m_cancellable.get(), &operationError.outPtr())));
-
-    if (operationError) {
-        if (!g_error_matches(operationError.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED))
-            fprintf(stderr, "[ZAWRA-FILE] %s failed for url=%s: %s (code=%d)\n", isDirectory ? "g_file_enumerate_children" : "g_file_read", firstRequest().url().string().utf8().data(), operationError->message ? operationError->message : "unknown", operationError->code);
-        ResourceError resourceError(String::fromLatin1(g_quark_to_string(operationError->domain)), operationError->code, firstRequest().url(), String::fromUTF8(operationError->message));
-        RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, resourceError = std::move(resourceError)]() mutable {
-            finishWithErrorOnMainThread(std::move(resourceError));
-        });
-        return;
-    }
-    if (!inputStream) {
-        fprintf(stderr, "[ZAWRA-FILE] Failed to open input stream without GError for url=%s\n", firstRequest().url().string().utf8().data());
-        RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }] {
-            finishWithErrorOnMainThread(ResourceError("WebKitNetworkError"_s, 0, firstRequest().url(), "Failed to open input stream"_s));
-        });
-        return;
-    }
-
     int64_t remainingBytes = -1;
-    if (!isDirectory && info) {
+    if (!isDirectory) {
         String rangeHeader = firstRequest().httpHeaderField(HTTPHeaderName::Range);
-        int64_t fileSize = g_file_info_get_size(info.get());
         int64_t rangeStart = 0;
         int64_t rangeEnd = -1;
         if (!rangeHeader.isEmpty() && fileSize > 0 && parseSingleRange(rangeHeader, fileSize, rangeStart, rangeEnd)) {
@@ -248,19 +274,15 @@ void NetworkDataTaskFile::startFetch()
                 m_response.addHTTPHeaderField(HTTPHeaderName::ContentRange, makeString("bytes */"_s, fileSize));
                 m_response.setExpectedContentLength(0);
                 remainingBytes = 0;
-            } else if (!G_IS_SEEKABLE(inputStream.get())) {
-                fprintf(stderr, "[ZAWRA-FILE] Stream is not seekable for Range request url=%s offset=%" G_GINT64_FORMAT "; serving full content\n", firstRequest().url().string().utf8().data(), rangeStart);
             } else {
-                GUniqueOutPtr<GError> seekError;
-                if (!g_seekable_seek(G_SEEKABLE(inputStream.get()), rangeStart, G_SEEK_SET, m_cancellable.get(), &seekError.outPtr())) {
-                    if (seekError && g_error_matches(seekError.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED))
+                uint64_t seekPos = 0;
+                int32_t seekStatus = zrt_fs_seek(fileGuard.file, rangeStart, &seekPos);
+                if (seekStatus != ZRT_OK) {
+                    if (m_isCancelled.load())
                         return;
-                    fprintf(stderr, "[ZAWRA-FILE] g_seekable_seek failed for url=%s offset=%" G_GINT64_FORMAT ": %s (code=%d)\n", firstRequest().url().string().utf8().data(), rangeStart, seekError && seekError->message ? seekError->message : "unknown", seekError ? seekError->code : 0);
-                    ResourceError resourceError = seekError
-                        ? ResourceError(String::fromLatin1(g_quark_to_string(seekError->domain)), seekError->code, firstRequest().url(), String::fromUTF8(seekError->message))
-                        : ResourceError("WebKitNetworkError"_s, 0, firstRequest().url(), "Failed to seek file stream"_s);
-                    RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, resourceError = std::move(resourceError)]() mutable {
-                        finishWithErrorOnMainThread(std::move(resourceError));
+                    fprintf(stderr, "[ZAWRA-FILE] zrt_fs_seek failed for url=%s offset=%" PRId64 ": status=%d\n", firstRequest().url().string().utf8().data(), rangeStart, seekStatus);
+                    RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, seekStatus] {
+                        finishWithErrorOnMainThread(ResourceError("WebKitNetworkError"_s, seekStatus, firstRequest().url(), "Failed to seek file stream"_s));
                     });
                     return;
                 }
@@ -308,20 +330,36 @@ void NetworkDataTaskFile::startFetch()
     }
 
     while (!m_isCancelled.load()) {
-        GUniqueOutPtr<GError> readError;
-        gssize bytesRead = g_input_stream_read(inputStream.get(), m_readBuffer.data(), m_readBuffer.size(), m_cancellable.get(), &readError.outPtr());
-        if (bytesRead < 0) {
-            if (readError && g_error_matches(readError.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        size_t bytesRead = 0;
+        if (isDirectory) {
+            GUniqueOutPtr<GError> readError;
+            gssize dirBytesRead = g_input_stream_read(dirInputStream.get(), m_readBuffer.data(), m_readBuffer.size(), m_cancellable.get(), &readError.outPtr());
+            if (dirBytesRead < 0) {
+                if (readError && g_error_matches(readError.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED))
+                    return;
+                fprintf(stderr, "[ZAWRA-FILE] g_input_stream_read (directory) failed for url=%s: %s (code=%d)\n", firstRequest().url().string().utf8().data(), readError && readError->message ? readError->message : "unknown", readError ? readError->code : 0);
+                ResourceError resourceError = readError
+                    ? ResourceError(String::fromLatin1(g_quark_to_string(readError->domain)), readError->code, firstRequest().url(), String::fromUTF8(readError->message))
+                    : ResourceError("WebKitNetworkError"_s, 0, firstRequest().url(), "Failed to read directory stream"_s);
+                RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, resourceError = std::move(resourceError)]() mutable {
+                    finishWithErrorOnMainThread(std::move(resourceError));
+                });
                 return;
-            fprintf(stderr, "[ZAWRA-FILE] g_input_stream_read failed for url=%s: %s (code=%d)\n", firstRequest().url().string().utf8().data(), readError && readError->message ? readError->message : "unknown", readError ? readError->code : 0);
-            ResourceError resourceError = readError
-                ? ResourceError(String::fromLatin1(g_quark_to_string(readError->domain)), readError->code, firstRequest().url(), String::fromUTF8(readError->message))
-                : ResourceError("WebKitNetworkError"_s, 0, firstRequest().url(), "Failed to read file stream"_s);
-            RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, resourceError = std::move(resourceError)]() mutable {
-                finishWithErrorOnMainThread(std::move(resourceError));
-            });
-            return;
+            }
+            bytesRead = static_cast<size_t>(dirBytesRead);
+        } else {
+            int32_t readStatus = zrt_fs_read(fileGuard.file, m_readBuffer.data(), m_readBuffer.size(), &bytesRead);
+            if (readStatus != ZRT_OK) {
+                if (m_isCancelled.load())
+                    return;
+                fprintf(stderr, "[ZAWRA-FILE] zrt_fs_read failed for url=%s: status=%d\n", firstRequest().url().string().utf8().data(), readStatus);
+                RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, readStatus] {
+                    finishWithErrorOnMainThread(ResourceError("WebKitNetworkError"_s, readStatus, firstRequest().url(), "Failed to read file stream"_s));
+                });
+                return;
+            }
         }
+
         if (!bytesRead) {
             RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }] {
                 finishSuccessfullyOnMainThread();
@@ -330,11 +368,11 @@ void NetworkDataTaskFile::startFetch()
         }
 
         if (remainingBytes > 0) {
-            bytesRead = std::min<gssize>(bytesRead, static_cast<gssize>(remainingBytes));
-            remainingBytes -= bytesRead;
+            bytesRead = std::min<size_t>(bytesRead, static_cast<size_t>(remainingBytes));
+            remainingBytes -= static_cast<int64_t>(bytesRead);
         }
 
-        std::span<const uint8_t> chunk(m_readBuffer.data(), static_cast<size_t>(bytesRead));
+        std::span<const uint8_t> chunk(m_readBuffer.data(), bytesRead);
 
         if (m_isDownloadStarted) {
             if (!m_downloadDestinationFile.write(chunk)) {

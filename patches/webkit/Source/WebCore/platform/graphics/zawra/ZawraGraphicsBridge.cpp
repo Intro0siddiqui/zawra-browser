@@ -190,6 +190,55 @@ bool ZawraGraphicsBridge::exportDMABuf(ZawraGraphicsDMABufInfo* info)
     return ok;
 }
 
+ZawraSurfaceKind ZawraGraphicsBridge::surfaceKind() const
+{
+    uint32_t rawKind = ZG_GetExternalSurfaceKind();
+    switch (rawKind) {
+    case static_cast<uint32_t>(ZawraSurfaceKind::LinuxDMABuf):
+        return ZawraSurfaceKind::LinuxDMABuf;
+    case static_cast<uint32_t>(ZawraSurfaceKind::MacOSIOSurface):
+        return ZawraSurfaceKind::MacOSIOSurface;
+    case static_cast<uint32_t>(ZawraSurfaceKind::WindowsHandle):
+        return ZawraSurfaceKind::WindowsHandle;
+    default:
+        return ZawraSurfaceKind::None;
+    }
+}
+
+bool ZawraGraphicsBridge::exportSurface(ZawraGraphicsSurfaceInfo* info)
+{
+    ZLOG("exportSurface called: m_surfaceHandle=%p, info=%p", m_surfaceHandle, info);
+    if (!m_surfaceHandle) {
+        ZLOG("exportSurface failed: m_surfaceHandle is null");
+        return false;
+    }
+    if (!info) {
+        ZLOG("exportSurface failed: info is null");
+        return false;
+    }
+#if OS(LINUX)
+    ZawraGraphicsDMABufInfo dmabufInfo {};
+    bool ok = ZG_ExportSurfaceDMABuf(m_surfaceHandle, static_cast<void*>(&dmabufInfo));
+    ZLOG("exportSurface: ZG_ExportSurfaceDMABuf returned %s", ok ? "true" : "false");
+    if (!ok)
+        return false;
+    info->kind = ZawraSurfaceKind::LinuxDMABuf;
+    info->width = dmabufInfo.width;
+    info->height = dmabufInfo.height;
+    info->stride = dmabufInfo.stride;
+    info->offset = dmabufInfo.offset;
+    info->format = dmabufInfo.drm_format;
+    info->modifier = dmabufInfo.drm_modifier;
+    info->handle.fd = dmabufInfo.fd;
+    return true;
+#else
+    info->kind = ZawraSurfaceKind::None;
+    fprintf(stderr, "[ZAWRA-GFX] exportSurface is not yet supported on this platform (kind=%u)\n", static_cast<unsigned>(surfaceKind()));
+    fflush(stderr);
+    return false;
+#endif
+}
+
 void ZawraGraphicsBridge::presentFrame()
 {
     if (m_surfaceHandle) {

@@ -29,10 +29,10 @@
 
 #include "ZawraNetworkSession.h"
 
-#include "AuthenticationChallenge.h"
 #include "CertificateInfo.h"
 #include "Logging.h"
 #include "ResourceError.h"
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <pal/crypto/CryptoDigest.h>
@@ -69,27 +69,23 @@ public:
     bool contains(const ZawraCertificateInfo& certificate) const
     {
         String certificateHash = computeCertificateHash(certificate);
-        if (certificateHash.isEmpty())
-            return false;
-        return m_certificates.contains(certificateHash);
+        return !certificateHash.isEmpty() && m_certificates.contains(certificateHash);
     }
 
 private:
     static String computeCertificateHash(const ZawraCertificateInfo& certificate)
     {
-        if (!certificate.derChain.isEmpty() && !certificate.derChain[0].isEmpty()) {
-            auto digest = PAL::Crypto::CryptoDigest::create(PAL::Crypto::CryptoDigest::Algorithm::SHA_256);
-            digest->addBytes(certificate.derChain[0].span());
-            return base64EncodeToString(digest->computeHash());
-        }
+        std::span<const uint8_t> bytes;
+        if (!certificate.derChain.isEmpty() && !certificate.derChain[0].isEmpty())
+            bytes = certificate.derChain[0].span();
+        else if (!certificate.pemChain.isEmpty() && !certificate.pemChain[0].isNull())
+            bytes = std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(certificate.pemChain[0].data()), certificate.pemChain[0].length());
+        else
+            return String();
 
-        if (!certificate.pemChain.isEmpty() && !certificate.pemChain[0].isNull()) {
-            auto digest = PAL::Crypto::CryptoDigest::create(PAL::Crypto::CryptoDigest::Algorithm::SHA_256);
-            digest->addBytes(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(certificate.pemChain[0].data()), certificate.pemChain[0].length()));
-            return base64EncodeToString(digest->computeHash());
-        }
-
-        return String();
+        auto digest = PAL::Crypto::CryptoDigest::create(PAL::Crypto::CryptoDigest::Algorithm::SHA_256);
+        digest->addBytes(bytes);
+        return base64EncodeToString(digest->computeHash());
     }
 
     HashSet<String> m_certificates;
@@ -120,9 +116,7 @@ void ZawraNetworkSession::setHSTSPersistentStorage(const String& directory)
 
 static String hstsStorageFilePath(const String& directory)
 {
-    CString storagePath = FileSystem::fileSystemRepresentation(directory);
-    auto filename = (std::filesystem::path(storagePath.data()) / "hsts-storage.txt").u8string();
-    return String::fromUTF8(std::span<const char>(reinterpret_cast<const char*>(filename.data()), filename.size()));
+    return FileSystem::pathByAppendingComponent(directory, "hsts-storage.txt"_s);
 }
 
 void ZawraNetworkSession::loadHSTSPoliciesFromPersistentStorage()
@@ -163,18 +157,12 @@ void ZawraNetworkSession::saveHSTSPoliciesToPersistentStorage() const
     StringBuilder builder;
     for (auto& entry : m_hstsPolicies) {
         auto& policy = entry.value;
-        builder.append(policy.domain);
-        builder.append('\t');
-        builder.append(String::number(policy.maxAge));
-        builder.append('\t');
-        builder.append(String::number(static_cast<int64_t>(policy.created.secondsSinceEpoch().seconds())));
-        builder.append('\t');
-        builder.append(policy.includeSubdomains ? '1' : '0');
-        builder.append('\n');
+        builder.append(policy.domain, '\t', policy.maxAge, '\t', static_cast<int64_t>(policy.created.secondsSinceEpoch().seconds()), '\t', policy.includeSubdomains ? '1' : '0', '\n');
     }
     CString utf8 = builder.toString().utf8();
-    FileSystem::overwriteEntireFile(hstsStorageFilePath(m_hstsStorageDirectory),
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(utf8.data()), utf8.length()));
+    String path = hstsStorageFilePath(m_hstsStorageDirectory);
+    if (!FileSystem::overwriteEntireFile(path, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(utf8.data()), utf8.length())))
+        std::fprintf(stderr, "[ZAWRA-NET WARN] saveHSTSPoliciesToPersistentStorage: failed to write path=%s\n", path.utf8().data());
 }
 
 void ZawraNetworkSession::getHostNamesWithHSTSCache(HashSet<String>& hostNames)
@@ -229,13 +217,6 @@ bool ZawraNetworkSession::isHSTSHost(StringView host) const
     return false;
 }
 
-static inline bool stringIsNumeric(const std::string_view& str)
-{
-    return std::all_of(str.cbegin(), str.cend(), [](const auto c) {
-        return WTF::isASCIIDigit(c);
-    });
-}
-
 // Old versions of WebKit created this cache (libsoup cache files).
 void ZawraNetworkSession::clearOldCache(const String& cacheDirectory)
 {
@@ -252,7 +233,7 @@ void ZawraNetworkSession::clearOldCache(const String& cacheDirectory)
         }
         auto nameStr = entry.path().filename().string();
         std::string_view nameView(nameStr);
-        if (!nameView.starts_with("soup.cache") && !stringIsNumeric(nameView))
+        if (!nameView.starts_with("soup.cache") && !std::all_of(nameView.cbegin(), nameView.cend(), WTF::isASCIIDigit))
             continue;
 
         std::error_code entryEc;
@@ -266,9 +247,7 @@ void ZawraNetworkSession::clearOldCache(const String& cacheDirectory)
 
 void ZawraNetworkSession::setProxySettings(const ZawraNetworkProxySettings& settings)
 {
-    // Stored for API compatibility. z-net's transport does not yet consume
-    // proxy settings (this was already true for HTTP/HTTPS loads, which
-    // never went through the SoupSession after the z-net cutover).
+    // Stored for API compatibility; z-net transport does not yet consume proxy settings.
     m_proxySettings = settings;
 }
 
@@ -290,15 +269,9 @@ void ZawraNetworkSession::setIgnoreTLSErrors(bool ignoreTLSErrors)
 static StringView hostForComparison(const URL& requestURL)
 {
     StringView host = requestURL.host();
-
-    // If the host component of the URL is an IPv6 address, it will be
-    // surrounded by [ ] brackets. We have to remove them because they're part
-    // of the WTF::URL's host component and the string representation of the URL,
-    // but not part of GUri or SoupURI's host and not part of the host passed to
-    // allowSpecificHTTPSCertificateForHost.
-    if (host[0] == '[' && host.length() >= 2 && host[host.length() - 1] == ']')
+    // Strip IPv6 brackets from WTF::URL::host() to match allowSpecificHTTPSCertificateForHost().
+    if (host.length() >= 2 && host[0] == '[' && host[host.length() - 1] == ']')
         return host.substring(1, host.length() - 2);
-
     return host;
 }
 

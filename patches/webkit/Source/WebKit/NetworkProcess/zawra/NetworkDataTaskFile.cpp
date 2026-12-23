@@ -43,11 +43,21 @@
 #include <cstring>
 #include <pal/text/TextEncoding.h>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 #include <wtf/text/MakeString.h>
-#include <wtf/text/StringToIntegerConversion.h>
+
+extern "C" {
+struct ZDirEntry {
+    const char* name_ptr;
+    size_t name_len;
+    uint8_t is_dir;
+    uint8_t is_symlink;
+};
+bool Z_NetHelper_ParseSingleRange(const char* header_ptr, size_t header_len, int64_t file_size, int64_t* out_start, int64_t* out_end);
+int32_t Z_NetHelper_BuildDirListingHtml(const char* path_ptr, size_t path_len, const ZDirEntry* entries_ptr, size_t entries_len, uint8_t** out_ptr, size_t* out_len);
+void Z_NetHelper_FreeBuffer(uint8_t* ptr, size_t len);
+}
 
 namespace WebKit {
 using namespace WebCore;
@@ -128,86 +138,6 @@ void NetworkDataTaskFile::resume()
     });
 }
 
-static bool parseSingleRange(const String& rangeHeader, int64_t fileSize, int64_t& rangeStart, int64_t& rangeEnd)
-{
-    // Single-range only: "bytes=<start>-<end>", "bytes=<start>-", "bytes=-<suffix-length>".
-    if (!rangeHeader.startsWith("bytes="_s))
-        return false;
-    auto spec = rangeHeader.substring(6);
-    if (spec.contains(','))
-        return false;
-    auto dashPosition = spec.find('-');
-    if (dashPosition == notFound)
-        return false;
-    auto startString = spec.left(dashPosition);
-    auto endString = spec.substring(dashPosition + 1);
-    if (startString.isEmpty()) {
-        auto suffixLength = parseInteger<int64_t>(endString);
-        if (!suffixLength || *suffixLength <= 0)
-            return false;
-        rangeStart = std::max<int64_t>(0, fileSize - *suffixLength);
-        rangeEnd = fileSize - 1;
-        return true;
-    }
-    auto start = parseInteger<int64_t>(startString);
-    if (!start)
-        return false;
-    rangeStart = *start;
-    if (endString.isEmpty()) {
-        rangeEnd = fileSize - 1;
-        return true;
-    }
-    auto end = parseInteger<int64_t>(endString);
-    if (!end)
-        return false;
-    rangeEnd = std::min<int64_t>(*end, fileSize - 1);
-    return rangeEnd >= rangeStart;
-}
-
-static void appendHtmlEscaped(std::string& out, std::string_view text)
-{
-    for (unsigned char ch : text) {
-        switch (ch) {
-        case '&':
-            out.append("&amp;");
-            break;
-        case '<':
-            out.append("&lt;");
-            break;
-        case '>':
-            out.append("&gt;");
-            break;
-        case '"':
-            out.append("&quot;");
-            break;
-        case '\'':
-            out.append("&#39;");
-            break;
-        default:
-            out.push_back(static_cast<char>(ch));
-            break;
-        }
-    }
-}
-
-static void appendUrlPathSegmentEncoded(std::string& out, std::string_view text)
-{
-    static constexpr char hexDigits[] = "0123456789ABCDEF";
-    for (unsigned char ch : text) {
-        bool isUnreserved = (ch >= 'A' && ch <= 'Z')
-            || (ch >= 'a' && ch <= 'z')
-            || (ch >= '0' && ch <= '9')
-            || ch == '-' || ch == '.' || ch == '_' || ch == '~';
-        if (isUnreserved) {
-            out.push_back(static_cast<char>(ch));
-        } else {
-            out.push_back('%');
-            out.push_back(hexDigits[(ch >> 4) & 0x0F]);
-            out.push_back(hexDigits[ch & 0x0F]);
-        }
-    }
-}
-
 struct DirectoryListingEntry {
     std::string name;
     bool isDir { false };
@@ -228,40 +158,6 @@ static int32_t onDirectoryEntry(void* rawCtx, const char* namePtr, size_t nameLe
         return 0;
     ctx->entries.push_back({ std::string(namePtr, nameLen), isDir != 0, isSymlink != 0 });
     return 0;
-}
-
-static std::string buildDirectoryListingHtml(std::string_view pathUtf8, std::vector<DirectoryListingEntry>& entries)
-{
-    std::sort(entries.begin(), entries.end(), [](const DirectoryListingEntry& a, const DirectoryListingEntry& b) {
-        if (a.isDir != b.isDir)
-            return a.isDir;
-        return a.name < b.name;
-    });
-
-    std::string html;
-    html.reserve(256 + entries.size() * 64);
-    html.append("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Index of ");
-    appendHtmlEscaped(html, pathUtf8);
-    html.append("</title></head><body><h1>Index of ");
-    appendHtmlEscaped(html, pathUtf8);
-    html.append("</h1><ul>");
-    if (pathUtf8 != "/")
-        html.append("<li><a href=\"../\">../</a></li>");
-    for (const auto& entry : entries) {
-        html.append("<li><a href=\"");
-        appendUrlPathSegmentEncoded(html, entry.name);
-        if (entry.isDir)
-            html.push_back('/');
-        html.append("\">");
-        appendHtmlEscaped(html, entry.name);
-        if (entry.isDir)
-            html.push_back('/');
-        else if (entry.isSymlink)
-            html.push_back('@');
-        html.append("</a></li>");
-    }
-    html.append("</ul></body></html>");
-    return html;
 }
 
 void NetworkDataTaskFile::startFetch()
@@ -324,8 +220,20 @@ void NetworkDataTaskFile::startFetch()
                 zrt_fs_close(file);
         }
     };
+    struct ZNetBufferGuard {
+        uint8_t* ptr { nullptr };
+        size_t len { 0 };
+        ZNetBufferGuard() = default;
+        ZNetBufferGuard(const ZNetBufferGuard&) = delete;
+        ZNetBufferGuard& operator=(const ZNetBufferGuard&) = delete;
+        ~ZNetBufferGuard()
+        {
+            if (ptr)
+                Z_NetHelper_FreeBuffer(ptr, len);
+        }
+    };
     ZrtFileGuard fileGuard;
-    std::string directoryHtml;
+    ZNetBufferGuard directoryHtml;
     size_t directoryOffset = 0;
 
     if (isDirectory) {
@@ -342,8 +250,32 @@ void NetworkDataTaskFile::startFetch()
         }
         if (m_isCancelled.load())
             return;
-        directoryHtml = buildDirectoryListingHtml(std::string_view(pathUtf8.data(), pathUtf8.length()), listCtx.entries);
-        m_response.setExpectedContentLength(static_cast<int64_t>(directoryHtml.size()));
+        std::vector<ZDirEntry> ffiEntries;
+        ffiEntries.reserve(listCtx.entries.size());
+        for (const auto& entry : listCtx.entries) {
+            ffiEntries.push_back({
+                entry.name.data(),
+                entry.name.size(),
+                static_cast<uint8_t>(entry.isDir ? 1 : 0),
+                static_cast<uint8_t>(entry.isSymlink ? 1 : 0),
+            });
+        }
+        int32_t htmlStatus = Z_NetHelper_BuildDirListingHtml(
+            pathUtf8.data(),
+            pathUtf8.length(),
+            ffiEntries.data(),
+            ffiEntries.size(),
+            &directoryHtml.ptr,
+            &directoryHtml.len);
+        if (htmlStatus != ZRT_OK || (!directoryHtml.ptr && directoryHtml.len > 0)) {
+            if (!m_isCancelled.load())
+                fprintf(stderr, "[ZAWRA-FILE] Z_NetHelper_BuildDirListingHtml failed for url=%s: status=%d\n", firstRequest().url().string().utf8().data(), htmlStatus);
+            RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, htmlStatus] {
+                finishWithErrorOnMainThread(ResourceError("WebKitNetworkError"_s, htmlStatus, firstRequest().url(), "Failed to build directory listing"_s));
+            });
+            return;
+        }
+        m_response.setExpectedContentLength(static_cast<int64_t>(directoryHtml.len));
     } else {
         int32_t openStatus = zrt_fs_open_read_nofollow(pathUtf8.data(), pathUtf8.length(), &fileGuard.file);
         if (openStatus != ZRT_OK || !fileGuard.file) {
@@ -359,9 +291,10 @@ void NetworkDataTaskFile::startFetch()
     int64_t remainingBytes = -1;
     if (!isDirectory) {
         String rangeHeader = firstRequest().httpHeaderField(HTTPHeaderName::Range);
+        auto rangeUtf8 = rangeHeader.utf8();
         int64_t rangeStart = 0;
         int64_t rangeEnd = -1;
-        if (!rangeHeader.isEmpty() && fileSize > 0 && parseSingleRange(rangeHeader, fileSize, rangeStart, rangeEnd)) {
+        if (!rangeHeader.isEmpty() && fileSize > 0 && Z_NetHelper_ParseSingleRange(rangeUtf8.data(), rangeUtf8.length(), fileSize, &rangeStart, &rangeEnd)) {
             if (rangeStart >= fileSize) {
                 m_response.setHTTPStatusCode(416);
                 m_response.setHTTPStatusText("Requested Range Not Satisfiable"_s);
@@ -426,11 +359,11 @@ void NetworkDataTaskFile::startFetch()
     while (!m_isCancelled.load()) {
         size_t bytesRead = 0;
         if (isDirectory) {
-            if (directoryOffset >= directoryHtml.size()) {
+            if (directoryOffset >= directoryHtml.len) {
                 bytesRead = 0;
             } else {
-                size_t toCopy = std::min(m_readBuffer.size(), directoryHtml.size() - directoryOffset);
-                std::memcpy(m_readBuffer.data(), directoryHtml.data() + directoryOffset, toCopy);
+                size_t toCopy = std::min(m_readBuffer.size(), directoryHtml.len - directoryOffset);
+                std::memcpy(m_readBuffer.data(), directoryHtml.ptr + directoryOffset, toCopy);
                 directoryOffset += toCopy;
                 bytesRead = toCopy;
             }

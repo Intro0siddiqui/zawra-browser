@@ -1,15 +1,17 @@
 #include "config.h"
 #include "ZawraStorageBridge.h"
 #include "ZawraUrlSanitizer.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <span>
 #include <utility>
+#include <vector>
 // ZSB = ZawraStorageBridge
-#include <wtf/text/CString.h>
-#include <wtf/DateMath.h>
-#include <wtf/WallTime.h>
 #include <wtf/ASCIICType.h>
+#include <wtf/WallTime.h>
+#include <wtf/text/CString.h>
 
 static void checkZsbResult(const char* op, int32_t rc)
 {
@@ -20,7 +22,6 @@ static void checkZsbResult(const char* op, int32_t rc)
 extern "C" {
     // Length-based: keys/values may contain embedded NUL (U+0000).
     int32_t Z_LocalStorage_Put(uint64_t hi, uint64_t lo, const char* key, size_t key_len, const char* value, size_t value_len);
-    int32_t Z_LocalStorage_Get(uint64_t hi, uint64_t lo, const char* key, size_t key_len, char* out_buf, size_t out_buf_len, size_t* out_len_used);
     int32_t Z_LocalStorage_Get_Dynamic(uint64_t hi, uint64_t lo, const char* key, size_t key_len, char** out_ptr, size_t* out_len);
     int32_t Z_LocalStorage_GetAll_Dynamic(uint64_t origin_hash_hi, uint64_t origin_hash_lo, char** out_ptr, size_t* out_len);
     void Z_Free_Buffer(uint8_t* ptr, size_t len);
@@ -32,15 +33,30 @@ extern "C" {
     int32_t Z_Cookie_Put(uint64_t hi, uint64_t lo, const char* name, const char* value, const char* path, const char* domain, uint64_t expiry, uint8_t flags);
     int32_t Z_Cookie_GetForDomain(uint64_t hi, uint64_t lo, const char* path, char* out_buf, size_t out_buf_len);
     int32_t Z_History_Put(uint64_t hi, uint64_t lo, const char* url, const char* title, uint64_t timestamp);
+    int32_t Z_History_Increment(uint64_t hi, uint64_t lo, int64_t delta);
     int32_t Z_Bookmark_Put(uint64_t hi, uint64_t lo, const char* url, const char* title, const char* folder);
     int32_t Z_Bookmark_Delete(uint64_t hi, uint64_t lo);
     int32_t Z_Bookmark_GetAll(char* out_buf, size_t out_buf_len);
     int32_t Z_Cookie_DeleteForDomain(uint64_t hi, uint64_t lo);
     int32_t Z_Cookie_Delete(uint64_t hi, uint64_t lo, const char* name);
     int32_t Z_Cookie_DeleteAll();
-    int32_t Z_History_Increment(uint64_t hi, uint64_t lo, int64_t delta);
-    int32_t Z_Storage_Wipe();
 }
+
+namespace {
+
+constexpr size_t kFixedStorageBufSize = 131072;
+
+struct RustBuffer {
+    char* ptr = nullptr;
+    size_t len = 0;
+    ~RustBuffer()
+    {
+        if (ptr)
+            Z_Free_Buffer(reinterpret_cast<uint8_t*>(ptr), len);
+    }
+};
+
+} // namespace
 
 namespace WebCore {
 
@@ -51,18 +67,19 @@ void ZSB::hashString(const String& input, uint64_t& hi, uint64_t& lo)
 
 void ZSB::storeCookie(const URL& url, const String& cookieStr)
 {
+    auto parts = cookieStr.split(';');
+    if (parts.isEmpty())
+        return;
+
+    auto kv = parts[0].split('=');
+    if (kv.size() < 2)
+        return;
+
     uint64_t hi, lo;
     hashString(url.host().toString(), hi, lo);
 
-    auto parts = cookieStr.split(';');
-    if (parts.isEmpty()) return;
-    
-    auto kv = parts[0].split('=');
-    if (kv.size() < 2) return;
-    
     String name = kv[0].trim(isASCIIWhitespace);
     String value = kv[1].trim(isASCIIWhitespace);
-
     uint64_t expiry = 0;
     uint8_t flags = 0;
     String cookiePath;
@@ -70,69 +87,59 @@ void ZSB::storeCookie(const URL& url, const String& cookieStr)
 
     for (size_t i = 1; i < parts.size(); ++i) {
         auto attr = parts[i].trim(isASCIIWhitespace);
-        if (attr.isEmpty()) continue;
-
-        auto lowerAttr = attr.convertToASCIILowercase();
-        if (lowerAttr.startsWith("expires="_s)) {
-            auto val = attr.substring(8);
+        if (attr.isEmpty())
+            continue;
+        auto lower = attr.convertToASCIILowercase();
+        if (lower.startsWith("expires="_s)) {
             bool ok = false;
-            double ts = val.toDouble(&ok);
+            double ts = attr.substring(8).toDouble(&ok);
             if (ok && ts > 0)
                 expiry = static_cast<uint64_t>(ts);
-        } else if (lowerAttr.startsWith("max-age="_s)) {
-            auto val = attr.substring(8);
+        } else if (lower.startsWith("max-age="_s)) {
             bool ok = false;
-            double maxAge = val.toDouble(&ok);
+            double maxAge = attr.substring(8).toDouble(&ok);
             if (ok && maxAge > 0)
                 expiry = static_cast<uint64_t>(WallTime::now().secondsSinceEpoch().value()) + static_cast<uint64_t>(maxAge);
-        } else if (lowerAttr.startsWith("path="_s)) {
+        } else if (lower.startsWith("path="_s)) {
             cookiePath = attr.substring(5);
-        } else if (lowerAttr.startsWith("domain="_s)) {
+        } else if (lower.startsWith("domain="_s)) {
             cookieDomain = attr.substring(7);
-        } else if (lowerAttr == "secure"_s) {
+        } else if (lower == "secure"_s) {
             flags |= 0x01;
-        } else if (lowerAttr == "httponly"_s) {
+        } else if (lower == "httponly"_s) {
             flags |= 0x02;
-        } else if (lowerAttr.startsWith("samesite="_s)) {
+        } else if (lower.startsWith("samesite="_s)) {
             auto val = attr.substring(9).convertToASCIILowercase();
             if (val == "strict"_s)
                 flags |= 0x04;
             else if (val == "lax"_s)
                 flags |= 0x08;
-            // "none" -> no flag
         }
     }
 
     checkZsbResult("Z_Cookie_Put", Z_Cookie_Put(hi, lo,
-        name.utf8().data(),
-        value.utf8().data(),
-        cookiePath.utf8().data(),
-        cookieDomain.utf8().data(),
-        expiry,
-        flags));
+        name.utf8().data(), value.utf8().data(),
+        cookiePath.utf8().data(), cookieDomain.utf8().data(),
+        expiry, flags));
 }
 
 String ZSB::getCookies(const URL& url)
 {
     uint64_t hi, lo;
     hashString(url.host().toString(), hi, lo);
-
-    char buf[131072];
-    if (Z_Cookie_GetForDomain(hi, lo, url.path().utf8().data(), buf, sizeof(buf)) == 0)
-        return String::fromUTF8(buf);
-    
-    return String();
+    // Z_Cookie_GetForDomain has no *_Dynamic variant; allocate on the heap
+    // rather than placing 128 KiB on the stack.
+    std::vector<char> buf(kFixedStorageBufSize);
+    return Z_Cookie_GetForDomain(hi, lo, url.path().utf8().data(), buf.data(), buf.size()) == 0
+        ? String::fromUTF8(buf.data()) : String();
 }
 
 void ZSB::recordHistory(const URL& url, const String& title)
 {
-    // Never persist URL credentials: Z_History_Put writes straight into the
-    // BrowserDB history table (and its WAL), so strip RFC 3986 userinfo from
-    // both the stored URL and the hash used to key it.
+    // Strip RFC 3986 userinfo before persisting to BrowserDB history/WAL.
     String safeUrl = Zawra::stripUrlUserinfo(url.string());
     uint64_t hi, lo;
     hashString(safeUrl, hi, lo);
-    
     uint64_t ts = static_cast<uint64_t>(WallTime::now().secondsSinceEpoch().value());
     checkZsbResult("Z_History_Put", Z_History_Put(hi, lo, safeUrl.utf8().data(), title.utf8().data(), ts));
 }
@@ -153,10 +160,11 @@ void ZSB::removeBookmark(const URL& url)
 
 String ZSB::getBookmarks()
 {
-    char buf[131072];
-    if (Z_Bookmark_GetAll(buf, sizeof(buf)) == 0)
-        return String::fromUTF8(buf);
-    return String();
+    // Z_Bookmark_GetAll has no *_Dynamic variant matching its pipe-delimited
+    // format (url|title|folder\n); heap-allocate to avoid a 128 KiB stack buffer.
+    std::vector<char> buf(kFixedStorageBufSize);
+    return Z_Bookmark_GetAll(buf.data(), buf.size()) == 0
+        ? String::fromUTF8(buf.data()) : String();
 }
 
 void ZSB::deleteCookiesForDomain(const String& domain)
@@ -165,7 +173,6 @@ void ZSB::deleteCookiesForDomain(const String& domain)
     hashString(domain, hi, lo);
     checkZsbResult("Z_Cookie_DeleteForDomain", Z_Cookie_DeleteForDomain(hi, lo));
 }
-
 
 void ZSB::deleteCookie(const URL& url, const String& name)
 {
@@ -197,65 +204,50 @@ void ZSB::storeDataWithTTL(uint64_t originHashHi, uint64_t originHashLo, const S
 String ZSB::getData(uint64_t originHashHi, uint64_t originHashLo, const String& key)
 {
     auto keyUtf8 = key.utf8();
-    char* buf = nullptr;
-    size_t bufLen = 0;
-    // NS_OK (0) signals found — including a legitimately empty value
-    // (buf == nullptr, bufLen == 0 -> emptyString(), non-null); any other
-    // return means not found (null String). Dynamically allocated so values
-    // larger than 128 KiB are not truncated.
-    if (Z_LocalStorage_Get_Dynamic(originHashHi, originHashLo, keyUtf8.data(), keyUtf8.length(), &buf, &bufLen) == 0) {
-        if (!buf || !bufLen) {
-            if (buf)
-                Z_Free_Buffer(reinterpret_cast<uint8_t*>(buf), bufLen);
-            return emptyString();
-        }
-        String result = String::fromUTF8(std::span { buf, bufLen });
-        Z_Free_Buffer(reinterpret_cast<uint8_t*>(buf), bufLen);
-        return result;
-    }
-    if (buf)
-        Z_Free_Buffer(reinterpret_cast<uint8_t*>(buf), bufLen);
-    return String();
+    RustBuffer buf;
+    // NS_OK (0) signals found (including empty value -> non-null emptyString());
+    // any other return means not found (null String).
+    if (Z_LocalStorage_Get_Dynamic(originHashHi, originHashLo, keyUtf8.data(), keyUtf8.length(), &buf.ptr, &buf.len) != 0)
+        return String();
+    return (!buf.ptr || !buf.len) ? emptyString() : String::fromUTF8(std::span { buf.ptr, buf.len });
 }
 
 HashMap<String, String> ZSB::getAllData(uint64_t originHashHi, uint64_t originHashLo)
 {
     HashMap<String, String> items;
-    char* buf = nullptr;
-    size_t bufLen = 0;
-    if (Z_LocalStorage_GetAll_Dynamic(originHashHi, originHashLo, &buf, &bufLen) == 0 && buf && bufLen >= sizeof(uint32_t)) {
-        // Binary format: u32le total_len, then (u32le klen, key, u32le vlen, value)*
-        uint32_t totalLen = 0;
-        std::memcpy(&totalLen, buf, sizeof(totalLen));
-        const uint8_t* data = reinterpret_cast<const uint8_t*>(buf + sizeof(uint32_t));
-        size_t remaining = std::min<size_t>(totalLen, bufLen - sizeof(uint32_t));
-        auto readU32 = [&]() -> std::optional<uint32_t> {
-            if (remaining < 4)
-                return std::nullopt;
-            uint32_t v = 0;
-            std::memcpy(&v, data, 4);
-            data += 4;
-            remaining -= 4;
-            return v;
-        };
-        while (remaining > 0) {
-            auto klen = readU32();
-            if (!klen || *klen > remaining)
-                break;
-            String key = String::fromUTF8(std::span { data, static_cast<size_t>(*klen) });
-            data += *klen;
-            remaining -= *klen;
-            auto vlen = readU32();
-            if (!vlen || *vlen > remaining)
-                break;
-            String value = String::fromUTF8(std::span { data, static_cast<size_t>(*vlen) });
-            data += *vlen;
-            remaining -= *vlen;
-            items.add(std::move(key), std::move(value));
-        }
+    RustBuffer buf;
+    if (Z_LocalStorage_GetAll_Dynamic(originHashHi, originHashLo, &buf.ptr, &buf.len) != 0 || !buf.ptr || buf.len < sizeof(uint32_t))
+        return items;
+
+    // Binary format: u32le total_len, then (u32le klen, key, u32le vlen, value)*
+    uint32_t totalLen = 0;
+    std::memcpy(&totalLen, buf.ptr, sizeof(totalLen));
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(buf.ptr + sizeof(uint32_t));
+    size_t remaining = std::min<size_t>(totalLen, buf.len - sizeof(uint32_t));
+    auto readU32 = [&]() -> std::optional<uint32_t> {
+        if (remaining < 4)
+            return std::nullopt;
+        uint32_t v = 0;
+        std::memcpy(&v, data, 4);
+        data += 4;
+        remaining -= 4;
+        return v;
+    };
+    while (remaining > 0) {
+        auto klen = readU32();
+        if (!klen || *klen > remaining)
+            break;
+        String key = String::fromUTF8(std::span { data, static_cast<size_t>(*klen) });
+        data += *klen;
+        remaining -= *klen;
+        auto vlen = readU32();
+        if (!vlen || *vlen > remaining)
+            break;
+        String value = String::fromUTF8(std::span { data, static_cast<size_t>(*vlen) });
+        data += *vlen;
+        remaining -= *vlen;
+        items.add(std::move(key), std::move(value));
     }
-    if (buf)
-        Z_Free_Buffer(reinterpret_cast<uint8_t*>(buf), bufLen);
     return items;
 }
 

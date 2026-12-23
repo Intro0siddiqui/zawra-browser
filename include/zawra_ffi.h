@@ -137,6 +137,50 @@ int32_t Z_Ctrl_MatchUserscriptPattern(
     const char* url,
     bool* out_matched);
 
+/* ============================================================================
+ * Engine Network & File Protocol Helpers (src/engine/net_helpers.rs)
+ * ============================================================================ */
+
+typedef struct ZDirEntry {
+    const char* name_ptr;
+    size_t name_len;
+    uint8_t is_dir;
+    uint8_t is_symlink;
+} ZDirEntry;
+
+bool Z_NetHelper_FindUserinfo8(
+    const uint8_t* ptr,
+    size_t len,
+    size_t* out_auth_start,
+    size_t* out_at);
+
+bool Z_NetHelper_FindUserinfo16(
+    const uint16_t* ptr,
+    size_t len,
+    size_t* out_auth_start,
+    size_t* out_at);
+
+bool Z_NetHelper_ContainsUrlUserinfo(
+    const uint8_t* ptr,
+    size_t len);
+
+bool Z_NetHelper_ParseSingleRange(
+    const char* header_ptr,
+    size_t header_len,
+    int64_t file_size,
+    int64_t* out_start,
+    int64_t* out_end);
+
+int32_t Z_NetHelper_BuildDirListingHtml(
+    const char* path_ptr,
+    size_t path_len,
+    const ZDirEntry* entries_ptr,
+    size_t entries_len,
+    uint8_t** out_ptr,
+    size_t* out_len);
+
+void Z_NetHelper_FreeBuffer(uint8_t* ptr, size_t len);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

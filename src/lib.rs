@@ -2,6 +2,7 @@
 //
 // Architecture:
 //   - zrt:        Rust FFI wrapper over z-runtime OS abstraction layer
+//   - engine:     Safe-Rust browser engine core (input normalizer + controller)
 //   - wpe_glue:   Integration layer that replaces WPE's networking and
 //                 storage with z-net and BrowserDB respectively.
 //   - lean_net:   z-net Rust network engine (zero-copy BodyRing I/O)
@@ -9,6 +10,9 @@
 
 /// Safe Rust wrapper over `z-runtime` OS primitives
 pub mod zrt;
+
+/// Safe-Rust browser engine core (platform-neutral input + controller policies)
+pub mod engine;
 
 /// WPE integration glue — networking bypass (z-net) + storage bypass (BrowserDB)
 pub mod wpe_glue;

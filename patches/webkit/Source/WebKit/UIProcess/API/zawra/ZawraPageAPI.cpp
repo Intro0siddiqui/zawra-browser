@@ -10,6 +10,7 @@
 
 #include "config.h"
 #include "ZawraPageAPI.h"
+#include "ZawraPageClient.h"
 
 #include "APIClient.h"
 #include "APIContentWorld.h"
@@ -354,6 +355,7 @@ class ZawraFindClient;
 
 struct ZawraPageHandle {
     ZawraEngineContext* engine { nullptr };
+    std::unique_ptr<ZawraPageClient> pageClient;
     RefPtr<WebKit::WebPageProxy> page;
     RefPtr<WebKit::WebUserContentControllerProxy> userContentController;
     RefPtr<ZawraPageLoadStateObserver> loadObserver;
@@ -1094,11 +1096,18 @@ ZAWRA_API ZawraPageHandle* zawra_page_create(
     handle->userContentController = WebKit::WebUserContentControllerProxy::create();
     pageConfig->setUserContentController(handle->userContentController.get());
 
-    handle->page = engine->processPool->createWebPage(std::move(pageConfig));
+    handle->pageClient = std::make_unique<ZawraPageClient>(handle.get(), &handle->callbacks);
+    handle->pageClient->setSize(handle->width, handle->height);
+    handle->pageClient->setScaleFactor(handle->scaleFactor);
+    handle->pageClient->setVisible(handle->visible);
+    handle->pageClient->setFocused(handle->focused);
+
+    handle->page = engine->processPool->createWebPage(*handle->pageClient, std::move(pageConfig));
     if (!handle->page) {
         std::fprintf(stderr, "[ZAWRA-PAGE-API] Failed to create WebPageProxy\n");
         return nullptr;
     }
+    handle->pageClient->attachPage(handle->page.get());
 
     handle->page->setNavigationClient(makeUniqueRef<ZawraNavigationClient>(handle.get()));
     handle->page->setUIClient(makeUnique<ZawraUIClient>(handle.get()));
@@ -1156,10 +1165,13 @@ ZAWRA_API void zawra_page_destroy(ZawraPageHandle* page)
         page->engine = nullptr;
     }
 
+    if (page->pageClient)
+        page->pageClient->attachPage(nullptr);
     if (page->page) {
         page->page->close();
         page->page = nullptr;
     }
+    page->pageClient = nullptr;
     page->userContentController = nullptr;
     delete page;
 }
@@ -1193,8 +1205,13 @@ ZAWRA_API int32_t zawra_page_resize(ZawraPageHandle* page, uint32_t width, uint3
     page->config.width = width;
     page->config.height = height;
 
+    if (page->pageClient)
+        page->pageClient->setSize(width, height);
+
     if (Z_PageReg_ShouldUpdateScale(page->config.device_scale_factor, page->scaleFactor)) {
         page->scaleFactor = page->config.device_scale_factor;
+        if (page->pageClient)
+            page->pageClient->setScaleFactor(page->scaleFactor);
         page->page->setIntrinsicDeviceScaleFactor(static_cast<float>(page->scaleFactor));
     }
 
@@ -1213,8 +1230,14 @@ ZAWRA_API int32_t zawra_page_set_visible(ZawraPageHandle* page, bool visible)
 
     uint32_t diffMask = Z_PageReg_DiffActivityStateMask(page->visible, page->focused, visible, page->focused);
     page->visible = visible;
-    if (diffMask)
-        page->page->activityStateDidChange(activityStateFromMask(diffMask));
+    if (page->pageClient)
+        page->pageClient->setVisible(visible);
+    if (diffMask) {
+        auto changedState = activityStateFromMask(diffMask);
+        page->page->activityStateDidChange(changedState);
+        if (auto* drawingArea = page->page->drawingArea())
+            drawingArea->activityStateDidChange(changedState);
+    }
     return ZAWRA_OK;
 }
 
@@ -1227,8 +1250,14 @@ ZAWRA_API int32_t zawra_page_set_focus(ZawraPageHandle* page, bool focused)
 
     uint32_t diffMask = Z_PageReg_DiffActivityStateMask(page->visible, page->focused, page->visible, focused);
     page->focused = focused;
-    if (diffMask)
-        page->page->activityStateDidChange(activityStateFromMask(diffMask));
+    if (page->pageClient)
+        page->pageClient->setFocused(focused);
+    if (diffMask) {
+        auto changedState = activityStateFromMask(diffMask);
+        page->page->activityStateDidChange(changedState);
+        if (auto* drawingArea = page->page->drawingArea())
+            drawingArea->activityStateDidChange(changedState);
+    }
     return ZAWRA_OK;
 }
 
@@ -1240,6 +1269,10 @@ ZAWRA_API int32_t zawra_page_set_subsurface_position(ZawraPageHandle* page, int3
     }
     page->subsurfaceX = x;
     page->subsurfaceY = y;
+    if (page->pageClient)
+        page->pageClient->setPosition(x, y);
+    if (auto* drawingArea = page->page->drawingArea())
+        drawingArea->setSize(WebCore::IntSize(static_cast<int>(page->width), static_cast<int>(page->height)));
     return ZAWRA_OK;
 }
 

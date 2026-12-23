@@ -65,6 +65,7 @@ list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
     platform/graphics/libwpe/PlatformDisplayLibWPE.h
 
     platform/text/enchant/TextCheckerEnchant.h
+    platform/graphics/zawra/ZawraDisplayBackend.h
     platform/network/zawra/ZawraStorageBridge.h
     platform/network/zawra/Z_IDBStore.h
 )

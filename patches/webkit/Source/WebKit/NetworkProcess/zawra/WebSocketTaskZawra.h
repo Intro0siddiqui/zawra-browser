@@ -28,10 +28,8 @@
 
 #include <WebCore/ResourceRequest.h>
 #include <WebCore/ResourceResponse.h>
-#include <gio/gio.h>
 #include <wtf/RunLoop.h>
 #include <wtf/TZoneMalloc.h>
-#include <wtf/glib/GRefPtr.h>
 #include <array>
 
 namespace WebKit {
@@ -40,10 +38,9 @@ struct SessionSet;
 
 // Zawra-native WebSocket client task (replaces WebSocketTaskSoup).
 // RFC 6455 handshake construction, Sec-WebSocket-Accept validation, masked
-// client frame encoding, and strict server frame decoding are delegated to
-// z-net's sans-I/O `net_ws_*` C ABI. Async TCP/TLS transport remains on GIO
-// (GSocketClient + GTlsClientConnection) until z-net exposes an HTTP/1.1-ALPN
-// `net_ws_connect` transport API.
+// client frame encoding, strict server frame decoding, and fail-closed
+// HTTP/1.1-ALPN TCP/TLS transport are all delegated to z-net's `net_ws_*`
+// C ABI.
 class WebSocketTask : public ThreadSafeRefCountedAndCanMakeThreadSafeWeakPtr<WebSocketTask> {
     WTF_MAKE_TZONE_ALLOCATED(WebSocketTask);
 public:
@@ -74,34 +71,24 @@ private:
     void ensureHandshakeResponseSent(WebCore::ResourceResponse&&);
     void sendHandshakeResponseIfNeeded();
 
-    void readMore();
-    void handleReadResult(gssize bytesRead, GError* error);
+    void pollRead();
+    void handleReadResult(ssize_t bytesRead);
     void processHandshakeBytes();
     void processFrames();
     bool processOneFrame();
 
     void sendFrame(uint8_t opcode, std::span<const uint8_t> payload);
     void queueWrite(Vector<uint8_t>&&);
-    void startWrite();
-    void handleWriteResult(bool success, GError* error);
+    void flushWrites();
     void teardownConnection();
-    void finishTeardownConnection();
-    void maybeFinishTeardownConnection();
-
-    static void connectCallback(GObject*, GAsyncResult*, WebSocketTask*);
-    static void tlsHandshakeCallback(GObject*, GAsyncResult*, WebSocketTask*);
-    static void readCallback(GObject*, GAsyncResult*, WebSocketTask*);
-    static void writeCallback(GObject*, GAsyncResult*, WebSocketTask*);
 
     WeakPtr<NetworkSocketChannel> m_channel;
     WebCore::ResourceRequest m_request;
     String m_protocolParameter;
     bool m_shouldBlockCookies;
-    GRefPtr<GCancellable> m_cancellable;
-    GRefPtr<GSocketConnection> m_connection;
-    GRefPtr<GTlsConnection> m_tlsConnection;
-    GRefPtr<GInputStream> m_inputStream;
-    GRefPtr<GOutputStream> m_outputStream;
+
+    int64_t m_wsHandle { 0 };
+    bool m_cancelled { false };
 
     State m_state { State::Connecting };
     bool m_receivedDidFail { false };
@@ -118,15 +105,13 @@ private:
     bool m_hasFragment { false };
 
     Vector<Vector<uint8_t>> m_writeQueue;
-    bool m_writeInProgress { false };
-    bool m_readInProgress { false };
-    bool m_teardownPending { false };
 
     unsigned short m_sentCloseCode { 0 };
     String m_sentCloseReason;
 
     String m_delayErrorMessage;
     RunLoop::Timer m_delayFailTimer;
+    RunLoop::Timer m_pollTimer;
     std::array<uint8_t, 16 * 1024> m_readChunk;
 };
 

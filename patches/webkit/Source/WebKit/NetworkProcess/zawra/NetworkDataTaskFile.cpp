@@ -30,7 +30,6 @@
 #include "Download.h"
 #include "NetworkProcess.h"
 #include "WebErrors.h"
-#include "WebKitDirectoryInputStream.h"
 #include "z_runtime.h"
 #include <WebCore/HTTPHeaderNames.h>
 #include <WebCore/HTTPParsers.h>
@@ -38,11 +37,15 @@
 #include <WebCore/MIMETypeRegistry.h>
 #include <WebCore/ResourceRequest.h>
 #include <WebCore/SharedBuffer.h>
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
+#include <cstring>
 #include <pal/text/TextEncoding.h>
+#include <string>
+#include <string_view>
 #include <utility>
-#include <wtf/glib/GUniquePtr.h>
+#include <vector>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringToIntegerConversion.h>
 
@@ -51,7 +54,6 @@ using namespace WebCore;
 
 NetworkDataTaskFile::NetworkDataTaskFile(NetworkSession& session, NetworkDataTaskClient& client, const NetworkLoadParameters& parameters)
     : NetworkDataTask(session, client, parameters.request, parameters.storedCredentialsPolicy, parameters.shouldClearReferrerOnHTTPSToHTTPRedirect, parameters.isMainFrameNavigation, parameters.isInitiatedByDedicatedWorker)
-    , m_cancellable(adoptGRef(g_cancellable_new()))
     , m_shouldPreconnectOnly(parameters.shouldPreconnectOnly)
 {
     if (parameters.request.url().protocolIsFile())
@@ -67,8 +69,6 @@ void NetworkDataTaskFile::cancel()
 {
     m_isCancelled.store(true);
     m_state.store(State::Canceling);
-    if (m_cancellable)
-        g_cancellable_cancel(m_cancellable.get());
     m_policySemaphore.signal();
     if (m_thread) {
         if (m_thread.get() != &Thread::currentSingleton())
@@ -164,6 +164,106 @@ static bool parseSingleRange(const String& rangeHeader, int64_t fileSize, int64_
     return rangeEnd >= rangeStart;
 }
 
+static void appendHtmlEscaped(std::string& out, std::string_view text)
+{
+    for (unsigned char ch : text) {
+        switch (ch) {
+        case '&':
+            out.append("&amp;");
+            break;
+        case '<':
+            out.append("&lt;");
+            break;
+        case '>':
+            out.append("&gt;");
+            break;
+        case '"':
+            out.append("&quot;");
+            break;
+        case '\'':
+            out.append("&#39;");
+            break;
+        default:
+            out.push_back(static_cast<char>(ch));
+            break;
+        }
+    }
+}
+
+static void appendUrlPathSegmentEncoded(std::string& out, std::string_view text)
+{
+    static constexpr char hexDigits[] = "0123456789ABCDEF";
+    for (unsigned char ch : text) {
+        bool isUnreserved = (ch >= 'A' && ch <= 'Z')
+            || (ch >= 'a' && ch <= 'z')
+            || (ch >= '0' && ch <= '9')
+            || ch == '-' || ch == '.' || ch == '_' || ch == '~';
+        if (isUnreserved) {
+            out.push_back(static_cast<char>(ch));
+        } else {
+            out.push_back('%');
+            out.push_back(hexDigits[(ch >> 4) & 0x0F]);
+            out.push_back(hexDigits[ch & 0x0F]);
+        }
+    }
+}
+
+struct DirectoryListingEntry {
+    std::string name;
+    bool isDir { false };
+    bool isSymlink { false };
+};
+
+struct DirectoryListingContext {
+    NetworkDataTaskFile* task { nullptr };
+    std::vector<DirectoryListingEntry> entries;
+};
+
+static int32_t onDirectoryEntry(void* rawCtx, const char* namePtr, size_t nameLen, uint8_t isDir, uint8_t isSymlink)
+{
+    auto* ctx = static_cast<DirectoryListingContext*>(rawCtx);
+    if (!ctx || !ctx->task || ctx->task->isCancelled())
+        return 1;
+    if (!namePtr || nameLen == 0)
+        return 0;
+    ctx->entries.push_back({ std::string(namePtr, nameLen), isDir != 0, isSymlink != 0 });
+    return 0;
+}
+
+static std::string buildDirectoryListingHtml(std::string_view pathUtf8, std::vector<DirectoryListingEntry>& entries)
+{
+    std::sort(entries.begin(), entries.end(), [](const DirectoryListingEntry& a, const DirectoryListingEntry& b) {
+        if (a.isDir != b.isDir)
+            return a.isDir;
+        return a.name < b.name;
+    });
+
+    std::string html;
+    html.reserve(256 + entries.size() * 64);
+    html.append("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Index of ");
+    appendHtmlEscaped(html, pathUtf8);
+    html.append("</title></head><body><h1>Index of ");
+    appendHtmlEscaped(html, pathUtf8);
+    html.append("</h1><ul>");
+    if (pathUtf8 != "/")
+        html.append("<li><a href=\"../\">../</a></li>");
+    for (const auto& entry : entries) {
+        html.append("<li><a href=\"");
+        appendUrlPathSegmentEncoded(html, entry.name);
+        if (entry.isDir)
+            html.push_back('/');
+        html.append("\">");
+        appendHtmlEscaped(html, entry.name);
+        if (entry.isDir)
+            html.push_back('/');
+        else if (entry.isSymlink)
+            html.push_back('@');
+        html.append("</a></li>");
+    }
+    html.append("</ul></body></html>");
+    return html;
+}
+
 void NetworkDataTaskFile::startFetch()
 {
     if (m_filePath.isEmpty()) {
@@ -204,6 +304,7 @@ void NetworkDataTaskFile::startFetch()
     m_response.setURL(URL { firstRequest().url() });
     if (isDirectory) {
         m_response.setMimeType("text/html"_s);
+        m_response.setTextEncodingName("UTF-8"_s);
         m_response.setExpectedContentLength(-1);
     } else {
         // Extension-based mime type only: querying GIO's content-type
@@ -224,32 +325,25 @@ void NetworkDataTaskFile::startFetch()
         }
     };
     ZrtFileGuard fileGuard;
-    // Retained solely for directory HTML generation until `zrt_fs_list_dir` is added to z-runtime.
-    GRefPtr<GInputStream> dirInputStream;
+    std::string directoryHtml;
+    size_t directoryOffset = 0;
 
     if (isDirectory) {
-        GRefPtr<GFile> dirFile = adoptGRef(g_file_new_for_path(pathUtf8.data()));
-        GUniqueOutPtr<GError> operationError;
-        GRefPtr<GFileEnumerator> enumerator = adoptGRef(g_file_enumerate_children(dirFile.get(), "standard::name,standard::display-name,standard::type,standard::size,time::modified", G_FILE_QUERY_INFO_NONE, m_cancellable.get(), &operationError.outPtr()));
-        if (enumerator)
-            dirInputStream = webkitDirectoryInputStreamNew(std::move(enumerator), firstRequest().url().string().utf8());
-
-        if (operationError) {
-            if (!g_error_matches(operationError.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED))
-                fprintf(stderr, "[ZAWRA-FILE] g_file_enumerate_children failed for url=%s: %s (code=%d)\n", firstRequest().url().string().utf8().data(), operationError->message ? operationError->message : "unknown", operationError->code);
-            ResourceError resourceError(String::fromLatin1(g_quark_to_string(operationError->domain)), operationError->code, firstRequest().url(), String::fromUTF8(operationError->message));
-            RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, resourceError = std::move(resourceError)]() mutable {
-                finishWithErrorOnMainThread(std::move(resourceError));
+        DirectoryListingContext listCtx;
+        listCtx.task = this;
+        int32_t listStatus = zrt_fs_list_dir(pathUtf8.data(), pathUtf8.length(), onDirectoryEntry, &listCtx);
+        if (listStatus != ZRT_OK) {
+            if (!m_isCancelled.load())
+                fprintf(stderr, "[ZAWRA-FILE] zrt_fs_list_dir failed for url=%s: status=%d\n", firstRequest().url().string().utf8().data(), listStatus);
+            RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, listStatus] {
+                finishWithErrorOnMainThread(ResourceError("WebKitNetworkError"_s, listStatus, firstRequest().url(), "Failed to list directory"_s));
             });
             return;
         }
-        if (!dirInputStream) {
-            fprintf(stderr, "[ZAWRA-FILE] Failed to open directory input stream without GError for url=%s\n", firstRequest().url().string().utf8().data());
-            RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }] {
-                finishWithErrorOnMainThread(ResourceError("WebKitNetworkError"_s, 0, firstRequest().url(), "Failed to open directory stream"_s));
-            });
+        if (m_isCancelled.load())
             return;
-        }
+        directoryHtml = buildDirectoryListingHtml(std::string_view(pathUtf8.data(), pathUtf8.length()), listCtx.entries);
+        m_response.setExpectedContentLength(static_cast<int64_t>(directoryHtml.size()));
     } else {
         int32_t openStatus = zrt_fs_open_read_nofollow(pathUtf8.data(), pathUtf8.length(), &fileGuard.file);
         if (openStatus != ZRT_OK || !fileGuard.file) {
@@ -332,21 +426,14 @@ void NetworkDataTaskFile::startFetch()
     while (!m_isCancelled.load()) {
         size_t bytesRead = 0;
         if (isDirectory) {
-            GUniqueOutPtr<GError> readError;
-            gssize dirBytesRead = g_input_stream_read(dirInputStream.get(), m_readBuffer.data(), m_readBuffer.size(), m_cancellable.get(), &readError.outPtr());
-            if (dirBytesRead < 0) {
-                if (readError && g_error_matches(readError.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED))
-                    return;
-                fprintf(stderr, "[ZAWRA-FILE] g_input_stream_read (directory) failed for url=%s: %s (code=%d)\n", firstRequest().url().string().utf8().data(), readError && readError->message ? readError->message : "unknown", readError ? readError->code : 0);
-                ResourceError resourceError = readError
-                    ? ResourceError(String::fromLatin1(g_quark_to_string(readError->domain)), readError->code, firstRequest().url(), String::fromUTF8(readError->message))
-                    : ResourceError("WebKitNetworkError"_s, 0, firstRequest().url(), "Failed to read directory stream"_s);
-                RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, resourceError = std::move(resourceError)]() mutable {
-                    finishWithErrorOnMainThread(std::move(resourceError));
-                });
-                return;
+            if (directoryOffset >= directoryHtml.size()) {
+                bytesRead = 0;
+            } else {
+                size_t toCopy = std::min(m_readBuffer.size(), directoryHtml.size() - directoryOffset);
+                std::memcpy(m_readBuffer.data(), directoryHtml.data() + directoryOffset, toCopy);
+                directoryOffset += toCopy;
+                bytesRead = toCopy;
             }
-            bytesRead = static_cast<size_t>(dirBytesRead);
         } else {
             int32_t readStatus = zrt_fs_read(fileGuard.file, m_readBuffer.data(), m_readBuffer.size(), &bytesRead);
             if (readStatus != ZRT_OK) {

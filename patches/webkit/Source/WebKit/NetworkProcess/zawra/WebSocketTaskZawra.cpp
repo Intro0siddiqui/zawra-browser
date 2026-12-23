@@ -41,10 +41,8 @@
 #include <WebCore/ThreadableWebSocketChannel.h>
 #include <WebCore/ZawraNetworkSession.h>
 #include <cstdio>
+#include <glib.h>
 #include <wtf/TZoneMallocInlines.h>
-#include <wtf/glib/GRefPtr.h>
-#include <wtf/glib/GUniquePtr.h>
-#include <wtf/glib/RunLoopSourcePriority.h>
 #include <wtf/text/Base64.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringBuilder.h>
@@ -55,6 +53,10 @@ ssize_t net_ws_build_handshake(const uint8_t* hostPtr, size_t hostLen, const uin
 int32_t net_ws_verify_accept(const uint8_t* keyPtr, size_t keyLen, const uint8_t* acceptPtr, size_t acceptLen);
 ssize_t net_ws_encode_frame(uint8_t opcode, uint8_t fin, const uint8_t* payloadPtr, size_t payloadLen, const uint8_t* maskKeyPtr, uint8_t* outBuf, size_t outCap);
 ssize_t net_ws_decode_frame(const uint8_t* inPtr, size_t inLen, uint8_t* outOpcode, uint8_t* outFin, uint8_t* outPayloadPtr, size_t outPayloadCap, size_t* outPayloadLen);
+int64_t net_ws_connect(const uint8_t* hostPtr, size_t hostLen, uint16_t port, int32_t useTls, uint32_t timeoutMs);
+ssize_t net_ws_send_raw(int64_t handle, const uint8_t* dataPtr, size_t dataLen);
+ssize_t net_ws_recv_raw(int64_t handle, uint8_t* outPtr, size_t outCap, uint32_t timeoutMs);
+int32_t net_ws_close_conn(int64_t handle);
 }
 
 namespace WebKit {
@@ -96,8 +98,8 @@ WebSocketTask::WebSocketTask(NetworkSocketChannel& channel, WebCore::ResourceReq
     , m_request(WTF::move(request))
     , m_protocolParameter(protocol)
     , m_shouldBlockCookies(shouldBlockCookies)
-    , m_cancellable(adoptGRef(g_cancellable_new()))
     , m_delayFailTimer(RunLoop::mainSingleton(), "WebSocketTask::DelayFailTimer"_s, this, &WebSocketTask::delayFailTimerFired)
+    , m_pollTimer(RunLoop::mainSingleton(), "WebSocketTask::PollTimer"_s, this, &WebSocketTask::pollRead)
 {
     startConnect();
 }
@@ -109,8 +111,7 @@ WebSocketTask::~WebSocketTask()
 
 void WebSocketTask::cancel()
 {
-    if (m_cancellable)
-        g_cancellable_cancel(m_cancellable.get());
+    m_cancelled = true;
     teardownConnection();
 }
 
@@ -124,104 +125,30 @@ void WebSocketTask::startConnect()
     bool isSecure = url.protocolIs("wss"_s);
     String host = url.host().toString();
     unsigned port = url.port().value_or(isSecure ? 443 : 80);
+    CString hostUtf8 = host.utf8();
 
-    GRefPtr<GSocketConnectable> connectable = adoptGRef(g_network_address_new(host.utf8().data(), port));
-    GRefPtr<GSocketClient> client = adoptGRef(g_socket_client_new());
-    g_socket_client_set_tls(client.get(), isSecure ? TRUE : FALSE);
-    if (isSecure)
-        g_socket_client_set_tls_validation_flags(client.get(), G_TLS_CERTIFICATE_VALIDATE_ALL);
-
-    g_socket_client_connect_async(client.get(), connectable.get(), m_cancellable.get(),
-        reinterpret_cast<GAsyncReadyCallback>(connectCallback), &Ref { *this }.leakRef());
-}
-
-void WebSocketTask::connectCallback(GObject* socketClient, GAsyncResult* result, WebSocketTask* task)
-{
-    RefPtr<WebSocketTask> protectedThis = adoptRef(task);
-
-    GUniqueOutPtr<GError> error;
-    GSocketConnection* connection = g_socket_client_connect_finish(G_SOCKET_CLIENT(socketClient), result, &error.outPtr());
-    if (error) {
-        if (g_error_matches(error.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED))
-            return;
-        task->didFailConnectionError(String::fromUTF8(error->message));
+    constexpr uint32_t kConnectTimeoutMs = 10000;
+    m_wsHandle = net_ws_connect(
+        reinterpret_cast<const uint8_t*>(hostUtf8.data()),
+        hostUtf8.length(),
+        static_cast<uint16_t>(port),
+        isSecure ? 1 : 0,
+        kConnectTimeoutMs);
+    if (m_wsHandle <= 0) {
+        fprintf(stderr, "[ZAWRA-WS] net_ws_connect failed: host=%s port=%u tls=%d rc=%lld\n",
+            hostUtf8.data(), port, isSecure ? 1 : 0, static_cast<long long>(m_wsHandle));
+        int64_t rc = m_wsHandle;
+        m_wsHandle = 0;
+        if (rc == -3)
+            didFailConnectionError("TLS handshake or certificate verification failed"_s);
+        else if (rc == -4)
+            didFailConnectionError("WebSocket connection timed out"_s);
+        else
+            didFailConnectionError(makeString("WebSocket connect failed ("_s, static_cast<long long>(rc), ')'));
         return;
     }
 
-    task->m_connection = adoptGRef(connection);
-
-    const URL& url = task->m_request.url();
-    bool isSecure = url.protocolIs("wss"_s);
-    if (!isSecure) {
-        // g_io_stream_get_*_stream() are transfer-none (owned by the
-        // GIOStream): take our own reference instead of adopting theirs.
-        task->m_inputStream = GRefPtr<GInputStream>(g_io_stream_get_input_stream(G_IO_STREAM(task->m_connection.get())));
-        task->m_outputStream = GRefPtr<GOutputStream>(g_io_stream_get_output_stream(G_IO_STREAM(task->m_connection.get())));
-        task->sendHandshakeRequest();
-        return;
-    }
-
-    GIOStream* stream = G_IO_STREAM(task->m_connection.get());
-    GRefPtr<GSocketConnectable> identity = adoptGRef(g_network_address_new(url.host().toString().utf8().data(), url.port().value_or(443)));
-    GUniqueOutPtr<GError> tlsCreateError;
-    GIOStream* rawTlsConnection = g_tls_client_connection_new(stream, identity.get(), &tlsCreateError.outPtr());
-    if (!rawTlsConnection) {
-        task->didFailConnectionError(tlsCreateError ? String::fromUTF8(tlsCreateError->message) : "Failed to create TLS connection"_s);
-        return;
-    }
-    GRefPtr<GTlsConnection> tlsConnection = adoptGRef(G_TLS_CONNECTION(rawTlsConnection));
-    const char* protocols[] = { "http/1.1", nullptr };
-    g_tls_connection_set_advertised_protocols(tlsConnection.get(), const_cast<char**>(protocols));
-
-    // Set the client certificate upfront, mirroring the former soup task.
-    if (RefPtr channel = task->m_channel.get()) {
-        if (auto* session = static_cast<NetworkSessionZawra*>(channel->session())) {
-            if (auto* storageSession = session->networkStorageSession()) {
-                auto protectionSpace = WebCore::AuthenticationChallenge::protectionSpaceForClientCertificate(url);
-                auto certificate = storageSession->credentialStorage().get(task->m_request.cachePartition(), protectionSpace).certificate();
-                if (certificate)
-                    g_tls_connection_set_certificate(tlsConnection.get(), certificate);
-            }
-        }
-    }
-
-    task->m_tlsConnection = tlsConnection;
-    g_tls_connection_handshake_async(tlsConnection.get(), RunLoopSourcePriority::AsyncIONetwork, task->m_cancellable.get(),
-        reinterpret_cast<GAsyncReadyCallback>(tlsHandshakeCallback), static_cast<gpointer>(protectedThis.leakRef()));
-}
-
-void WebSocketTask::tlsHandshakeCallback(GObject* tlsObject, GAsyncResult* result, WebSocketTask* task)
-{
-    RefPtr<WebSocketTask> protectedThis = adoptRef(task);
-
-    GUniqueOutPtr<GError> error;
-    if (!g_tls_connection_handshake_finish(G_TLS_CONNECTION(tlsObject), result, &error.outPtr())) {
-        if (g_error_matches(error.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED))
-            return;
-        task->didFailConnectionError(String::fromUTF8(error->message));
-        return;
-    }
-
-    auto* tlsConnection = G_TLS_CONNECTION(tlsObject);
-    GTlsCertificateFlags errors = g_tls_connection_get_peer_certificate_errors(tlsConnection);
-    if (errors && !WebCore::DeprecatedGlobalSettings::allowsAnySSLCertificate()) {
-        bool accepted = false;
-        if (RefPtr channel = task->m_channel.get()) {
-            if (auto* session = static_cast<NetworkSessionZawra*>(channel->session())) {
-                GTlsCertificate* certificate = g_tls_connection_get_peer_certificate(tlsConnection);
-                accepted = !session->zNetworkSession().checkTLSErrors(task->m_request.url(), certificate, errors);
-            }
-        }
-        if (!accepted) {
-            task->didFailConnectionError("TLS certificate validation failed"_s);
-            return;
-        }
-    }
-
-    // Transfer-none streams (owned by the GTlsConnection): take our own refs.
-    task->m_inputStream = GRefPtr<GInputStream>(g_io_stream_get_input_stream(G_IO_STREAM(tlsConnection)));
-    task->m_outputStream = GRefPtr<GOutputStream>(g_io_stream_get_output_stream(G_IO_STREAM(tlsConnection)));
-    task->sendHandshakeRequest();
+    sendHandshakeRequest();
 }
 
 void WebSocketTask::sendHandshakeRequest()
@@ -313,49 +240,48 @@ void WebSocketTask::sendHandshakeRequest()
 
     queueWrite(std::move(requestBytes));
 
-    readMore();
+    if (m_state != State::Closed && m_wsHandle > 0 && !m_cancelled)
+        m_pollTimer.startRepeating(Seconds::fromMilliseconds(16));
 }
 
-void WebSocketTask::readMore()
+void WebSocketTask::pollRead()
 {
-    if (!m_inputStream || m_state == State::Closed)
-        return;
-    m_readInProgress = true;
-    g_input_stream_read_async(m_inputStream.get(), m_readChunk.data(), m_readChunk.size(), RunLoopSourcePriority::AsyncIONetwork, m_cancellable.get(),
-        reinterpret_cast<GAsyncReadyCallback>(readCallback), &Ref { *this }.leakRef());
-}
-
-void WebSocketTask::readCallback(GObject* stream, GAsyncResult* result, WebSocketTask* task)
-{
-    RefPtr<WebSocketTask> protectedThis = adoptRef(task);
-
-    task->m_readInProgress = false;
-
-    GUniqueOutPtr<GError> error;
-    gssize bytesRead = g_input_stream_read_finish(G_INPUT_STREAM(stream), result, &error.outPtr());
-
-    if (task->m_state == State::Closed) {
-        task->maybeFinishTeardownConnection();
+    if (m_wsHandle <= 0 || m_state == State::Closed || m_cancelled) {
+        m_pollTimer.stop();
         return;
     }
 
-    task->handleReadResult(bytesRead, error.get());
-    task->maybeFinishTeardownConnection();
+    constexpr unsigned kMaxReadsPerTick = 16;
+    for (unsigned i = 0; i < kMaxReadsPerTick; ++i) {
+        if (m_wsHandle <= 0 || m_state == State::Closed || m_cancelled)
+            return;
+
+        ssize_t bytesRead = net_ws_recv_raw(m_wsHandle, m_readChunk.data(), m_readChunk.size(), 0);
+        if (bytesRead == -5)
+            break; // Would-block / no data ready on this tick.
+
+        handleReadResult(bytesRead);
+        if (bytesRead <= 0)
+            return;
+    }
 }
 
-void WebSocketTask::handleReadResult(gssize bytesRead, GError* error)
+void WebSocketTask::handleReadResult(ssize_t bytesRead)
 {
     if (bytesRead < 0) {
-        if (error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        fprintf(stderr, "[ZAWRA-WS] net_ws_recv_raw failed: handle=%lld rc=%zd\n",
+            static_cast<long long>(m_wsHandle), bytesRead);
+        if (m_cancelled)
             return;
         if (m_state == State::Closing) {
             didClose(m_sentCloseCode ? m_sentCloseCode : static_cast<unsigned short>(WebCore::ThreadableWebSocketChannel::CloseEventCodeNoStatusRcvd), m_sentCloseReason);
             return;
         }
+        String msg = makeString("WebSocket connection error ("_s, static_cast<long long>(bytesRead), ')');
         if (m_state == State::Open)
-            didFail(error ? String::fromUTF8(error->message) : "WebSocket connection error"_s);
+            didFail(WTF::move(msg));
         else
-            didFailConnectionError(error ? String::fromUTF8(error->message) : "WebSocket connection error"_s);
+            didFailConnectionError(WTF::move(msg));
         return;
     }
 
@@ -375,9 +301,6 @@ void WebSocketTask::handleReadResult(gssize bytesRead, GError* error)
         processHandshakeBytes();
     else if (m_state == State::Open || m_state == State::Closing)
         processFrames();
-
-    if (m_state != State::Closed)
-        readMore();
 }
 
 void WebSocketTask::processHandshakeBytes()
@@ -580,7 +503,7 @@ bool WebSocketTask::processOneFrame()
     }
 
     if (RefPtr channel = m_channel.get()) {
-        if (g_cancellable_is_cancelled(m_cancellable.get()))
+        if (m_cancelled)
             return false;
         if (opcode == 0x1) {
             // Payload here is the completed (possibly reassembled) message.
@@ -625,46 +548,25 @@ void WebSocketTask::sendFrame(uint8_t opcode, std::span<const uint8_t> payload)
 void WebSocketTask::queueWrite(Vector<uint8_t>&& frame)
 {
     m_writeQueue.append(WTF::move(frame));
-    startWrite();
+    flushWrites();
 }
 
-void WebSocketTask::startWrite()
+void WebSocketTask::flushWrites()
 {
-    if (m_writeInProgress || m_writeQueue.isEmpty() || !m_outputStream)
-        return;
-    m_writeInProgress = true;
-    auto& front = m_writeQueue[0];
-    g_output_stream_write_all_async(m_outputStream.get(), front.span().data(), front.size(), RunLoopSourcePriority::AsyncIONetwork, m_cancellable.get(),
-        reinterpret_cast<GAsyncReadyCallback>(writeCallback), &Ref { *this }.leakRef());
-}
-
-void WebSocketTask::writeCallback(GObject* stream, GAsyncResult* result, WebSocketTask* task)
-{
-    RefPtr<WebSocketTask> protectedThis = adoptRef(task);
-
-    GUniqueOutPtr<GError> error;
-    gsize bytesWritten = 0;
-    bool success = g_output_stream_write_all_finish(G_OUTPUT_STREAM(stream), result, &bytesWritten, &error.outPtr());
-    task->m_writeInProgress = false;
-    if (!task->m_writeQueue.isEmpty() && success)
-        task->m_writeQueue.removeAt(0);
-
-    if (!success) {
-        if (error && g_error_matches(error.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-            task->maybeFinishTeardownConnection();
+    while (!m_writeQueue.isEmpty() && m_wsHandle > 0 && !m_cancelled) {
+        auto& front = m_writeQueue[0];
+        ssize_t sent = net_ws_send_raw(m_wsHandle, front.span().data(), front.size());
+        if (sent < 0) {
+            fprintf(stderr, "[ZAWRA-WS] net_ws_send_raw failed: handle=%lld len=%zu rc=%zd\n",
+                static_cast<long long>(m_wsHandle), front.size(), sent);
+            didFail(makeString("WebSocket write error ("_s, static_cast<long long>(sent), ')'));
             return;
         }
-        task->didFail(error ? String::fromUTF8(error->message) : "WebSocket write error"_s);
-        task->maybeFinishTeardownConnection();
-        return;
+        if (static_cast<size_t>(sent) < front.size())
+            front.removeAt(0, static_cast<size_t>(sent));
+        else
+            m_writeQueue.removeAt(0);
     }
-
-    if (task->m_teardownPending) {
-        task->maybeFinishTeardownConnection();
-        return;
-    }
-
-    task->startWrite();
 }
 
 void WebSocketTask::sendString(std::span<const uint8_t> utf8, CompletionHandler<void()>&& callback)
@@ -687,8 +589,7 @@ void WebSocketTask::close(int32_t code, const String& reason)
         return;
 
     if (m_state == State::Connecting || m_state == State::Handshaking) {
-        if (m_cancellable)
-            g_cancellable_cancel(m_cancellable.get());
+        m_cancelled = true;
         teardownConnection();
         didClose(code ? static_cast<unsigned short>(code) : static_cast<unsigned short>(WebCore::ThreadableWebSocketChannel::CloseEventCodeAbnormalClosure), reason);
         return;
@@ -790,39 +691,15 @@ void WebSocketTask::didClose(unsigned short code, const String& reason)
 
 void WebSocketTask::teardownConnection()
 {
-    if (m_cancellable)
-        g_cancellable_cancel(m_cancellable.get());
-    // A pending write_all_async borrows m_writeQueue[0]'s buffer and a
-    // pending read_async borrows m_readChunk. Cancelling makes them
-    // complete promptly; defer closing the streams and clearing the
-    // queue until both have drained (their callbacks call
-    // maybeFinishTeardownConnection()), so GLib never touches freed
-    // buffers or streams that are already gone.
-    if (m_writeInProgress || m_readInProgress) {
-        m_teardownPending = true;
-        return;
+    m_pollTimer.stop();
+    if (m_wsHandle > 0) {
+        int32_t rc = net_ws_close_conn(m_wsHandle);
+        if (rc < 0) {
+            fprintf(stderr, "[ZAWRA-WS] net_ws_close_conn failed: handle=%lld rc=%d\n",
+                static_cast<long long>(m_wsHandle), rc);
+        }
+        m_wsHandle = 0;
     }
-    finishTeardownConnection();
-}
-
-void WebSocketTask::maybeFinishTeardownConnection()
-{
-    if (!m_teardownPending || m_writeInProgress || m_readInProgress)
-        return;
-    finishTeardownConnection();
-}
-
-void WebSocketTask::finishTeardownConnection()
-{
-    m_teardownPending = false;
-    if (m_outputStream)
-        g_output_stream_close(m_outputStream.get(), nullptr, nullptr);
-    if (m_inputStream)
-        g_input_stream_close(m_inputStream.get(), nullptr, nullptr);
-    m_inputStream = nullptr;
-    m_outputStream = nullptr;
-    m_tlsConnection = nullptr;
-    m_connection = nullptr;
     m_writeQueue.clear();
 }
 

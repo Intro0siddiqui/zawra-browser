@@ -74,7 +74,8 @@ unsafe extern "C" fn browserdb_gc_deleter(
     user_data: *mut c_void,
 ) {
     if !user_data.is_null() {
-        // Reclaim the Box<u64> we allocated in `create_zero_copy_buffer`.
+        // SAFETY: `user_data` was allocated via `Box::into_raw(Box::new(blob_id))`
+        // in `create_zero_copy_buffer` and JavaScriptCore calls this deleter once.
         let blob_id = unsafe { *Box::from_raw(user_data as *mut u64) };
         release_pin(blob_id);
     }
@@ -104,6 +105,10 @@ pub unsafe fn create_zero_copy_buffer(
     mut data: Box<[u8]>,
     blob_id: u64,
 ) -> *mut JSObject {
+    if cx.is_null() || data.is_empty() || data.len() > isize::MAX as usize {
+        return std::ptr::null_mut();
+    }
+
     let size = data.len();
     let ptr = data.as_mut_ptr();
 
@@ -113,6 +118,8 @@ pub unsafe fn create_zero_copy_buffer(
     // Heap-allocate the blob_id for user_data (freed in browserdb_gc_deleter).
     let user_data = Box::into_raw(Box::new(blob_id)) as *mut c_void;
 
+    // SAFETY: `cx` is non-null and caller guarantees it is valid on this thread;
+    // `ptr` points to `size` bytes pinned in `PIN_REGISTRY` until `browserdb_gc_deleter` runs.
     let obj = unsafe {
         JS_NewExternalArrayBuffer(
             cx,
@@ -126,6 +133,8 @@ pub unsafe fn create_zero_copy_buffer(
     if obj.is_null() {
         // Allocation/wrapping failed so the GC deleter will never run; reclaim
         // `user_data` and unpin `blob_id` so neither leaks.
+        // SAFETY: `obj` is null, so JS did not take ownership of `user_data`,
+        // which was allocated via `Box::into_raw(Box::new(blob_id))` above.
         unsafe { drop(Box::from_raw(user_data as *mut u64)); }
         release_pin(blob_id);
     }
@@ -154,13 +163,18 @@ pub unsafe extern "C" fn Z_JS_CreateCacheBuffer(
     let mut out_ptr: *mut u8 = null_mut();
     let mut out_len: usize   = 0;
 
+    // SAFETY: `out_ptr` and `out_len` are valid aligned out-pointers.
     let ret = unsafe { Z_Cache_Get(url_hash_hi, url_hash_lo, &mut out_ptr, &mut out_len) };
-    if ret != 0 || out_ptr.is_null() { return null_mut(); }
+    if ret != 0 || out_ptr.is_null() || out_len > isize::MAX as usize {
+        return null_mut();
+    }
 
     // Contract: `Z_Cache_Get` allocates via `into_boxed_slice()` and transfers
     // ownership of `(out_ptr, out_len)` as a `Box<[u8]>` (also freeable via
     // `Z_Free_Buffer(ptr, len)` on C/C++ paths). Reconstruct the `Box<[u8]>`
     // directly rather than `Vec::from_raw_parts` assuming `cap == len`.
+    // SAFETY: `out_ptr` is non-null, `out_len <= isize::MAX`, and `Z_Cache_Get`
+    // transferred exclusive ownership of a `Box<[u8]>` with those exact parts.
     let data = unsafe {
         Box::from_raw(std::ptr::slice_from_raw_parts_mut(out_ptr, out_len))
     };
@@ -168,5 +182,7 @@ pub unsafe extern "C" fn Z_JS_CreateCacheBuffer(
     // Collision-free monotonic ID for `PIN_REGISTRY`.
     let blob_id = NEXT_BLOB_ID.fetch_add(1, Ordering::Relaxed);
 
+    // SAFETY: `cx` was checked non-null and caller guarantees it is a valid
+    // `JSContext*` on the current thread.
     unsafe { create_zero_copy_buffer(cx, data, blob_id) }
 }

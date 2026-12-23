@@ -1,5 +1,7 @@
 use browserdb::LocalStoreEntry;
 
+use crate::wpe_glue::ffi;
+
 use super::{
     decode_base64, encode_base64_into, GLOBAL_DB, NS_ERROR_FAILURE, NS_ERROR_INVALID_ARG,
     NS_OK,
@@ -18,7 +20,11 @@ pub unsafe extern "C" fn Z_PCM_StoreUnattributed(
     data: *const u8, data_len: u32,
 ) -> i32 {
     if data.is_null() { return NS_ERROR_INVALID_ARG; }
-    let raw = unsafe { std::slice::from_raw_parts(data, data_len as usize) };
+    // SAFETY: `data` is verified non-null and caller guarantees `data_len` readable bytes.
+    let raw = match unsafe { ffi::c_bytes(data, data_len as usize) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     let encoded = {
         let mut s = String::with_capacity(raw.len() * 4 / 3 + 4);
         encode_base64_into(raw, &mut s);
@@ -53,10 +59,8 @@ pub unsafe extern "C" fn Z_PCM_GetUnattributed(
         Err(_) => {
             let empty = b"[]";
             let len = std::cmp::min(empty.len(), result_buf_len as usize);
-            unsafe {
-                std::ptr::copy_nonoverlapping(empty.as_ptr(), result_buf, len);
-                *result_written = len as u32;
-            }
+            // SAFETY: `result_buf` and `result_written` are verified non-null; caller guarantees capacity.
+            let _ = unsafe { ffi::write_out_bytes(&empty[..len], result_buf, result_buf_len as usize, result_written) };
             NS_ERROR_FAILURE
         }
         Ok(entries) => {
@@ -71,9 +75,9 @@ pub unsafe extern "C" fn Z_PCM_GetUnattributed(
             let json = format!("[{}]", items.join(","));
             let bytes = json.as_bytes();
             let len = std::cmp::min(bytes.len(), result_buf_len as usize);
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), result_buf, len);
-                *result_written = len as u32;
+            // SAFETY: `result_buf` and `result_written` are verified non-null; caller guarantees capacity.
+            if unsafe { ffi::write_out_bytes(&bytes[..len], result_buf, result_buf_len as usize, result_written) }.is_err() {
+                return NS_ERROR_INVALID_ARG;
             }
             NS_OK
         }
@@ -89,7 +93,11 @@ pub unsafe extern "C" fn Z_PCM_StoreAttributed(
     data: *const u8, data_len: u32,
 ) -> i32 {
     if data.is_null() { return NS_ERROR_INVALID_ARG; }
-    let raw = unsafe { std::slice::from_raw_parts(data, data_len as usize) };
+    // SAFETY: `data` is verified non-null and caller guarantees `data_len` readable bytes.
+    let raw = match unsafe { ffi::c_bytes(data, data_len as usize) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     let encoded = {
         let mut s = String::with_capacity(raw.len() * 4 / 3 + 4);
         encode_base64_into(raw, &mut s);
@@ -124,10 +132,8 @@ pub unsafe extern "C" fn Z_PCM_GetAttributed(
         Err(_) => {
             let empty = b"[]";
             let len = std::cmp::min(empty.len(), result_buf_len as usize);
-            unsafe {
-                std::ptr::copy_nonoverlapping(empty.as_ptr(), result_buf, len);
-                *result_written = len as u32;
-            }
+            // SAFETY: `result_buf` and `result_written` are verified non-null; caller guarantees capacity.
+            let _ = unsafe { ffi::write_out_bytes(&empty[..len], result_buf, result_buf_len as usize, result_written) };
             NS_ERROR_FAILURE
         }
         Ok(entries) => {
@@ -142,9 +148,9 @@ pub unsafe extern "C" fn Z_PCM_GetAttributed(
             let json = format!("[{}]", items.join(","));
             let bytes = json.as_bytes();
             let len = std::cmp::min(bytes.len(), result_buf_len as usize);
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), result_buf, len);
-                *result_written = len as u32;
+            // SAFETY: `result_buf` and `result_written` are verified non-null; caller guarantees capacity.
+            if unsafe { ffi::write_out_bytes(&bytes[..len], result_buf, result_buf_len as usize, result_written) }.is_err() {
+                return NS_ERROR_INVALID_ARG;
             }
             NS_OK
         }
@@ -183,7 +189,11 @@ pub unsafe extern "C" fn Z_ITP_StoreStatistics(
 ) -> i32 {
     if data.is_null() { return NS_ERROR_INVALID_ARG; }
     let origin_hash = ((origin_hi as u128) << 64) | (origin_lo as u128);
-    let stats_data = unsafe { std::slice::from_raw_parts(data, data_len as usize) };
+    // SAFETY: `data` is verified non-null and caller guarantees `data_len` readable bytes.
+    let stats_data = match unsafe { ffi::c_bytes(data, data_len as usize) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     let encoded = {
         let mut s = String::with_capacity(stats_data.len() * 4 / 3 + 4);
         encode_base64_into(stats_data, &mut s);
@@ -218,9 +228,9 @@ pub unsafe extern "C" fn Z_ITP_GetStatistics(
         Ok(None) => {
             let empty = b"[]";
             let len = std::cmp::min(empty.len(), result_buf_len as usize);
-            unsafe {
-                std::ptr::copy_nonoverlapping(empty.as_ptr(), result_buf, len);
-                *result_written = len as u32;
+            // SAFETY: `result_buf` and `result_written` are verified non-null; caller guarantees capacity.
+            if unsafe { ffi::write_out_bytes(&empty[..len], result_buf, result_buf_len as usize, result_written) }.is_err() {
+                return NS_ERROR_INVALID_ARG;
             }
             NS_OK
         }
@@ -230,9 +240,9 @@ pub unsafe extern "C" fn Z_ITP_GetStatistics(
                 None => return NS_ERROR_FAILURE,
             };
             let len = std::cmp::min(decoded.len(), result_buf_len as usize);
-            unsafe {
-                std::ptr::copy_nonoverlapping(decoded.as_ptr(), result_buf, len);
-                *result_written = len as u32;
+            // SAFETY: `result_buf` and `result_written` are verified non-null; caller guarantees capacity.
+            if unsafe { ffi::write_out_bytes(&decoded[..len], result_buf, result_buf_len as usize, result_written) }.is_err() {
+                return NS_ERROR_INVALID_ARG;
             }
             NS_OK
         }
@@ -291,10 +301,8 @@ pub unsafe extern "C" fn Z_ITP_GetAllOrigins(
         Err(_) => {
             let empty = b"[]";
             let len = std::cmp::min(empty.len(), result_buf_len as usize);
-            unsafe {
-                std::ptr::copy_nonoverlapping(empty.as_ptr(), result_buf, len);
-                *result_written = len as u32;
-            }
+            // SAFETY: `result_buf` and `result_written` are verified non-null; caller guarantees capacity.
+            let _ = unsafe { ffi::write_out_bytes(&empty[..len], result_buf, result_buf_len as usize, result_written) };
             NS_ERROR_FAILURE
         }
         Ok(entries) => {
@@ -307,9 +315,9 @@ pub unsafe extern "C" fn Z_ITP_GetAllOrigins(
                 .join(","));
             let bytes = json.as_bytes();
             let len = std::cmp::min(bytes.len(), result_buf_len as usize);
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), result_buf, len);
-                *result_written = len as u32;
+            // SAFETY: `result_buf` and `result_written` are verified non-null; caller guarantees capacity.
+            if unsafe { ffi::write_out_bytes(&bytes[..len], result_buf, result_buf_len as usize, result_written) }.is_err() {
+                return NS_ERROR_INVALID_ARG;
             }
             NS_OK
         }

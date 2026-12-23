@@ -2,6 +2,8 @@ use std::ffi::{c_char, CStr};
 
 use browserdb::CacheEntry;
 
+use crate::wpe_glue::ffi;
+
 use super::{
     GLOBAL_DB, NS_ERROR_FAILURE, NS_ERROR_INVALID_ARG, NS_ERROR_NOT_FOUND, NS_OK,
 };
@@ -28,12 +30,18 @@ pub unsafe extern "C" fn Z_Cache_Put(
     let url_hash = ((url_hash_hi as u128) << 64) | (url_hash_lo as u128);
 
     let headers_str = if headers.is_null() { String::new() } else {
+        // SAFETY: `headers` is non-null and caller guarantees a valid NUL-terminated C string.
         unsafe { CStr::from_ptr(headers).to_string_lossy().into_owned() }
     };
     let etag_str = if etag.is_null() { String::new() } else {
+        // SAFETY: `etag` is non-null and caller guarantees a valid NUL-terminated C string.
         unsafe { CStr::from_ptr(etag).to_string_lossy().into_owned() }
     };
-    let body = unsafe { std::slice::from_raw_parts(body_ptr, body_len).to_vec() };
+    // SAFETY: Caller guarantees `body_ptr` is readable for `body_len` bytes when `body_len > 0`.
+    let body = match unsafe { ffi::c_bytes(body_ptr, body_len) } {
+        Some(slice) => slice.to_vec(),
+        None => return NS_ERROR_INVALID_ARG,
+    };
 
     let entry = CacheEntry {
         url_hash,
@@ -66,6 +74,7 @@ pub unsafe extern "C" fn Z_Cache_Get(
     if out_ptr.is_null() || out_len.is_null() {
         return NS_ERROR_INVALID_ARG;
     }
+    // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
     unsafe {
         *out_ptr = std::ptr::null_mut();
         *out_len = 0;
@@ -75,13 +84,11 @@ pub unsafe extern "C" fn Z_Cache_Get(
         Err(_) => NS_ERROR_FAILURE,
         Ok(None) => NS_ERROR_NOT_FOUND,
         Ok(Some(entry)) => {
-            let mut body = entry.body.into_boxed_slice();
-            unsafe {
-                *out_len = body.len();
-                *out_ptr = body.as_mut_ptr();
+            // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
+            match unsafe { ffi::export_boxed_slice(entry.body, out_ptr, out_len) } {
+                Ok(()) => NS_OK,
+                Err(code) => code,
             }
-            std::mem::forget(body);
-            NS_OK
         }
     }
 }
@@ -181,8 +188,16 @@ pub unsafe extern "C" fn Z_CacheStore_Store(
     if hash_ptr.is_null() || data_ptr.is_null() || hash_len != 20 {
         return NS_ERROR_INVALID_ARG;
     }
-    let hash = unsafe { std::slice::from_raw_parts(hash_ptr, hash_len) };
-    let data = unsafe { std::slice::from_raw_parts(data_ptr, data_len) };
+    // SAFETY: `hash_ptr` is verified non-null and `hash_len == 20`; caller guarantees readable bytes.
+    let hash = match unsafe { ffi::c_bytes(hash_ptr, hash_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
+    // SAFETY: `data_ptr` is verified non-null and caller guarantees `data_len` readable bytes.
+    let data = match unsafe { ffi::c_bytes(data_ptr, data_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     // The cached header embeds request/response URLs (redirect requests). A
     // URL with userinfo would persist credentials into binarystore.wal, so
     // refuse to store such a record: caching is best-effort and the checksum
@@ -224,19 +239,21 @@ pub unsafe extern "C" fn Z_CacheStore_Retrieve(
     if hash_ptr.is_null() || out_ptr.is_null() || out_len.is_null() || hash_len != 20 {
         return NS_ERROR_INVALID_ARG;
     }
-    let hash = unsafe { std::slice::from_raw_parts(hash_ptr, hash_len) };
+    // SAFETY: `hash_ptr` is verified non-null and `hash_len == 20`; caller guarantees readable bytes.
+    let hash = match unsafe { ffi::c_bytes(hash_ptr, hash_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     let key = cache_key(hash);
     match db!().binarystore().get(&key) {
         Err(_) => NS_ERROR_FAILURE,
         Ok(None) => NS_ERROR_NOT_FOUND,
         Ok(Some(value)) => {
-            let mut boxed = value.into_boxed_slice();
-            unsafe {
-                *out_len = boxed.len();
-                *out_ptr = boxed.as_mut_ptr();
+            // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
+            match unsafe { ffi::export_boxed_slice(value, out_ptr, out_len) } {
+                Ok(()) => NS_OK,
+                Err(code) => code,
             }
-            std::mem::forget(boxed);
-            NS_OK
         }
     }
 }
@@ -253,7 +270,11 @@ pub unsafe extern "C" fn Z_CacheStore_Delete(
     if hash_ptr.is_null() || hash_len != 20 {
         return NS_ERROR_INVALID_ARG;
     }
-    let hash = unsafe { std::slice::from_raw_parts(hash_ptr, hash_len) };
+    // SAFETY: `hash_ptr` is verified non-null and `hash_len == 20`; caller guarantees readable bytes.
+    let hash = match unsafe { ffi::c_bytes(hash_ptr, hash_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     let key = cache_key(hash);
     match db!().binarystore().delete(&key) {
         Ok(_) => NS_OK,

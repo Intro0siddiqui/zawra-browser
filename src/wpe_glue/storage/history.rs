@@ -3,6 +3,8 @@ use std::sync::OnceLock;
 
 use browserdb::HistoryEntry;
 
+use crate::wpe_glue::ffi;
+
 use super::{strip_url_userinfo, GLOBAL_DB, NS_ERROR_FAILURE, NS_ERROR_INVALID_ARG, NS_OK};
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -40,9 +42,11 @@ pub unsafe extern "C" fn Z_History_Put(
 ) -> i32 {
     if url.is_null() { return NS_ERROR_INVALID_ARG; }
     let url_hash  = ((url_hash_hi as u128) << 64) | (url_hash_lo as u128);
+    // SAFETY: `url` is verified non-null and caller guarantees a valid NUL-terminated C string.
     let raw_url   = unsafe { CStr::from_ptr(url).to_string_lossy() };
     let url_str   = strip_url_userinfo(&raw_url).into_owned();
     let title_str = if title.is_null() { String::new() } else {
+        // SAFETY: `title` is non-null and caller guarantees a valid NUL-terminated C string.
         unsafe { CStr::from_ptr(title).to_string_lossy().into_owned() }
     };
     eprintln!("[ZAWRA-RUST] History_Put: {} -> {}", url_str, title_str);
@@ -133,9 +137,10 @@ pub unsafe extern "C" fn Zawra_History_Record(
     if url.is_null() {
         return NS_OK;
     }
-    let raw_url = match unsafe { CStr::from_ptr(url).to_str() } {
-        Ok(s) => s.trim(),
-        Err(_) => return NS_OK,
+    // SAFETY: `url` is verified non-null and caller guarantees a valid NUL-terminated C string.
+    let raw_url = match unsafe { ffi::c_str(url) } {
+        Some(s) => s.trim(),
+        None => return NS_OK,
     };
     // Never let URL credentials reach BrowserDB (history WAL) or stderr.
     let url_str = strip_url_userinfo(raw_url);
@@ -149,6 +154,7 @@ pub unsafe extern "C" fn Zawra_History_Record(
     let title_str = if title.is_null() {
         String::new()
     } else {
+        // SAFETY: `title` is non-null and caller guarantees a valid NUL-terminated C string.
         unsafe { CStr::from_ptr(title) }.to_string_lossy().trim().to_string()
     };
     let effective_title = if title_str.is_empty() {
@@ -226,6 +232,7 @@ pub unsafe extern "C" fn Zawra_History_Delete_Url(url: *const c_char) -> i32 {
     if url.is_null() {
         return NS_ERROR_INVALID_ARG;
     }
+    // SAFETY: `url` is verified non-null and caller guarantees a valid NUL-terminated C string.
     let url_str = unsafe { CStr::from_ptr(url) }.to_string_lossy();
     flush_history_worker();
     if let Some(db) = GLOBAL_DB.get() {
@@ -301,6 +308,8 @@ pub unsafe extern "C" fn Zawra_GetRecentHistoryEntries(
         h_entry.url[..url_end].copy_from_slice(&url_bytes[..url_end]);
         h_entry.url_len = url_end as u32;
 
+        // SAFETY: `i < count <= max_count` and caller guarantees `entries_out` is
+        // valid and writable for `max_count` `ZawraHistoryEntry` elements.
         unsafe {
             *entries_out.add(i) = h_entry;
         }
@@ -321,6 +330,7 @@ mod tests {
         let temp_dir = std::env::temp_dir().join(format!("zawra_hist_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&temp_dir);
         let path_c = CString::new(temp_dir.to_str().unwrap()).unwrap();
+        // SAFETY: All pointers passed in this test are valid CStrings or stack arrays.
         unsafe {
             let init_res = Z_Storage_Init(path_c.as_ptr());
             assert_eq!(init_res, NS_OK);

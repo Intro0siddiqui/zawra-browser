@@ -2,6 +2,8 @@ use std::ffi::c_char;
 
 use browserdb::LocalStoreEntry;
 
+use crate::wpe_glue::ffi;
+
 use super::{GLOBAL_DB, NS_ERROR_FAILURE, NS_ERROR_INVALID_ARG, NS_ERROR_NOT_FOUND, NS_OK};
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -42,20 +44,23 @@ pub unsafe extern "C" fn Z_LocalStorage_GetAll(
                 payload.extend_from_slice(&(vlen as u32).to_le_bytes());
                 payload.extend_from_slice(e.value.as_bytes());
             }
-            unsafe {
-                let total = payload.len() as u32;
-                std::ptr::copy_nonoverlapping(
-                    total.to_le_bytes().as_ptr() as *const c_char,
-                    out_buf,
-                    4,
-                );
-                std::ptr::copy_nonoverlapping(
-                    payload.as_ptr() as *const c_char,
-                    out_buf.add(4),
-                    payload.len(),
-                );
-                if out_buf_len > 4 + payload.len() {
-                    *out_buf.add(4 + payload.len()) = 0;
+            let total = payload.len() as u32;
+            let mut frame = Vec::with_capacity(4 + payload.len());
+            frame.extend_from_slice(&total.to_le_bytes());
+            frame.extend_from_slice(&payload);
+            // SAFETY: `out_buf` is verified non-null, `frame.len() <= out_buf_len`,
+            // and caller guarantees `out_buf_len` writable bytes.
+            if unsafe {
+                ffi::write_out_bytes(&frame, out_buf as *mut u8, out_buf_len, std::ptr::null_mut())
+            }
+            .is_err()
+            {
+                return NS_ERROR_INVALID_ARG;
+            }
+            if out_buf_len > frame.len() {
+                // SAFETY: `frame.len() < out_buf_len`, so `out_buf.add(frame.len())` is in bounds.
+                unsafe {
+                    *out_buf.add(frame.len()) = 0;
                 }
             }
             NS_OK
@@ -81,6 +86,7 @@ pub unsafe extern "C" fn Z_LocalStorage_GetAll_Dynamic(
     out_len:        *mut usize,
 ) -> i32 {
     if out_ptr.is_null() || out_len.is_null() { return NS_ERROR_INVALID_ARG; }
+    // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
     unsafe {
         *out_ptr = std::ptr::null_mut();
         *out_len = 0;
@@ -100,13 +106,11 @@ pub unsafe extern "C" fn Z_LocalStorage_GetAll_Dynamic(
             let mut buf: Vec<u8> = Vec::with_capacity(4 + payload.len());
             buf.extend_from_slice(&total.to_le_bytes());
             buf.extend_from_slice(&payload);
-            let mut boxed = buf.into_boxed_slice();
-            unsafe {
-                *out_len = boxed.len();
-                *out_ptr = boxed.as_mut_ptr() as *mut c_char;
+            // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
+            match unsafe { ffi::export_boxed_slice(buf, out_ptr as *mut *mut u8, out_len) } {
+                Ok(()) => NS_OK,
+                Err(code) => code,
             }
-            std::mem::forget(boxed);
-            NS_OK
         }
     }
 }
@@ -128,19 +132,16 @@ pub unsafe extern "C" fn Z_LocalStorage_Put(
     value:          *const c_char,
     value_len:      usize,
 ) -> i32 {
-    if (key_len > 0 && key.is_null()) || (value_len > 0 && value.is_null()) {
-        return NS_ERROR_INVALID_ARG;
-    }
     let origin_hash = ((origin_hash_hi as u128) << 64) | (origin_hash_lo as u128);
-    let key_bytes: &[u8] = if key_len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(key as *const u8, key_len) }
+    // SAFETY: Caller guarantees `key` is readable for `key_len` bytes when `key_len > 0`.
+    let key_bytes = match unsafe { ffi::c_bytes(key as *const u8, key_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
     };
-    let value_bytes: &[u8] = if value_len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(value as *const u8, value_len) }
+    // SAFETY: Caller guarantees `value` is readable for `value_len` bytes when `value_len > 0`.
+    let value_bytes = match unsafe { ffi::c_bytes(value as *const u8, value_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
     };
     let key_str = String::from_utf8_lossy(key_bytes).into_owned();
     let value_str = String::from_utf8_lossy(value_bytes).into_owned();
@@ -182,13 +183,14 @@ pub unsafe extern "C" fn Z_LocalStorage_Get(
         return NS_ERROR_INVALID_ARG;
     }
     if !out_len_used.is_null() {
+        // SAFETY: `out_len_used` is verified non-null and caller guarantees writable `usize`.
         unsafe { *out_len_used = 0 };
     }
     let origin_hash = ((origin_hash_hi as u128) << 64) | (origin_hash_lo as u128);
-    let key_bytes: &[u8] = if key_len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(key as *const u8, key_len) }
+    // SAFETY: Caller guarantees `key` is readable for `key_len` bytes when `key_len > 0`.
+    let key_bytes = match unsafe { ffi::c_bytes(key as *const u8, key_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
     };
     let key_str = String::from_utf8_lossy(key_bytes).into_owned();
 
@@ -198,12 +200,22 @@ pub unsafe extern "C" fn Z_LocalStorage_Get(
         Ok(Some(entry)) => {
             let bytes = entry.value.as_bytes();
             let copy_len = bytes.len().min(out_buf_len - 1);
+            // SAFETY: `out_buf` is non-null, `copy_len < out_buf_len`, and caller
+            // guarantees `out_buf_len` writable bytes non-overlapping with `entry.value`.
+            if unsafe {
+                ffi::write_out_bytes(
+                    &bytes[..copy_len],
+                    out_buf as *mut u8,
+                    out_buf_len,
+                    std::ptr::null_mut(),
+                )
+            }
+            .is_err()
+            {
+                return NS_ERROR_INVALID_ARG;
+            }
+            // SAFETY: `copy_len < out_buf_len` and non-null `out_len_used` is writable.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr() as *const c_char,
-                    out_buf,
-                    copy_len,
-                );
                 *out_buf.add(copy_len) = 0;
                 if !out_len_used.is_null() {
                     *out_len_used = copy_len;
@@ -237,15 +249,16 @@ pub unsafe extern "C" fn Z_LocalStorage_Get_Dynamic(
     if (key_len > 0 && key.is_null()) || out_ptr.is_null() || out_len.is_null() {
         return NS_ERROR_INVALID_ARG;
     }
+    // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
     unsafe {
         *out_ptr = std::ptr::null_mut();
         *out_len = 0;
     }
     let origin_hash = ((origin_hash_hi as u128) << 64) | (origin_hash_lo as u128);
-    let key_bytes: &[u8] = if key_len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(key as *const u8, key_len) }
+    // SAFETY: Caller guarantees `key` is readable for `key_len` bytes when `key_len > 0`.
+    let key_bytes = match unsafe { ffi::c_bytes(key as *const u8, key_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
     };
     let key_str = String::from_utf8_lossy(key_bytes).into_owned();
 
@@ -253,16 +266,13 @@ pub unsafe extern "C" fn Z_LocalStorage_Get_Dynamic(
         Err(_) => NS_ERROR_FAILURE,
         Ok(None) => NS_ERROR_NOT_FOUND,
         Ok(Some(entry)) => {
-            let bytes = entry.value.into_bytes();
-            if !bytes.is_empty() {
-                let mut boxed = bytes.into_boxed_slice();
-                unsafe {
-                    *out_len = boxed.len();
-                    *out_ptr = boxed.as_mut_ptr() as *mut c_char;
-                }
-                std::mem::forget(boxed);
+            // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
+            match unsafe {
+                ffi::export_boxed_slice(entry.value.into_bytes(), out_ptr as *mut *mut u8, out_len)
+            } {
+                Ok(()) => NS_OK,
+                Err(code) => code,
             }
-            NS_OK
         }
     }
 }
@@ -278,12 +288,11 @@ pub unsafe extern "C" fn Z_LocalStorage_Delete(
     key:            *const c_char,
     key_len:        usize,
 ) -> i32 {
-    if key_len > 0 && key.is_null() { return NS_ERROR_INVALID_ARG; }
     let origin_hash = ((origin_hash_hi as u128) << 64) | (origin_hash_lo as u128);
-    let key_bytes: &[u8] = if key_len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(key as *const u8, key_len) }
+    // SAFETY: Caller guarantees `key` is readable for `key_len` bytes when `key_len > 0`.
+    let key_bytes = match unsafe { ffi::c_bytes(key as *const u8, key_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
     };
     let key_str = String::from_utf8_lossy(key_bytes).into_owned();
 

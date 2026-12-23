@@ -8,7 +8,7 @@
 //! exports (`Zawra_Sieve_*`) for UIProcess (Zig/WPE) and WPENetworkProcess (C++).
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, CStr, CString};
+use std::ffi::{c_char, c_int, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -23,6 +23,8 @@ use adblock::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use dashmap::DashMap;
+
+use crate::wpe_glue::ffi::c_str;
 
 /// Estimated bandwidth saved per blocked ad request (50 KB).
 pub const ESTIMATED_BYTES_PER_BLOCKED_REQUEST: u64 = 50 * 1024;
@@ -956,17 +958,6 @@ impl Default for ZawraShield {
 // Zawra Sieve C-ABI FFI Exports
 // ============================================================================
 
-/// Helper to safely decode an optional C string pointer into a Rust `&str`.
-///
-/// # Safety
-/// If `ptr` is non-null, it must point to a valid, NUL-terminated C string.
-unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
-    if ptr.is_null() {
-        return None;
-    }
-    unsafe { CStr::from_ptr(ptr) }.to_str().ok()
-}
-
 /// Returns a heap-allocated, NUL-terminated CSS stylesheet string for hiding ad elements on `url`,
 /// or `NULL` if `url` is null/invalid or no cosmetic selectors apply.
 ///
@@ -978,7 +969,8 @@ pub extern "C" fn Zawra_Sieve_GetCosmeticCss(url: *const c_char) -> *mut c_char 
     if is_sieve_disabled_by_env() {
         return ptr::null_mut();
     }
-    let Some(url_str) = (unsafe { cstr_to_str(url) }) else {
+    // SAFETY: Caller guarantees non-null `url` points to a valid NUL-terminated C string.
+    let Some(url_str) = (unsafe { c_str(url) }) else {
         return ptr::null_mut();
     };
     if url_str.is_empty() {
@@ -1001,7 +993,8 @@ pub extern "C" fn Zawra_Sieve_GetInjectedScript(url: *const c_char) -> *mut c_ch
     if is_sieve_disabled_by_env() {
         return ptr::null_mut();
     }
-    let Some(url_str) = (unsafe { cstr_to_str(url) }) else {
+    // SAFETY: Caller guarantees non-null `url` points to a valid NUL-terminated C string.
+    let Some(url_str) = (unsafe { c_str(url) }) else {
         return ptr::null_mut();
     };
     if url_str.is_empty() {
@@ -1035,15 +1028,19 @@ pub extern "C" fn Zawra_Sieve_CheckRequest(
     if is_sieve_disabled_by_env() {
         return 0;
     }
-    let Some(url_str) = (unsafe { cstr_to_str(url) }) else {
+    // SAFETY: Caller guarantees non-null `url` points to a valid NUL-terminated C string.
+    let Some(url_str) = (unsafe { c_str(url) }) else {
         return 0;
     };
     if url_str.is_empty() {
         return 0;
     }
-    let source_str = unsafe { cstr_to_str(source_url) }.unwrap_or("");
-    let type_str = unsafe { cstr_to_str(request_type) }.unwrap_or("other");
-    let method_str = unsafe { cstr_to_str(http_method) }.unwrap_or("GET");
+    // SAFETY: Caller guarantees non-null `source_url` points to a valid NUL-terminated C string.
+    let source_str = unsafe { c_str(source_url) }.unwrap_or("");
+    // SAFETY: Caller guarantees non-null `request_type` points to a valid NUL-terminated C string.
+    let type_str = unsafe { c_str(request_type) }.unwrap_or("other");
+    // SAFETY: Caller guarantees non-null `http_method` points to a valid NUL-terminated C string.
+    let method_str = unsafe { c_str(http_method) }.unwrap_or("GET");
 
     match ZawraSieve::global().check_network_request_with_method(
         url_str,
@@ -1070,15 +1067,19 @@ pub extern "C" fn Zawra_Sieve_GetRedirectPayload(
     if is_sieve_disabled_by_env() {
         return ptr::null_mut();
     }
-    let Some(url_str) = (unsafe { cstr_to_str(url) }) else {
+    // SAFETY: Caller guarantees non-null `url` points to a valid NUL-terminated C string.
+    let Some(url_str) = (unsafe { c_str(url) }) else {
         return ptr::null_mut();
     };
     if url_str.is_empty() {
         return ptr::null_mut();
     }
-    let source_str = unsafe { cstr_to_str(source_url) }.unwrap_or("");
-    let type_str = unsafe { cstr_to_str(request_type) }.unwrap_or("other");
-    let method_str = unsafe { cstr_to_str(http_method) }.unwrap_or("GET");
+    // SAFETY: Caller guarantees non-null `source_url` points to a valid NUL-terminated C string.
+    let source_str = unsafe { c_str(source_url) }.unwrap_or("");
+    // SAFETY: Caller guarantees non-null `request_type` points to a valid NUL-terminated C string.
+    let type_str = unsafe { c_str(request_type) }.unwrap_or("other");
+    // SAFETY: Caller guarantees non-null `http_method` points to a valid NUL-terminated C string.
+    let method_str = unsafe { c_str(http_method) }.unwrap_or("GET");
 
     let ShieldDecision::Redirect(data_url) = ZawraSieve::global().check_network_request_with_method(
         url_str,
@@ -1121,6 +1122,8 @@ pub extern "C" fn Zawra_Sieve_FreeString(ptr: *mut c_char) {
     if ptr.is_null() {
         return;
     }
+    // SAFETY: `ptr` is non-null and caller guarantees it was produced by
+    // `CString::into_raw` via `Zawra_Sieve_Get*` and is freed exactly once.
     unsafe {
         drop(CString::from_raw(ptr));
     }
@@ -1145,7 +1148,8 @@ pub extern "C" fn Zawra_Sieve_GetTotalRequests() -> u64 {
 /// - `0`: invalid, null, or empty domain (no-op)
 #[unsafe(no_mangle)]
 pub extern "C" fn Zawra_Sieve_SetDomainEnabled(domain: *const c_char, enabled: c_int) -> c_int {
-    let Some(domain_str) = (unsafe { cstr_to_str(domain) }) else {
+    // SAFETY: Caller guarantees non-null `domain` points to a valid NUL-terminated C string.
+    let Some(domain_str) = (unsafe { c_str(domain) }) else {
         return 0;
     };
     let norm = normalize_domain(domain_str);
@@ -1163,7 +1167,8 @@ pub extern "C" fn Zawra_Sieve_SetDomainEnabled(domain: *const c_char, enabled: c
 /// - `0`: disabled
 #[unsafe(no_mangle)]
 pub extern "C" fn Zawra_Sieve_IsDomainEnabled(domain: *const c_char) -> c_int {
-    let Some(domain_str) = (unsafe { cstr_to_str(domain) }) else {
+    // SAFETY: Caller guarantees non-null `domain` points to a valid NUL-terminated C string.
+    let Some(domain_str) = (unsafe { c_str(domain) }) else {
         return 1;
     };
     if ZawraSieve::global().is_enabled_for_domain(domain_str) {
@@ -1454,13 +1459,15 @@ example.com###ad-banner
 
         let css_ptr = Zawra_Sieve_GetCosmeticCss(yt_url.as_ptr());
         assert!(!css_ptr.is_null(), "Expected non-null CSS pointer for YouTube");
-        let css_str = unsafe { CStr::from_ptr(css_ptr) }.to_str().unwrap();
+        // SAFETY: `css_ptr` is a non-null NUL-terminated C string returned by `Zawra_Sieve_GetCosmeticCss`.
+        let css_str = unsafe { c_str(css_ptr) }.unwrap();
         assert!(css_str.contains("display: none !important;"));
         Zawra_Sieve_FreeString(css_ptr);
 
         let js_ptr = Zawra_Sieve_GetInjectedScript(yt_url.as_ptr());
         assert!(!js_ptr.is_null(), "Expected non-null injected script pointer for YouTube");
-        let js_str = unsafe { CStr::from_ptr(js_ptr) }.to_str().unwrap();
+        // SAFETY: `js_ptr` is a non-null NUL-terminated C string returned by `Zawra_Sieve_GetInjectedScript`.
+        let js_str = unsafe { c_str(js_ptr) }.unwrap();
         assert!(js_str.contains("json-prune"));
         assert!(js_str.contains("adPlacements"));
         Zawra_Sieve_FreeString(js_ptr);

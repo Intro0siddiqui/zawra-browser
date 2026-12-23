@@ -1,5 +1,7 @@
 use browserdb::LocalStoreEntry;
 
+use crate::wpe_glue::ffi;
+
 use super::{
     decode_base64, encode_base64_into, GLOBAL_DB, NS_ERROR_FAILURE, NS_ERROR_INVALID_ARG,
     NS_ERROR_NOT_FOUND, NS_OK,
@@ -24,9 +26,21 @@ pub unsafe extern "C" fn Z_Push_StoreSubscription(
         return NS_ERROR_INVALID_ARG;
     }
     let origin_hash = ((origin_hi as u128) << 64) | (origin_lo as u128);
-    let endpoint_data = unsafe { std::slice::from_raw_parts(endpoint, endpoint_len as usize) };
-    let p256dh_data = unsafe { std::slice::from_raw_parts(p256dh, p256dh_len as usize) };
-    let auth_data = unsafe { std::slice::from_raw_parts(auth, auth_len as usize) };
+    // SAFETY: `endpoint` is verified non-null and caller guarantees `endpoint_len` readable bytes.
+    let endpoint_data = match unsafe { ffi::c_bytes(endpoint, endpoint_len as usize) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
+    // SAFETY: `p256dh` is verified non-null and caller guarantees `p256dh_len` readable bytes.
+    let p256dh_data = match unsafe { ffi::c_bytes(p256dh, p256dh_len as usize) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
+    // SAFETY: `auth` is verified non-null and caller guarantees `auth_len` readable bytes.
+    let auth_data = match unsafe { ffi::c_bytes(auth, auth_len as usize) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     let mut encoded_endpoint = String::with_capacity(endpoint_data.len() * 4 / 3 + 4);
     encode_base64_into(endpoint_data, &mut encoded_endpoint);
     let mut encoded_p256dh = String::with_capacity(p256dh_data.len() * 4 / 3 + 4);
@@ -69,6 +83,7 @@ pub unsafe extern "C" fn Z_Push_GetSubscription(
     match db!().localstore().get(origin_hash, &key) {
         Err(_) => NS_ERROR_FAILURE,
         Ok(None) => {
+            // SAFETY: `result_written` is verified non-null and caller guarantees writable `u32`.
             unsafe {
                 *result_written = 0;
             }
@@ -77,9 +92,9 @@ pub unsafe extern "C" fn Z_Push_GetSubscription(
         Ok(Some(entry)) => {
             let bytes = entry.value.as_bytes();
             let len = std::cmp::min(bytes.len(), result_buf_len as usize);
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), result_buf, len);
-                *result_written = len as u32;
+            // SAFETY: `result_buf` and `result_written` are verified non-null; caller guarantees capacity.
+            if unsafe { ffi::write_out_bytes(&bytes[..len], result_buf, result_buf_len as usize, result_written) }.is_err() {
+                return NS_ERROR_INVALID_ARG;
             }
             NS_OK
         }
@@ -136,8 +151,16 @@ pub unsafe extern "C" fn Z_SWReg_StoreRegistration(
     data: *const u8, data_len: u32,
 ) -> i32 {
     if scope.is_null() || data.is_null() { return NS_ERROR_INVALID_ARG; }
-    let scope_data = unsafe { std::slice::from_raw_parts(scope, scope_len as usize) };
-    let reg_data = unsafe { std::slice::from_raw_parts(data, data_len as usize) };
+    // SAFETY: `scope` is verified non-null and caller guarantees `scope_len` readable bytes.
+    let scope_data = match unsafe { ffi::c_bytes(scope, scope_len as usize) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
+    // SAFETY: `data` is verified non-null and caller guarantees `data_len` readable bytes.
+    let reg_data = match unsafe { ffi::c_bytes(data, data_len as usize) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     let scope_str = match std::str::from_utf8(scope_data) {
         Ok(s) => s.to_owned(),
         Err(_) => return NS_ERROR_INVALID_ARG,
@@ -178,7 +201,11 @@ pub unsafe extern "C" fn Z_SWReg_GetRegistration(
     if scope.is_null() || result_buf.is_null() || result_written.is_null() {
         return NS_ERROR_INVALID_ARG;
     }
-    let scope_data = unsafe { std::slice::from_raw_parts(scope, scope_len as usize) };
+    // SAFETY: `scope` is verified non-null and caller guarantees `scope_len` readable bytes.
+    let scope_data = match unsafe { ffi::c_bytes(scope, scope_len as usize) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     let scope_str = match std::str::from_utf8(scope_data) {
         Ok(s) => s,
         Err(_) => return NS_ERROR_INVALID_ARG,
@@ -188,6 +215,7 @@ pub unsafe extern "C" fn Z_SWReg_GetRegistration(
     match db!().localstore().get(origin_hash, &key) {
         Err(_) => NS_ERROR_FAILURE,
         Ok(None) => {
+            // SAFETY: `result_written` is verified non-null and caller guarantees writable `u32`.
             unsafe { *result_written = 0; }
             NS_ERROR_NOT_FOUND
         }
@@ -197,13 +225,13 @@ pub unsafe extern "C" fn Z_SWReg_GetRegistration(
                 None => return NS_ERROR_FAILURE,
             };
             if decoded.len() > result_buf_len as usize {
+                // SAFETY: `result_written` is verified non-null and caller guarantees writable `u32`.
                 unsafe { *result_written = 0; }
                 return NS_ERROR_FAILURE;
             }
-            let len = decoded.len();
-            unsafe {
-                std::ptr::copy_nonoverlapping(decoded.as_ptr(), result_buf, len);
-                *result_written = len as u32;
+            // SAFETY: `result_buf` and `result_written` are verified non-null and `decoded.len() <= result_buf_len`.
+            if unsafe { ffi::write_out_bytes(&decoded, result_buf, result_buf_len as usize, result_written) }.is_err() {
+                return NS_ERROR_INVALID_ARG;
             }
             NS_OK
         }
@@ -238,7 +266,11 @@ pub unsafe extern "C" fn Z_SWReg_DeleteRegistration(
     scope: *const u8, scope_len: u32,
 ) -> i32 {
     if scope.is_null() { return NS_ERROR_INVALID_ARG; }
-    let scope_data = unsafe { std::slice::from_raw_parts(scope, scope_len as usize) };
+    // SAFETY: `scope` is verified non-null and caller guarantees `scope_len` readable bytes.
+    let scope_data = match unsafe { ffi::c_bytes(scope, scope_len as usize) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     let scope_str = match std::str::from_utf8(scope_data) {
         Ok(s) => s,
         Err(_) => return NS_ERROR_INVALID_ARG,
@@ -273,10 +305,8 @@ pub unsafe extern "C" fn Z_SWReg_GetAll(
         Err(_) => {
             let empty = b"[]";
             let len = std::cmp::min(empty.len(), result_buf_len as usize);
-            unsafe {
-                std::ptr::copy_nonoverlapping(empty.as_ptr(), result_buf, len);
-                *result_written = len as u32;
-            }
+            // SAFETY: `result_buf` and `result_written` are verified non-null; caller guarantees capacity.
+            let _ = unsafe { ffi::write_out_bytes(&empty[..len], result_buf, result_buf_len as usize, result_written) };
             NS_ERROR_FAILURE
         }
         Ok(entries) => {
@@ -291,13 +321,13 @@ pub unsafe extern "C" fn Z_SWReg_GetAll(
             let json = format!("[{}]", items.join(","));
             let bytes = json.as_bytes();
             if bytes.len() > result_buf_len as usize {
+                // SAFETY: `result_written` is verified non-null and caller guarantees writable `u32`.
                 unsafe { *result_written = 0; }
                 return NS_ERROR_FAILURE;
             }
-            let len = bytes.len();
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), result_buf, len);
-                *result_written = len as u32;
+            // SAFETY: `result_buf` and `result_written` are verified non-null and `bytes.len() <= result_buf_len`.
+            if unsafe { ffi::write_out_bytes(bytes, result_buf, result_buf_len as usize, result_written) }.is_err() {
+                return NS_ERROR_INVALID_ARG;
             }
             NS_OK
         }
@@ -317,6 +347,7 @@ pub unsafe extern "C" fn Z_SWReg_GetAll_Dynamic(
     if out_ptr.is_null() || out_len.is_null() {
         return NS_ERROR_INVALID_ARG;
     }
+    // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
     unsafe {
         *out_ptr = std::ptr::null_mut();
         *out_len = 0;
@@ -335,14 +366,11 @@ pub unsafe extern "C" fn Z_SWReg_GetAll_Dynamic(
                 }
             }
             let json = format!("[{}]", items.join(","));
-            let bytes = json.into_bytes();
-            let mut boxed = bytes.into_boxed_slice();
-            unsafe {
-                *out_len = boxed.len();
-                *out_ptr = boxed.as_mut_ptr();
+            // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
+            match unsafe { ffi::export_boxed_slice(json.into_bytes(), out_ptr, out_len) } {
+                Ok(()) => NS_OK,
+                Err(code) => code,
             }
-            std::mem::forget(boxed);
-            NS_OK
         }
     }
 }

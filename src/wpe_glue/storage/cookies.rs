@@ -2,6 +2,8 @@ use std::ffi::{c_char, CStr};
 
 use browserdb::CookieEntry;
 
+use crate::wpe_glue::ffi;
+
 use super::{GLOBAL_DB, NS_ERROR_FAILURE, NS_ERROR_INVALID_ARG, NS_ERROR_NOT_FOUND, NS_OK};
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -25,12 +27,16 @@ pub unsafe extern "C" fn Z_Cookie_Put(
 ) -> i32 {
     if name.is_null() || value.is_null() { return NS_ERROR_INVALID_ARG; }
     let domain_hash = ((domain_hash_hi as u128) << 64) | (domain_hash_lo as u128);
+    // SAFETY: `name` is verified non-null and caller guarantees a valid NUL-terminated C string.
     let name_str  = unsafe { CStr::from_ptr(name).to_string_lossy().into_owned() };
+    // SAFETY: `value` is verified non-null and caller guarantees a valid NUL-terminated C string.
     let value_str = unsafe { CStr::from_ptr(value).to_string_lossy().into_owned() };
     let path_str = if path.is_null() { String::new() } else {
+        // SAFETY: `path` is non-null and caller guarantees a valid NUL-terminated C string.
         unsafe { CStr::from_ptr(path).to_string_lossy().into_owned() }
     };
     let domain_str = if domain.is_null() { String::new() } else {
+        // SAFETY: `domain` is non-null and caller guarantees a valid NUL-terminated C string.
         unsafe { CStr::from_ptr(domain).to_string_lossy().into_owned() }
     };
     let entry = CookieEntry {
@@ -66,9 +72,10 @@ pub unsafe extern "C" fn Z_Cookie_Get(
         return NS_ERROR_INVALID_ARG;
     }
     let domain_hash = ((domain_hash_hi as u128) << 64) | (domain_hash_lo as u128);
-    let name_str = match unsafe { CStr::from_ptr(name).to_str() } {
-        Ok(s) => s,
-        Err(_) => return NS_ERROR_INVALID_ARG,
+    // SAFETY: `name` is verified non-null and caller guarantees a valid NUL-terminated C string.
+    let name_str = match unsafe { ffi::c_str(name) } {
+        Some(s) => s,
+        None => return NS_ERROR_INVALID_ARG,
     };
 
     match db!().cookies().get(domain_hash, &name_str) {
@@ -77,12 +84,22 @@ pub unsafe extern "C" fn Z_Cookie_Get(
         Ok(Some(entry)) => {
             let bytes = entry.value.as_bytes();
             let copy_len = bytes.len().min(out_buf_len - 1);
+            // SAFETY: `out_buf` is non-null, `copy_len < out_buf_len`, and caller
+            // guarantees `out_buf_len` writable bytes non-overlapping with `entry.value`.
+            if unsafe {
+                ffi::write_out_bytes(
+                    &bytes[..copy_len],
+                    out_buf as *mut u8,
+                    out_buf_len,
+                    std::ptr::null_mut(),
+                )
+            }
+            .is_err()
+            {
+                return NS_ERROR_INVALID_ARG;
+            }
+            // SAFETY: `copy_len < out_buf_len` so `out_buf.add(copy_len)` is in bounds.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr() as *const c_char,
-                    out_buf,
-                    copy_len,
-                );
                 *out_buf.add(copy_len) = 0;
             }
             NS_OK
@@ -101,6 +118,7 @@ pub unsafe extern "C" fn Z_Cookie_GetForDomain(
     if out_buf.is_null() || out_buf_len == 0 { return NS_ERROR_INVALID_ARG; }
     let domain_hash = ((domain_hash_hi as u128) << 64) | (domain_hash_lo as u128);
     let path_str = if path.is_null() { String::new() } else {
+        // SAFETY: `path` is non-null and caller guarantees a valid NUL-terminated C string.
         unsafe { CStr::from_ptr(path).to_string_lossy().into_owned() }
     };
     match db!().cookies().get_by_domain(domain_hash) {
@@ -120,8 +138,22 @@ pub unsafe extern "C" fn Z_Cookie_GetForDomain(
                 .join("; ");
             let bytes = combined.as_bytes();
             let copy_len = bytes.len().min(out_buf_len - 1);
+            // SAFETY: `out_buf` is non-null, `copy_len < out_buf_len`, and caller
+            // guarantees `out_buf_len` writable bytes non-overlapping with `combined`.
+            if unsafe {
+                ffi::write_out_bytes(
+                    &bytes[..copy_len],
+                    out_buf as *mut u8,
+                    out_buf_len,
+                    std::ptr::null_mut(),
+                )
+            }
+            .is_err()
+            {
+                return NS_ERROR_INVALID_ARG;
+            }
+            // SAFETY: `copy_len < out_buf_len` so `out_buf.add(copy_len)` is in bounds.
             unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, copy_len);
                 *out_buf.add(copy_len) = 0;
             }
             NS_OK
@@ -158,9 +190,10 @@ pub unsafe extern "C" fn Z_Cookie_Delete(
         return NS_ERROR_INVALID_ARG;
     }
     let domain_hash = ((domain_hash_hi as u128) << 64) | (domain_hash_lo as u128);
-    let name_str = match unsafe { CStr::from_ptr(name) }.to_str() {
-        Ok(s) => s,
-        Err(_) => return NS_ERROR_INVALID_ARG,
+    // SAFETY: `name` is verified non-null and caller guarantees a valid NUL-terminated C string.
+    let name_str = match unsafe { ffi::c_str(name) } {
+        Some(s) => s,
+        None => return NS_ERROR_INVALID_ARG,
     };
     match db!().cookies().delete(domain_hash, name_str) {
         Ok(_) => NS_OK,

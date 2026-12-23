@@ -8,10 +8,11 @@
 //! allocated via `Z_IDBStore_Get` (`into_boxed_slice`) and must be freed by
 //! callers using `Z_Free_Buffer(ptr as *mut u8, len)`.
 
-use std::ffi::{CStr, c_char, c_int};
+use std::ffi::{c_char, c_int};
 use std::ptr::null_mut;
 
 use crate::cookie_importer::Zawra_Import_Cookies;
+use crate::wpe_glue::ffi::c_str;
 use crate::wpe_glue::storage::{Z_IDBStore_Get, Z_IDBStore_Put};
 
 const SETTING_KEY_PREFIX: &str = "setting:";
@@ -43,18 +44,14 @@ pub unsafe extern "C" fn Zawra_Setting_Set(
     key: *const c_char,
     value: *const c_char,
 ) -> c_int {
-    if key.is_null() || value.is_null() {
+    // SAFETY: Caller guarantees non-null `key` points to a valid NUL-terminated C string.
+    let Some(key_str) = (unsafe { c_str(key) }).filter(|s| !s.is_empty()) else {
         return -1;
-    }
-
-    let key_str = match unsafe { CStr::from_ptr(key) }.to_str() {
-        Ok(s) if !s.is_empty() => s,
-        _ => return -1,
     };
 
-    let value_str = match unsafe { CStr::from_ptr(value) }.to_str() {
-        Ok(s) => s,
-        Err(_) => return -1,
+    // SAFETY: Caller guarantees non-null `value` points to a valid NUL-terminated C string.
+    let Some(value_str) = (unsafe { c_str(value) }) else {
+        return -1;
     };
 
     let mut full_key = String::with_capacity(SETTING_KEY_PREFIX.len() + key_str.len());
@@ -62,6 +59,7 @@ pub unsafe extern "C" fn Zawra_Setting_Set(
     full_key.push_str(key_str);
 
     let val_bytes = value_str.as_bytes();
+    // SAFETY: `full_key` and `val_bytes` are live slices valid for the duration of the call.
     let rc = unsafe {
         Z_IDBStore_Put(
             full_key.as_ptr(),
@@ -89,17 +87,18 @@ pub unsafe extern "C" fn Zawra_Setting_Get(
     out_len: *mut usize,
 ) -> *mut c_char {
     if !out_len.is_null() {
+        // SAFETY: Caller guarantees non-null `out_len` is aligned and writable.
         unsafe {
             *out_len = 0;
         }
     }
-    if key.is_null() || out_len.is_null() {
+    if out_len.is_null() {
         return null_mut();
     }
 
-    let key_str = match unsafe { CStr::from_ptr(key) }.to_str() {
-        Ok(s) if !s.is_empty() => s,
-        _ => return null_mut(),
+    // SAFETY: Caller guarantees non-null `key` points to a valid NUL-terminated C string.
+    let Some(key_str) = (unsafe { c_str(key) }).filter(|s| !s.is_empty()) else {
+        return null_mut();
     };
 
     let mut full_key = String::with_capacity(SETTING_KEY_PREFIX.len() + key_str.len());
@@ -108,6 +107,7 @@ pub unsafe extern "C" fn Zawra_Setting_Get(
 
     let mut out_ptr: *mut u8 = null_mut();
     let mut len: usize = 0;
+    // SAFETY: `full_key` is readable and `out_ptr`/`len` are valid stack out-pointers.
     let rc = unsafe {
         Z_IDBStore_Get(
             full_key.as_ptr(),
@@ -121,6 +121,7 @@ pub unsafe extern "C" fn Zawra_Setting_Get(
         return null_mut();
     }
 
+    // SAFETY: `out_len` was checked non-null above and caller guarantees it is writable.
     unsafe {
         *out_len = len;
     }
@@ -136,16 +137,13 @@ pub unsafe extern "C" fn Zawra_Setting_Get(
 /// `urls_tsv` must be a valid, NUL-terminated UTF-8 C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Zawra_Session_Save(urls_tsv: *const c_char) -> c_int {
-    if urls_tsv.is_null() {
+    // SAFETY: Caller guarantees non-null `urls_tsv` points to a valid NUL-terminated C string.
+    let Some(tsv_str) = (unsafe { c_str(urls_tsv) }) else {
         return -1;
-    }
-
-    let tsv_str = match unsafe { CStr::from_ptr(urls_tsv) }.to_str() {
-        Ok(s) => s,
-        Err(_) => return -1,
     };
 
     let bytes = tsv_str.as_bytes();
+    // SAFETY: `SESSION_OPEN_TABS_KEY` and `bytes` are live slices valid for this call.
     let rc = unsafe {
         Z_IDBStore_Put(
             SESSION_OPEN_TABS_KEY.as_ptr(),
@@ -171,12 +169,14 @@ pub unsafe extern "C" fn Zawra_Session_Load(out_len: *mut usize) -> *mut c_char 
     if out_len.is_null() {
         return null_mut();
     }
+    // SAFETY: `out_len` was checked non-null above and caller guarantees it is writable.
     unsafe {
         *out_len = 0;
     }
 
     let mut out_ptr: *mut u8 = null_mut();
     let mut len: usize = 0;
+    // SAFETY: `SESSION_OPEN_TABS_KEY` is static and `out_ptr`/`len` are valid stack out-pointers.
     let rc = unsafe {
         Z_IDBStore_Get(
             SESSION_OPEN_TABS_KEY.as_ptr(),
@@ -190,6 +190,7 @@ pub unsafe extern "C" fn Zawra_Session_Load(out_len: *mut usize) -> *mut c_char 
         return null_mut();
     }
 
+    // SAFETY: `out_len` was checked non-null above and caller guarantees it is writable.
     unsafe {
         *out_len = len;
     }
@@ -209,6 +210,7 @@ pub extern "C" fn Zawra_Import_Cookies_From_Browser(browser_id: u32) -> i32 {
     let Some(source) = browser_id_to_source(browser_id) else {
         return ERR_UNSUPPORTED_BROWSER;
     };
+    // SAFETY: `source` is a static NUL-terminated ASCII C string literal (`b"brave\0"` / `b"firefox\0"`).
     unsafe { Zawra_Import_Cookies(source.as_ptr() as *const c_char) as i32 }
 }
 
@@ -218,6 +220,7 @@ mod tests {
     use std::ffi::CString;
     use std::sync::Once;
 
+    use crate::wpe_glue::ffi::c_bytes;
     use crate::wpe_glue::storage::{Z_Free_Buffer, Z_Storage_Init};
 
     static INIT_TEST_DB: Once = Once::new();
@@ -231,6 +234,7 @@ mod tests {
             let _ = std::fs::create_dir_all(&dir);
             let c_path = CString::new(dir.to_string_lossy().as_ref())
                 .expect("temp dir path must not contain NUL");
+            // SAFETY: `c_path` is a valid NUL-terminated UTF-8 CString alive for this call.
             let rc = unsafe { Z_Storage_Init(c_path.as_ptr()) };
             assert_eq!(rc, 0, "Z_Storage_Init should succeed");
         });
@@ -244,25 +248,33 @@ mod tests {
         let val1 = CString::new("duckduckgo").unwrap();
         let val2 = CString::new("kagi").unwrap();
 
+        // SAFETY: `key` and `val1` are valid NUL-terminated CStrings alive for this call.
         let rc = unsafe { Zawra_Setting_Set(key.as_ptr(), val1.as_ptr()) };
         assert_eq!(rc, 0);
 
         let mut len: usize = 0;
+        // SAFETY: `key` is a valid CString and `len` is a valid stack `usize`.
         let ptr = unsafe { Zawra_Setting_Get(key.as_ptr(), &mut len) };
         assert!(!ptr.is_null());
-        let got = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+        // SAFETY: `ptr` is a live buffer of `len` bytes returned by `Zawra_Setting_Get`.
+        let got = unsafe { c_bytes(ptr as *const u8, len) }.unwrap();
         assert_eq!(got, b"duckduckgo");
+        // SAFETY: Reclaims the buffer returned by `Zawra_Setting_Get` exactly once.
         unsafe { Z_Free_Buffer(ptr as *mut u8, len) };
 
         // Overwrite with a new value
+        // SAFETY: `key` and `val2` are valid NUL-terminated CStrings alive for this call.
         let rc2 = unsafe { Zawra_Setting_Set(key.as_ptr(), val2.as_ptr()) };
         assert_eq!(rc2, 0);
 
         let mut len2: usize = 0;
+        // SAFETY: `key` is a valid CString and `len2` is a valid stack `usize`.
         let ptr2 = unsafe { Zawra_Setting_Get(key.as_ptr(), &mut len2) };
         assert!(!ptr2.is_null());
-        let got2 = unsafe { std::slice::from_raw_parts(ptr2 as *const u8, len2) };
+        // SAFETY: `ptr2` is a live buffer of `len2` bytes returned by `Zawra_Setting_Get`.
+        let got2 = unsafe { c_bytes(ptr2 as *const u8, len2) }.unwrap();
         assert_eq!(got2, b"kagi");
+        // SAFETY: Reclaims the buffer returned by `Zawra_Setting_Get` exactly once.
         unsafe { Z_Free_Buffer(ptr2 as *mut u8, len2) };
     }
 
@@ -272,16 +284,20 @@ mod tests {
 
         let key = CString::new("test_settings_empty_val").unwrap();
         let empty = CString::new("").unwrap();
+        // SAFETY: `key` and `empty` are valid NUL-terminated CStrings alive for this call.
         assert_eq!(unsafe { Zawra_Setting_Set(key.as_ptr(), empty.as_ptr()) }, 0);
 
         let mut len: usize = 99;
+        // SAFETY: `key` is a valid CString and `len` is a valid stack `usize`.
         let ptr = unsafe { Zawra_Setting_Get(key.as_ptr(), &mut len) };
         assert!(!ptr.is_null());
         assert_eq!(len, 0);
+        // SAFETY: Reclaims the buffer returned by `Zawra_Setting_Get` exactly once.
         unsafe { Z_Free_Buffer(ptr as *mut u8, len) };
 
         let missing = CString::new("test_settings_definitely_missing_key_948271").unwrap();
         let mut missing_len: usize = 42;
+        // SAFETY: `missing` is a valid CString and `missing_len` is a valid stack `usize`.
         let missing_ptr = unsafe { Zawra_Setting_Get(missing.as_ptr(), &mut missing_len) };
         assert!(missing_ptr.is_null());
         assert_eq!(missing_len, 0);
@@ -293,18 +309,25 @@ mod tests {
         let val = CString::new("valid_val").unwrap();
         let empty = CString::new("").unwrap();
 
+        // SAFETY: Null pointers are explicitly rejected by `Zawra_Setting_Set`.
         assert_eq!(unsafe { Zawra_Setting_Set(std::ptr::null(), val.as_ptr()) }, -1);
+        // SAFETY: Null pointers are explicitly rejected by `Zawra_Setting_Set`.
         assert_eq!(unsafe { Zawra_Setting_Set(key.as_ptr(), std::ptr::null()) }, -1);
+        // SAFETY: Null pointers are explicitly rejected by `Zawra_Setting_Set`.
         assert_eq!(unsafe { Zawra_Setting_Set(std::ptr::null(), std::ptr::null()) }, -1);
+        // SAFETY: `empty` and `val` are valid NUL-terminated CStrings.
         assert_eq!(unsafe { Zawra_Setting_Set(empty.as_ptr(), val.as_ptr()) }, -1);
 
         let mut len: usize = 77;
+        // SAFETY: Null key is explicitly rejected while `len` is a valid stack `usize`.
         assert!(unsafe { Zawra_Setting_Get(std::ptr::null(), &mut len) }.is_null());
         assert_eq!(len, 0);
 
+        // SAFETY: Null `out_len` is explicitly rejected by `Zawra_Setting_Get`.
         assert!(unsafe { Zawra_Setting_Get(key.as_ptr(), null_mut()) }.is_null());
 
         let mut empty_len: usize = 77;
+        // SAFETY: `empty` is a valid CString and `empty_len` is a valid stack `usize`.
         assert!(unsafe { Zawra_Setting_Get(empty.as_ptr(), &mut empty_len) }.is_null());
         assert_eq!(empty_len, 0);
     }
@@ -313,27 +336,37 @@ mod tests {
     fn test_session_save_load_and_null_guards() {
         ensure_test_db();
 
+        // SAFETY: Null pointer is explicitly rejected by `Zawra_Session_Save`.
         assert_eq!(unsafe { Zawra_Session_Save(std::ptr::null()) }, -1);
+        // SAFETY: Null pointer is explicitly rejected by `Zawra_Session_Load`.
         assert!(unsafe { Zawra_Session_Load(null_mut()) }.is_null());
 
         let tsv1 = CString::new("https://example.com\thttps://rust-lang.org").unwrap();
+        // SAFETY: `tsv1` is a valid NUL-terminated CString alive for this call.
         assert_eq!(unsafe { Zawra_Session_Save(tsv1.as_ptr()) }, 0);
 
         let mut len1: usize = 0;
+        // SAFETY: `len1` is a valid stack `usize`.
         let ptr1 = unsafe { Zawra_Session_Load(&mut len1) };
         assert!(!ptr1.is_null());
-        let got1 = unsafe { std::slice::from_raw_parts(ptr1 as *const u8, len1) };
+        // SAFETY: `ptr1` is a live buffer of `len1` bytes returned by `Zawra_Session_Load`.
+        let got1 = unsafe { c_bytes(ptr1 as *const u8, len1) }.unwrap();
         assert_eq!(got1, b"https://example.com\thttps://rust-lang.org");
+        // SAFETY: Reclaims the buffer returned by `Zawra_Session_Load` exactly once.
         unsafe { Z_Free_Buffer(ptr1 as *mut u8, len1) };
 
         let tsv2 = CString::new("https://zawra.dev").unwrap();
+        // SAFETY: `tsv2` is a valid NUL-terminated CString alive for this call.
         assert_eq!(unsafe { Zawra_Session_Save(tsv2.as_ptr()) }, 0);
 
         let mut len2: usize = 0;
+        // SAFETY: `len2` is a valid stack `usize`.
         let ptr2 = unsafe { Zawra_Session_Load(&mut len2) };
         assert!(!ptr2.is_null());
-        let got2 = unsafe { std::slice::from_raw_parts(ptr2 as *const u8, len2) };
+        // SAFETY: `ptr2` is a live buffer of `len2` bytes returned by `Zawra_Session_Load`.
+        let got2 = unsafe { c_bytes(ptr2 as *const u8, len2) }.unwrap();
         assert_eq!(got2, b"https://zawra.dev");
+        // SAFETY: Reclaims the buffer returned by `Zawra_Session_Load` exactly once.
         unsafe { Z_Free_Buffer(ptr2 as *mut u8, len2) };
     }
 

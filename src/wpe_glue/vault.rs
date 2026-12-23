@@ -44,6 +44,8 @@ use std::sync::{Mutex, OnceLock};
 use browserdb::{Vault, VaultError};
 use ring::rand::{SecureRandom, SystemRandom};
 
+use crate::wpe_glue::ffi::c_bytes;
+
 const HTTP_AUTH_NAMESPACE: &str = "http_auth";
 const MASTER_KEY_FILENAME: &str = ".master.key";
 const MASTER_KEY_LEN: usize = 32;
@@ -67,6 +69,7 @@ fn vault_dir_path() -> PathBuf {
 /// so the compiler cannot optimize away the wipe.
 fn zeroize_bytes(bytes: &mut [u8]) {
     for b in bytes.iter_mut() {
+        // SAFETY: `b` is a live, properly aligned exclusive reference to one `u8`.
         unsafe {
             ptr::write_volatile(b, 0);
         }
@@ -306,7 +309,12 @@ pub unsafe extern "C" fn Z_Vault_Unlock(passphrase_ptr: *const u8, passphrase_le
             eprintln!("[ZAWRA-VAULT] Z_Vault_Unlock: null or empty passphrase");
             return ERR_INVALID_ARG;
         }
-        let passphrase = unsafe { slice::from_raw_parts(passphrase_ptr, passphrase_len) };
+        // SAFETY: `passphrase_ptr` is non-null and caller guarantees `passphrase_len`
+        // readable bytes for the duration of this call.
+        let Some(passphrase) = (unsafe { c_bytes(passphrase_ptr, passphrase_len) }) else {
+            eprintln!("[ZAWRA-VAULT] Z_Vault_Unlock: invalid passphrase length");
+            return ERR_INVALID_ARG;
+        };
 
         let mut guard = match vault_slot().lock() {
             Ok(g) => g,
@@ -370,7 +378,11 @@ pub unsafe extern "C" fn Z_Vault_StoreCredential(
             eprintln!("[ZAWRA-VAULT] Z_Vault_StoreCredential: invalid null/empty argument");
             return ERR_INVALID_ARG;
         }
-        let origin_bytes = unsafe { slice::from_raw_parts(origin_ptr, origin_len) };
+        // SAFETY: `origin_ptr` is non-null and caller guarantees `origin_len` readable bytes.
+        let Some(origin_bytes) = (unsafe { c_bytes(origin_ptr, origin_len) }) else {
+            eprintln!("[ZAWRA-VAULT] Z_Vault_StoreCredential: invalid origin length");
+            return ERR_INVALID_ARG;
+        };
         let origin = match std::str::from_utf8(origin_bytes) {
             Ok(s) => s,
             Err(e) => {
@@ -378,8 +390,16 @@ pub unsafe extern "C" fn Z_Vault_StoreCredential(
                 return ERR_INVALID_ARG;
             }
         };
-        let user = unsafe { slice::from_raw_parts(user_ptr, user_len) };
-        let pass = unsafe { slice::from_raw_parts(pass_ptr, pass_len) };
+        // SAFETY: `user_ptr` is non-null and caller guarantees `user_len` readable bytes.
+        let Some(user) = (unsafe { c_bytes(user_ptr, user_len) }) else {
+            eprintln!("[ZAWRA-VAULT] Z_Vault_StoreCredential: invalid user length");
+            return ERR_INVALID_ARG;
+        };
+        // SAFETY: `pass_ptr` is non-null and caller guarantees `pass_len` readable bytes.
+        let Some(pass) = (unsafe { c_bytes(pass_ptr, pass_len) }) else {
+            eprintln!("[ZAWRA-VAULT] Z_Vault_StoreCredential: invalid pass length");
+            return ERR_INVALID_ARG;
+        };
 
         match with_vault(|vault| store_credential_in_vault(vault, origin, user, pass)) {
             Ok(()) => 0,
@@ -427,6 +447,8 @@ pub unsafe extern "C" fn Z_Vault_GetCredential(
             eprintln!("[ZAWRA-VAULT] Z_Vault_GetCredential: null output pointer");
             return ERR_INVALID_ARG;
         }
+        // SAFETY: All four output pointers were verified non-null above and caller
+        // guarantees they are properly aligned and writable.
         unsafe {
             *out_user_ptr = ptr::null_mut();
             *out_user_len = 0;
@@ -437,7 +459,11 @@ pub unsafe extern "C" fn Z_Vault_GetCredential(
             eprintln!("[ZAWRA-VAULT] Z_Vault_GetCredential: null or empty origin");
             return ERR_INVALID_ARG;
         }
-        let origin_bytes = unsafe { slice::from_raw_parts(origin_ptr, origin_len) };
+        // SAFETY: `origin_ptr` is non-null and caller guarantees `origin_len` readable bytes.
+        let Some(origin_bytes) = (unsafe { c_bytes(origin_ptr, origin_len) }) else {
+            eprintln!("[ZAWRA-VAULT] Z_Vault_GetCredential: invalid origin length");
+            return ERR_INVALID_ARG;
+        };
         let origin = match std::str::from_utf8(origin_bytes) {
             Ok(s) => s,
             Err(e) => {
@@ -450,6 +476,8 @@ pub unsafe extern "C" fn Z_Vault_GetCredential(
             Ok(Some((user, pass))) => {
                 let (u_ptr, u_len) = alloc_c_buffer(user);
                 let (p_ptr, p_len) = alloc_c_buffer(pass);
+                // SAFETY: All four output pointers were verified non-null above and
+                // caller guarantees they are properly aligned and writable.
                 unsafe {
                     *out_user_ptr = u_ptr;
                     *out_user_len = u_len;
@@ -488,7 +516,11 @@ pub unsafe extern "C" fn Z_Vault_DeleteCredential(origin_ptr: *const u8, origin_
             eprintln!("[ZAWRA-VAULT] Z_Vault_DeleteCredential: null or empty origin");
             return ERR_INVALID_ARG;
         }
-        let origin_bytes = unsafe { slice::from_raw_parts(origin_ptr, origin_len) };
+        // SAFETY: `origin_ptr` is non-null and caller guarantees `origin_len` readable bytes.
+        let Some(origin_bytes) = (unsafe { c_bytes(origin_ptr, origin_len) }) else {
+            eprintln!("[ZAWRA-VAULT] Z_Vault_DeleteCredential: invalid origin length");
+            return ERR_INVALID_ARG;
+        };
         let origin = match std::str::from_utf8(origin_bytes) {
             Ok(s) => s,
             Err(e) => {
@@ -530,8 +562,11 @@ pub unsafe extern "C" fn Z_Vault_FreeBuffer(ptr: *mut u8, len: usize) {
         if ptr.is_null() || len == 0 {
             return;
         }
+        // SAFETY: Caller guarantees `(ptr, len)` is a live allocation from
+        // `alloc_c_buffer` / `Z_Vault_GetCredential` that has not been freed yet.
         let buf = unsafe { slice::from_raw_parts_mut(ptr, len) };
         zeroize_bytes(buf);
+        // SAFETY: Reclaims the exact `Box<[u8]>` produced by `alloc_c_buffer` once.
         let _ = unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, len)) };
     }));
 }
@@ -610,6 +645,8 @@ mod tests {
 
     #[test]
     fn null_pointer_rejection() {
+        // SAFETY: All calls either pass null pointers (explicitly rejected before
+        // dereferencing) or valid stack/static byte literals with matching lengths.
         unsafe {
             assert_eq!(Z_Vault_Unlock(ptr::null(), 10), ERR_INVALID_ARG);
             assert_eq!(
@@ -662,6 +699,7 @@ mod tests {
     #[test]
     fn zeroizing_free_and_wipe() {
         // Null and zero-length calls must be safe no-ops.
+        // SAFETY: Null pointers are explicitly handled as no-ops by `Z_Vault_FreeBuffer`.
         unsafe {
             Z_Vault_FreeBuffer(ptr::null_mut(), 0);
             Z_Vault_FreeBuffer(ptr::null_mut(), 16);
@@ -676,6 +714,7 @@ mod tests {
         let (ptr, len) = alloc_c_buffer(b"top-secret-password".to_vec());
         assert!(!ptr.is_null());
         assert_eq!(len, 19);
+        // SAFETY: `(ptr, len)` was returned by `alloc_c_buffer` and is freed exactly once.
         unsafe {
             Z_Vault_FreeBuffer(ptr, len);
         }

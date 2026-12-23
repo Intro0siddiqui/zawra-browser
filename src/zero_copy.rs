@@ -12,7 +12,7 @@ pub unsafe extern "C" fn JS_NewExternalArrayBuffer(
     deleter: Option<JSExternalArrayBufferContentsDeleter>,
     user_data: *mut std::ffi::c_void,
 ) -> *mut JSObject {
-    if cx.is_null() || contents.is_null() || size == 0 {
+    if cx.is_null() || contents.is_null() || size == 0 || size > isize::MAX as usize {
         return std::ptr::null_mut();
     }
 
@@ -29,12 +29,24 @@ pub unsafe extern "C" fn JS_NewExternalArrayBuffer(
         std::sync::OnceLock::new();
 
     let make_fn = RESOLVED_FN.get_or_init(|| {
-        crate::zrt::dynlib_lookup_global("JSObjectMakeArrayBufferWithBytesNoCopy")
-            .map(|sym| unsafe { std::mem::transmute(sym) })
+        crate::zrt::dynlib_lookup_global("JSObjectMakeArrayBufferWithBytesNoCopy").map(|sym| {
+            // SAFETY: `sym` is a non-null symbol pointer resolved for the C
+            // function `JSObjectMakeArrayBufferWithBytesNoCopy`, whose ABI
+            // matches `JSObjectMakeArrayBufferWithBytesNoCopyFn`.
+            unsafe {
+                std::mem::transmute::<
+                    *mut std::ffi::c_void,
+                    JSObjectMakeArrayBufferWithBytesNoCopyFn,
+                >(sym)
+            }
+        })
     });
 
     if let Some(f) = make_fn {
         let mut exception: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `cx`, `contents`, and `size` (non-zero, <= `isize::MAX`) were
+        // validated above; `exception` is a valid aligned out-pointer; and the
+        // caller guarantees `contents` stays valid until `deleter` runs.
         unsafe { f(cx, contents, size, deleter, user_data, &mut exception) }
     } else {
         std::ptr::null_mut()
@@ -64,6 +76,8 @@ unsafe extern "C" fn browserdb_buffer_deleter(
 
         // Fix for Problem 2: Call the Rust registry function to release the pin.
         // We use the raw u64 blob_id for simplicity and ABI safety.
+        // SAFETY: `release_browserdb_pin` is linked via `extern "Rust"` and takes
+        // a plain `u64` value with no pointer aliasing requirements.
         unsafe { release_browserdb_pin(blob_id) };
     }
 }
@@ -81,6 +95,13 @@ pub unsafe fn create_zero_copy_buffer(
     size: usize,
     blob_id: u64,
 ) -> *mut JSObject {
+    if cx.is_null() || data_ptr.is_null() || size == 0 || size > isize::MAX as usize {
+        // SAFETY: `release_browserdb_pin` is linked via `extern "Rust"` and takes
+        // a plain `u64` value; releasing here prevents leaking the pin on invalid args.
+        unsafe { release_browserdb_pin(blob_id) };
+        return std::ptr::null_mut();
+    }
+
     // We box the blob_id to pass it as user_data. This memory will be
     // managed by our browserdb_buffer_deleter to ensure allocator consistency.
     let user_data = Box::into_raw(Box::new(blob_id)) as *mut std::ffi::c_void;
@@ -99,7 +120,11 @@ pub unsafe fn create_zero_copy_buffer(
     };
     if obj.is_null() {
         // Reclaim the Box<u64> and release the BrowserDB pin when allocation/binding fails.
+        // SAFETY: `obj` is null, so JS did not take ownership of `user_data`, which
+        // was allocated via `Box::into_raw(Box::new(blob_id))` above.
         let blob_id = unsafe { *Box::from_raw(user_data as *mut u64) };
+        // SAFETY: `release_browserdb_pin` is linked via `extern "Rust"` and releases
+        // the pin once when array buffer creation fails.
         unsafe { release_browserdb_pin(blob_id) };
     }
     obj

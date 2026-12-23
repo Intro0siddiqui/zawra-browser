@@ -2,6 +2,8 @@ use std::ffi::{c_char, CStr};
 
 use browserdb::BookmarkEntry;
 
+use crate::wpe_glue::ffi;
+
 use super::{
     strip_url_userinfo, GLOBAL_DB, NS_ERROR_FAILURE, NS_ERROR_INVALID_ARG, NS_OK,
 };
@@ -20,9 +22,12 @@ pub unsafe extern "C" fn Z_Bookmark_Put(
 ) -> i32 {
     if url.is_null() || title.is_null() { return NS_ERROR_INVALID_ARG; }
     let url_hash = ((url_hash_hi as u128) << 64) | (url_hash_lo as u128);
+    // SAFETY: `url` is verified non-null and caller guarantees a valid NUL-terminated C string.
     let url_str = unsafe { CStr::from_ptr(url).to_string_lossy().into_owned() };
+    // SAFETY: `title` is verified non-null and caller guarantees a valid NUL-terminated C string.
     let title_str = unsafe { CStr::from_ptr(title).to_string_lossy().into_owned() };
     let folder_str = if folder.is_null() { String::new() } else {
+        // SAFETY: `folder` is non-null and caller guarantees a valid NUL-terminated C string.
         unsafe { CStr::from_ptr(folder).to_string_lossy().into_owned() }
     };
     eprintln!("[ZAWRA-RUST] Bookmark_Put: {} ({})", strip_url_userinfo(&url_str), title_str);
@@ -66,8 +71,22 @@ pub unsafe extern "C" fn Z_Bookmark_GetAll(
             }
             let bytes = combined.as_bytes();
             let copy_len = bytes.len().min(out_buf_len - 1);
+            // SAFETY: `out_buf` is non-null, `copy_len < out_buf_len`, and caller
+            // guarantees `out_buf_len` writable bytes non-overlapping with `combined`.
+            if unsafe {
+                ffi::write_out_bytes(
+                    &bytes[..copy_len],
+                    out_buf as *mut u8,
+                    out_buf_len,
+                    std::ptr::null_mut(),
+                )
+            }
+            .is_err()
+            {
+                return NS_ERROR_INVALID_ARG;
+            }
+            // SAFETY: `copy_len < out_buf_len` so `out_buf.add(copy_len)` is in bounds.
             unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, copy_len);
                 *out_buf.add(copy_len) = 0;
             }
             NS_OK
@@ -106,9 +125,10 @@ pub unsafe extern "C" fn Zawra_Bookmark_Add(
     if url.is_null() {
         return NS_ERROR_INVALID_ARG;
     }
-    let url_str = match unsafe { CStr::from_ptr(url).to_str() } {
-        Ok(s) => s.trim(),
-        Err(_) => return NS_ERROR_INVALID_ARG,
+    // SAFETY: `url` is verified non-null and caller guarantees a valid NUL-terminated C string.
+    let url_str = match unsafe { ffi::c_str(url) } {
+        Some(s) => s.trim(),
+        None => return NS_ERROR_INVALID_ARG,
     };
     if url_str.is_empty()
         || url_str.starts_with("zawra://")
@@ -120,6 +140,7 @@ pub unsafe extern "C" fn Zawra_Bookmark_Add(
     let title_str = if title.is_null() {
         String::new()
     } else {
+        // SAFETY: `title` is non-null and caller guarantees a valid NUL-terminated C string.
         unsafe { CStr::from_ptr(title) }
             .to_string_lossy()
             .trim()
@@ -159,9 +180,10 @@ pub unsafe extern "C" fn Zawra_Bookmark_Remove(url: *const c_char) -> std::ffi::
     if url.is_null() {
         return NS_ERROR_INVALID_ARG;
     }
-    let url_str = match unsafe { CStr::from_ptr(url).to_str() } {
-        Ok(s) => s.trim(),
-        Err(_) => return NS_ERROR_INVALID_ARG,
+    // SAFETY: `url` is verified non-null and caller guarantees a valid NUL-terminated C string.
+    let url_str = match unsafe { ffi::c_str(url) } {
+        Some(s) => s.trim(),
+        None => return NS_ERROR_INVALID_ARG,
     };
     if url_str.is_empty() {
         return NS_ERROR_INVALID_ARG;
@@ -183,9 +205,10 @@ pub unsafe extern "C" fn Zawra_Bookmark_IsBookmarked(url: *const c_char) -> std:
     if url.is_null() {
         return 0;
     }
-    let url_str = match unsafe { CStr::from_ptr(url).to_str() } {
-        Ok(s) => s.trim(),
-        Err(_) => return 0,
+    // SAFETY: `url` is verified non-null and caller guarantees a valid NUL-terminated C string.
+    let url_str = match unsafe { ffi::c_str(url) } {
+        Some(s) => s.trim(),
+        None => return 0,
     };
     if url_str.is_empty() {
         return 0;
@@ -221,6 +244,7 @@ pub unsafe extern "C" fn Zawra_Bookmark_List(
     if out_buf.is_null() || out_len.is_null() {
         return NS_ERROR_INVALID_ARG;
     }
+    // SAFETY: `out_buf` and `out_len` are verified non-null and caller guarantees writable.
     unsafe {
         *out_buf = std::ptr::null_mut();
         *out_len = 0;
@@ -242,13 +266,11 @@ pub unsafe extern "C" fn Zawra_Bookmark_List(
             if combined.is_empty() {
                 return NS_OK;
             }
-            let mut boxed = combined.into_bytes().into_boxed_slice();
-            unsafe {
-                *out_buf = boxed.as_mut_ptr();
-                *out_len = boxed.len();
+            // SAFETY: `out_buf` and `out_len` are verified non-null and caller guarantees writable.
+            match unsafe { ffi::export_boxed_slice(combined.into_bytes(), out_buf, out_len) } {
+                Ok(()) => NS_OK,
+                Err(code) => code,
             }
-            std::mem::forget(boxed);
-            NS_OK
         }
     }
 }
@@ -265,6 +287,7 @@ mod tests {
         let temp_dir = std::env::temp_dir().join(format!("zawra_bmark_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&temp_dir);
         let path_c = CString::new(temp_dir.to_str().unwrap()).unwrap();
+        // SAFETY: All pointers passed in this test are valid CStrings, stack locals, or null-safety checks.
         unsafe {
             assert_eq!(Z_Storage_Init(path_c.as_ptr()), NS_OK);
 

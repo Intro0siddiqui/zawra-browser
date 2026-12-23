@@ -123,6 +123,8 @@ pub unsafe extern "C" fn Zawra_Import_Cookies(source: *const c_char) -> c_int {
     if source.is_null() {
         return -1;
     }
+    // SAFETY: `source` was verified non-null above; caller guarantees it points
+    // to a valid NUL-terminated C string that stays alive for this call.
     let src_str = unsafe { CStr::from_ptr(source) }.to_string_lossy();
     let cookies = match src_str.trim().to_ascii_lowercase().as_str() {
         "brave" => match read_brave_cookies() {
@@ -150,6 +152,9 @@ pub unsafe extern "C" fn Zawra_Import_Cookies(source: *const c_char) -> c_int {
         eprintln!("[zawra-import] WebKitCookieManager inserter is not registered");
         return -1;
     }
+    // SAFETY: `WEBKIT_INSERTER` only ever stores null or a valid
+    // `WebKitCookieInserterFn` pointer via `Zawra_Register_WebKit_Cookie_Inserter`,
+    // and null was rejected above.
     let inserter: WebKitCookieInserterFn = unsafe { std::mem::transmute(inserter_ptr) };
 
     let mut inserted: c_int = 0;
@@ -186,15 +191,27 @@ const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
 
-type Sqlite3OpenV2Fn = unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
-type Sqlite3CloseFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type Sqlite3PrepareV2Fn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int;
-type Sqlite3StepFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type Sqlite3FinalizeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type Sqlite3ColumnTextFn = unsafe extern "C" fn(*mut c_void, c_int) -> *const u8;
-type Sqlite3ColumnBlobFn = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_void;
-type Sqlite3ColumnBytesFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
-type Sqlite3ColumnInt64Fn = unsafe extern "C" fn(*mut c_void, c_int) -> i64;
+#[repr(C)]
+#[allow(non_camel_case_types)]
+struct sqlite3 {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[allow(non_camel_case_types)]
+struct sqlite3_stmt {
+    _private: [u8; 0],
+}
+
+type Sqlite3OpenV2Fn = unsafe extern "C" fn(*const c_char, *mut *mut sqlite3, c_int, *const c_char) -> c_int;
+type Sqlite3CloseFn = unsafe extern "C" fn(*mut sqlite3) -> c_int;
+type Sqlite3PrepareV2Fn = unsafe extern "C" fn(*mut sqlite3, *const c_char, c_int, *mut *mut sqlite3_stmt, *mut *const c_char) -> c_int;
+type Sqlite3StepFn = unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int;
+type Sqlite3FinalizeFn = unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int;
+type Sqlite3ColumnTextFn = unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> *const u8;
+type Sqlite3ColumnBlobFn = unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> *const c_void;
+type Sqlite3ColumnBytesFn = unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> c_int;
+type Sqlite3ColumnInt64Fn = unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> i64;
 
 struct SqliteApi {
     _lib: crate::zrt::DynLib,
@@ -224,6 +241,8 @@ impl SqliteApi {
                 let ptr = lib
                     .lookup($name)
                     .ok_or_else(|| format!("Missing sqlite3 symbol {}", $name))?;
+                // SAFETY: `ptr` is non-null and resolved from `libsqlite3` by its
+                // exact C symbol name matching the declared function pointer ABI `$ty`.
                 unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
             }};
         }
@@ -251,28 +270,123 @@ impl SqliteApi {
             column_int64,
         })
     }
+}
 
-    unsafe fn col_str(&self, stmt: *mut c_void, col: c_int) -> String {
-        unsafe {
-            let ptr = (self.column_text)(stmt, col);
-            if ptr.is_null() {
-                return String::new();
+/// RAII wrapper around an open `*mut sqlite3` connection handle.
+/// Automatically calls `sqlite3_close` on drop so early returns cannot leak handles.
+struct SqliteDb<'api> {
+    api: &'api SqliteApi,
+    raw: *mut sqlite3,
+}
+
+impl<'api> SqliteDb<'api> {
+    fn open_readonly(api: &'api SqliteApi, path: &Path, err_msg: &str) -> Result<Self, String> {
+        let c_path = CString::new(path.to_string_lossy().as_ref()).map_err(|_| "invalid path")?;
+        let mut raw: *mut sqlite3 = std::ptr::null_mut();
+        // SAFETY: `c_path` is a valid NUL-terminated C string for this call,
+        // `raw` is a valid aligned out-pointer, and `vfs` is null (default VFS).
+        let rc = unsafe {
+            (api.open_v2)(c_path.as_ptr(), &mut raw, SQLITE_OPEN_READONLY, std::ptr::null())
+        };
+        if rc != SQLITE_OK || raw.is_null() {
+            if !raw.is_null() {
+                // SAFETY: SQLite may allocate a db handle even when `sqlite3_open_v2`
+                // returns an error; close it here to avoid leaking it.
+                unsafe { (api.close)(raw) };
             }
-            CStr::from_ptr(ptr as *const c_char).to_string_lossy().into_owned()
+            return Err(err_msg.to_string());
         }
+        Ok(Self { api, raw })
     }
 
-    unsafe fn col_blob(&self, stmt: *mut c_void, col: c_int) -> Vec<u8> {
-        unsafe {
-            let len = (self.column_bytes)(stmt, col);
-            if len <= 0 {
-                return Vec::new();
+    fn prepare<'db>(&'db self, sql: &str, err_msg: &str) -> Result<SqliteStmt<'db, 'api>, String> {
+        let c_sql = CString::new(sql).map_err(|_| "invalid SQL query")?;
+        let mut stmt: *mut sqlite3_stmt = std::ptr::null_mut();
+        // SAFETY: `self.raw` is a live open sqlite3 handle, `c_sql` is a valid
+        // NUL-terminated query string (`n_byte = -1`), `stmt` is a valid aligned
+        // out-pointer, and `pzTail` is null.
+        let rc = unsafe {
+            (self.api.prepare_v2)(self.raw, c_sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut())
+        };
+        if rc != SQLITE_OK || stmt.is_null() {
+            if !stmt.is_null() {
+                // SAFETY: Finalize any partially-returned statement handle on error.
+                unsafe { (self.api.finalize)(stmt) };
             }
-            let ptr = (self.column_blob)(stmt, col);
-            if ptr.is_null() {
-                return Vec::new();
-            }
-            std::slice::from_raw_parts(ptr as *const u8, len as usize).to_vec()
+            return Err(err_msg.to_string());
+        }
+        Ok(SqliteStmt { db: self, raw: stmt })
+    }
+}
+
+impl Drop for SqliteDb<'_> {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` is exclusively owned by this guard and closed once.
+            unsafe { (self.api.close)(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+/// RAII wrapper around a prepared `*mut sqlite3_stmt` handle.
+/// Borrows `&SqliteDb` so statements cannot outlive their parent connection,
+/// and automatically calls `sqlite3_finalize` on drop.
+struct SqliteStmt<'db, 'api> {
+    db: &'db SqliteDb<'api>,
+    raw: *mut sqlite3_stmt,
+}
+
+impl SqliteStmt<'_, '_> {
+    fn step(&mut self) -> c_int {
+        // SAFETY: `self.raw` is a live prepared statement belonging to `self.db`.
+        unsafe { (self.db.api.step)(self.raw) }
+    }
+
+    fn column_text(&self, col: c_int) -> String {
+        // SAFETY: `self.raw` is a live statement positioned on a row; SQLite
+        // returns either null or a NUL-terminated UTF-8 string valid until the
+        // next step/finalize/column call.
+        let ptr = unsafe { (self.db.api.column_text)(self.raw, col) };
+        if ptr.is_null() {
+            return String::new();
+        }
+        // SAFETY: `ptr` was verified non-null and SQLite guarantees it is NUL-terminated.
+        unsafe { CStr::from_ptr(ptr as *const c_char) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn column_blob(&self, col: c_int) -> Vec<u8> {
+        // SAFETY: `self.raw` is a live statement positioned on a row.
+        let len = unsafe { (self.db.api.column_bytes)(self.raw, col) };
+        if len <= 0 {
+            return Vec::new();
+        }
+        // SAFETY: `self.raw` is a live statement positioned on a row; querying
+        // `column_blob` after `column_bytes` matches SQLite's documented contract.
+        let ptr = unsafe { (self.db.api.column_blob)(self.raw, col) };
+        if ptr.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: `ptr` is non-null, `len > 0` (`c_int` fits in `isize`), `u8` has
+        // alignment 1, and SQLite keeps the blob buffer valid until the next call.
+        unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) }.to_vec()
+    }
+
+    fn column_int64(&self, col: c_int) -> i64 {
+        // SAFETY: `self.raw` is a live statement positioned on a row.
+        unsafe { (self.db.api.column_int64)(self.raw, col) }
+    }
+}
+
+impl Drop for SqliteStmt<'_, '_> {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` is exclusively owned by this guard and finalized once
+            // before `self.db` can be dropped.
+            unsafe { (self.db.api.finalize)(self.raw) };
+            self.raw = std::ptr::null_mut();
         }
     }
 }
@@ -365,23 +479,19 @@ fn read_brave_cookies() -> Result<Vec<ImportedCookie>, String> {
     let copy = TempDbCopy::create(&db_path)?;
     let sqlite = SqliteApi::load()?;
 
-    let c_path = CString::new(copy.path.to_string_lossy().as_ref()).map_err(|_| "invalid path")?;
-    let mut db: *mut c_void = std::ptr::null_mut();
-    unsafe {
-        if (sqlite.open_v2)(c_path.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null()) != SQLITE_OK {
-            return Err("sqlite3_open_v2 failed for Brave Cookies".to_string());
-        }
-    }
+    let db = SqliteDb::open_readonly(
+        &sqlite,
+        &copy.path,
+        "sqlite3_open_v2 failed for Brave Cookies",
+    )?;
 
     let mut db_version: i64 = 0;
-    unsafe {
-        let q = CString::new("SELECT value FROM meta WHERE key = 'version'").unwrap();
-        let mut stmt: *mut c_void = std::ptr::null_mut();
-        if (sqlite.prepare_v2)(db, q.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == SQLITE_OK {
-            if (sqlite.step)(stmt) == SQLITE_ROW {
-                db_version = sqlite.col_str(stmt, 0).parse::<i64>().unwrap_or(0);
-            }
-            (sqlite.finalize)(stmt);
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT value FROM meta WHERE key = 'version'",
+        "sqlite3_prepare_v2 failed for Brave meta table",
+    ) {
+        if stmt.step() == SQLITE_ROW {
+            db_version = stmt.column_text(0).parse::<i64>().unwrap_or(0);
         }
     }
 
@@ -395,51 +505,44 @@ fn read_brave_cookies() -> Result<Vec<ImportedCookie>, String> {
         .unwrap_or(0);
 
     let mut cookies = Vec::new();
-    unsafe {
-        let q = CString::new(
-            "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly FROM cookies",
-        )
-        .unwrap();
-        let mut stmt: *mut c_void = std::ptr::null_mut();
-        if (sqlite.prepare_v2)(db, q.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) != SQLITE_OK {
-            (sqlite.close)(db);
-            return Err("sqlite3_prepare_v2 failed for Brave cookies table".to_string());
+    let mut stmt = db.prepare(
+        "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly FROM cookies",
+        "sqlite3_prepare_v2 failed for Brave cookies table",
+    )?;
+
+    while stmt.step() == SQLITE_ROW {
+        let domain = stmt.column_text(0);
+        let name = stmt.column_text(1);
+        let plain_val = stmt.column_text(2);
+        let enc_val = stmt.column_blob(3);
+        let path = stmt.column_text(4);
+        let expires_utc = stmt.column_int64(5);
+        let is_secure = stmt.column_int64(6) != 0;
+        let is_http_only = stmt.column_int64(7) != 0;
+
+        let value = if !plain_val.is_empty() {
+            plain_val
+        } else if let Some(dec) =
+            decrypt_chromium_linux_cookie(&enc_val, &v10_key, &v11_key, db_version)
+        {
+            dec
+        } else {
+            continue;
+        };
+
+        let max_age = chromium_expires_to_max_age(expires_utc, now_unix);
+        if max_age == 0 {
+            continue;
         }
-
-        while (sqlite.step)(stmt) == SQLITE_ROW {
-            let domain = sqlite.col_str(stmt, 0);
-            let name = sqlite.col_str(stmt, 1);
-            let plain_val = sqlite.col_str(stmt, 2);
-            let enc_val = sqlite.col_blob(stmt, 3);
-            let path = sqlite.col_str(stmt, 4);
-            let expires_utc = (sqlite.column_int64)(stmt, 5);
-            let is_secure = (sqlite.column_int64)(stmt, 6) != 0;
-            let is_http_only = (sqlite.column_int64)(stmt, 7) != 0;
-
-            let value = if !plain_val.is_empty() {
-                plain_val
-            } else if let Some(dec) = decrypt_chromium_linux_cookie(&enc_val, &v10_key, &v11_key, db_version) {
-                dec
-            } else {
-                continue;
-            };
-
-            let max_age = chromium_expires_to_max_age(expires_utc, now_unix);
-            if max_age == 0 {
-                continue;
-            }
-            cookies.push(ImportedCookie {
-                name,
-                value,
-                domain,
-                path: if path.is_empty() { "/".to_string() } else { path },
-                max_age,
-                is_secure,
-                is_http_only,
-            });
-        }
-        (sqlite.finalize)(stmt);
-        (sqlite.close)(db);
+        cookies.push(ImportedCookie {
+            name,
+            value,
+            domain,
+            path: if path.is_empty() { "/".to_string() } else { path },
+            max_age,
+            is_secure,
+            is_http_only,
+        });
     }
 
     Ok(cookies)
@@ -450,13 +553,11 @@ fn read_firefox_cookies() -> Result<Vec<ImportedCookie>, String> {
     let copy = TempDbCopy::create(&db_path)?;
     let sqlite = SqliteApi::load()?;
 
-    let c_path = CString::new(copy.path.to_string_lossy().as_ref()).map_err(|_| "invalid path")?;
-    let mut db: *mut c_void = std::ptr::null_mut();
-    unsafe {
-        if (sqlite.open_v2)(c_path.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null()) != SQLITE_OK {
-            return Err("sqlite3_open_v2 failed for Firefox cookies.sqlite".to_string());
-        }
-    }
+    let db = SqliteDb::open_readonly(
+        &sqlite,
+        &copy.path,
+        "sqlite3_open_v2 failed for Firefox cookies.sqlite",
+    )?;
 
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -464,48 +565,39 @@ fn read_firefox_cookies() -> Result<Vec<ImportedCookie>, String> {
         .unwrap_or(0);
 
     let mut cookies = Vec::new();
-    unsafe {
-        let q = CString::new(
-            "SELECT host, name, value, path, expiry, isSecure, isHttpOnly FROM moz_cookies",
-        )
-        .unwrap();
-        let mut stmt: *mut c_void = std::ptr::null_mut();
-        if (sqlite.prepare_v2)(db, q.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) != SQLITE_OK {
-            (sqlite.close)(db);
-            return Err("sqlite3_prepare_v2 failed for moz_cookies".to_string());
-        }
+    let mut stmt = db.prepare(
+        "SELECT host, name, value, path, expiry, isSecure, isHttpOnly FROM moz_cookies",
+        "sqlite3_prepare_v2 failed for moz_cookies",
+    )?;
 
-        while (sqlite.step)(stmt) == SQLITE_ROW {
-            let domain = sqlite.col_str(stmt, 0);
-            let name = sqlite.col_str(stmt, 1);
-            let value = sqlite.col_str(stmt, 2);
-            let path = sqlite.col_str(stmt, 3);
-            let expiry = (sqlite.column_int64)(stmt, 4);
-            let is_secure = (sqlite.column_int64)(stmt, 5) != 0;
-            let is_http_only = (sqlite.column_int64)(stmt, 6) != 0;
+    while stmt.step() == SQLITE_ROW {
+        let domain = stmt.column_text(0);
+        let name = stmt.column_text(1);
+        let value = stmt.column_text(2);
+        let path = stmt.column_text(3);
+        let expiry = stmt.column_int64(4);
+        let is_secure = stmt.column_int64(5) != 0;
+        let is_http_only = stmt.column_int64(6) != 0;
 
-            let max_age = if expiry <= 0 {
-                -1
-            } else {
-                let rem = expiry - now_unix;
-                if rem <= 0 {
-                    continue;
-                }
-                rem
-            };
+        let max_age = if expiry <= 0 {
+            -1
+        } else {
+            let rem = expiry - now_unix;
+            if rem <= 0 {
+                continue;
+            }
+            rem
+        };
 
-            cookies.push(ImportedCookie {
-                name,
-                value,
-                domain,
-                path: if path.is_empty() { "/".to_string() } else { path },
-                max_age,
-                is_secure,
-                is_http_only,
-            });
-        }
-        (sqlite.finalize)(stmt);
-        (sqlite.close)(db);
+        cookies.push(ImportedCookie {
+            name,
+            value,
+            domain,
+            path: if path.is_empty() { "/".to_string() } else { path },
+            max_age,
+            is_secure,
+            is_http_only,
+        });
     }
 
     Ok(cookies)

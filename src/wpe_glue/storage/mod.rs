@@ -22,6 +22,8 @@ use std::sync::OnceLock;
 
 use browserdb::{BrowserDB, LocalStoreEntry};
 
+use crate::wpe_glue::ffi;
+
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // Global BrowserDB singleton
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -76,6 +78,7 @@ pub struct ZawraStorageStats {
 
 fn hajr_trace_get_process_kind() -> u8 {
     if let Some(sym) = crate::zrt::dynlib_lookup_global("hajr_trace_get_process_kind") {
+        // SAFETY: `hajr_trace_get_process_kind` is exported with C ABI `fn() -> u8`.
         let func: extern "C" fn() -> u8 = unsafe { std::mem::transmute(sym) };
         func()
     } else {
@@ -99,9 +102,10 @@ fn hajr_trace_get_process_kind() -> u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_Storage_Init(profile_path: *const c_char) -> i32 {
     if profile_path.is_null() { return NS_ERROR_INVALID_ARG; }
-    let path_str = match unsafe { CStr::from_ptr(profile_path).to_str() } {
-        Ok(s) => s,
-        Err(_) => return NS_ERROR_INVALID_ARG,
+    // SAFETY: `profile_path` is verified non-null and caller guarantees a valid NUL-terminated C string.
+    let path_str = match unsafe { ffi::c_str(profile_path) } {
+        Some(s) => s,
+        None => return NS_ERROR_INVALID_ARG,
     };
 
     if GLOBAL_DB.get().is_some() {
@@ -173,9 +177,10 @@ pub unsafe extern "C" fn Z_Storage_Init(profile_path: *const c_char) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_Storage_Init_Writer(profile_path: *const c_char) -> i32 {
     if profile_path.is_null() { return NS_ERROR_INVALID_ARG; }
-    let path_str = match unsafe { CStr::from_ptr(profile_path).to_str() } {
-        Ok(s) => s,
-        Err(_) => return NS_ERROR_INVALID_ARG,
+    // SAFETY: `profile_path` is verified non-null and caller guarantees a valid NUL-terminated C string.
+    let path_str = match unsafe { ffi::c_str(profile_path) } {
+        Some(s) => s,
+        None => return NS_ERROR_INVALID_ARG,
     };
     if GLOBAL_DB.get().is_some() { return NS_OK; }
     match BrowserDB::open(path_str) {
@@ -196,9 +201,10 @@ pub unsafe extern "C" fn Z_Storage_Init_Writer(profile_path: *const c_char) -> i
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_Storage_Init_Reader(profile_path: *const c_char) -> i32 {
     if profile_path.is_null() { return NS_ERROR_INVALID_ARG; }
-    let path_str = match unsafe { CStr::from_ptr(profile_path).to_str() } {
-        Ok(s) => s,
-        Err(_) => return NS_ERROR_INVALID_ARG,
+    // SAFETY: `profile_path` is verified non-null and caller guarantees a valid NUL-terminated C string.
+    let path_str = match unsafe { ffi::c_str(profile_path) } {
+        Some(s) => s,
+        None => return NS_ERROR_INVALID_ARG,
     };
     if GLOBAL_DB.get().is_some() { return NS_OK; }
     match BrowserDB::open_without_locking(path_str) {
@@ -233,8 +239,13 @@ pub unsafe extern "C" fn Z_Storage_PutBlob(
     if key.is_null() || data_ptr.is_null() { return NS_ERROR_INVALID_ARG; }
 
     let origin_hash = ((origin_hash_hi as u128) << 64) | (origin_hash_lo as u128);
+    // SAFETY: `key` is verified non-null and caller guarantees a valid NUL-terminated C string.
     let key_str = unsafe { CStr::from_ptr(key).to_string_lossy().into_owned() };
-    let data = unsafe { std::slice::from_raw_parts(data_ptr, data_len) };
+    // SAFETY: `data_ptr` is verified non-null and caller guarantees `data_len` readable bytes.
+    let data = match unsafe { ffi::c_bytes(data_ptr, data_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
 
     // Encode the blob as base64 to fit in LocalStoreEntry.value
     let mut encoded = String::with_capacity(data_len * 4 / 3 + 4);
@@ -266,6 +277,7 @@ pub unsafe extern "C" fn Z_Storage_GetBlob(
         return NS_ERROR_INVALID_ARG;
     }
     let origin_hash = ((origin_hash_hi as u128) << 64) | (origin_hash_lo as u128);
+    // SAFETY: `key` is verified non-null and caller guarantees a valid NUL-terminated C string.
     let key_str = unsafe { CStr::from_ptr(key).to_string_lossy().into_owned() };
 
     match db!().localstore().get(origin_hash, &key_str) {
@@ -276,13 +288,11 @@ pub unsafe extern "C" fn Z_Storage_GetBlob(
                 Some(d) => d,
                 None => return NS_ERROR_FAILURE,
             };
-            let mut boxed = decoded.into_boxed_slice();
-            unsafe {
-                *out_len = boxed.len();
-                *out_ptr = boxed.as_mut_ptr();
+            // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
+            match unsafe { ffi::export_boxed_slice(decoded, out_ptr, out_len) } {
+                Ok(()) => NS_OK,
+                Err(code) => code,
             }
-            std::mem::forget(boxed);
-            NS_OK
         }
     }
 }
@@ -299,6 +309,7 @@ pub unsafe extern "C" fn Z_Storage_DeleteBlob(
 ) -> i32 {
     if key.is_null() { return NS_ERROR_INVALID_ARG; }
     let origin_hash = ((origin_hash_hi as u128) << 64) | (origin_hash_lo as u128);
+    // SAFETY: `key` is verified non-null and caller guarantees a valid NUL-terminated C string.
     let key_str = unsafe { CStr::from_ptr(key).to_string_lossy().into_owned() };
     match db!().localstore().remove(origin_hash, &key_str) {
         Ok(_) => NS_OK,
@@ -321,6 +332,7 @@ pub unsafe extern "C" fn Z_Storage_Stats(stats: *mut ZawraStorageStats) -> i32 {
     match db!().stats() {
         Err(_) => NS_ERROR_FAILURE,
         Ok(s) => {
+            // SAFETY: `stats` is verified non-null and caller guarantees aligned writable memory.
             unsafe {
                 (*stats) = ZawraStorageStats {
                     total_entries:      s.total_entries,
@@ -387,12 +399,14 @@ pub unsafe extern "C" fn Z_Hash_String(
     out_lo: *mut u64,
 ) {
     if input.is_null() || out_hi.is_null() || out_lo.is_null() { return; }
+    // SAFETY: `input` is verified non-null and caller guarantees a valid NUL-terminated C string.
     let s = unsafe { CStr::from_ptr(input).to_bytes() };
     let mut hash: u128 = 0x6c62272e07bb014262b821756295c58d;
     for &b in s {
         hash ^= b as u128;
         hash = hash.wrapping_mul(0x1000000000000000000013b);
     }
+    // SAFETY: `out_hi` and `out_lo` are verified non-null and caller guarantees writable `u64`s.
     unsafe {
         *out_hi = (hash >> 64) as u64;
         *out_lo = hash as u64;
@@ -410,11 +424,8 @@ pub unsafe extern "C" fn Z_Hash_String(
 /// `ptr` and `len` must match a previously returned buffer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_Free_Buffer(ptr: *mut u8, len: usize) {
-    if !ptr.is_null() && len > 0 {
-        unsafe {
-            let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len));
-        }
-    }
+    // SAFETY: Caller guarantees `(ptr, len)` matches a live boxed slice allocation (or is null/0).
+    unsafe { ffi::free_boxed_slice(ptr, len) };
 }
 
 

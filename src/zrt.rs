@@ -128,35 +128,43 @@ where
 
 #[inline]
 pub fn abi_version() -> u32 {
+    // SAFETY: Stateless C-ABI query taking no pointers.
     unsafe { zrt_abi_version() }
 }
 
 #[inline]
 pub fn monotonic_ns() -> u64 {
+    // SAFETY: Stateless C-ABI clock query taking no pointers.
     unsafe { zrt_time_monotonic_ns() }
 }
 
 #[inline]
 pub fn realtime_secs() -> u64 {
+    // SAFETY: Stateless C-ABI clock query taking no pointers.
     unsafe { zrt_time_realtime_secs() }
 }
 
 #[inline]
 pub fn sleep_ns(ns: u64) {
+    // SAFETY: C-ABI sleep taking a plain integer duration.
     unsafe { zrt_time_sleep_ns(ns) }
 }
 
 #[inline]
 pub fn pid() -> u32 {
+    // SAFETY: Stateless C-ABI process ID query taking no pointers.
     unsafe { zrt_process_pid() }
 }
 
 #[inline]
 pub fn tid() -> u64 {
+    // SAFETY: Stateless C-ABI thread ID query taking no pointers.
     unsafe { zrt_process_tid() }
 }
 
 pub fn env_get(key: &str) -> Option<String> {
+    // SAFETY: `key` is a valid live byte slice; `read_zrt_string` supplies a
+    // writable buffer of length `cap` and a valid aligned `out_len` pointer.
     read_zrt_string(|buf, cap, out_len| unsafe {
         zrt_env_get(key.as_ptr() as *const c_char, key.len(), buf, cap, out_len)
     })
@@ -164,6 +172,8 @@ pub fn env_get(key: &str) -> Option<String> {
 }
 
 pub fn env_get_non_empty(key: &str) -> Option<String> {
+    // SAFETY: `key` is a valid live byte slice; `read_zrt_string` supplies a
+    // writable buffer of length `cap` and a valid aligned `out_len` pointer.
     read_zrt_string(|buf, cap, out_len| unsafe {
         zrt_env_get_non_empty(key.as_ptr() as *const c_char, key.len(), buf, cap, out_len)
     })
@@ -172,10 +182,12 @@ pub fn env_get_non_empty(key: &str) -> Option<String> {
 
 #[inline]
 pub fn env_is_truthy(key: &str) -> bool {
+    // SAFETY: `key` is a valid live byte slice passed as `(ptr, len)`.
     unsafe { zrt_env_is_truthy(key.as_ptr() as *const c_char, key.len()) }
 }
 
 pub fn env_set(key: &str, val: &str) -> Result<(), i32> {
+    // SAFETY: `key` and `val` are valid live byte slices passed as `(ptr, len)`.
     let rc = unsafe {
         zrt_env_set(
             key.as_ptr() as *const c_char,
@@ -188,11 +200,14 @@ pub fn env_set(key: &str, val: &str) -> Result<(), i32> {
 }
 
 pub fn env_unset(key: &str) -> Result<(), i32> {
+    // SAFETY: `key` is a valid live byte slice passed as `(ptr, len)`.
     let rc = unsafe { zrt_env_unset(key.as_ptr() as *const c_char, key.len()) };
     if rc == ZRT_OK { Ok(()) } else { Err(rc) }
 }
 
 pub fn dirs_profile(app: &str) -> Option<PathBuf> {
+    // SAFETY: `app` is a valid live byte slice; `read_zrt_string` supplies a
+    // writable buffer of length `cap` and a valid aligned `out_len` pointer.
     read_zrt_string(|buf, cap, out_len| unsafe {
         zrt_dirs_profile(app.as_ptr() as *const c_char, app.len(), buf, cap, out_len)
     })
@@ -201,6 +216,8 @@ pub fn dirs_profile(app: &str) -> Option<PathBuf> {
 }
 
 pub fn dirs_cache(app: &str) -> Option<PathBuf> {
+    // SAFETY: `app` is a valid live byte slice; `read_zrt_string` supplies a
+    // writable buffer of length `cap` and a valid aligned `out_len` pointer.
     read_zrt_string(|buf, cap, out_len| unsafe {
         zrt_dirs_cache(app.as_ptr() as *const c_char, app.len(), buf, cap, out_len)
     })
@@ -209,6 +226,8 @@ pub fn dirs_cache(app: &str) -> Option<PathBuf> {
 }
 
 pub fn dirs_data(app: &str) -> Option<PathBuf> {
+    // SAFETY: `app` is a valid live byte slice; `read_zrt_string` supplies a
+    // writable buffer of length `cap` and a valid aligned `out_len` pointer.
     read_zrt_string(|buf, cap, out_len| unsafe {
         zrt_dirs_data(app.as_ptr() as *const c_char, app.len(), buf, cap, out_len)
     })
@@ -217,12 +236,16 @@ pub fn dirs_data(app: &str) -> Option<PathBuf> {
 }
 
 pub fn dirs_temp() -> Option<PathBuf> {
+    // SAFETY: `read_zrt_string` supplies a writable buffer of length `cap` and
+    // a valid aligned `out_len` pointer.
     read_zrt_string(|buf, cap, out_len| unsafe { zrt_dirs_temp(buf, cap, out_len) })
         .ok()
         .map(PathBuf::from)
 }
 
 pub fn dirs_current() -> Option<PathBuf> {
+    // SAFETY: `read_zrt_string` supplies a writable buffer of length `cap` and
+    // a valid aligned `out_len` pointer.
     read_zrt_string(|buf, cap, out_len| unsafe { zrt_dirs_current(buf, cap, out_len) })
         .ok()
         .map(PathBuf::from)
@@ -243,6 +266,7 @@ pub fn home_dir() -> Option<PathBuf> {
 
 pub fn create_dir_all(path: &Path) -> Result<(), i32> {
     let s = path.to_str().ok_or(ZRT_ERR_INVALID_ARG)?;
+    // SAFETY: `s` is a valid live UTF-8 byte slice passed as `(ptr, len)`.
     let rc = unsafe { zrt_fs_create_dir_all(s.as_ptr() as *const c_char, s.len()) };
     if rc == ZRT_OK { Ok(()) } else { Err(rc) }
 }
@@ -339,6 +363,8 @@ pub fn resolve_zawra_profile_dir() -> PathBuf {
 
 /// Returns the platform's canonical shared library extension (e.g. `".so"`, `".dylib"`, `".dll"`).
 pub fn dynlib_shared_ext() -> String {
+    // SAFETY: `read_zrt_string` supplies a writable buffer of length `cap` and
+    // a valid aligned `out_len` pointer.
     read_zrt_string(|buf, cap, out_len| unsafe { zrt_dynlib_shared_ext(buf, cap, out_len) })
         .unwrap_or_else(|_| {
             #[cfg(target_os = "macos")]
@@ -370,6 +396,8 @@ unsafe impl Sync for DynLib {}
 impl DynLib {
     pub fn open(path: &str) -> Option<Self> {
         let mut handle: *mut ZrtDynLib = std::ptr::null_mut();
+        // SAFETY: `path` is a valid live byte slice passed as `(ptr, len)` and
+        // `handle` is a valid aligned out-pointer.
         let rc = unsafe { zrt_dynlib_open(path.as_ptr() as *const c_char, path.len(), &mut handle) };
         if rc == ZRT_OK && !handle.is_null() {
             Some(Self { ptr: handle })
@@ -388,6 +416,11 @@ impl DynLib {
     }
 
     pub fn lookup(&self, sym: &str) -> Option<*mut c_void> {
+        if self.ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `self.ptr` is verified non-null and owned by this `DynLib`;
+        // `sym` is a valid live byte slice passed as `(ptr, len)`.
         let ptr = unsafe { zrt_dynlib_lookup(self.ptr, sym.as_ptr() as *const c_char, sym.len()) };
         if ptr.is_null() { None } else { Some(ptr) }
     }
@@ -396,6 +429,8 @@ impl DynLib {
 impl Drop for DynLib {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` is verified non-null and exclusively owned by
+            // this `DynLib`, so it is closed exactly once.
             unsafe { zrt_dynlib_close(self.ptr) };
             self.ptr = std::ptr::null_mut();
         }
@@ -403,12 +438,14 @@ impl Drop for DynLib {
 }
 
 pub fn dynlib_lookup_global(sym: &str) -> Option<*mut c_void> {
+    // SAFETY: `sym` is a valid live byte slice passed as `(ptr, len)`.
     let ptr = unsafe { zrt_dynlib_lookup_global(sym.as_ptr() as *const c_char, sym.len()) };
     if ptr.is_null() { None } else { Some(ptr) }
 }
 
 #[inline]
 pub fn mem_page_size() -> usize {
+    // SAFETY: Stateless C-ABI page-size query taking no pointers.
     unsafe { zrt_mem_page_size() }
 }
 
@@ -423,6 +460,9 @@ pub unsafe fn mem_protect(
     write: bool,
     exec: bool,
 ) -> Result<(), i32> {
+    if ptr.is_null() || len == 0 {
+        return Err(ZRT_ERR_INVALID_ARG);
+    }
     let mut flags = ZRT_PROT_NONE;
     if read {
         flags |= ZRT_PROT_READ;
@@ -433,6 +473,8 @@ pub unsafe fn mem_protect(
     if exec {
         flags |= ZRT_PROT_EXEC;
     }
+    // SAFETY: `ptr` is verified non-null, `len > 0`, and caller guarantees page
+    // alignment and a valid mapped region covering `[ptr, ptr + len)`.
     let rc = unsafe { zrt_mem_protect(ptr, len, flags) };
     if rc == ZRT_OK { Ok(()) } else { Err(rc) }
 }

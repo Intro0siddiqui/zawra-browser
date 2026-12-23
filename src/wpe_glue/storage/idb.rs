@@ -1,3 +1,5 @@
+use crate::wpe_glue::ffi;
+
 use super::{GLOBAL_DB, NS_ERROR_FAILURE, NS_ERROR_INVALID_ARG, NS_ERROR_NOT_FOUND, NS_OK};
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -18,8 +20,16 @@ pub unsafe extern "C" fn Z_IDBStore_Put(
     if key_ptr.is_null() || value_ptr.is_null() {
         return NS_ERROR_INVALID_ARG;
     }
-    let key = unsafe { std::slice::from_raw_parts(key_ptr, key_len) }.to_vec();
-    let value = unsafe { std::slice::from_raw_parts(value_ptr, value_len) }.to_vec();
+    // SAFETY: `key_ptr` is verified non-null and caller guarantees `key_len` readable bytes.
+    let key = match unsafe { ffi::c_bytes(key_ptr, key_len) } {
+        Some(slice) => slice.to_vec(),
+        None => return NS_ERROR_INVALID_ARG,
+    };
+    // SAFETY: `value_ptr` is verified non-null and caller guarantees `value_len` readable bytes.
+    let value = match unsafe { ffi::c_bytes(value_ptr, value_len) } {
+        Some(slice) => slice.to_vec(),
+        None => return NS_ERROR_INVALID_ARG,
+    };
     match db!().binarystore().put(key, value) {
         Ok(_) => NS_OK,
         Err(_) => NS_ERROR_FAILURE,
@@ -43,18 +53,20 @@ pub unsafe extern "C" fn Z_IDBStore_Get(
     if key_ptr.is_null() || out_ptr.is_null() || out_len.is_null() {
         return NS_ERROR_INVALID_ARG;
     }
-    let key = unsafe { std::slice::from_raw_parts(key_ptr, key_len) };
+    // SAFETY: `key_ptr` is verified non-null and caller guarantees `key_len` readable bytes.
+    let key = match unsafe { ffi::c_bytes(key_ptr, key_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     match db!().binarystore().get(key) {
         Err(_) => NS_ERROR_FAILURE,
         Ok(None) => NS_ERROR_NOT_FOUND,
         Ok(Some(value)) => {
-            let mut boxed = value.into_boxed_slice();
-            unsafe {
-                *out_len = boxed.len();
-                *out_ptr = boxed.as_mut_ptr();
+            // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
+            match unsafe { ffi::export_boxed_slice(value, out_ptr, out_len) } {
+                Ok(()) => NS_OK,
+                Err(code) => code,
             }
-            std::mem::forget(boxed);
-            NS_OK
         }
     }
 }
@@ -71,7 +83,11 @@ pub unsafe extern "C" fn Z_IDBStore_Delete(
     if key_ptr.is_null() {
         return NS_ERROR_INVALID_ARG;
     }
-    let key = unsafe { std::slice::from_raw_parts(key_ptr, key_len) };
+    // SAFETY: `key_ptr` is verified non-null and caller guarantees `key_len` readable bytes.
+    let key = match unsafe { ffi::c_bytes(key_ptr, key_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     match db!().binarystore().delete(key) {
         Ok(_) => NS_OK,
         Err(_) => NS_ERROR_FAILURE,
@@ -97,11 +113,16 @@ pub unsafe extern "C" fn Z_IDBStore_ScanPrefix(
     if prefix_ptr.is_null() || out_buf.is_null() || out_buf_len == 0 {
         return NS_ERROR_INVALID_ARG;
     }
-    let prefix = unsafe { std::slice::from_raw_parts(prefix_ptr, prefix_len) };
+    // SAFETY: `prefix_ptr` is verified non-null and caller guarantees `prefix_len` readable bytes.
+    let prefix = match unsafe { ffi::c_bytes(prefix_ptr, prefix_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     match db!().binarystore().scan_prefix(prefix) {
         Err(_) => NS_ERROR_FAILURE,
         Ok(entries) => {
             let mut cursor: usize = 0;
+            // SAFETY: `out_buf` is verified non-null and caller guarantees `out_buf_len` writable bytes.
             let buf = unsafe { std::slice::from_raw_parts_mut(out_buf, out_buf_len) };
             for (key, value) in &entries {
                 let remaining = out_buf_len - cursor;
@@ -144,11 +165,16 @@ pub unsafe extern "C" fn Z_IDBStore_ScanPrefix_Dynamic(
     if prefix_ptr.is_null() || out_ptr.is_null() || out_len.is_null() {
         return NS_ERROR_INVALID_ARG;
     }
+    // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
     unsafe {
         *out_ptr = std::ptr::null_mut();
         *out_len = 0;
     }
-    let prefix = unsafe { std::slice::from_raw_parts(prefix_ptr, prefix_len) };
+    // SAFETY: `prefix_ptr` is verified non-null and caller guarantees `prefix_len` readable bytes.
+    let prefix = match unsafe { ffi::c_bytes(prefix_ptr, prefix_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     match db!().binarystore().scan_prefix(prefix) {
         Err(_) => NS_ERROR_FAILURE,
         Ok(entries) => {
@@ -165,13 +191,11 @@ pub unsafe extern "C" fn Z_IDBStore_ScanPrefix_Dynamic(
                 buf.extend_from_slice(&val_len_32.to_le_bytes());
                 buf.extend_from_slice(value);
             }
-            let mut boxed = buf.into_boxed_slice();
-            unsafe {
-                *out_ptr = boxed.as_mut_ptr();
-                *out_len = boxed.len();
+            // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
+            match unsafe { ffi::export_boxed_slice(buf, out_ptr, out_len) } {
+                Ok(()) => NS_OK,
+                Err(code) => code,
             }
-            std::mem::forget(boxed);
-            NS_OK
         }
     }
 }
@@ -202,6 +226,7 @@ pub unsafe extern "C" fn Z_IDB_ListDatabases(
     if out_ptr.is_null() || out_len.is_null() {
         return NS_ERROR_INVALID_ARG;
     }
+    // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
     unsafe {
         *out_ptr = std::ptr::null_mut();
         *out_len = 0;
@@ -209,8 +234,16 @@ pub unsafe extern "C" fn Z_IDB_ListDatabases(
     if top_origin.is_null() || top_origin_len == 0 || client_origin.is_null() || client_origin_len == 0 {
         return NS_ERROR_INVALID_ARG;
     }
-    let top_slice = unsafe { std::slice::from_raw_parts(top_origin, top_origin_len) };
-    let client_slice = unsafe { std::slice::from_raw_parts(client_origin, client_origin_len) };
+    // SAFETY: `top_origin` is verified non-null and caller guarantees `top_origin_len` readable bytes.
+    let top_slice = match unsafe { ffi::c_bytes(top_origin, top_origin_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
+    // SAFETY: `client_origin` is verified non-null and caller guarantees `client_origin_len` readable bytes.
+    let client_slice = match unsafe { ffi::c_bytes(client_origin, client_origin_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     let base_prefix = b"zawra_idb_registry:";
     let mut prefix = Vec::with_capacity(base_prefix.len() + top_slice.len() + 1 + client_slice.len() + 1);
     prefix.extend_from_slice(base_prefix);
@@ -239,13 +272,11 @@ pub unsafe extern "C" fn Z_IDB_ListDatabases(
             if buf.is_empty() {
                 return NS_OK;
             }
-            let mut boxed = buf.into_boxed_slice();
-            unsafe {
-                *out_ptr = boxed.as_mut_ptr();
-                *out_len = boxed.len();
+            // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
+            match unsafe { ffi::export_boxed_slice(buf, out_ptr, out_len) } {
+                Ok(()) => NS_OK,
+                Err(code) => code,
             }
-            std::mem::forget(boxed);
-            NS_OK
         }
     }
 }

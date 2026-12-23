@@ -120,54 +120,12 @@ fn parentDirectory(path: []const u8) []const u8 {
     return path;
 }
 
-fn spawnXdgOpenDetached(target: []const u8) bool {
-    if (builtin.os.tag != .linux) return false;
-
-    var target_z: [MAX_OPEN_PATH_LEN]u8 = undefined;
-    if (target.len == 0 or target.len >= target_z.len) return false;
-    @memcpy(target_z[0..target.len], target);
-    target_z[target.len] = 0;
-
-    const c_open = struct {
-        extern "c" fn fork() c_int;
-        extern "c" fn open(pathname: [*:0]const u8, flags: c_int) c_int;
-        extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
-        extern "c" fn close(fd: c_int) c_int;
-        extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
-        extern "c" fn _exit(status: c_int) noreturn;
-        extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
+fn openTargetDetached(target: []const u8) bool {
+    if (target.len == 0 or target.len >= MAX_OPEN_PATH_LEN) return false;
+    zrt.process.openUri(target) catch |err| {
+        std.debug.print("[ZAWRA-DOWNLOAD] openTargetDetached failed for '{s}': {s}\n", .{ target, @errorName(err) });
+        return false;
     };
-
-    const O_RDWR: c_int = 2;
-    const O_CLOEXEC: c_int = 0o2000000;
-
-    const pid = c_open.fork();
-    if (pid < 0) return false;
-    if (pid == 0) {
-        // Double-fork so xdg-open runs detached without blocking UI or leaving zombies.
-        const gpid = c_open.fork();
-        if (gpid < 0) c_open._exit(127);
-        if (gpid > 0) c_open._exit(0);
-
-        const devnull = c_open.open("/dev/null", O_RDWR | O_CLOEXEC);
-        if (devnull >= 0) {
-            _ = c_open.dup2(devnull, 0);
-            _ = c_open.dup2(devnull, 1);
-            _ = c_open.dup2(devnull, 2);
-            if (devnull > 2) _ = c_open.close(devnull);
-        }
-
-        const argv = [_:null]?[*:0]const u8{
-            "xdg-open",
-            @ptrCast(&target_z),
-            null,
-        };
-        _ = c_open.execvp("xdg-open", &argv);
-        c_open._exit(127);
-    }
-
-    var status: c_int = 0;
-    _ = c_open.waitpid(pid, &status, 0);
     return true;
 }
 
@@ -176,7 +134,7 @@ pub fn openDownloadFile(path: []const u8) bool {
     if (!isValidOpenPath(path)) return false;
     test_open_download_count += 1;
     if (builtin.is_test) return true;
-    return spawnXdgOpenDetached(path);
+    return openTargetDetached(path);
 }
 
 /// Show a downloaded file's containing directory using `xdg-open` (detached).
@@ -186,7 +144,7 @@ pub fn showDownloadInFolder(path: []const u8) bool {
     const dir = parentDirectory(path);
     test_show_folder_count += 1;
     if (builtin.is_test) return true;
-    return spawnXdgOpenDetached(dir);
+    return openTargetDetached(dir);
 }
 
 pub fn bindSymbols(s: ?*const WpeSymbols) void {
@@ -328,7 +286,9 @@ fn onDownloadDecideDestination(
     const tmp_dir = if (dl_dir == null) zrt.dirs.tempDir(alloc) catch null else null;
     defer if (tmp_dir) |t| alloc.free(t);
     const downloads_dir = dl_dir orelse tmp_dir orelse "/tmp";
-    zrt.fs.createDirAll(downloads_dir) catch {};
+    zrt.fs.createDirAll(downloads_dir) catch |err| {
+        std.debug.print("[ZAWRA-DOWNLOADS] zrt.fs.createDirAll failed for {s}: {}\n", .{ downloads_dir, err });
+    };
     var dir_buf: [512]u8 = undefined;
     const downloads_dir_z = bufPrintZ(&dir_buf, "{s}", .{downloads_dir}) catch return 0;
 

@@ -11,7 +11,9 @@ fn getMonotonicNs() i64 {
 }
 
 pub fn makePath(path: []const u8) void {
-    zrt.fs.createDirAll(path) catch {};
+    zrt.fs.createDirAll(path) catch |err| {
+        std.debug.print("[ZAWRA-PROFILE] zrt.fs.createDirAll failed for {s}: {}\n", .{ path, err });
+    };
 }
 
 pub fn formatTmpFallback(out_buf: []u8, suffix: []const u8, comptime literal_fallback: []const u8) []const u8 {
@@ -189,7 +191,9 @@ pub fn prewarmWebProcessFontconfigCache() void {
     if (webProcessFontconfigCacheIsWarm(fc_dir)) return;
 
     makePath(root);
-    zrt.fs.chmodOwnerOnly(root, true) catch {};
+    zrt.fs.chmodOwnerOnly(root, true) catch |err| {
+        std.debug.print("[ZAWRA-PROFILE] zrt.fs.chmodOwnerOnly failed for {s}: {}\n", .{ root, err });
+    };
 
     const prev_xdg = zrt.env.getNonEmpty(alloc, "XDG_CACHE_HOME") catch null;
     defer if (prev_xdg) |p| alloc.free(p);

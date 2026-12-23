@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const zrt = @import("zrt");
 
 pub var test_clipboard_buf: [2048]u8 = @splat(0);
 pub var test_clipboard_len: usize = 0;
@@ -58,61 +59,6 @@ pub fn sanitizeSingleLinePaste(src: []const u8, out_buf: []u8) []const u8 {
     return out_buf[0..out_len];
 }
 
-const c_linux = struct {
-    extern "c" fn pipe2(fds: *[2]c_int, flags: c_int) c_int;
-    extern "c" fn fork() c_int;
-    extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
-    extern "c" fn close(fd: c_int) c_int;
-    extern "c" fn read(fd: c_int, data: [*]u8, count: usize) isize;
-    extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
-    extern "c" fn _exit(status: c_int) noreturn;
-    extern "c" fn waitpid(pid: c_int, status: *c_int, options: c_int) c_int;
-};
-
-fn readFromCommand(argv: [*:null]const ?[*:0]const u8, out_buf: []u8) ?[]const u8 {
-    if (out_buf.len == 0) return null;
-
-    const O_CLOEXEC: c_int = 0o2000000;
-    var fds: [2]c_int = .{ -1, -1 };
-    if (c_linux.pipe2(&fds, O_CLOEXEC) != 0) return null;
-
-    const pid = c_linux.fork();
-    if (pid < 0) {
-        _ = c_linux.close(fds[0]);
-        _ = c_linux.close(fds[1]);
-        return null;
-    }
-
-    if (pid == 0) {
-        _ = c_linux.dup2(fds[1], 1);
-        _ = c_linux.close(fds[0]);
-        _ = c_linux.close(fds[1]);
-        const cmd = argv[0] orelse c_linux._exit(127);
-        _ = c_linux.execvp(cmd, argv);
-        c_linux._exit(127);
-    }
-
-    _ = c_linux.close(fds[1]);
-
-    var total: usize = 0;
-    while (total < out_buf.len) {
-        const remaining = out_buf.len - total;
-        const n = c_linux.read(fds[0], out_buf[total..].ptr, remaining);
-        if (n <= 0) break;
-        total += @intCast(n);
-    }
-
-    _ = c_linux.close(fds[0]);
-
-    var status: c_int = 0;
-    _ = c_linux.waitpid(pid, &status, 0);
-
-    const exited_ok = (status & 0x7f) == 0 and ((status >> 8) & 0xff) == 0;
-    if (!exited_ok or total == 0) return null;
-
-    return out_buf[0..total];
-}
-
 pub fn readClipboardText(out_buf: []u8) ?[]const u8 {
     if (out_buf.len == 0) return null;
 
@@ -123,16 +69,10 @@ pub fn readClipboardText(out_buf: []u8) ?[]const u8 {
         return out_buf[0..n];
     }
 
-    if (builtin.os.tag == .linux) {
-        const wl_args = [_:null]?[*:0]const u8{ "wl-paste", "--no-newline" };
-        if (readFromCommand(&wl_args, out_buf)) |text| {
-            return text;
-        }
-        const xclip_args = [_:null]?[*:0]const u8{ "xclip", "-o", "-selection", "clipboard" };
-        return readFromCommand(&xclip_args, out_buf);
-    }
-
-    return null;
+    return zrt.clipboard.readText(out_buf) catch |err| {
+        std.debug.print("[ZAWRA-CLIPBOARD] readClipboardText failed: {s}\n", .{@errorName(err)});
+        return null;
+    };
 }
 
 test "sanitizeSingleLinePaste strips controls and collapses newlines/tabs" {

@@ -13,7 +13,9 @@ pub fn installFatalSignalHandler() void {
 
     var path_buf: [512]u8 = undefined;
     const log_path: []const u8 = if (base_dir) |d| blk: {
-        zrt.fs.createDirAll(d) catch {};
+        zrt.fs.createDirAll(d) catch |err| {
+            std.debug.print("[ZAWRA-SHELL] zrt.fs.createDirAll failed for {s}: {}\n", .{ d, err });
+        };
         break :blk std.fmt.bufPrint(&path_buf, "{s}/crash.log", .{d}) catch return;
     } else blk: {
         const tmp_owned = zrt.dirs.tempDir(alloc) catch null;
@@ -22,7 +24,9 @@ pub fn installFatalSignalHandler() void {
         break :blk std.fmt.bufPrint(&path_buf, "{s}/zawra-crash.log", .{tmp_base}) catch "/tmp/zawra-crash.log";
     };
 
-    zrt.signal.installCrashHandler(log_path) catch {};
+    zrt.signal.installCrashHandler(log_path) catch |err| {
+        std.debug.print("[ZAWRA-SHELL] zrt.signal.installCrashHandler failed for {s}: {}\n", .{ log_path, err });
+    };
 }
 
 fn getMonotonicNs() i64 {
@@ -433,7 +437,6 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     wpe.setTlsErrorCallback(&onWpeTlsError);
     wpe.setFullscreenCallback(&onWpeFullscreen);
     _ = wpe.loadUserscriptsFromProfile();
-    _ = wpe.loadAdblockListsFromProfile();
     defer {
         wpe.setFullscreenCallback(null);
         wpe.setTlsErrorCallback(null);
@@ -700,7 +703,9 @@ fn printShellUsage() void {
         \\    --control-socket=<PATH>  Enable non-blocking Unix JSON control socket
         \\
     ;
-    zrt.process.writeStdout(usage) catch {};
+    zrt.process.writeStdout(usage) catch |err| {
+        std.debug.print("[ZAWRA-SHELL] zrt.process.writeStdout failed for usage: {}\n", .{err});
+    };
 }
 
 pub export fn Zawra_UI_PrewarmFontconfigCache() void {

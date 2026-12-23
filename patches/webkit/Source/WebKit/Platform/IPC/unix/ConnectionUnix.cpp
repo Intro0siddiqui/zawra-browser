@@ -39,7 +39,12 @@
 #include <poll.h>
 #include <sched.h>
 #include <sys/socket.h>
+#if OS(LINUX)
 #include <sys/syscall.h>
+#ifndef __NR_pidfd_open
+#define __NR_pidfd_open 434
+#endif
+#endif
 #include <sys/types.h>
 #include <unistd.h>
 #include <vector>
@@ -141,9 +146,18 @@ static gboolean hajrSourceDispatch(GSource* source, GSourceFunc callback, gpoint
     GIOCondition revents = static_cast<GIOCondition>(hajrSource->pollFd.revents);
     hajrSource->pollFd.revents = 0;
     if (revents & G_IO_IN) {
+#if OS(LINUX)
         uint64_t val = 0;
         ssize_t rc = read(hajrSource->pollFd.fd, &val, sizeof(val));
-        (void)rc;
+        if (rc == -1 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            fprintf(stderr, "[ZAWRA] hajrSourceDispatch: read(eventfd=%d) failed: errno=%d (%s)\n", hajrSource->pollFd.fd, errno, safeStrerror(errno).data());
+#else
+        // On non-Linux POSIX (e.g. macOS self-signaling AF_UNIX DGRAM socket), drain 1-byte signal.
+        uint8_t val = 0;
+        ssize_t rc = read(hajrSource->pollFd.fd, &val, sizeof(val));
+        if (rc == -1 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            fprintf(stderr, "[ZAWRA] hajrSourceDispatch: read(signal_fd=%d) failed: errno=%d (%s)\n", hajrSource->pollFd.fd, errno, safeStrerror(errno).data());
+#endif
         if (callback)
             callback(userData);
     }
@@ -161,6 +175,7 @@ static GSourceFuncs s_hajrSourceFuncs = {
 #endif
 
 static const size_t messageMaxSize = 4096;
+static const size_t maxInlineSize = 512 * 1024;
 static const size_t attachmentMaxAmount = 254;
 
 class AttachmentInfo {
@@ -199,18 +214,24 @@ int Connection::socketDescriptor() const
 
 static void unsetHajrEnvironmentVariables()
 {
-    unsetenv("ZAWRA_HAJR_RING1");
-    unsetenv("ZAWRA_HAJR_RING2");
-    unsetenv("ZAWRA_HAJR_SIGNAL1");
-    unsetenv("ZAWRA_HAJR_SIGNAL2");
-    unsetenv("ZAWRA_HAJR_PARENT_PIDFD");
-    unsetenv("ZAWRA_HAJR_FDTRANSFER");
-    unsetenv("ZAWRA_HAJR_INBOUND");
-    unsetenv("ZAWRA_HAJR_OUTBOUND");
-    unsetenv("ZAWRA_HAJR_INBOUND_SIGNAL");
-    unsetenv("ZAWRA_HAJR_OUTBOUND_SIGNAL");
-    unsetenv("ZAWRA_HAJR_FD_TRANSFER");
-    unsetenv("ZAWRA_HAJR_PIDFD");
+    static constexpr const char* const vars[] = {
+        "ZAWRA_HAJR_RING1",
+        "ZAWRA_HAJR_RING2",
+        "ZAWRA_HAJR_SIGNAL1",
+        "ZAWRA_HAJR_SIGNAL2",
+        "ZAWRA_HAJR_PARENT_PIDFD",
+        "ZAWRA_HAJR_FDTRANSFER",
+        "ZAWRA_HAJR_INBOUND",
+        "ZAWRA_HAJR_OUTBOUND",
+        "ZAWRA_HAJR_INBOUND_SIGNAL",
+        "ZAWRA_HAJR_OUTBOUND_SIGNAL",
+        "ZAWRA_HAJR_FD_TRANSFER",
+        "ZAWRA_HAJR_PIDFD",
+    };
+    for (const char* name : vars) {
+        if (unsetenv(name) == -1)
+            fprintf(stderr, "[ZAWRA] unsetHajrEnvironmentVariables: unsetenv(%s) failed: errno=%d (%s)\n", name, errno, safeStrerror(errno).data());
+    }
 }
 
 void Connection::platformInitialize(Identifier&& identifier)
@@ -792,11 +813,15 @@ void Connection::platformOpen()
 #endif
 
         if (!m_isServer && pidfd == -1) {
+#if OS(LINUX)
             int parentPidfd = syscall(__NR_pidfd_open, getppid(), 0);
             if (parentPidfd != -1)
                 pidfd = parentPidfd;
             else
-                fprintf(stderr, "[ZAWRA-ERROR] Failed to dynamically open parent pidfd: errno=%d\n", errno);
+                fprintf(stderr, "[ZAWRA-ERROR] Connection::platformOpen: pidfd_open(ppid=%d) failed: errno=%d (%s)\n", static_cast<int>(getppid()), errno, safeStrerror(errno).data());
+#else
+            fprintf(stderr, "[ZAWRA] Connection::platformOpen: pidfd_open unsupported on non-Linux platform; skipping dynamic parent pidfd\n");
+#endif
         }
         if (pidfd != -1)
             hajr_ipc_set_other_pidfd(pidfd);
@@ -808,41 +833,51 @@ void Connection::platformOpen()
             m_inboundRing = static_cast<C_HardenedRingBuffer*>(Z_Hajr_MapBootstrapRingWithSignal(ring1, sig1));
             m_outboundRing = static_cast<C_HardenedRingBuffer*>(Z_Hajr_MapBootstrapRingWithSignal(ring2, sig2));
         }
+        if (!m_inboundRing || !m_outboundRing) {
+            fprintf(stderr, "[ZAWRA-ERROR] Connection::platformOpen: Z_Hajr_MapBootstrapRingWithSignal failed (isServer=%d inbound=%p outbound=%p ring1=%llu ring2=%llu sig1=%d sig2=%d)\n",
+                m_isServer, (void*)m_inboundRing, (void*)m_outboundRing,
+                (unsigned long long)ring1, (unsigned long long)ring2, sig1, sig2);
+        }
         m_isHajrEnabled = (m_inboundRing && m_outboundRing);
-        LOG(IPC, "[HAJR-CONN] platformOpen: this=%p isServer=%d m_isHajrEnabled=%d inbound=%p outbound=%p inboundSig=%d outboundSig=%d ring1=%llu ring2=%llu sig1=%d sig2=%d pidfd=%d",
+        LOG(IPC, "[HAJR-CONN] platformOpen: this=%p isServer=%d m_isHajrEnabled=%d inbound=%p outbound=%p inboundSig=%d outboundSig=%d maxInlineSize=%zu ring1=%llu ring2=%llu sig1=%d sig2=%d pidfd=%d",
             (void*)this, m_isServer, m_isHajrEnabled,
             (void*)m_inboundRing, (void*)m_outboundRing,
             m_inboundRing ? hajr_ring_get_signal_fd(m_inboundRing) : -1,
             m_outboundRing ? hajr_ring_get_signal_fd(m_outboundRing) : -1,
+            maxInlineSize,
             (unsigned long long)ring1, (unsigned long long)ring2, sig1, sig2, pidfd);
 
 #if USE(GLIB)
         if (m_isHajrEnabled) {
             int hajrFd = hajr_ring_get_signal_fd(m_inboundRing);
-            if (hajrFd != -1) {
+            if (hajrFd == -1)
+                fprintf(stderr, "[ZAWRA-ERROR] Connection::platformOpen: hajr_ring_get_signal_fd(inboundRing) returned -1; cannot attach GLib poll source\n");
+            else {
                 int flags = fcntl(hajrFd, F_GETFL, 0);
-                if (flags >= 0)
-                    fcntl(hajrFd, F_SETFL, flags | O_NONBLOCK);
-            }
-            m_hajrSignalSource = g_source_new(&s_hajrSourceFuncs, sizeof(HajrSource));
-            auto* hajrSource = reinterpret_cast<HajrSource*>(m_hajrSignalSource);
-            hajrSource->pollFd.fd = hajrFd;
-            hajrSource->pollFd.events = static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR);
-            hajrSource->pollFd.revents = 0;
-            g_source_add_poll(m_hajrSignalSource, &hajrSource->pollFd);
-            this->ref();
-            g_source_set_callback(m_hajrSignalSource, [](gpointer data) -> gboolean {
-                auto* connection = static_cast<Connection*>(data);
-                connection->readyReadHandler();
-                return G_SOURCE_CONTINUE;
-            }, this, [](gpointer data) {
-                static_cast<Connection*>(data)->deref();
-            });
+                if (flags == -1)
+                    fprintf(stderr, "[ZAWRA] Connection::platformOpen: fcntl(hajrFd=%d, F_GETFL) failed: errno=%d (%s)\n", hajrFd, errno, safeStrerror(errno).data());
+                else if (fcntl(hajrFd, F_SETFL, flags | O_NONBLOCK) == -1)
+                    fprintf(stderr, "[ZAWRA] Connection::platformOpen: fcntl(hajrFd=%d, F_SETFL, O_NONBLOCK) failed: errno=%d (%s)\n", hajrFd, errno, safeStrerror(errno).data());
+                m_hajrSignalSource = g_source_new(&s_hajrSourceFuncs, sizeof(HajrSource));
+                auto* hajrSource = reinterpret_cast<HajrSource*>(m_hajrSignalSource);
+                hajrSource->pollFd.fd = hajrFd;
+                hajrSource->pollFd.events = static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR);
+                hajrSource->pollFd.revents = 0;
+                g_source_add_poll(m_hajrSignalSource, &hajrSource->pollFd);
+                this->ref();
+                g_source_set_callback(m_hajrSignalSource, [](gpointer data) -> gboolean {
+                    auto* connection = static_cast<Connection*>(data);
+                    connection->readyReadHandler();
+                    return G_SOURCE_CONTINUE;
+                }, this, [](gpointer data) {
+                    static_cast<Connection*>(data)->deref();
+                });
 #if USE(GLIB_EVENT_LOOP)
-            g_source_attach(m_hajrSignalSource, m_connectionQueue->runLoop().mainContext());
+                g_source_attach(m_hajrSignalSource, m_connectionQueue->runLoop().mainContext());
 #else
-            g_source_attach(m_hajrSignalSource, nullptr);
+                g_source_attach(m_hajrSignalSource, nullptr);
 #endif
+            }
         }
 #endif
     }
@@ -955,7 +990,9 @@ bool Connection::sendOutputMessage(UnixMessage&& outputMessage)
             writeRes = hajr_ipc_send_with_ool(m_outboundRing, m_fdTransferFd, payload.span().data(), payload.size());
             if (writeRes != 0)
                 break;
-            hajr_ring_signal(m_outboundRing);
+            int32_t sigRes = hajr_ring_signal(m_outboundRing);
+            if (sigRes != 1)
+                fprintf(stderr, "[ZAWRA] sendOutputMessage: hajr_ring_signal failed (rc=%d, attempt=%d)\n", sigRes, attempt);
             if (attempt < 10)
                 sched_yield();
             else
@@ -1018,7 +1055,9 @@ bool Connection::sendOutputMessage(UnixMessage&& outputMessage)
             }
         }
 
-        hajr_ring_signal(m_outboundRing);
+        int32_t sigRes = hajr_ring_signal(m_outboundRing);
+        if (sigRes != 1)
+            fprintf(stderr, "[ZAWRA] sendOutputMessage: hajr_ring_signal (post-send) failed (rc=%d)\n", sigRes);
         return true;
     }
 
@@ -1100,7 +1139,8 @@ bool Connection::sendOutputMessage(UnixMessage&& outputMessage)
             pollfd.fd = socketDescriptor();
             pollfd.events = POLLOUT;
             pollfd.revents = 0;
-            poll(&pollfd, 1, -1);
+            if (poll(&pollfd, 1, -1) == -1 && errno != EINTR)
+                WTFLogAlways("Error polling IPC socket %d for write: %s", socketDescriptor(), safeStrerror(errno).data());
             continue;
         }
 

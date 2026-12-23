@@ -66,7 +66,9 @@ pub fn appendCrashLog(process_name: []const u8, reason: []const u8) void {
 
     var log_path_buf: [512]u8 = undefined;
     const log_path: []const u8 = if (base_dir) |d| blk: {
-        zrt.fs.createDirAll(d) catch {};
+        zrt.fs.createDirAll(d) catch |err| {
+            std.debug.print("[ZAWRA-CRASH] zrt.fs.createDirAll failed for {s}: {}\n", .{ d, err });
+        };
         break :blk std.fmt.bufPrint(&log_path_buf, "{s}/crash.log", .{d}) catch return;
     } else profile_cache.formatTmpFallback(&log_path_buf, "zawra-crash.log", "/tmp/zawra-crash.log");
 
@@ -75,7 +77,9 @@ pub fn appendCrashLog(process_name: []const u8, reason: []const u8) void {
         process_name, reason,
     }) catch return;
 
-    zrt.fs.appendFile(log_path, line) catch {};
+    zrt.fs.appendFile(log_path, line) catch |err| {
+        std.debug.print("[ZAWRA-CRASH] zrt.fs.appendFile failed for {s}: {}\n", .{ log_path, err });
+    };
 }
 
 pub fn onWebProcessTerminated(

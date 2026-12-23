@@ -43,7 +43,204 @@
 #include <wtf/SystemTracing.h>
 #endif
 
+#if defined(ZAWRA_USE_ZRUNTIME_LOOP)
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <wtf/HashMap.h>
+#include <wtf/NeverDestroyed.h>
+#include <wtf/Vector.h>
+#include <z_runtime.h>
+#endif
+
 namespace WTF {
+
+#if defined(ZAWRA_USE_ZRUNTIME_LOOP)
+namespace {
+
+constexpr const char kZrtLogTag[] = "WTF::RunLoopGLib";
+
+void zrtLog(uint32_t level, const char* msg)
+{
+    if (!msg)
+        return;
+    zrt_log_write(level, kZrtLogTag, sizeof(kZrtLogTag) - 1, msg, std::strlen(msg));
+    if (level >= ZRT_LOG_WARN)
+        LOG_ERROR("%s: %s", kZrtLogTag, msg);
+}
+
+uint32_t pollEventsToZrMask(gushort events)
+{
+    uint32_t mask = 0;
+    if (events & G_IO_IN)
+        mask |= ZR_EVENT_READABLE;
+    if (events & G_IO_OUT)
+        mask |= ZR_EVENT_WRITABLE;
+    return mask;
+}
+
+gushort zrMaskToPollRevents(uint32_t events, gushort requested)
+{
+    gushort revents = 0;
+    if ((events & ZR_EVENT_READABLE) && (requested & G_IO_IN))
+        revents |= G_IO_IN;
+    if ((events & ZR_EVENT_WRITABLE) && (requested & G_IO_OUT))
+        revents |= G_IO_OUT;
+    if (events & ZR_EVENT_ERROR)
+        revents |= G_IO_ERR;
+    if (events & ZR_EVENT_HANGUP)
+        revents |= G_IO_HUP;
+    return revents;
+}
+
+gint64 zrtMonotonicTimeUs()
+{
+    uint64_t ns = zr_clock_now_ns();
+    if (ns == 0)
+        zrtLog(ZRT_LOG_WARN, "zr_clock_now_ns() returned 0; monotonic clock may be unavailable");
+    return static_cast<gint64>(ns / 1000ULL);
+}
+
+struct ZrtRunLoopState {
+    ZrLoop* loop { nullptr };
+    uint64_t nextToken { 1 };
+    HashMap<int, uint64_t> fdTokens;
+    HashMap<int, uint32_t> fdMasks;
+
+    ZrtRunLoopState()
+        : loop(zr_loop_create())
+    {
+        if (!loop)
+            zrtLog(ZRT_LOG_ERROR, "zr_loop_create() returned nullptr; falling back to GLib poll");
+    }
+
+    ~ZrtRunLoopState()
+    {
+        if (loop) {
+            zr_loop_destroy(loop);
+            loop = nullptr;
+        }
+    }
+
+    uint64_t allocateToken()
+    {
+        uint64_t token = nextToken++;
+        if (token == 0 || token == std::numeric_limits<uint64_t>::max()) {
+            nextToken = 2;
+            token = 1;
+        }
+        return token;
+    }
+
+    bool syncPollFDs(const GPollFD* pollFDs, gint numFDs)
+    {
+        if (!loop)
+            return false;
+
+        HashMap<int, uint32_t> desiredFDs;
+        for (gint i = 0; i < numFDs; ++i) {
+            int fd = pollFDs[i].fd;
+            if (fd < 0)
+                continue;
+            uint32_t mask = pollEventsToZrMask(pollFDs[i].events);
+            auto addResult = desiredFDs.add(fd, mask);
+            if (!addResult.isNewEntry)
+                addResult.iterator->value |= mask;
+        }
+
+        Vector<int> staleFDs;
+        for (const auto& entry : fdTokens) {
+            if (!desiredFDs.contains(entry.key))
+                staleFDs.append(entry.key);
+        }
+        for (int staleFd : staleFDs) {
+            if (!zr_loop_remove_fd(loop, staleFd)) {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf), "zr_loop_remove_fd(fd=%d) returned false", staleFd);
+                zrtLog(ZRT_LOG_WARN, buf);
+            }
+            fdTokens.remove(staleFd);
+            fdMasks.remove(staleFd);
+        }
+
+        for (const auto& entry : desiredFDs) {
+            int fd = entry.key;
+            uint32_t mask = entry.value;
+            auto existingToken = fdTokens.find(fd);
+            if (existingToken != fdTokens.end()) {
+                auto existingMask = fdMasks.find(fd);
+                if (existingMask == fdMasks.end() || existingMask->value != mask) {
+                    if (!zr_loop_mod_fd(loop, fd, existingToken->value, mask)) {
+                        char buf[192];
+                        std::snprintf(buf, sizeof(buf), "zr_loop_mod_fd(fd=%d, token=%llu, mask=0x%x) returned false",
+                            fd, static_cast<unsigned long long>(existingToken->value), mask);
+                        zrtLog(ZRT_LOG_ERROR, buf);
+                        return false;
+                    }
+                    fdMasks.set(fd, mask);
+                }
+            } else {
+                uint64_t token = allocateToken();
+                if (!zr_loop_add_fd(loop, fd, token, mask)) {
+                    char buf[192];
+                    std::snprintf(buf, sizeof(buf), "zr_loop_add_fd(fd=%d, token=%llu, mask=0x%x) returned false",
+                        fd, static_cast<unsigned long long>(token), mask);
+                    zrtLog(ZRT_LOG_ERROR, buf);
+                    return false;
+                }
+                fdTokens.set(fd, token);
+                fdMasks.set(fd, mask);
+            }
+        }
+
+        return true;
+    }
+};
+
+Lock& zrtStateLock()
+{
+    static Lock lock;
+    return lock;
+}
+
+HashMap<const RunLoop*, std::unique_ptr<ZrtRunLoopState>>& zrtLoopStates()
+{
+    static NeverDestroyed<HashMap<const RunLoop*, std::unique_ptr<ZrtRunLoopState>>> states;
+    return states;
+}
+
+ZrtRunLoopState* createZrtStateForLoop(const RunLoop* runLoop)
+{
+    Locker locker { zrtStateLock() };
+    auto state = std::make_unique<ZrtRunLoopState>();
+    auto* rawState = state.get();
+    zrtLoopStates().set(runLoop, std::move(state));
+    return rawState;
+}
+
+void destroyZrtStateForLoop(const RunLoop* runLoop)
+{
+    Locker locker { zrtStateLock() };
+    zrtLoopStates().remove(runLoop);
+}
+
+ZrtRunLoopState* zrtStateForLoop(const RunLoop* runLoop)
+{
+    Locker locker { zrtStateLock() };
+    return zrtLoopStates().get(runLoop);
+}
+
+ZrLoop* zrtLoopHandleFor(const RunLoop* runLoop)
+{
+    Locker locker { zrtStateLock() };
+    auto* state = zrtLoopStates().get(runLoop);
+    return state ? state->loop : nullptr;
+}
+
+} // anonymous namespace
+#endif // defined(ZAWRA_USE_ZRUNTIME_LOOP)
 
 typedef struct {
     GSource source;
@@ -52,7 +249,23 @@ typedef struct {
     int timerFd;
     struct itimerspec timerFdSpec;
 #endif
+#if defined(ZAWRA_USE_ZRUNTIME_LOOP)
+    uint64_t zrtTimerId;
+#endif
 } RunLoopSource;
+
+#if defined(ZAWRA_USE_ZRUNTIME_LOOP)
+static void onZrtTimerFired(uint64_t timerId, void* userdata)
+{
+    auto* source = static_cast<GSource*>(userdata);
+    if (!source || g_source_is_destroyed(source))
+        return;
+    auto& runLoopSource = *reinterpret_cast<RunLoopSource*>(source);
+    if (runLoopSource.zrtTimerId == timerId)
+        runLoopSource.zrtTimerId = 0;
+    g_source_set_ready_time(source, 0);
+}
+#endif
 
 GSourceFuncs RunLoop::s_runLoopSourceFunctions = {
     // prepare
@@ -146,6 +359,10 @@ RunLoop::RunLoop()
 #if HAVE(TIMERFD)
     runLoopSource.timerFd = -1;
 #endif
+#if defined(ZAWRA_USE_ZRUNTIME_LOOP)
+    runLoopSource.zrtTimerId = 0;
+    createZrtStateForLoop(this);
+#endif
     g_source_set_priority(m_source.get(), RunLoopSourcePriority::RunLoopDispatcher);
     g_source_set_name(m_source.get(), "[WebKit] RunLoop work");
     g_source_set_can_recurse(m_source.get(), TRUE);
@@ -153,12 +370,16 @@ RunLoop::RunLoop()
         static_cast<RunLoop*>(userData)->performWork();
         return G_SOURCE_CONTINUE;
     }, this, nullptr);
-    g_source_attach(m_source.get(), m_mainContext.get());
+    if (!g_source_attach(m_source.get(), m_mainContext.get()))
+        LOG_ERROR("RunLoop::RunLoop() - g_source_attach() failed for RunLoop work source");
 }
 
 RunLoop::~RunLoop()
 {
     g_source_destroy(m_source.get());
+#if defined(ZAWRA_USE_ZRUNTIME_LOOP)
+    destroyZrtStateForLoop(this);
+#endif
     m_shouldStop = true;
 }
 
@@ -180,10 +401,45 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
     notifyActivity(Activity::BeforeWaiting);
 
     if (numFDs || timeoutInMilliseconds) {
+#if defined(ZAWRA_USE_ZRUNTIME_LOOP)
+        bool polledWithZrt = false;
+        if (auto* zrtState = zrtStateForLoop(this); zrtState && zrtState->loop) {
+            for (gint i = 0; i < numFDs; ++i)
+                m_pollFDs[i].revents = 0;
+
+            if (zrtState->syncPollFDs(m_pollFDs.mutableSpan().data(), numFDs)) {
+                Vector<ZrReadyEvent> readyEvents;
+                readyEvents.resize(std::max<size_t>(static_cast<size_t>(std::max<gint>(numFDs, 0)), 16));
+                int32_t readyCount = zr_loop_poll(zrtState->loop, readyEvents.mutableSpan().data(), readyEvents.size(), timeoutInMilliseconds);
+                if (readyCount < 0) {
+                    char buf[192];
+                    std::snprintf(buf, sizeof(buf), "zr_loop_poll(numFDs=%d, timeoutMs=%d) failed with rc=%d; falling back to GLib poll",
+                        numFDs, timeoutInMilliseconds, readyCount);
+                    zrtLog(ZRT_LOG_ERROR, buf);
+                } else {
+                    for (int32_t r = 0; r < readyCount; ++r) {
+                        const auto& ev = readyEvents[r];
+                        for (gint i = 0; i < numFDs; ++i) {
+                            if (m_pollFDs[i].fd == ev.fd)
+                                m_pollFDs[i].revents |= zrMaskToPollRevents(ev.events, m_pollFDs[i].events);
+                        }
+                    }
+                    polledWithZrt = true;
+                }
+            }
+        }
+        if (!polledWithZrt) {
+            auto* pollFunction = g_main_context_get_poll_func(m_mainContext.get());
+            auto result = (*pollFunction)(m_pollFDs.mutableSpan().data(), numFDs, timeoutInMilliseconds);
+            if (result < 0 && errno != EINTR)
+                LOG_ERROR("RunLoop::runGLibMainLoopIteration() - GLib fallback polling failed. Error message: %s", safeStrerror(errno).data());
+        }
+#else
         auto* pollFunction = g_main_context_get_poll_func(m_mainContext.get());
         auto result = (*pollFunction)(m_pollFDs.mutableSpan().data(), numFDs, timeoutInMilliseconds);
         if (result < 0 && errno != EINTR)
             LOG_ERROR("RunLoop::runGLibMainLoopIteration() - polling failed, ignoring. Error message: %s", safeStrerror(errno).data());
+#endif
     }
     notifyActivity(Activity::AfterWaiting);
 
@@ -226,6 +482,12 @@ void RunLoop::stop()
 void RunLoop::wakeUp()
 {
     g_source_set_ready_time(m_source.get(), 0);
+#if defined(ZAWRA_USE_ZRUNTIME_LOOP)
+    if (ZrLoop* loop = zrtLoopHandleFor(this)) {
+        if (!zr_loop_wake(loop))
+            zrtLog(ZRT_LOG_ERROR, "zr_loop_wake() returned false during RunLoop::wakeUp()");
+    }
+#endif
 }
 
 RunLoop::CycleResult RunLoop::cycle(RunLoopMode)
@@ -305,7 +567,7 @@ void RunLoop::notifyEvent(RunLoop::Event event, const char* name)
 }
 
 RunLoop::TimerBase::TimerBase(Ref<RunLoop>&& runLoop, ASCIILiteral description)
-    : m_runLoop(WTF::move(runLoop))
+    : m_runLoop(std::move(runLoop))
     , m_description(description)
     , m_source(adoptGRef(g_source_new(&RunLoop::s_runLoopSourceFunctions, sizeof(RunLoopSource))))
 {
@@ -313,6 +575,9 @@ RunLoop::TimerBase::TimerBase(Ref<RunLoop>&& runLoop, ASCIILiteral description)
     runLoopSource.runLoop = m_runLoop.ptr();
 #if HAVE(TIMERFD)
     runLoopSource.timerFd = -1;
+#endif
+#if defined(ZAWRA_USE_ZRUNTIME_LOOP)
+    runLoopSource.zrtTimerId = 0;
 #endif
 
     g_source_set_priority(m_source.get(), RunLoopSourcePriority::RunLoopTimer);
@@ -330,7 +595,8 @@ RunLoop::TimerBase::TimerBase(Ref<RunLoop>&& runLoop, ASCIILiteral description)
             return G_SOURCE_REMOVE;
         return G_SOURCE_CONTINUE;
     }, this, nullptr);
-    g_source_attach(m_source.get(), m_runLoop->m_mainContext.get());
+    if (!g_source_attach(m_source.get(), m_runLoop->m_mainContext.get()))
+        LOG_ERROR("RunLoop::TimerBase::TimerBase() - g_source_attach() failed for timer '%s'", m_description.characters());
 }
 
 RunLoop::TimerBase::~TimerBase()
@@ -342,6 +608,20 @@ RunLoop::TimerBase::~TimerBase()
     // schedule work onto another run loop.)
     if (isActive())
         releaseAssertIsCurrent(m_runLoop);
+#if defined(ZAWRA_USE_ZRUNTIME_LOOP)
+    auto& runLoopSource = *reinterpret_cast<RunLoopSource*>(m_source.get());
+    if (runLoopSource.zrtTimerId) {
+        if (ZrLoop* loop = zrtLoopHandleFor(m_runLoop.ptr())) {
+            if (!zr_loop_cancel_timer(loop, runLoopSource.zrtTimerId)) {
+                char buf[192];
+                std::snprintf(buf, sizeof(buf), "zr_loop_cancel_timer(id=%llu) returned false in ~TimerBase('%s')",
+                    static_cast<unsigned long long>(runLoopSource.zrtTimerId), m_description.characters());
+                zrtLog(ZRT_LOG_WARN, buf);
+            }
+        }
+        runLoopSource.zrtTimerId = 0;
+    }
+#endif
     g_source_destroy(m_source.get());
 }
 
@@ -352,6 +632,51 @@ void RunLoop::TimerBase::setPriority(int priority)
 
 void RunLoop::TimerBase::updateReadyTime()
 {
+#if defined(ZAWRA_USE_ZRUNTIME_LOOP)
+    auto& runLoopSource = *reinterpret_cast<RunLoopSource*>(m_source.get());
+    const bool onLoopThread = m_runLoop->isCurrent();
+    ZrLoop* zrtLoop = zrtLoopHandleFor(m_runLoop.ptr());
+
+    if (onLoopThread && zrtLoop && runLoopSource.zrtTimerId) {
+        if (!zr_loop_cancel_timer(zrtLoop, runLoopSource.zrtTimerId)) {
+            char buf[192];
+            std::snprintf(buf, sizeof(buf), "zr_loop_cancel_timer(id=%llu) returned false in updateReadyTime('%s')",
+                static_cast<unsigned long long>(runLoopSource.zrtTimerId), m_description.characters());
+            zrtLog(ZRT_LOG_WARN, buf);
+        }
+        runLoopSource.zrtTimerId = 0;
+    }
+
+    if (!m_interval) {
+        g_source_set_ready_time(m_source.get(), 0);
+        if (zrtLoop && !zr_loop_wake(zrtLoop))
+            zrtLog(ZRT_LOG_ERROR, "zr_loop_wake() returned false for immediate timer in updateReadyTime()");
+        return;
+    }
+
+    gint64 currentTime = zrtMonotonicTimeUs();
+    gint64 intervalUs = m_interval.microsecondsAs<gint64>();
+    gint64 targetTime = currentTime + std::min<gint64>(G_MAXINT64 - currentTime, intervalUs);
+    ASSERT(targetTime >= currentTime);
+    g_source_set_ready_time(m_source.get(), targetTime);
+
+    if (zrtLoop) {
+        if (onLoopThread) {
+            uint64_t delayNs = intervalUs > 0 ? static_cast<uint64_t>(intervalUs) * 1000ULL : 0ULL;
+            uint64_t timerId = zr_loop_add_timer(zrtLoop, delayNs, 0, onZrtTimerFired, m_source.get());
+            if (!timerId) {
+                char buf[192];
+                std::snprintf(buf, sizeof(buf), "zr_loop_add_timer(delayNs=%llu) returned 0 for timer '%s'",
+                    static_cast<unsigned long long>(delayNs), m_description.characters());
+                zrtLog(ZRT_LOG_ERROR, buf);
+            } else {
+                runLoopSource.zrtTimerId = timerId;
+            }
+        } else if (!zr_loop_wake(zrtLoop)) {
+            zrtLog(ZRT_LOG_ERROR, "zr_loop_wake() returned false for cross-thread timer in updateReadyTime()");
+        }
+    }
+#else
     if (!m_interval) {
         g_source_set_ready_time(m_source.get(), 0);
         return;
@@ -361,11 +686,12 @@ void RunLoop::TimerBase::updateReadyTime()
     gint64 targetTime = currentTime + std::min<gint64>(G_MAXINT64 - currentTime, m_interval.microsecondsAs<gint64>());
     ASSERT(targetTime >= currentTime);
     g_source_set_ready_time(m_source.get(), targetTime);
+#endif
 }
 
 void RunLoop::TimerBase::start(Seconds interval, bool repeat)
 {
-#if HAVE(TIMERFD)
+#if HAVE(TIMERFD) && !defined(ZAWRA_USE_ZRUNTIME_LOOP)
     // Create the timerfd here so that it's created as late as possible. Some
     // timers are created but may never be triggered.
     auto& runLoopSource = *reinterpret_cast<RunLoopSource*>(m_source.get());
@@ -387,6 +713,20 @@ void RunLoop::TimerBase::stop()
 {
     if (isActive())
         releaseAssertIsCurrent(m_runLoop);
+#if defined(ZAWRA_USE_ZRUNTIME_LOOP)
+    auto& runLoopSource = *reinterpret_cast<RunLoopSource*>(m_source.get());
+    if (runLoopSource.zrtTimerId) {
+        if (ZrLoop* loop = zrtLoopHandleFor(m_runLoop.ptr())) {
+            if (!zr_loop_cancel_timer(loop, runLoopSource.zrtTimerId)) {
+                char buf[192];
+                std::snprintf(buf, sizeof(buf), "zr_loop_cancel_timer(id=%llu) returned false in stop('%s')",
+                    static_cast<unsigned long long>(runLoopSource.zrtTimerId), m_description.characters());
+                zrtLog(ZRT_LOG_WARN, buf);
+            }
+        }
+        runLoopSource.zrtTimerId = 0;
+    }
+#endif
     g_source_set_ready_time(m_source.get(), -1);
     m_interval = { };
     m_isRepeating = false;
@@ -400,8 +740,13 @@ bool RunLoop::TimerBase::isActive() const
 Seconds RunLoop::TimerBase::secondsUntilFire() const
 {
     gint64 time = g_source_get_ready_time(m_source.get());
-    if (time != -1)
+    if (time != -1) {
+#if defined(ZAWRA_USE_ZRUNTIME_LOOP)
+        return std::max<Seconds>(Seconds::fromMicroseconds(time - zrtMonotonicTimeUs()), 0_s);
+#else
         return std::max<Seconds>(Seconds::fromMicroseconds(time - g_get_monotonic_time()), 0_s);
+#endif
+    }
     return 0_s;
 }
 

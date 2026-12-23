@@ -180,12 +180,15 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_blackbox_tests.step);
 
+    const session_tests_mod = b.createModule(.{
+        .root_source_file = b.path("state/session.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    session_tests_mod.addImport("zrt", zrt_mod);
+    session_tests_mod.link_libc = true;
     const session_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("state/session.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
+        .root_module = session_tests_mod,
     });
     const run_session_tests = b.addRunArtifact(session_tests);
 
@@ -225,23 +228,17 @@ pub fn build(b: *std.Build) void {
     });
     const run_print_view_tests = b.addRunArtifact(print_view_tests);
 
+    const clipboard_tests_mod = b.createModule(.{
+        .root_source_file = b.path("state/clipboard.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    clipboard_tests_mod.addImport("zrt", zrt_mod);
+    clipboard_tests_mod.link_libc = true;
     const clipboard_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("state/clipboard.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
+        .root_module = clipboard_tests_mod,
     });
     const run_clipboard_tests = b.addRunArtifact(clipboard_tests);
-
-    const adblock_bridge_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("wpe/adblock_bridge.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_adblock_bridge_tests = b.addRunArtifact(adblock_bridge_tests);
 
     const test_headless_step = b.step("test-headless", "Run headless UI unit & blackbox tests without Wayland/Vulkan/shaders");
     test_headless_step.dependOn(&run_state_tests.step);
@@ -255,5 +252,4 @@ pub fn build(b: *std.Build) void {
     test_headless_step.dependOn(&run_userscripts_tests.step);
     test_headless_step.dependOn(&run_print_view_tests.step);
     test_headless_step.dependOn(&run_clipboard_tests.step);
-    test_headless_step.dependOn(&run_adblock_bridge_tests.step);
 }

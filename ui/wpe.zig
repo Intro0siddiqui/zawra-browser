@@ -25,7 +25,6 @@ pub const context_menu = @import("wpe/context_menu.zig");
 pub const permissions = @import("wpe/permissions.zig");
 pub const userscripts = @import("wpe/userscripts.zig");
 pub const print_view = @import("wpe/print_view.zig");
-pub const adblock_bridge = @import("wpe/adblock_bridge.zig");
 
 // Keep in sync with MAX_URL_LEN in state.zig (shared URL capacity).
 const MAX_URL_LEN: usize = 16384;
@@ -688,35 +687,6 @@ pub fn loadUserscriptsFromProfile() usize {
     return 0;
 }
 
-pub fn loadAdblockListsFromProfile() adblock_bridge.LoadSummary {
-    const alloc = std.heap.c_allocator;
-    var path_buf: [512]u8 = undefined;
-    const dir_path: []const u8 = blk: {
-        if (zrt.env.get(alloc, "ZAWRA_PROFILE_DIR") catch null) |pdir| {
-            defer alloc.free(pdir);
-            if (pdir.len > 0) {
-                break :blk std.fmt.bufPrint(&path_buf, "{s}/adblock", .{pdir}) catch return .{};
-            }
-        }
-        if (zrt.env.get(alloc, "HOME") catch null) |home| {
-            defer alloc.free(home);
-            if (home.len > 0) {
-                break :blk std.fmt.bufPrint(&path_buf, "{s}/.zawra/adblock", .{home}) catch return .{};
-            }
-        }
-        return .{};
-    };
-    const summary = adblock_bridge.loadFilterListsFromDir(std.heap.c_allocator, dir_path);
-    if (summary.files_loaded > 0) {
-        std.debug.print("[ZAWRA-WPE] Loaded {d} adblock rule(s) from {d} list(s) in {s}\n", .{
-            summary.rules_loaded,
-            summary.files_loaded,
-            dir_path,
-        });
-    }
-    return summary;
-}
-
 fn dupeZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
     const buf = try allocator.allocSentinel(u8, s.len, 0);
     if (s.len > 0) @memcpy(buf[0..s.len], s);
@@ -893,12 +863,16 @@ fn recordHistoryTimed(url: [*:0]const u8, title: [*:0]const u8) void {
 
 fn detachSurfaceBuffer(surface_ptr: ?*anyopaque) void {
     if (is_headless_mode) return;
-    wayland_bridge.detachChildSurface(surface_ptr);
+    if (comptime builtin.os.tag == .linux) {
+        wayland_bridge.detachChildSurface(surface_ptr);
+    }
 }
 
 fn applyEmptyInputRegionForSurface(surface_ptr: ?*anyopaque) void {
     if (is_headless_mode) return;
-    wayland_bridge.setChildSurfacePassthroughInput(wl_compositor_handle, surface_ptr);
+    if (comptime builtin.os.tag == .linux) {
+        wayland_bridge.setChildSurfacePassthroughInput(wl_compositor_handle, surface_ptr);
+    }
 }
 
 fn showTabView(tv: *TabWebView) void {
@@ -910,9 +884,15 @@ fn showTabView(tv: *TabWebView) void {
 
     if (!is_headless_mode) {
         if (tv.toplevel) |top| {
-            if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| f(top, tv.last_x, tv.last_y);
+            if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| {
+                f(top, tv.last_x, tv.last_y);
+            } else if (!builtin.is_test) {
+                std.debug.print("[ZAWRA-WPE] showTabView: missing symbol wpe_toplevel_wayland_set_subsurface_position\n", .{});
+            }
         }
-        wayland_bridge.showChildSurface(tv.subsurface, parent_surface_handle, tv.last_x, tv.last_y);
+        if (comptime builtin.os.tag == .linux) {
+            wayland_bridge.showChildSurface(tv.subsurface, parent_surface_handle, tv.last_x, tv.last_y);
+        }
 
         applyEmptyInputRegionForSurface(tv.child_surface);
     }
@@ -933,17 +913,33 @@ fn showTabView(tv: *TabWebView) void {
             else
                 @intCast(@min(clamped_w + 1, max_dim));
             if (tv.toplevel) |top| {
-                if (syms.wpe_toplevel_resize) |resize_top| resize_top(top, nudge_w, final_h);
+                if (syms.wpe_toplevel_resize) |resize_top| {
+                    resize_top(top, nudge_w, final_h);
+                } else if (!builtin.is_test) {
+                    std.debug.print("[ZAWRA-WPE] showTabView: missing symbol wpe_toplevel_resize\n", .{});
+                }
             }
             if (tv.wpe_view) |view| {
-                if (syms.wpe_view_resized) |resized_view| resized_view(view, nudge_w, final_h);
+                if (syms.wpe_view_resized) |resized_view| {
+                    resized_view(view, nudge_w, final_h);
+                } else if (!builtin.is_test) {
+                    std.debug.print("[ZAWRA-WPE] showTabView: missing symbol wpe_view_resized\n", .{});
+                }
             }
         }
         if (tv.toplevel) |top| {
-            if (syms.wpe_toplevel_resize) |resize_top| resize_top(top, final_w, final_h);
+            if (syms.wpe_toplevel_resize) |resize_top| {
+                resize_top(top, final_w, final_h);
+            } else if (!builtin.is_test) {
+                std.debug.print("[ZAWRA-WPE] showTabView: missing symbol wpe_toplevel_resize\n", .{});
+            }
         }
         if (tv.wpe_view) |view| {
-            if (syms.wpe_view_resized) |resized_view| resized_view(view, final_w, final_h);
+            if (syms.wpe_view_resized) |resized_view| {
+                resized_view(view, final_w, final_h);
+            } else if (!builtin.is_test) {
+                std.debug.print("[ZAWRA-WPE] showTabView: missing symbol wpe_view_resized\n", .{});
+            }
         }
     }
 
@@ -965,7 +961,9 @@ fn hideTabView(tv: *TabWebView) void {
         }
     }
     if (!is_headless_mode) {
-        wayland_bridge.hideChildSurface(tv.subsurface, parent_surface_handle);
+        if (comptime builtin.os.tag == .linux) {
+            wayland_bridge.hideChildSurface(tv.subsurface, parent_surface_handle);
+        }
     }
     tv.visible = false;
 }
@@ -1650,16 +1648,30 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, vp_x: i32, vp_y: i32, vp_w
 
     if (tab_toplevel) |top| {
         if (!is_headless_mode) {
-            if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| f(top, vp_x, vp_y);
+            if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| {
+                f(top, vp_x, vp_y);
+            } else if (!builtin.is_test) {
+                std.debug.print("[ZAWRA-WPE] createTabWebView: missing symbol wpe_toplevel_wayland_set_subsurface_position\n", .{});
+            }
         }
-        if (syms.wpe_toplevel_resize) |f| f(top, @intCast(@min(safe_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(safe_h, @as(u32, std.math.maxInt(c_int)))));
+        if (syms.wpe_toplevel_resize) |f| {
+            f(top, @intCast(@min(safe_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(safe_h, @as(u32, std.math.maxInt(c_int)))));
+        } else if (!builtin.is_test) {
+            std.debug.print("[ZAWRA-WPE] createTabWebView: missing symbol wpe_toplevel_resize\n", .{});
+        }
     }
     if (is_headless_mode) {
         if (tab_wpe_view) |v| {
-            if (syms.wpe_view_resized) |resized_view| resized_view(v, @intCast(@min(safe_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(safe_h, @as(u32, std.math.maxInt(c_int)))));
+            if (syms.wpe_view_resized) |resized_view| {
+                resized_view(v, @intCast(@min(safe_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(safe_h, @as(u32, std.math.maxInt(c_int)))));
+            } else if (!builtin.is_test) {
+                std.debug.print("[ZAWRA-WPE] createTabWebView: missing symbol wpe_view_resized\n", .{});
+            }
         }
     } else {
-        wayland_bridge.setChildSurfaceDesync(tab_subsurface);
+        if (comptime builtin.os.tag == .linux) {
+            wayland_bridge.setChildSurfaceDesync(tab_subsurface);
+        }
         applyEmptyInputRegionForSurface(tab_child_surface);
     }
 
@@ -1786,16 +1798,28 @@ pub fn setActiveTab(tab_id: u32, show_subsurface: bool, vp_x: i32, vp_y: i32, vp
         if (tv.toplevel) |top| {
             if (tv.last_x != vp_x or tv.last_y != vp_y) {
                 if (!is_headless_mode) {
-                    if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| f(top, vp_x, vp_y);
+                    if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| {
+                        f(top, vp_x, vp_y);
+                    } else if (!builtin.is_test) {
+                        std.debug.print("[ZAWRA-WPE] setActiveTab: missing symbol wpe_toplevel_wayland_set_subsurface_position\n", .{});
+                    }
                 }
                 tv.last_x = vp_x;
                 tv.last_y = vp_y;
             }
             if (tv.last_w != target_w or tv.last_h != target_h) {
-                if (syms.wpe_toplevel_resize) |f| f(top, @intCast(@min(target_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(target_h, @as(u32, std.math.maxInt(c_int)))));
+                if (syms.wpe_toplevel_resize) |f| {
+                    f(top, @intCast(@min(target_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(target_h, @as(u32, std.math.maxInt(c_int)))));
+                } else if (!builtin.is_test) {
+                    std.debug.print("[ZAWRA-WPE] setActiveTab: missing symbol wpe_toplevel_resize\n", .{});
+                }
                 if (is_headless_mode) {
                     if (tv.wpe_view) |v| {
-                        if (syms.wpe_view_resized) |resized_view| resized_view(v, @intCast(@min(target_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(target_h, @as(u32, std.math.maxInt(c_int)))));
+                        if (syms.wpe_view_resized) |resized_view| {
+                            resized_view(v, @intCast(@min(target_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(target_h, @as(u32, std.math.maxInt(c_int)))));
+                        } else if (!builtin.is_test) {
+                            std.debug.print("[ZAWRA-WPE] setActiveTab: missing symbol wpe_view_resized\n", .{});
+                        }
                     }
                 } else {
                     applyEmptyInputRegionForSurface(tv.child_surface);
@@ -1808,7 +1832,11 @@ pub fn setActiveTab(tab_id: u32, show_subsurface: bool, vp_x: i32, vp_y: i32, vp
             tv.last_y = vp_y;
             if (tv.last_w != target_w or tv.last_h != target_h) {
                 if (tv.wpe_view) |v| {
-                    if (syms.wpe_view_resized) |resized_view| resized_view(v, @intCast(@min(target_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(target_h, @as(u32, std.math.maxInt(c_int)))));
+                    if (syms.wpe_view_resized) |resized_view| {
+                        resized_view(v, @intCast(@min(target_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(target_h, @as(u32, std.math.maxInt(c_int)))));
+                    } else if (!builtin.is_test) {
+                        std.debug.print("[ZAWRA-WPE] setActiveTab: missing symbol wpe_view_resized\n", .{});
+                    }
                 }
                 tv.last_w = target_w;
                 tv.last_h = target_h;
@@ -2198,57 +2226,12 @@ pub fn copyTextToClipboard(text: []const u8) bool {
     test_last_clipboard_len = n;
 
     if (builtin.is_test) return true;
-    if (builtin.os.tag != .linux) return false;
 
-    const c_clip = struct {
-        extern "c" fn pipe2(fds: *[2]c_int, flags: c_int) c_int;
-        extern "c" fn fork() c_int;
-        extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
-        extern "c" fn close(fd: c_int) c_int;
-        extern "c" fn write(fd: c_int, data: [*]const u8, count: usize) isize;
-        extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
-        extern "c" fn _exit(status: c_int) noreturn;
-        extern "c" fn waitpid(pid: c_int, status: ?*c_int, options: c_int) c_int;
-    };
-
-    const O_CLOEXEC: c_int = 0o2000000;
-    var fds: [2]c_int = .{ -1, -1 };
-    if (c_clip.pipe2(&fds, O_CLOEXEC) != 0) return false;
-
-    const pid = c_clip.fork();
-    if (pid < 0) {
-        _ = c_clip.close(fds[0]);
-        _ = c_clip.close(fds[1]);
+    zrt.clipboard.writeText(text) catch |err| {
+        std.debug.print("[ZAWRA-WPE] copyTextToClipboard failed ({d} bytes): {s}\n", .{ text.len, @errorName(err) });
         return false;
-    }
-    if (pid == 0) {
-        // Double-fork so wl-copy can stay resident serving Wayland paste requests without becoming a zombie.
-        const gpid = c_clip.fork();
-        if (gpid < 0) c_clip._exit(127);
-        if (gpid > 0) c_clip._exit(0);
-
-        _ = c_clip.close(fds[1]);
-        _ = c_clip.dup2(fds[0], 0);
-        _ = c_clip.close(fds[0]);
-
-        const wl_argv = [_:null]?[*:0]const u8{ "wl-copy", null };
-        _ = c_clip.execvp("wl-copy", &wl_argv);
-        const xclip_argv = [_:null]?[*:0]const u8{ "xclip", "-selection", "clipboard", null };
-        _ = c_clip.execvp("xclip", &xclip_argv);
-        c_clip._exit(127);
-    }
-
-    _ = c_clip.close(fds[0]);
-    var written: usize = 0;
-    while (written < text.len) {
-        const rc = c_clip.write(fds[1], text.ptr + written, text.len - written);
-        if (rc <= 0) break;
-        written += @intCast(rc);
-    }
-    _ = c_clip.close(fds[1]);
-    var status: c_int = 0;
-    _ = c_clip.waitpid(pid, &status, 0);
-    return written == text.len;
+    };
+    return true;
 }
 
 pub fn openInspector() void {
@@ -2399,11 +2382,15 @@ pub fn resize(width: u32, height: u32) void {
     if (tv.toplevel) |top| {
         if (syms.wpe_toplevel_resize) |f| {
             f(top, @intCast(@min(safe_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(safe_h, @as(u32, std.math.maxInt(c_int)))));
+        } else if (!builtin.is_test) {
+            std.debug.print("[ZAWRA-WPE] resize: missing symbol wpe_toplevel_resize\n", .{});
         }
     }
     if (tv.wpe_view) |v| {
         if (syms.wpe_view_resized) |resized_view| {
             resized_view(v, @intCast(@min(safe_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(safe_h, @as(u32, std.math.maxInt(c_int)))));
+        } else if (!builtin.is_test) {
+            std.debug.print("[ZAWRA-WPE] resize: missing symbol wpe_view_resized\n", .{});
         }
     }
     tv.last_w = safe_w;
@@ -2431,6 +2418,8 @@ pub fn setSubsurfacePosition(x: i32, y: i32) void {
     const top = tv.toplevel orelse return;
     if (syms.wpe_toplevel_wayland_set_subsurface_position) |f| {
         f(top, x, y);
+    } else if (!builtin.is_test) {
+        std.debug.print("[ZAWRA-WPE] setSubsurfacePosition: missing symbol wpe_toplevel_wayland_set_subsurface_position\n", .{});
     }
 }
 

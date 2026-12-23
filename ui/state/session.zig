@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const zrt = @import("zrt");
 
 /// Maximum URL length stored in session and closed-tab fixed buffers.
 pub const MAX_URL_LEN: usize = 2048;
@@ -493,31 +494,17 @@ pub fn isExternalProtocol(uri: []const u8) bool {
     return false;
 }
 
-/// Safely dispatch an allowlisted external URI via `fork`/`execvp("xdg-open", ...)`.
+/// Safely dispatch an allowlisted external URI via `z-runtime`'s cross-platform `process.openUri`.
 /// Always returns `false` during unit tests.
 pub fn openExternalUri(uri: []const u8) bool {
     if (builtin.is_test) return false;
     if (!isExternalProtocol(uri)) return false;
+    if (uri.len >= MAX_URL_LEN) return false;
 
-    var uri_z: [MAX_URL_LEN:0]u8 = undefined;
-    if (uri.len >= uri_z.len) return false;
-    @memcpy(uri_z[0..uri.len], uri);
-    uri_z[uri.len] = 0;
-
-    const pid = std.c.fork();
-    if (pid < 0) return false;
-    if (pid == 0) {
-        const C = struct {
-            extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
-        };
-        const argv = [_:null]?[*:0]const u8{
-            "xdg-open",
-            @ptrCast(&uri_z),
-            null,
-        };
-        _ = C.execvp("xdg-open", &argv);
-        std.c._exit(127);
-    }
+    zrt.process.openUri(uri) catch |err| {
+        std.debug.print("[ZAWRA-SESSION] openExternalUri failed for '{s}': {s}\n", .{ uri, @errorName(err) });
+        return false;
+    };
     return true;
 }
 

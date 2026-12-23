@@ -5,6 +5,7 @@
 //! or environment variable `ZAWRA_CONTROL_SOCKET` is set. Off by default.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zrt = @import("zrt");
 
 const c = std.c;
@@ -66,19 +67,25 @@ pub const ControlSocket = struct {
         self.path_len = path.len;
 
         // Only unlink an existing path if lstat confirms it is a Unix domain socket.
-        var stx: std.os.linux.Statx = std.mem.zeroes(std.os.linux.Statx);
-        const st_rc = std.os.linux.statx(
-            std.os.linux.AT.FDCWD,
-            &self.path_buf,
-            std.os.linux.AT.SYMLINK_NOFOLLOW,
-            .{ .TYPE = true },
-            &stx,
-        );
-        if (std.os.linux.errno(st_rc) == .SUCCESS) {
-            if ((stx.mode & std.os.linux.S.IFMT) != std.os.linux.S.IFSOCK) {
-                return error.PathExistsNotSocket;
+        if (zrt.fs.statPath(path)) |st| {
+            if (builtin.os.tag == .linux) {
+                if ((st.mode & std.os.linux.S.IFMT) != std.os.linux.S.IFSOCK) {
+                    return error.PathExistsNotSocket;
+                }
+            } else {
+                if (st.is_regular or st.is_dir or st.is_symlink) {
+                    return error.PathExistsNotSocket;
+                }
             }
-            _ = c.unlink(&self.path_buf);
+            if (c.unlink(&self.path_buf) != 0) {
+                std.debug.print("[ZAWRA-CTRL] unlink failed for existing socket {s}\n", .{path});
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => {
+                std.debug.print("[ZAWRA-CTRL] zrt.fs.statPath failed for {s}: {}\n", .{ path, err });
+                return err;
+            },
         }
 
         const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
@@ -436,20 +443,44 @@ fn writeAllNonBlocking(fd: c.fd_t, data: []const u8) bool {
     var retries: usize = 0;
     while (written < data.len) {
         const rem = data[written..];
-        const rc = std.os.linux.sendto(fd, rem.ptr, rem.len, std.os.linux.MSG.NOSIGNAL, null, 0);
-        const err = std.os.linux.errno(rc);
-        if (err == .SUCCESS) {
-            if (rc == 0) return false;
-            written += rc;
-            retries = 0;
-        } else if (err == .INTR) {
-            continue;
-        } else if (err == .AGAIN and retries < 8) {
-            retries += 1;
-            zrt.time.sleepNs(250_000);
-            continue;
+        if (comptime builtin.os.tag == .linux) {
+            const rc = std.os.linux.sendto(fd, rem.ptr, rem.len, std.os.linux.MSG.NOSIGNAL, null, 0);
+            const err = std.os.linux.errno(rc);
+            if (err == .SUCCESS) {
+                if (rc == 0) return false;
+                written += rc;
+                retries = 0;
+            } else if (err == .INTR) {
+                continue;
+            } else if (err == .AGAIN and retries < 8) {
+                retries += 1;
+                zrt.time.sleepNs(250_000);
+                continue;
+            } else {
+                std.debug.print("[ZAWRA-CTRL] writeAllNonBlocking sendto failed on fd {d}: {}\n", .{ fd, err });
+                return false;
+            }
         } else {
-            return false;
+            const flags: u32 = if (@hasDecl(c.MSG, "NOSIGNAL")) c.MSG.NOSIGNAL else 0;
+            const rc = c.send(fd, rem.ptr, rem.len, flags);
+            if (rc > 0) {
+                written += @intCast(rc);
+                retries = 0;
+            } else if (rc == 0) {
+                return false;
+            } else {
+                const err = c.errno(rc);
+                if (err == .INTR) {
+                    continue;
+                } else if (err == .AGAIN and retries < 8) {
+                    retries += 1;
+                    zrt.time.sleepNs(250_000);
+                    continue;
+                } else {
+                    std.debug.print("[ZAWRA-CTRL] writeAllNonBlocking send failed on fd {d}: {}\n", .{ fd, err });
+                    return false;
+                }
+            }
         }
     }
     return true;
@@ -1020,10 +1051,8 @@ test "ControlSocket enforces 0600 mode, refuses non-socket unlink, and recovers 
     var ctrl = try ControlSocket.init(sock_path);
     defer ctrl.deinit();
 
-    var stx: std.os.linux.Statx = std.mem.zeroes(std.os.linux.Statx);
-    const st_rc = std.os.linux.statx(std.os.linux.AT.FDCWD, &ctrl.path_buf, std.os.linux.AT.SYMLINK_NOFOLLOW, .{ .MODE = true }, &stx);
-    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(st_rc));
-    try std.testing.expectEqual(@as(u16, 0o600), stx.mode & 0o777);
+    const st = try zrt.fs.statPath(sock_path);
+    try std.testing.expectEqual(@as(u32, 0o600), st.mode & 0o777);
 
     var shell = MockShell{ .allocator = std.testing.allocator };
     defer shell.tabs.deinit(std.testing.allocator);

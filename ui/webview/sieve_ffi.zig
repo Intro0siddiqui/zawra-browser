@@ -10,7 +10,7 @@ const zrt = @import("zrt");
 const symbols = @import("symbols.zig");
 const WpeSymbols = symbols.WpeSymbols;
 
-// Keep in sync with MAX_URL_LEN in state.zig / wpe.zig.
+// Keep in sync with MAX_URL_LEN in state.zig / webview.zig.
 const MAX_URL_LEN: usize = 16384;
 
 pub const WebKitCookieInserterFn = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, [*:0]const u8, i64, c_int, c_int) callconv(.c) void;

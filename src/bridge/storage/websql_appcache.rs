@@ -2,7 +2,7 @@ use std::ffi::c_char;
 
 use browserdb::LocalStoreEntry;
 
-use crate::wpe_glue::ffi;
+use crate::bridge::ffi;
 
 use super::{
     decode_base64, encode_base64_into, GLOBAL_DB, NS_ERROR_FAILURE, NS_ERROR_INVALID_ARG,

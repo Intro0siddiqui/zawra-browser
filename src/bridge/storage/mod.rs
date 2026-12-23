@@ -22,7 +22,7 @@ use std::sync::OnceLock;
 
 use browserdb::{BrowserDB, LocalStoreEntry};
 
-use crate::wpe_glue::ffi;
+use crate::bridge::ffi;
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // Global BrowserDB singleton

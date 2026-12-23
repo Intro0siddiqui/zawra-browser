@@ -155,7 +155,7 @@ pub unsafe extern "C" fn Z_JS_CreateCacheBuffer(
     url_hash_hi: u64,
     url_hash_lo: u64,
 ) -> *mut JSObject {
-    use crate::wpe_glue::storage::Z_Cache_Get;
+    use crate::bridge::storage::Z_Cache_Get;
     use std::ptr::null_mut;
 
     if cx.is_null() { return null_mut(); }

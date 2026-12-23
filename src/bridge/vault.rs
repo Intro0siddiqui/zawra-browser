@@ -44,7 +44,7 @@ use std::sync::{Mutex, OnceLock};
 use browserdb::{Vault, VaultError};
 use ring::rand::{SecureRandom, SystemRandom};
 
-use crate::wpe_glue::ffi::c_bytes;
+use crate::bridge::ffi::c_bytes;
 
 const HTTP_AUTH_NAMESPACE: &str = "http_auth";
 const MASTER_KEY_FILENAME: &str = ".master.key";

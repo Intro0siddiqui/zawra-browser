@@ -1,6 +1,6 @@
 //! Independent black-box, specification-driven test suite for Zawra UI state and WPE portal helpers.
 //!
-//! Derived strictly from behavioral invariants and public API contracts of `ui/state.zig` and `ui/wpe.zig`.
+//! Derived strictly from behavioral invariants and public API contracts of `ui/state.zig` and `ui/webview.zig`.
 
 const std = @import("std");
 const testing = std.testing;
@@ -544,7 +544,7 @@ test "blackbox: normaliseSearchOrUrl routes plain queries and source filenames t
 }
 
 // ============================================================================
-// 6. XDG Portal Helpers (ui/wpe.zig)
+// 6. XDG Portal Helpers (ui/webview.zig)
 // ============================================================================
 
 test "blackbox: sanitizeDbusUniqueName converts D-Bus unique names and edge inputs" {

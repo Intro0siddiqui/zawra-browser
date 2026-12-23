@@ -2,7 +2,7 @@ use std::ffi::{c_char, CStr};
 
 use browserdb::BookmarkEntry;
 
-use crate::wpe_glue::ffi;
+use crate::bridge::ffi;
 
 use super::{
     strip_url_userinfo, GLOBAL_DB, NS_ERROR_FAILURE, NS_ERROR_INVALID_ARG, NS_OK,
@@ -279,7 +279,7 @@ pub unsafe extern "C" fn Zawra_Bookmark_List(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wpe_glue::storage::{Z_Free_Buffer, Z_Storage_Init};
+    use crate::bridge::storage::{Z_Free_Buffer, Z_Storage_Init};
     use std::ffi::CString;
 
     #[test]

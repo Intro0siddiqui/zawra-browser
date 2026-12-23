@@ -26,7 +26,7 @@ pub struct ImportedCookie {
     pub is_http_only: bool,
 }
 
-/// Callback registered by `ui/wpe.zig` to insert a cookie into
+/// Callback registered by `ui/webview.zig` to insert a cookie into
 /// `WebKitCookieManager` via `webkit_cookie_manager_add_cookie`.
 pub type WebKitCookieInserterFn = extern "C" fn(
     name: *const c_char,

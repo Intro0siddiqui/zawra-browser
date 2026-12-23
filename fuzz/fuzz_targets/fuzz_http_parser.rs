@@ -1,6 +1,6 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use zawra_browser::wpe_glue::streaming::parse_http_head;
+use zawra_browser::bridge::streaming::parse_http_head;
 
 /// Fuzz the HTTP/1.1 response header parser.
 ///

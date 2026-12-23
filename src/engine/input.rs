@@ -2,8 +2,8 @@
 //!
 //! Pure safe-Rust (`std`-only, zero external crates) normalization layer for
 //! keyboard, pointer, and scroll events. Preserves every Linux evdev-to-XKB
-//! mapping from `ui/wpe/keymap.zig` and coordinate/scroll semantics from
-//! `ui/wpe/input.zig`.
+//! mapping from `ui/webview/keymap.zig` and coordinate/scroll semantics from
+//! `ui/webview/input.zig`.
 //!
 //! All business logic is 100% safe Rust. `unsafe` is strictly confined to
 //! thin C-ABI entry points (`Z_Input_*`) for null-pointer checks and writes.
@@ -110,7 +110,7 @@ impl ZawraModifierFlags {
         self.contains(Self::NUM_LOCK)
     }
 
-    /// Converts legacy Zig shell modifier bit layout (`ui/wpe/input.zig`):
+    /// Converts legacy Zig shell modifier bit layout (`ui/webview/input.zig`):
     /// bit 0 = Shift, bit 1 = Alt, bit 2 = Control.
     #[inline]
     pub const fn from_ui_modifiers(raw: u32) -> Self {
@@ -127,7 +127,7 @@ impl ZawraModifierFlags {
         Self { bits }
     }
 
-    /// Converts to WPE modifier bit layout (`ui/wpe/input.zig`):
+    /// Converts to WPE modifier bit layout (`ui/webview/input.zig`):
     /// bit 0 = Control, bit 1 = Shift, bit 2 = Alt.
     #[inline]
     pub const fn to_wpe_modifiers(self) -> u32 {
@@ -193,7 +193,7 @@ pub enum ZawraPointerButton {
 
 impl ZawraPointerButton {
     /// Maps a raw WPE or Linux evdev button code into a neutral button enum.
-    /// Matches `ui/wpe/input.zig` behavior where `button == 0` on Down/Up
+    /// Matches `ui/webview/input.zig` behavior where `button == 0` on Down/Up
     /// defaults to primary button (`1`).
     pub const fn from_raw(raw: u32, default_primary: bool) -> Self {
         match raw {
@@ -253,7 +253,7 @@ pub struct ZawraScrollEvent {
 pub struct ZawraNormalizedKey {
     /// X11/XKB keysym expected by WPEPlatform keyboard events.
     pub keysym: u32,
-    /// X11/Wayland hardware keycode (`evdev + 8`, matching `ui/wpe/input.zig`).
+    /// X11/Wayland hardware keycode (`evdev + 8`, matching `ui/webview/input.zig`).
     pub hardware_keycode: u32,
     /// Unicode scalar value (`0` when the key is non-printable).
     pub unicode_scalar: u32,
@@ -555,7 +555,7 @@ fn update_held_modifier(
 }
 
 /// Converts a Wayland `wl_fixed_t` (24.8 signed fixed-point) axis value into
-/// a WPE scroll delta (negated per `ui/wpe/input.zig`).
+/// a WPE scroll delta (negated per `ui/webview/input.zig`).
 #[inline]
 pub fn wl_fixed_to_scroll_delta(fixed_bits: u32) -> f64 {
     let signed = fixed_bits as i32;
@@ -613,7 +613,7 @@ pub fn scale_scroll_event(
 }
 
 /// Translates a Linux evdev keycode (plus active `shift` modifier) to an
-/// X11/XKB keysym, preserving every mapping in `ui/wpe/keymap.zig`.
+/// X11/XKB keysym, preserving every mapping in `ui/webview/keymap.zig`.
 pub const fn evdev_to_keysym(key: u32, shift: bool) -> u32 {
     evdev_to_keysym_with_locks(key, shift, false)
 }

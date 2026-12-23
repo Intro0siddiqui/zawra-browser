@@ -1,5 +1,5 @@
 const std = @import("std");
-const wpe = @import("../wpe.zig");
+const wpe = @import("../webview.zig");
 const types = @import("types.zig");
 const url_nav = @import("url_nav.zig");
 

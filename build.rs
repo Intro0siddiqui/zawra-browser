@@ -3,11 +3,8 @@
 //! Responsibilities:
 //!  1. Link `libz_runtime.a` from `dependencies/z-runtime` (building it into
 //!     `OUT_DIR` via `zig` if `Z_RUNTIME_LIB_DIR` / `zig-out/lib` is absent).
-//!  2. Detect a precompiled `libWPEBackend-fdo.so` / `libwebkit2gtk-4.0.so` in well-known locations.
-//!  3. Emit `cargo:rustc-link-*` directives if found.
-//!  4. If NOT found, emit a warning but allow the crate to compile in
-//!     "headless / network-stack only" mode so CI can still build and test
-//!     the glue layer without a full WPE install.
+//!  2. Link `hajr_ffi`, `zawra-ui`, and `z-graphics` libraries when present.
+//!  3. Link platform system libraries (`dl`, `user32`, `vulkan`, `wayland-client`, `m`).
 
 use std::env;
 use std::fs;
@@ -166,9 +163,6 @@ fn ensure_z_runtime(manifest_dir: &Path) -> Option<PathBuf> {
 }
 
 fn main() {
-    // Declare known custom cfg flags to rustc check-cfg
-    println!("cargo:rustc-check-cfg=cfg(wpe_available)");
-
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
 
     // ── Re-run only when relevant files change ──────────────────────────────
@@ -182,13 +176,10 @@ fn main() {
     if zrt_src.exists() {
         emit_rerun_for_zig_sources(&zrt_src);
     }
-    println!("cargo:rerun-if-env-changed=WPE_PATH");
-    println!("cargo:rerun-if-env-changed=WEBKIT_PATH");
     println!("cargo:rerun-if-env-changed=Z_RUNTIME_LIB_DIR");
     println!("cargo:rerun-if-env-changed=ZIG");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let is_macos = target_os == "macos";
     let is_windows = target_os == "windows";
 
     // ── Link z-runtime static library ───────────────────────────────────────
@@ -197,76 +188,6 @@ fn main() {
         println!("cargo:rustc-link-lib=static:-bundle=z_runtime");
     } else {
         println!("cargo:warning=libz_runtime.a not found; set Z_RUNTIME_LIB_DIR or install zig.");
-    }
-
-    // ── Search locations (precedence: env var → common install paths) ────────
-    let search_dirs: Vec<PathBuf> = {
-        let mut dirs = Vec::new();
-
-        // 1. Explicit environment overrides
-        if let Ok(p) = env::var("WEBKIT_PATH") {
-            dirs.push(PathBuf::from(p));
-        }
-        if let Ok(p) = env::var("WPE_PATH") {
-            dirs.push(PathBuf::from(p).join("lib"));
-        }
-
-        // 2. Common distro locations
-        if is_macos {
-            dirs.push(PathBuf::from("/opt/homebrew/lib"));
-            dirs.push(PathBuf::from("/usr/local/lib"));
-        } else if !is_windows {
-            dirs.push(PathBuf::from("/usr/lib"));
-            dirs.push(PathBuf::from("/usr/lib/wpe-webkit-1.0"));
-            dirs.push(PathBuf::from("/usr/lib64/wpe-webkit-1.0"));
-            dirs.push(PathBuf::from("/usr/lib/x86_64-linux-gnu"));
-            dirs.push(PathBuf::from("/usr/local/lib"));
-        }
-
-        dirs
-    };
-
-    // ── Locate libWPE (or WebKitWPE) ──────────────────────────────────────────
-    let wpe_info = search_dirs.iter().find_map(|dir| {
-        let ext = if is_macos {
-            "dylib"
-        } else if is_windows {
-            "dll"
-        } else {
-            "so"
-        };
-        let candidate = dir.join(format!("libWPEBackend-fdo.{}", ext));
-        if candidate.exists() {
-            return Some((dir.clone(), "WPEBackend-fdo"));
-        }
-        let candidate_alt = dir.join(format!("libWPEBackend-fdo-1.0.{}", ext));
-        if candidate_alt.exists() {
-            return Some((dir.clone(), "WPEBackend-fdo-1.0"));
-        }
-        if is_macos {
-            let candidate_so = dir.join("libWPEBackend-fdo.so");
-            if candidate_so.exists() {
-                return Some((dir.clone(), "WPEBackend-fdo"));
-            }
-        }
-        None
-    });
-
-    match wpe_info {
-        Some((wpe_dir, lib_name)) => {
-            println!("cargo:warning=Found WPE backend at {} (linking {})", wpe_dir.display(), lib_name);
-
-            // Link against WPE shared objects
-            println!("cargo:rustc-link-search=native={}", wpe_dir.display());
-            println!("cargo:rustc-link-lib=dylib={}", lib_name);
-        }
-        None => {
-            // No WPE found — emit a prominent warning but don't fail.
-            // The glue layer, networking, and storage all compile independently.
-            println!("cargo:warning=WPE backend not found. Building in headless mode.");
-            println!("cargo:warning=Set WEBKIT_PATH or WPE_PATH to enable WPE linking.");
-            println!("cargo:warning=Example: WPE_PATH=/usr/lib/wpe-webkit-1.0 cargo build");
-        }
     }
 
     // ── Link hajr sandbox library ────────────────────────────────────────────

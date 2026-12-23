@@ -1,5 +1,5 @@
 const std = @import("std");
-pub const wpe = @import("wpe.zig");
+pub const wpe = @import("webview.zig");
 pub const storage_ffi = @import("state/storage_ffi.zig");
 pub const layout_mod = @import("state/layout.zig");
 pub const input_mod = @import("state/input.zig");
@@ -934,7 +934,7 @@ pub const ShellState = struct {
     }
 
     /// Emit the pending internal-navigation [PERF-NAV] line (same format as
-    /// ui/wpe.zig onLoadChanged) once, when the shell has shown the page.
+    /// ui/webview.zig onLoadChanged) once, when the shell has shown the page.
     /// Called every frame by the shell loop; no-op when nothing is pending
     /// or the active tab no longer shows the pending internal URL.
     pub fn flushPendingInternalNavPerf(self: *ShellState) void {

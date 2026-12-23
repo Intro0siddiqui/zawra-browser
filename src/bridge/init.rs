@@ -13,8 +13,8 @@
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
 
-use crate::wpe_glue::networking::{init_net_engine, shutdown_net_engine};
-use crate::wpe_glue::storage::{Z_Storage_Flush, Z_Storage_Init};
+use crate::bridge::networking::{init_net_engine, shutdown_net_engine};
+use crate::bridge::storage::{Z_Storage_Flush, Z_Storage_Init};
 
 const NS_OK: i32 = 0;
 const NS_ERROR_FAILURE: i32 = -2147467259i32;

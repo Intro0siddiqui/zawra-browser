@@ -6,7 +6,7 @@
 // ── HTTP header parser tests ──────────────────────────────────────────────────
 #[cfg(test)]
 mod streaming_tests {
-    use zawra_browser::wpe_glue::streaming::parse_http_head;
+    use zawra_browser::bridge::streaming::parse_http_head;
 
     const HTTP_200: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nContent-Type: text/html\r\n\r\nHello, World!";
     const HTTP_301: &[u8] = b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://new.example.com/\r\n\r\n";
@@ -42,7 +42,7 @@ mod storage_tests {
     use std::os::raw::c_char;
     use std::fs;
     use std::path::Path;
-    use zawra_browser::wpe_glue::storage::{
+    use zawra_browser::bridge::storage::{
         Z_Storage_Init,
         Z_Cookie_Put,
         Z_Cookie_Get,
@@ -116,7 +116,7 @@ mod storage_tests {
 mod networking_modernization_tests {
     use std::ffi::CString;
     use std::ptr::null_mut;
-    use zawra_browser::wpe_glue::networking::{
+    use zawra_browser::bridge::networking::{
         build_http_request, parse_content_type_header,
         Z_Net_CreateChannel, Z_Net_IsPending,
         Z_Net_SetRequestMethod, Z_Net_SetRequestHeader, Z_Net_SetRequestBody,
@@ -226,8 +226,8 @@ mod lifecycle_tests {
     use std::ffi::CString;
     use std::fs;
     use std::path::Path;
-    use zawra_browser::wpe_glue::init::Z_Shutdown_Subsystems;
-    use zawra_browser::wpe_glue::storage::{Z_Storage_Flush, Z_Storage_Init};
+    use zawra_browser::bridge::init::Z_Shutdown_Subsystems;
+    use zawra_browser::bridge::storage::{Z_Storage_Flush, Z_Storage_Init};
 
     #[test]
     fn test_storage_flush_and_subsystems_shutdown() {

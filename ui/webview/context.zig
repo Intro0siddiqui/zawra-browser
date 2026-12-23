@@ -1,6 +1,6 @@
 //! Zawra Browser — Shared WPE Runtime Context & TabWebView Helpers
 //!
-//! Defines the shared `State` struct and `TabWebView` slot owned by `ui/wpe.zig`
+//! Defines the shared `State` struct and `TabWebView` slot owned by `ui/webview.zig`
 //! and passed into `wpe/input.zig`, `wpe/actions.zig`, and `wpe/signals.zig` to
 //! avoid circular imports while keeping a single source of truth for runtime state.
 

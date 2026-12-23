@@ -1,4 +1,4 @@
-//! Audited C-ABI helper primitives for `wpe_glue`.
+//! Audited C-ABI helper primitives for `bridge`.
 //!
 //! Centralizes pointer validation, bounded string/byte reads, bounds-checked
 //! output buffer writes, and heap buffer export/reclaim so callers across
@@ -6,14 +6,14 @@
 //! ad-hoc raw pointer operations and unbounded `CStr::from_ptr` reads.
 //!
 //! This module is intentionally `std`-only so it can be unit-tested standalone
-//! with `rustc --edition=2024 --test src/wpe_glue/ffi.rs`.
+//! with `rustc --edition=2024 --test src/bridge/ffi.rs`.
 
 use std::ffi::{CStr, c_char};
 use std::ptr;
 use std::slice;
 
 /// Error code returned for null pointers, out-of-bounds lengths, or invalid
-/// UTF-8 (matches `NS_ERROR_INVALID_ARG` in `wpe_glue::storage`).
+/// UTF-8 (matches `NS_ERROR_INVALID_ARG` in `bridge::storage`).
 pub const FFI_ERR_INVALID_ARG: i32 = -2147024809i32;
 
 /// Convert a NUL-terminated C string pointer into a borrowed UTF-8 `&str`.

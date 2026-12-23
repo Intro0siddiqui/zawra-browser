@@ -32,7 +32,7 @@ unsafe fn init_early_process_env(
     profile: &str,
     import_cookies: Option<&str>,
 ) -> Option<std::path::PathBuf> {
-    use zawra_browser::wpe_glue::{init, launcher};
+    use zawra_browser::bridge::{init, launcher};
 
     // SAFETY: Caller guarantees the process is strictly single-threaded at this point.
     unsafe {
@@ -159,7 +159,7 @@ fn main() {
         hajr_trace_set_process_kind(1); // 1 = UIProcess
     }
 
-    use zawra_browser::wpe_glue::launcher;
+    use zawra_browser::bridge::launcher;
 
     eprintln!("╔══════════════════════════════════════╗");
     eprintln!("║       Zawra Browser — Starting       ║");
@@ -203,6 +203,6 @@ fn main() {
     let exit_code = unsafe { Zawra_UI_Run(c_args.len() as std::ffi::c_int, c_args.as_ptr()) };
     eprintln!("[zawra] UI Shell exited with code {}", exit_code);
 
-    zawra_browser::wpe_glue::init::Z_Shutdown_Subsystems();
+    zawra_browser::bridge::init::Z_Shutdown_Subsystems();
     std::process::exit(exit_code);
 }

@@ -3,30 +3,30 @@
 //! Owns WPE WebKit lifecycle on Thread 1:
 //! - Loads libWPEWebKit-2.0.so via zrt.dynlib.Library
 //! - Directly drives the Wayland subsurface lifecycle
-//! - Delegates input, page actions, and GLib/WebKit signals to `ui/wpe/` submodules
+//! - Delegates input, page actions, and GLib/WebKit signals to `ui/webview/` submodules
 //! - Directly pumps GLib event iteration on Thread 1
 
 const std = @import("std");
 const builtin = @import("builtin");
 const zrt = @import("zrt");
-const wayland_bridge = @import("wpe/wayland_bridge.zig");
-const symbols = @import("wpe/symbols.zig");
-const portal = @import("wpe/portal.zig");
-const pdf_scheme = @import("wpe/pdf_scheme.zig");
-const keymap = @import("wpe/keymap.zig");
-const favicon = @import("wpe/favicon.zig");
-const profile_cache = @import("wpe/profile_cache.zig");
-const downloads = @import("wpe/downloads.zig");
-pub const sieve_ffi = @import("wpe/sieve_ffi.zig");
-const crash = @import("wpe/crash.zig");
-pub const context_menu = @import("wpe/context_menu.zig");
-pub const permissions = @import("wpe/permissions.zig");
-pub const userscripts = @import("wpe/userscripts.zig");
-pub const print_view = @import("wpe/print_view.zig");
-const context = @import("wpe/context.zig");
-const input = @import("wpe/input.zig");
-const actions = @import("wpe/actions.zig");
-const signals = @import("wpe/signals.zig");
+const wayland_bridge = @import("webview/wayland_bridge.zig");
+const symbols = @import("webview/symbols.zig");
+const portal = @import("webview/portal.zig");
+const pdf_scheme = @import("webview/pdf_scheme.zig");
+const keymap = @import("webview/keymap.zig");
+const favicon = @import("webview/favicon.zig");
+const profile_cache = @import("webview/profile_cache.zig");
+const downloads = @import("webview/downloads.zig");
+pub const sieve_ffi = @import("webview/sieve_ffi.zig");
+const crash = @import("webview/crash.zig");
+pub const context_menu = @import("webview/context_menu.zig");
+pub const permissions = @import("webview/permissions.zig");
+pub const userscripts = @import("webview/userscripts.zig");
+pub const print_view = @import("webview/print_view.zig");
+const context = @import("webview/context.zig");
+const input = @import("webview/input.zig");
+const actions = @import("webview/actions.zig");
+const signals = @import("webview/signals.zig");
 
 const WpeSymbols = symbols.WpeSymbols;
 pub const GError = symbols.GError;
@@ -1183,14 +1183,14 @@ pub fn sendKeyboard(key: u32, k_state: u32, modifiers: u32) void {
 }
 
 test {
-    _ = @import("wpe/symbols.zig");
-    _ = @import("wpe/portal.zig");
-    _ = @import("wpe/keymap.zig");
-    _ = @import("wpe/favicon.zig");
-    _ = @import("wpe/profile_cache.zig");
-    _ = @import("wpe/downloads.zig");
-    _ = @import("wpe/sieve_ffi.zig");
-    _ = @import("wpe/crash.zig");
+    _ = @import("webview/symbols.zig");
+    _ = @import("webview/portal.zig");
+    _ = @import("webview/keymap.zig");
+    _ = @import("webview/favicon.zig");
+    _ = @import("webview/profile_cache.zig");
+    _ = @import("webview/downloads.zig");
+    _ = @import("webview/sieve_ffi.zig");
+    _ = @import("webview/crash.zig");
     _ = context;
     _ = input;
     _ = actions;

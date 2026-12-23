@@ -3,7 +3,7 @@ use std::slice;
 use ring::digest;
 use ring::aead::{self, BoundKey, UnboundKey, Nonce, Aad, NonceSequence, SealingKey, OpeningKey};
 
-use crate::wpe_glue::ffi::{c_bytes, write_out_bytes};
+use crate::bridge::ffi::{c_bytes, write_out_bytes};
 
 // Standard NS error codes used by WebKit
 const NS_OK: i32 = 0;

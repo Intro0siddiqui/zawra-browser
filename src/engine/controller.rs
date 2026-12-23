@@ -2,11 +2,11 @@
 //!
 //! Pure-Rust (`std`-only, zero external crates) policy and state controller
 //! consolidating the rules previously implemented across:
-//! - `ui/wpe/downloads.zig`
-//! - `ui/wpe/permissions.zig`
-//! - `ui/wpe/context_menu.zig`
-//! - `ui/wpe/userscripts.zig`
-//! - `ui/wpe/print_view.zig`
+//! - `ui/webview/downloads.zig`
+//! - `ui/webview/permissions.zig`
+//! - `ui/webview/context_menu.zig`
+//! - `ui/webview/userscripts.zig`
+//! - `ui/webview/print_view.zig`
 //!
 //! Safety invariant: all business logic is 100% safe Rust. `unsafe` is
 //! strictly confined to the thin `#[unsafe(no_mangle)] pub unsafe extern "C"`
@@ -17,7 +17,7 @@ use std::ffi::{CStr, c_char};
 use std::fmt;
 
 // ============================================================================
-// Constants (mirrored from ui/wpe/*.zig & AGENTS.md §5)
+// Constants (mirrored from ui/webview/*.zig & AGENTS.md §5)
 // ============================================================================
 
 /// XPCOM/Mozilla-compatible success status for C-ABI functions returning `i32`.
@@ -240,7 +240,7 @@ pub fn evaluate_navigation(req: &NavigationRequest<'_>) -> NavigationDecision {
     }
 }
 
-/// Builds a `view-source:<url>` URI following `ui/wpe/print_view.zig`.
+/// Builds a `view-source:<url>` URI following `ui/webview/print_view.zig`.
 ///
 /// Accepts `http://`, `https://`, and `file://` URLs (case-insensitive) with
 /// non-empty body and no ASCII control bytes. Rejects `view-source:`, `zawra://`,
@@ -345,7 +345,7 @@ pub fn sanitize_download_filename(suggested: &str) -> String {
 
 /// Formats a candidate filename with an optional deduplication index.
 ///
-/// Mirrors `ui/wpe/downloads.zig::formatDownloadDestination`:
+/// Mirrors `ui/webview/downloads.zig::formatDownloadDestination`:
 /// - `attempt == 0` -> `name`
 /// - `same.txt` + `1` -> `same (1).txt`
 /// - `.gitignore` + `1` -> `.gitignore (1)` (leading dot is not an extension)
@@ -374,12 +374,12 @@ pub fn allocate_unique_filename(suggested: &str, existing: &HashSet<String>) -> 
     None
 }
 
-/// Validates a path before dispatching to an external opener (`ui/wpe/downloads.zig`).
+/// Validates a path before dispatching to an external opener (`ui/webview/downloads.zig`).
 pub fn is_valid_open_path(path: &str) -> bool {
     !path.is_empty() && path.len() < MAX_OPEN_PATH_LEN && !has_control_bytes(path)
 }
 
-/// Returns the parent directory of `path`, mirroring `ui/wpe/downloads.zig::parentDirectory`.
+/// Returns the parent directory of `path`, mirroring `ui/webview/downloads.zig::parentDirectory`.
 pub fn parent_directory(path: &str) -> &str {
     match path.rfind('/') {
         Some(0) => "/",
@@ -481,7 +481,7 @@ fn write_sanitized_pdf_stem(raw: &str, max_len: usize) -> String {
     out
 }
 
-/// Builds a safe `<name>.pdf` export filename mirroring `ui/wpe/print_view.zig`.
+/// Builds a safe `<name>.pdf` export filename mirroring `ui/webview/print_view.zig`.
 pub fn sanitize_pdf_export_name(title: &str, url: &str) -> String {
     let mut stem = write_sanitized_pdf_stem(title, MAX_PDF_STEM_LEN);
     if stem.is_empty() {
@@ -743,7 +743,7 @@ impl PermissionKind {
 }
 
 /// Maps a WebKit permission request GType name into a `PermissionKind`.
-/// Defaults to `Geolocation` for unrecognized names (matching `ui/wpe/permissions.zig`).
+/// Defaults to `Geolocation` for unrecognized names (matching `ui/webview/permissions.zig`).
 pub fn classify_permission_type_name(type_name: &str) -> PermissionKind {
     match type_name {
         "WebKitGeolocationPermissionRequest" => PermissionKind::Geolocation,
@@ -1185,7 +1185,7 @@ fn clamp_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
-/// Parses a `==UserScript==` ... `==/UserScript==` metadata block matching `ui/wpe/userscripts.zig`.
+/// Parses a `==UserScript==` ... `==/UserScript==` metadata block matching `ui/webview/userscripts.zig`.
 pub fn parse_userscript_metadata(source: &str, kind: ScriptKind) -> UserscriptEntry {
     let mut entry = UserscriptEntry {
         name: String::new(),
@@ -1305,7 +1305,7 @@ pub struct ContextMenuItem {
     pub enabled: bool,
 }
 
-/// Pure-Rust context menu builder and hit-tester mirroring `ui/wpe/context_menu.zig`.
+/// Pure-Rust context menu builder and hit-tester mirroring `ui/webview/context_menu.zig`.
 #[derive(Debug, Default, Clone)]
 pub struct ContextMenuModel {
     pub open: bool,

@@ -1,5 +1,5 @@
 //! URL helpers shared by the shell state (state.zig) and the WPE bridge
-//! (wpe.zig): stripping RFC 3986 userinfo (credentials) before a URL is
+//! (webview.zig): stripping RFC 3986 userinfo (credentials) before a URL is
 //! logged, recorded in history, or persisted.
 
 const std = @import("std");

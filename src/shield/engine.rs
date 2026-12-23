@@ -24,7 +24,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use dashmap::DashMap;
 
-use crate::wpe_glue::ffi::c_str;
+use crate::bridge::ffi::c_str;
 
 /// Estimated bandwidth saved per blocked ad request (50 KB).
 pub const ESTIMATED_BYTES_PER_BLOCKED_REQUEST: u64 = 50 * 1024;

@@ -1,4 +1,4 @@
-use crate::wpe_glue::ffi;
+use crate::bridge::ffi;
 
 use super::{GLOBAL_DB, NS_ERROR_FAILURE, NS_ERROR_INVALID_ARG, NS_ERROR_NOT_FOUND, NS_OK};
 

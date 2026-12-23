@@ -12,8 +12,8 @@ use std::ffi::{c_char, c_int};
 use std::ptr::null_mut;
 
 use crate::cookie_importer::Zawra_Import_Cookies;
-use crate::wpe_glue::ffi::c_str;
-use crate::wpe_glue::storage::{Z_IDBStore_Get, Z_IDBStore_Put};
+use crate::bridge::ffi::c_str;
+use crate::bridge::storage::{Z_IDBStore_Get, Z_IDBStore_Put};
 
 const SETTING_KEY_PREFIX: &str = "setting:";
 const SESSION_OPEN_TABS_KEY: &[u8] = b"session:open_tabs";
@@ -220,8 +220,8 @@ mod tests {
     use std::ffi::CString;
     use std::sync::Once;
 
-    use crate::wpe_glue::ffi::c_bytes;
-    use crate::wpe_glue::storage::{Z_Free_Buffer, Z_Storage_Init};
+    use crate::bridge::ffi::c_bytes;
+    use crate::bridge::storage::{Z_Free_Buffer, Z_Storage_Init};
 
     static INIT_TEST_DB: Once = Once::new();
 

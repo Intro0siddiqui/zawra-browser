@@ -3,7 +3,7 @@ const zrt = @import("zrt");
 const zgraphics = @import("lib");
 const state_mod = @import("state.zig");
 const renderer_mod = @import("renderer.zig");
-const wpe = @import("wpe.zig");
+const wpe = @import("webview.zig");
 const control_socket_mod = @import("control_socket.zig");
 
 pub fn installFatalSignalHandler() void {

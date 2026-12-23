@@ -316,7 +316,6 @@ for lib_pattern in \
     "${WEBKIT_DIR}/lib/libWPEWebKit-2.0.so"* \
     "${WEBKIT_DIR}/lib/libWPEInjectedBundle.so"* \
     "${WEBKIT_DIR}/lib/wpe-webkit-2.0/injected-bundle/libWPEInjectedBundle.so"* \
-    "${WEBKIT_DIR}/lib/libWPEBackend-fdo"*.so* \
     "${WEBKIT_DIR}/lib/libWPEPlatform"*.so* \
     "${WEBKIT_DIR}/lib/libwpe-"*.so* \
     "${WEBKIT_DIR}/lib/libJavaScriptCore"*.so* \

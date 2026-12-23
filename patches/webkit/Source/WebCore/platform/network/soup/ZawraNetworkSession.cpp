@@ -85,7 +85,7 @@ private:
 
         if (!certificate.pemChain.isEmpty() && !certificate.pemChain[0].isNull()) {
             auto digest = PAL::Crypto::CryptoDigest::create(PAL::Crypto::CryptoDigest::Algorithm::SHA_256);
-            digest->addBytes(certificate.pemChain[0].span());
+            digest->addBytes(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(certificate.pemChain[0].data()), certificate.pemChain[0].length()));
             return base64EncodeToString(digest->computeHash());
         }
 

@@ -30,6 +30,7 @@
 #if USE(SOUP)
 
 #include "ResourceError.h"
+#include <gio/gio.h>
 
 // Zawra-native authentication challenges. HTTP Basic/Digest (and proxy)
 // challenges are parsed from response headers by NetworkDataTaskZNet and

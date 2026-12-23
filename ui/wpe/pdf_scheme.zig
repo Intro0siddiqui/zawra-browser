@@ -22,6 +22,8 @@ const DocSlot = struct {
     delete_on_evict: bool = false,
     path_len: usize = 0,
     path: [1024]u8 = undefined,
+    source_url_len: usize = 0,
+    source_url: [2048]u8 = @splat(0),
 };
 
 const PendingRemotePdf = struct {
@@ -87,7 +89,7 @@ pub fn deinit() void {
     }
 }
 
-fn registerLocalPdfPathInternal(path: []const u8, delete_on_evict: bool) ?u64 {
+fn registerLocalPdfPathInternal(path: []const u8, source_url: []const u8, delete_on_evict: bool) ?u64 {
     if (path.len == 0 or path.len > 1024) return null;
     const token = next_token_id;
     next_token_id +%= 1;
@@ -103,14 +105,57 @@ fn registerLocalPdfPathInternal(path: []const u8, delete_on_evict: bool) ?u64 {
     slot.delete_on_evict = delete_on_evict;
     slot.path_len = path.len;
     @memcpy(slot.path[0..path.len], path);
+    const src_len = @min(source_url.len, slot.source_url.len);
+    slot.source_url_len = src_len;
+    if (src_len > 0) {
+        @memcpy(slot.source_url[0..src_len], source_url[0..src_len]);
+    }
     return token;
 }
 
 /// Register a local filesystem PDF path behind an opaque numeric token for `zawra://pdf/doc?id=<token>`.
 pub fn registerLocalPdfPath(path: []const u8) ?u64 {
+    return registerLocalPdfPathWithSource(path, "");
+}
+
+/// Register a local filesystem PDF path along with its original `file://` or `http(s)://` URL
+/// so session persistence can restore the real source instead of the ephemeral token URL.
+pub fn registerLocalPdfPathWithSource(path: []const u8, source_url: []const u8) ?u64 {
     doc_mutex.lock();
     defer doc_mutex.unlock();
-    return registerLocalPdfPathInternal(path, false);
+    return registerLocalPdfPathInternal(path, source_url, false);
+}
+
+/// Resolve an ephemeral `zawra://pdf/?id=<token>` URL back to its original source URL.
+pub fn resolveSourceUrl(viewer_url: []const u8, out_buf: []u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, viewer_url, "zawra://pdf")) return null;
+    const q_idx = std.mem.indexOfScalar(u8, viewer_url, '?') orelse return null;
+    const query = viewer_url[q_idx + 1 ..];
+    var it = std.mem.splitScalar(u8, query, '&');
+    var token: ?u64 = null;
+    while (it.next()) |pair| {
+        if (std.mem.startsWith(u8, pair, "id=")) {
+            token = std.fmt.parseInt(u64, pair[3..], 10) catch return null;
+            break;
+        }
+    }
+    const tok = token orelse return null;
+    if (tok == 0) return null;
+
+    doc_mutex.lock();
+    defer doc_mutex.unlock();
+    for (&doc_slots) |*slot| {
+        if (slot.in_use and slot.token == tok) {
+            if (slot.source_url_len > 0) {
+                const src = slot.source_url[0..@min(slot.source_url_len, slot.source_url.len)];
+                if (src.len > out_buf.len) return null;
+                @memcpy(out_buf[0..src.len], src);
+                return out_buf[0..src.len];
+            }
+            return null;
+        }
+    }
+    return null;
 }
 
 fn percentEncodeAppend(out_buf: []u8, start_pos: usize, input: []const u8) ?usize {
@@ -206,10 +251,11 @@ pub fn finishInlinePdfDownload(download_id: u64, out_url_buf: []u8) ?FinishedRem
             const tab_id = p.tab_id;
             const dest = p.dest[0..@min(p.dest_len, p.dest.len)];
             const name = p.name[0..@min(p.name_len, p.name.len)];
+            const src_uri = p.uri[0..@min(p.uri_len, p.uri.len)];
             defer p.* = .{};
 
             if (dest.len == 0) return null;
-            const token = registerLocalPdfPathInternal(dest, true) orelse {
+            const token = registerLocalPdfPathInternal(dest, src_uri, true) orelse {
                 unlinkPathBestEffort(dest);
                 return null;
             };
@@ -295,7 +341,7 @@ pub fn buildViewerUrl(uri: []const u8, out_buf: []u8) ?[]const u8 {
     if (std.mem.startsWith(u8, uri, "file://")) {
         const decoded = zrt.dialog.percentDecodeFileUri(std.heap.c_allocator, uri) catch return null;
         defer std.heap.c_allocator.free(decoded);
-        const token = registerLocalPdfPath(decoded) orelse return null;
+        const token = registerLocalPdfPathWithSource(decoded, uri) orelse return null;
         return std.fmt.bufPrint(out_buf, "zawra://pdf/?id={d}", .{token}) catch null;
     }
     var pos: usize = 0;
@@ -573,7 +619,17 @@ test "pdf_scheme remote PDF staging lifecycle avoids cross-origin fetch" {
     try std.testing.expectEqual(@as(u32, 7), done.tab_id);
     try std.testing.expect(std.mem.startsWith(u8, done.viewer_url, "zawra://pdf/?id="));
     try std.testing.expect(std.mem.endsWith(u8, done.viewer_url, "&name=report.pdf"));
+    var src_buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("https://example.com/report.pdf", resolveSourceUrl(done.viewer_url, &src_buf).?);
     try std.testing.expect(!isInlinePdfDownload(999));
+
+    var local_viewer_buf: [256]u8 = undefined;
+    const local_viewer = buildViewerUrl("file:///home/intro/study/Calculus%20made%20easy.pdf", &local_viewer_buf).?;
+    try std.testing.expectEqualStrings(
+        "file:///home/intro/study/Calculus%20made%20easy.pdf",
+        resolveSourceUrl(local_viewer, &src_buf).?,
+    );
+    try std.testing.expect(resolveSourceUrl("zawra://pdf/?id=999999", &src_buf) == null);
 
     try std.testing.expect(registerPendingRemotePdf("https://example.com/fail.pdf", 8));
     try std.testing.expect(attachPendingRemotePdf("https://example.com/fail.pdf", 1000));

@@ -1197,6 +1197,10 @@ test {
     _ = signals;
 }
 
+pub fn resolvePdfSourceUrl(viewer_url: []const u8, out_buf: []u8) ?[]const u8 {
+    return pdf_scheme.resolveSourceUrl(viewer_url, out_buf);
+}
+
 test {
     _ = pdf_scheme;
 }

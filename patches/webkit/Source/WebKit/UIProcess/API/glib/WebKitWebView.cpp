@@ -5286,7 +5286,7 @@ WebKitDownload* webkit_web_view_download_uri(WebKitWebView* webView, const char*
  * Returns: %TRUE if the @web_view connection uses HTTPS and a response has been received
  *    from the server, or %FALSE otherwise.
  */
-static GRefPtr<GTlsCertificate> gTlsCertificateFromZawraCertificateInfo(const WebCore::ZawraCertificateInfo& info)
+GRefPtr<GTlsCertificate> gTlsCertificateFromZawraCertificateInfo(const WebCore::ZawraCertificateInfo& info)
 {
     if (info.pemChain.isEmpty())
         return nullptr;

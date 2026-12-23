@@ -82,10 +82,18 @@ pub fn saveSession(self: anytype) void {
     for (self.tabs.items) |tab| {
         if (tab.is_private) continue;
         const raw_url_trimmed = std.mem.trim(u8, tab.getUrl(), " \t\r\n");
+        var pdf_src_buf: [MAX_URL_LEN]u8 = undefined;
+        const effective_raw = if (std.mem.startsWith(u8, raw_url_trimmed, "zawra://pdf")) blk: {
+            if (wpe.resolvePdfSourceUrl(raw_url_trimmed, &pdf_src_buf)) |src| {
+                break :blk src;
+            }
+            std.debug.print("[ZAWRA-SESSION] Skipping unresolvable ephemeral PDF URL: {s}\n", .{raw_url_trimmed});
+            continue;
+        } else raw_url_trimmed;
         // Never persist credentials embedded in the URL (session:open_tabs
         // lands in BrowserDB). Fail closed on overflow: strip returns "".
         var url_buf: [MAX_URL_LEN]u8 = undefined;
-        const raw_url = stripUrlUserinfo(raw_url_trimmed, &url_buf);
+        const raw_url = stripUrlUserinfo(effective_raw, &url_buf);
         if (raw_url.len == 0 or isStartPage(raw_url)) continue;
         if (std.mem.indexOfAny(u8, raw_url, "\t\r\n") != null) continue;
 
@@ -119,6 +127,10 @@ pub fn restoreSession(self: anytype) void {
         if (restored_count >= 32) break;
         const url = std.mem.trim(u8, segment, " \t\r\n");
         if (url.len == 0 or isStartPage(url)) continue;
+        if (std.mem.startsWith(u8, url, "zawra://pdf")) {
+            std.debug.print("[ZAWRA-SESSION] Skipping stale ephemeral PDF URL on restore: {s}\n", .{url});
+            continue;
+        }
         if (restored_count == 0) {
             self.navigateToUrl(url);
         } else {

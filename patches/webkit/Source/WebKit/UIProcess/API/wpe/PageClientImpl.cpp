@@ -43,6 +43,7 @@
 #include "WebDateTimePicker.h"
 #include "WebKitPopupMenu.h"
 #include "PageLoadState.h"
+#include "../../../../WebCore/platform/graphics/zawra/ZawraDisplayBackend.h"
 #include "../../../../WebCore/platform/graphics/zawra/ZawraGraphicsBridge.h"
 #include "../../../../WebCore/platform/network/zawra/ZawraStorageBridge.h"
 #include <WebCore/ActivityState.h>
@@ -52,6 +53,8 @@
 #include <WebCore/PasteboardCustomData.h>
 #include <WebCore/SharedBuffer.h>
 #include <WebCore/SystemSettings.h>
+#include <cstdio>
+#include <utility>
 #include <wtf/TZoneMallocInlines.h>
 
 #if USE(ATK)
@@ -66,7 +69,114 @@
 #include <wpe/wpe.h>
 #endif
 
+#define ZPAGECLIENT_LOG(level, msg, ...) do { \
+    std::fprintf(stderr, "[ZAWRA-PAGECLIENT] [%s] " msg "\n", level, ##__VA_ARGS__); \
+    std::fflush(stderr); \
+} while (0)
+
 namespace WebKit {
+
+namespace {
+
+struct DisplayQueryState {
+    const char* backendName { "none" };
+    bool isOpen { false };
+    bool isHeadless { true };
+    bool hasDisplay { false };
+    WebCore::IntSize geometry;
+    float deviceScaleFactor { 1.0f };
+};
+
+#if OS(LINUX) || OS(MAC_OS_X) || OS(WINDOWS)
+WebCore::ZawraDisplayBackend& zawraDisplayBackend()
+{
+    static NeverDestroyed<WebCore::ZawraDisplayBackend> backend;
+    return backend.get();
+}
+
+const char* displayBackendKindName(WebCore::ZawraWindowBackendKind kind)
+{
+    switch (kind) {
+    case WebCore::ZawraWindowBackendKind::None:
+        return "none";
+    case WebCore::ZawraWindowBackendKind::Wayland:
+        return "wayland";
+    case WebCore::ZawraWindowBackendKind::X11:
+        return "x11";
+    case WebCore::ZawraWindowBackendKind::Cocoa:
+        return "cocoa";
+    case WebCore::ZawraWindowBackendKind::Win32:
+        return "win32";
+    case WebCore::ZawraWindowBackendKind::Android:
+        return "android";
+    }
+    return "unknown";
+}
+
+DisplayQueryState queryZawraDisplayState(const WKWPE::View& view)
+{
+    DisplayQueryState state;
+    auto& backend = zawraDisplayBackend();
+    state.isOpen = backend.isOpen();
+
+    if (state.isOpen) {
+        auto kind = backend.backendKind();
+        state.backendName = displayBackendKindName(kind);
+        state.hasDisplay = (backend.nativeDisplayHandle() != nullptr);
+        state.isHeadless = (kind == WebCore::ZawraWindowBackendKind::None || !state.hasDisplay);
+        if (backend.width() > 0 && backend.height() > 0)
+            state.geometry = WebCore::IntSize(static_cast<int>(backend.width()), static_cast<int>(backend.height()));
+    }
+
+    if (state.geometry.isEmpty())
+        state.geometry = view.size();
+
+    float scale = view.page().deviceScaleFactor();
+    if (scale > 0.0f)
+        state.deviceScaleFactor = scale;
+    else
+        ZPAGECLIENT_LOG("WARN", "queryZawraDisplayState: invalid deviceScaleFactor=%f, defaulting to 1.0", scale);
+
+    return state;
+}
+
+bool checkDisplayResizeIfOpen(WebCore::IntSize& outSize)
+{
+    auto& backend = zawraDisplayBackend();
+    if (!backend.isOpen())
+        return false;
+
+    uint32_t newWidth = 0;
+    uint32_t newHeight = 0;
+    if (!backend.checkResize(newWidth, newHeight))
+        return false;
+
+    outSize = WebCore::IntSize(static_cast<int>(newWidth), static_cast<int>(newHeight));
+    return true;
+}
+#else
+DisplayQueryState queryZawraDisplayState(const WKWPE::View& view)
+{
+    DisplayQueryState state;
+    state.geometry = view.size();
+    float scale = view.page().deviceScaleFactor();
+    if (scale > 0.0f)
+        state.deviceScaleFactor = scale;
+    return state;
+}
+
+bool checkDisplayResizeIfOpen(WebCore::IntSize&)
+{
+    return false;
+}
+#endif // OS(LINUX) || OS(MAC_OS_X) || OS(WINDOWS)
+
+bool isHeadlessDisplayActive(const WKWPE::View& view)
+{
+    return queryZawraDisplayState(view).isHeadless;
+}
+
+} // namespace
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(PageClientImpl);
 
@@ -80,7 +190,7 @@ PageClientImpl::~PageClientImpl() = default;
 #if ENABLE(DRAG_SUPPORT)
 void PageClientImpl::startDrag(WebCore::SelectionData&& selection, OptionSet<WebCore::DragOperation> dragOperationMask, RefPtr<WebCore::ShareableBitmap>&&, WebCore::IntPoint&&)
 {
-    m_view.setDragData(WTF::move(selection), dragOperationMask);
+    m_view.setDragData(std::move(selection), dragOperationMask);
 }
 #endif
 
@@ -101,12 +211,16 @@ WPEView* PageClientImpl::wpeView() const
 #if USE(WPE_RENDERER)
 UnixFileDescriptor PageClientImpl::hostFileDescriptor()
 {
+    auto displayState = queryZawraDisplayState(m_view);
     auto size = viewSize();
-    WebCore::ZawraGraphicsBridge::singleton().initialize(nullptr, size.width(), size.height());
+    if (!WebCore::ZawraGraphicsBridge::singleton().initialize(nullptr, size.width(), size.height())) {
+        ZPAGECLIENT_LOG("ERROR", "hostFileDescriptor: ZawraGraphicsBridge::initialize failed (size=%dx%d backend=%s headless=%d)",
+            size.width(), size.height(), displayState.backendName, displayState.isHeadless ? 1 : 0);
+    }
     int fd = WebCore::ZawraGraphicsBridge::singleton().exportCompositorFD();
     if (fd < 0) {
-        fprintf(stderr, "FATAL ERROR: hostFileDescriptor failed to get a valid compositor FD (fd=%d)!\n", fd);
-        fflush(stderr);
+        ZPAGECLIENT_LOG("FATAL", "hostFileDescriptor failed to get a valid compositor FD (fd=%d size=%dx%d backend=%s headless=%d)",
+            fd, size.width(), size.height(), displayState.backendName, displayState.isHeadless ? 1 : 0);
         RELEASE_ASSERT_NOT_REACHED();
     }
     return UnixFileDescriptor { fd, UnixFileDescriptor::Adopt };
@@ -133,7 +247,24 @@ WebCore::FloatPoint PageClientImpl::viewScrollPosition()
 
 WebCore::IntSize PageClientImpl::viewSize()
 {
-    return m_view.size();
+    WebCore::IntSize resized;
+    if (checkDisplayResizeIfOpen(resized) && !resized.isEmpty())
+        return resized;
+
+    auto size = m_view.size();
+    if (!size.isEmpty())
+        return size;
+
+    auto displayState = queryZawraDisplayState(m_view);
+    if (!displayState.geometry.isEmpty()) {
+        ZPAGECLIENT_LOG("INFO", "viewSize: using ZawraDisplayBackend geometry %dx%d (backend=%s headless=%d)",
+            displayState.geometry.width(), displayState.geometry.height(), displayState.backendName, displayState.isHeadless ? 1 : 0);
+        return displayState.geometry;
+    }
+
+    ZPAGECLIENT_LOG("WARN", "viewSize: empty view size (0x0) (backend=%s headless=%d hasDisplay=%d)",
+        displayState.backendName, displayState.isHeadless ? 1 : 0, displayState.hasDisplay ? 1 : 0);
+    return size;
 }
 
 bool PageClientImpl::isViewWindowActive()
@@ -193,6 +324,12 @@ void PageClientImpl::didChangeContentSize(const WebCore::IntSize&)
 
 void PageClientImpl::setCursor(const WebCore::Cursor& cursor)
 {
+#if ENABLE(WPE_PLATFORM)
+    if (!m_view.wpeView() && !isHeadlessDisplayActive(m_view)) {
+        auto displayState = queryZawraDisplayState(m_view);
+        ZPAGECLIENT_LOG("WARN", "setCursor: null WPEView on non-headless backend=%s", displayState.backendName);
+    }
+#endif
     m_view.setCursor(cursor);
 }
 
@@ -204,7 +341,7 @@ void PageClientImpl::setCursorHiddenUntilMouseMoves(bool hiddenUntilMouseMoves)
 
 void PageClientImpl::registerEditCommand(Ref<WebEditCommandProxy>&& command, UndoOrRedo undoOrRedo)
 {
-    m_undoController.registerEditCommand(WTF::move(command), undoOrRedo);
+    m_undoController.registerEditCommand(std::move(command), undoOrRedo);
 }
 
 void PageClientImpl::clearAllEditCommands()
@@ -292,9 +429,14 @@ void PageClientImpl::doneWithTouchEvent(const WebTouchEvent& touchEvent, bool wa
 {
     if (wasEventHandled) {
 #if ENABLE(WPE_PLATFORM)
-        if (!m_view.wpeView())
+        auto* view = m_view.wpeView();
+        if (!view) {
+            auto displayState = queryZawraDisplayState(m_view);
+            ZPAGECLIENT_LOG("WARN", "doneWithTouchEvent: null WPEView while event was handled (backend=%s headless=%d)",
+                displayState.backendName, displayState.isHeadless ? 1 : 0);
             return;
-        if (auto* gestureController = wpe_view_get_gesture_controller(m_view.wpeView())) {
+        }
+        if (auto* gestureController = wpe_view_get_gesture_controller(view)) {
             // A prevented touchmove must stop scrolling, but not a single-finger tap while
             // the touch is still within the tap threshold. Feed the move to the detector
             // (without acting on it) so it can still notice the threshold being exceeded.
@@ -310,6 +452,8 @@ void PageClientImpl::doneWithTouchEvent(const WebTouchEvent& touchEvent, bool wa
             // Otherwise interrupt any ongoing gesture detection so that gestures are not
             // detected by the engine itself.
             wpe_gesture_controller_cancel(gestureController);
+        } else {
+            ZPAGECLIENT_LOG("WARN", "doneWithTouchEvent: wpe_view_get_gesture_controller returned null (view=%p)", view);
         }
 #endif
         return;
@@ -319,8 +463,17 @@ void PageClientImpl::doneWithTouchEvent(const WebTouchEvent& touchEvent, bool wa
     if (m_view.wpeView()) {
         if (touchEvent.isNativeWebTouchEvent())
             static_cast<WKWPE::ViewPlatform&>(m_view).handleGesture(static_cast<const NativeWebTouchEvent&>(touchEvent).nativeEvent());
+        else
+            ZPAGECLIENT_LOG("WARN", "doneWithTouchEvent: unhandled touch event is not a NativeWebTouchEvent (type=%u)", static_cast<unsigned>(touchEvent.type()));
         return;
     }
+#if !USE(LIBWPE)
+    {
+        auto displayState = queryZawraDisplayState(m_view);
+        ZPAGECLIENT_LOG("WARN", "doneWithTouchEvent: unhandled touch event dropped with null WPEView (backend=%s headless=%d)",
+            displayState.backendName, displayState.isHeadless ? 1 : 0);
+    }
+#endif
 #endif
 
 #if USE(LIBWPE)
@@ -377,7 +530,7 @@ RefPtr<WebPopupMenuProxy> PageClientImpl::createPopupMenuProxy(WebPageProxy& pag
 #if ENABLE(CONTEXT_MENUS)
 Ref<WebContextMenuProxy> PageClientImpl::createContextMenuProxy(WebPageProxy& page, FrameInfoData&& frameInfo, ContextMenuContextData&& context, const UserData& userData)
 {
-    return WebContextMenuProxyWPE::create(page, WTF::move(frameInfo), WTF::move(context), userData);
+    return WebContextMenuProxyWPE::create(page, std::move(frameInfo), std::move(context), userData);
 }
 #endif
 
@@ -401,6 +554,11 @@ void PageClientImpl::enterAcceleratedCompositingMode(const LayerTreeContext& con
 #if ENABLE(WPE_PLATFORM)
     if (m_view.wpeView())
         static_cast<WKWPE::ViewPlatform&>(m_view).updateAcceleratedSurface(context.contextID);
+    else {
+        auto displayState = queryZawraDisplayState(m_view);
+        ZPAGECLIENT_LOG("WARN", "enterAcceleratedCompositingMode: null WPEView for contextID=%llu (backend=%s headless=%d)",
+            static_cast<unsigned long long>(context.contextID), displayState.backendName, displayState.isHeadless ? 1 : 0);
+    }
 #else
     UNUSED_PARAM(context);
 #endif
@@ -411,6 +569,11 @@ void PageClientImpl::exitAcceleratedCompositingMode()
 #if ENABLE(WPE_PLATFORM)
     if (m_view.wpeView())
         static_cast<WKWPE::ViewPlatform&>(m_view).updateAcceleratedSurface(0);
+    else {
+        auto displayState = queryZawraDisplayState(m_view);
+        ZPAGECLIENT_LOG("WARN", "exitAcceleratedCompositingMode: null WPEView (backend=%s headless=%d)",
+            displayState.backendName, displayState.isHeadless ? 1 : 0);
+    }
 #endif
 }
 
@@ -419,6 +582,11 @@ void PageClientImpl::updateAcceleratedCompositingMode(const LayerTreeContext& co
 #if ENABLE(WPE_PLATFORM)
     if (m_view.wpeView())
         static_cast<WKWPE::ViewPlatform&>(m_view).updateAcceleratedSurface(context.contextID);
+    else {
+        auto displayState = queryZawraDisplayState(m_view);
+        ZPAGECLIENT_LOG("WARN", "updateAcceleratedCompositingMode: null WPEView for contextID=%llu (backend=%s headless=%d)",
+            static_cast<unsigned long long>(context.contextID), displayState.backendName, displayState.isHeadless ? 1 : 0);
+    }
 #endif
 }
 
@@ -513,7 +681,7 @@ WebFullScreenManagerProxyClient& PageClientImpl::fullScreenManagerProxyClient()
 
 void PageClientImpl::setFullScreenClientForTesting(std::unique_ptr<WebFullScreenManagerProxyClient>&& client)
 {
-    m_fullscreenClientForTesting = WTF::move(client);
+    m_fullscreenClientForTesting = std::move(client);
 }
 
 void PageClientImpl::closeFullScreenManager()
@@ -523,6 +691,9 @@ void PageClientImpl::closeFullScreenManager()
         static_cast<WKWPE::ViewPlatform&>(m_view).closeFullScreen();
         return;
     }
+    auto displayState = queryZawraDisplayState(m_view);
+    ZPAGECLIENT_LOG("WARN", "closeFullScreenManager: null WPEView (backend=%s headless=%d)",
+        displayState.backendName, displayState.isHeadless ? 1 : 0);
 #endif
 
     notImplemented();
@@ -538,19 +709,30 @@ void PageClientImpl::enterFullScreen(WebCore::FloatSize, CompletionHandler<void(
     if (isFullScreen())
         return completionHandler(false);
 
-    m_view.willEnterFullScreen(WTF::move(completionHandler));
+    m_view.willEnterFullScreen(std::move(completionHandler));
 #if ENABLE(WPE_PLATFORM)
     if (m_view.wpeView()) {
         static_cast<WKWPE::ViewPlatform&>(m_view).enterFullScreen();
         return;
     }
+#if !USE(LIBWPE)
+    {
+        auto displayState = queryZawraDisplayState(m_view);
+        ZPAGECLIENT_LOG("WARN", "enterFullScreen: null WPEView with no LIBWPE fallback (backend=%s headless=%d)",
+            displayState.backendName, displayState.isHeadless ? 1 : 0);
+    }
+#endif
 #endif
 
 #if USE(LIBWPE)
     WebFullScreenManagerProxy* fullScreenManagerProxy = m_view.page().fullScreenManager();
     if (fullScreenManagerProxy) {
-        if (!static_cast<WKWPE::ViewLegacy&>(m_view).setFullScreen(true))
+        if (!static_cast<WKWPE::ViewLegacy&>(m_view).setFullScreen(true)) {
+            ZPAGECLIENT_LOG("ERROR", "enterFullScreen: ViewLegacy::setFullScreen(true) failed, requesting exit");
             fullScreenManagerProxy->requestExitFullScreen();
+        }
+    } else {
+        ZPAGECLIENT_LOG("WARN", "enterFullScreen: null fullScreenManagerProxy");
     }
 #endif
 }
@@ -560,18 +742,29 @@ void PageClientImpl::exitFullScreen(CompletionHandler<void()>&& completionHandle
     if (!isFullScreen())
         return completionHandler();
 
-    m_view.willExitFullScreen(WTF::move(completionHandler));
+    m_view.willExitFullScreen(std::move(completionHandler));
 #if ENABLE(WPE_PLATFORM)
     if (m_view.wpeView()) {
         static_cast<WKWPE::ViewPlatform&>(m_view).exitFullScreen();
         return;
     }
+#if !USE(LIBWPE)
+    {
+        auto displayState = queryZawraDisplayState(m_view);
+        ZPAGECLIENT_LOG("WARN", "exitFullScreen: null WPEView with no LIBWPE fallback (backend=%s headless=%d)",
+            displayState.backendName, displayState.isHeadless ? 1 : 0);
+    }
+#endif
 #endif
 
 #if USE(LIBWPE)
     if (m_view.page().fullScreenManager()) {
         bool success = static_cast<WKWPE::ViewLegacy&>(m_view).setFullScreen(false);
+        if (!success)
+            ZPAGECLIENT_LOG("ERROR", "exitFullScreen: ViewLegacy::setFullScreen(false) failed");
         ASSERT_UNUSED(success, success);
+    } else {
+        ZPAGECLIENT_LOG("WARN", "exitFullScreen: null fullScreenManagerProxy");
     }
 #endif
 }
@@ -594,16 +787,29 @@ void PageClientImpl::requestDOMPasteAccess(WebCore::DOMPasteAccessCategory, WebC
 #if ENABLE(WPE_PLATFORM)
     if (auto* view = m_view.wpeView()) {
         if (requiresInteraction == WebCore::DOMPasteRequiresInteraction::No) {
-            auto* clipboard = wpe_display_get_clipboard(wpe_view_get_display(view));
-            if (GRefPtr<GBytes> bytes = adoptGRef(wpe_clipboard_read_bytes(clipboard, WebCore::PasteboardCustomData::wpeType().characters()))) {
-                Ref buffer = WebCore::SharedBuffer::create(bytes.get());
-                if (WebCore::PasteboardCustomData::fromSharedBuffer(buffer.get()).origin() == originIdentifier) {
-                    completionHandler(WebCore::DOMPasteAccessResponse::GrantedForGesture);
-                    return;
+            auto* display = wpe_view_get_display(view);
+            if (!display) {
+                ZPAGECLIENT_LOG("WARN", "requestDOMPasteAccess: wpe_view_get_display(view=%p) returned null (origin=%s)",
+                    view, originIdentifier.utf8().data());
+            } else {
+                auto* clipboard = wpe_display_get_clipboard(display);
+                if (!clipboard) {
+                    ZPAGECLIENT_LOG("WARN", "requestDOMPasteAccess: wpe_display_get_clipboard(display=%p) returned null (origin=%s)",
+                        display, originIdentifier.utf8().data());
+                } else if (GRefPtr<GBytes> bytes = adoptGRef(wpe_clipboard_read_bytes(clipboard, WebCore::PasteboardCustomData::wpeType().characters()))) {
+                    Ref buffer = WebCore::SharedBuffer::create(bytes.get());
+                    if (WebCore::PasteboardCustomData::fromSharedBuffer(buffer.get()).origin() == originIdentifier) {
+                        completionHandler(WebCore::DOMPasteAccessResponse::GrantedForGesture);
+                        return;
+                    }
                 }
             }
         }
         // FIXME: add WebKitClipboardPermissionRequest support.
+    } else if (requiresInteraction == WebCore::DOMPasteRequiresInteraction::No) {
+        auto displayState = queryZawraDisplayState(m_view);
+        ZPAGECLIENT_LOG("WARN", "requestDOMPasteAccess: null WPEView for non-interactive paste (origin=%s backend=%s headless=%d)",
+            originIdentifier.utf8().data(), displayState.backendName, displayState.isHeadless ? 1 : 0);
     }
 #endif
     completionHandler(WebCore::DOMPasteAccessResponse::DeniedForGesture);
@@ -637,12 +843,19 @@ void PageClientImpl::didChangeWebPageID() const
 
 void PageClientImpl::sendMessageToWebView(UserMessage&& message, CompletionHandler<void(UserMessage&&)>&& completionHandler)
 {
-    m_view.didReceiveUserMessage(WTF::move(message), WTF::move(completionHandler));
+    m_view.didReceiveUserMessage(std::move(message), std::move(completionHandler));
 }
 
 void PageClientImpl::setInputMethodState(std::optional<InputMethodState>&& state)
 {
-    m_view.setInputMethodState(WTF::move(state));
+#if ENABLE(WPE_PLATFORM)
+    if (!m_view.wpeView() && !isHeadlessDisplayActive(m_view)) {
+        auto displayState = queryZawraDisplayState(m_view);
+        ZPAGECLIENT_LOG("WARN", "setInputMethodState: null WPEView on non-headless backend=%s (hasState=%d)",
+            displayState.backendName, state.has_value() ? 1 : 0);
+    }
+#endif
+    m_view.setInputMethodState(std::move(state));
 }
 
 void PageClientImpl::selectionDidChange()
@@ -657,17 +870,22 @@ WebKitWebResourceLoadManager* PageClientImpl::webResourceLoadManager()
 
 void PageClientImpl::callAfterNextPresentationUpdate(CompletionHandler<void()>&& callback)
 {
-    m_view.callAfterNextPresentationUpdate(WTF::move(callback));
+    m_view.callAfterNextPresentationUpdate(std::move(callback));
 }
 
 RefPtr<ViewSnapshot> PageClientImpl::takeViewSnapshot(std::optional<WebCore::IntRect>&& clipRect)
 {
 #if ENABLE(WPE_PLATFORM)
     if (m_view.wpeView()) {
-        auto snapshot = static_cast<WKWPE::ViewPlatform&>(m_view).takeViewSnapshot(WTF::move(clipRect));
+        auto snapshot = static_cast<WKWPE::ViewPlatform&>(m_view).takeViewSnapshot(std::move(clipRect));
         // FIXME Forward the Expected in https://webkit.org/b/300271
         if (snapshot)
-            return WTF::move(snapshot.value());
+            return std::move(snapshot.value());
+        ZPAGECLIENT_LOG("ERROR", "takeViewSnapshot: ViewPlatform::takeViewSnapshot failed");
+    } else {
+        auto displayState = queryZawraDisplayState(m_view);
+        ZPAGECLIENT_LOG("WARN", "takeViewSnapshot: null WPEView (backend=%s headless=%d)",
+            displayState.backendName, displayState.isHeadless ? 1 : 0);
     }
 #else
     UNUSED_PARAM(clipRect);

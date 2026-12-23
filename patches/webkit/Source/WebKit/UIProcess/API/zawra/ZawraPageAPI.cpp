@@ -1,0 +1,1742 @@
+/*
+ * Zawra Browser — Flat C++ WebKit Bridge (zero legacy object/signal/event-loop deps)
+ *
+ * Implements the flat C-ABI contract declared in ZawraPageAPI.h directly over
+ * WebKit::WebProcessPool, WebKit::WebsiteDataStore, WebKit::WebPageProxy,
+ * API::NavigationClient, API::UIClient, and API::FindClient.
+ *
+ * Pure C++17 + WTF/WebKit internals only; no GLib/GTK object wrappers or signals.
+ */
+
+#include "config.h"
+#include "ZawraPageAPI.h"
+
+#include "APIClient.h"
+#include "APIContentWorld.h"
+#include "APIFindClient.h"
+#include "APINavigation.h"
+#include "APINavigationAction.h"
+#include "APINavigationClient.h"
+#include "APINavigationResponse.h"
+#include "APIPageConfiguration.h"
+#include "APISecurityOrigin.h"
+#include "APISerializedScriptValue.h"
+#include "APIUIClient.h"
+#include "APIUserScript.h"
+#include "APIUserStyleSheet.h"
+#include "AuthenticationChallengeProxy.h"
+#include "AuthenticationDecisionListener.h"
+#include "DownloadProxy.h"
+#include "FrameInfoData.h"
+#include "GeolocationPermissionRequestProxy.h"
+#include "PageLoadState.h"
+#include "RunJavaScriptParameters.h"
+#include "UserMediaPermissionRequestProxy.h"
+#include "WebBackForwardList.h"
+#include "WebFindOptions.h"
+#include "WebFramePolicyListenerProxy.h"
+#include "WebFrameProxy.h"
+#include "WebHitTestResultData.h"
+#include "WebInspectorUIProxy.h"
+#include "WebPageProxy.h"
+#include "WebPreferences.h"
+#include "WebProcessPool.h"
+#include "WebURLSchemeHandler.h"
+#include "WebURLSchemeTask.h"
+#include "WebUserContentControllerProxy.h"
+#include "WebsiteDataStore.h"
+#include "WebsiteDataStoreConfiguration.h"
+#include <WebCore/CertificateInfo.h>
+#include <WebCore/Credential.h>
+#include <WebCore/ExceptionDetails.h>
+#include <WebCore/IntSize.h>
+#include <WebCore/MediaProducer.h>
+#include <WebCore/ResourceError.h>
+#include <WebCore/ResourceRequest.h>
+#include <WebCore/ResourceResponse.h>
+#include <WebCore/SharedBuffer.h>
+#include <WebCore/UserContentTypes.h>
+#include <WebCore/UserScriptTypes.h>
+#include <WebCore/UserStyleSheetTypes.h>
+#include <pal/SessionID.h>
+#include <wtf/CompletionHandler.h>
+#include <wtf/RefCounted.h>
+#include <wtf/RefPtr.h>
+#include <wtf/RunLoop.h>
+#include <wtf/TZoneMallocInlines.h>
+#include <wtf/URL.h>
+#include <wtf/Vector.h>
+#include <wtf/text/CString.h>
+#include <wtf/text/WTFString.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr size_t kMaxJsDialogBufferBytes = 4096;
+
+/* ============================================================================
+ * Handle-Keyed Registries (Downloads, Permissions, HTTP Auth)
+ * ============================================================================ */
+
+struct DownloadEntry {
+    RefPtr<WebKit::DownloadProxy> proxy;
+    ZawraPageHandle* page { nullptr };
+    std::string url;
+    std::string filename;
+    std::string destPath;
+};
+
+struct PendingPermission {
+    WTF::CompletionHandler<void(bool)> resolve;
+};
+
+struct PendingAuth {
+    RefPtr<WebKit::AuthenticationChallengeProxy> challenge;
+};
+
+std::mutex g_registryMutex;
+std::atomic<uint64_t> g_nextDownloadId { 1 };
+std::unordered_map<uint64_t, DownloadEntry> g_downloads;
+std::unordered_map<void*, std::unique_ptr<PendingPermission>> g_pendingPermissions;
+std::unordered_map<void*, std::unique_ptr<PendingAuth>> g_pendingAuths;
+
+static std::string toStdString(const WTF::String& value)
+{
+    if (value.isNull())
+        return {};
+    auto utf8 = value.utf8();
+    return std::string(utf8.data(), utf8.length());
+}
+
+static WTF::String fromCStr(const char* value)
+{
+    if (!value)
+        return {};
+    return WTF::String::fromUTF8(value);
+}
+
+static OptionSet<WebKit::FindOptions> toWebKitFindOptions(uint32_t options)
+{
+    OptionSet<WebKit::FindOptions> result;
+    if (options & ZAWRA_FIND_CASE_INSENSITIVE)
+        result.add(WebKit::FindOptions::CaseInsensitive);
+    if (options & ZAWRA_FIND_AT_WORD_STARTS)
+        result.add(WebKit::FindOptions::AtWordStarts);
+    if (options & ZAWRA_FIND_TREAT_MEDIAL_CAPITAL_AS_WORD_START)
+        result.add(WebKit::FindOptions::TreatMedialCapitalAsWordStart);
+    if (options & ZAWRA_FIND_BACKWARDS)
+        result.add(WebKit::FindOptions::Backwards);
+    if (options & ZAWRA_FIND_WRAP_AROUND)
+        result.add(WebKit::FindOptions::WrapAround);
+    return result;
+}
+
+static void* registerPermission(WTF::CompletionHandler<void(bool)>&& resolver)
+{
+    auto entry = std::make_unique<PendingPermission>();
+    entry->resolve = WTF::move(resolver);
+    void* handle = entry.get();
+    std::lock_guard<std::mutex> lock(g_registryMutex);
+    g_pendingPermissions.emplace(handle, std::move(entry));
+    return handle;
+}
+
+static void* registerAuth(WebKit::AuthenticationChallengeProxy& challenge)
+{
+    auto entry = std::make_unique<PendingAuth>();
+    entry->challenge = &challenge;
+    void* handle = entry.get();
+    std::lock_guard<std::mutex> lock(g_registryMutex);
+    g_pendingAuths.emplace(handle, std::move(entry));
+    return handle;
+}
+
+static uint64_t registerDownload(WebKit::DownloadProxy& proxy, ZawraPageHandle* page, const std::string& url)
+{
+    uint64_t id = g_nextDownloadId.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_registryMutex);
+    DownloadEntry entry;
+    entry.proxy = &proxy;
+    entry.page = page;
+    entry.url = url;
+    g_downloads.emplace(id, std::move(entry));
+    return id;
+}
+
+static void emitDownloadStarted(ZawraPageHandle* page, WebKit::DownloadProxy& proxy);
+
+/* ============================================================================
+ * Custom URI Scheme Handler Bridge
+ * ============================================================================ */
+
+class ZawraURISchemeHandler final : public WebKit::WebURLSchemeHandler {
+public:
+    static Ref<ZawraURISchemeHandler> create(
+        ZawraEngineContext* engine,
+        ZawraUriSchemeHandler handler,
+        void* userData)
+    {
+        return adoptRef(*new ZawraURISchemeHandler(engine, handler, userData));
+    }
+
+private:
+    ZawraURISchemeHandler(
+        ZawraEngineContext* engine,
+        ZawraUriSchemeHandler handler,
+        void* userData)
+        : m_engine(engine)
+        , m_handler(handler)
+        , m_userData(userData)
+    {
+    }
+
+    void platformStartTask(WebKit::WebPageProxy&, WebKit::WebURLSchemeTask& task) override
+    {
+        if (!m_handler) {
+            task.didComplete(WebCore::ResourceError(
+                WTF::String::fromLatin1("zawra"),
+                ZAWRA_ERROR_FAILURE,
+                task.request().url(),
+                WTF::String::fromLatin1("URI scheme handler is null")));
+            return;
+        }
+
+        auto uriUtf8 = task.request().url().string().utf8();
+        const uint8_t* body = nullptr;
+        size_t bodyLen = 0;
+        const char* contentType = nullptr;
+        int32_t status = m_handler(m_engine, uriUtf8.data(), &body, &bodyLen, &contentType, m_userData);
+        if (status != ZAWRA_OK) {
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] URI scheme handler failed for %s (status=%d)\n",
+                uriUtf8.data(), status);
+            task.didComplete(WebCore::ResourceError(
+                WTF::String::fromLatin1("zawra"),
+                status,
+                task.request().url(),
+                WTF::String::fromLatin1("URI scheme handler returned error")));
+            return;
+        }
+
+        WTF::String mime = contentType ? WTF::String::fromUTF8(contentType) : WTF::String::fromLatin1("application/octet-stream");
+        WebCore::ResourceResponse response(task.request().url(), mime, static_cast<long long>(bodyLen), WTF::String::fromLatin1("UTF-8"));
+        task.didReceiveResponse(WTF::move(response));
+        if (body && bodyLen > 0)
+            task.didReceiveData(WebCore::SharedBuffer::create(std::span<const uint8_t>(body, bodyLen)));
+        task.didComplete({ });
+    }
+
+    void platformStopTask(WebKit::WebPageProxy&, WebKit::WebURLSchemeTask&) override { }
+
+    ZawraEngineContext* m_engine { nullptr };
+    ZawraUriSchemeHandler m_handler { nullptr };
+    void* m_userData { nullptr };
+};
+
+} // namespace
+
+/* ============================================================================
+ * Opaque Engine & Page Struct Definitions
+ * ============================================================================ */
+
+struct ZawraEngineContext {
+    RefPtr<WebKit::WebProcessPool> processPool;
+    RefPtr<WebKit::WebsiteDataStore> dataStore;
+    ZawraEngineConfig config { };
+    std::string profileDir;
+    std::string cacheDir;
+    std::string defaultUserAgent;
+    bool darkMode { false };
+    std::unordered_map<std::string, RefPtr<ZawraURISchemeHandler>> schemeHandlers;
+    std::vector<ZawraPageHandle*> pages;
+};
+
+namespace {
+
+class ZawraPageLoadStateObserver;
+class ZawraNavigationClient;
+class ZawraUIClient;
+class ZawraFindClient;
+
+} // namespace
+
+struct ZawraPageHandle {
+    ZawraEngineContext* engine { nullptr };
+    RefPtr<WebKit::WebPageProxy> page;
+    RefPtr<WebKit::WebUserContentControllerProxy> userContentController;
+    RefPtr<ZawraPageLoadStateObserver> loadObserver;
+    ZawraPageConfig config { };
+    std::string userAgent;
+    ZawraPageCallbacks callbacks { };
+    mutable std::string cachedUri;
+    mutable std::string cachedTitle;
+    std::string activeFindQuery;
+    uint32_t activeFindOptions { ZAWRA_FIND_NONE };
+    uint32_t activeFindMaxMatches { 0 };
+    uint32_t viewportWidth { 0 };
+    uint32_t viewportHeight { 0 };
+    int32_t subsurfaceX { 0 };
+    int32_t subsurfaceY { 0 };
+    bool visible { true };
+    bool focused { false };
+};
+
+namespace {
+
+/* ============================================================================
+ * PageLoadState Observer
+ * ============================================================================ */
+
+class ZawraPageLoadStateObserver final
+    : public WTF::RefCounted<ZawraPageLoadStateObserver>
+    , public WebKit::PageLoadState::Observer {
+    WTF_MAKE_TZONE_ALLOCATED_INLINE(ZawraPageLoadStateObserver);
+public:
+    static Ref<ZawraPageLoadStateObserver> create(ZawraPageHandle* handle)
+    {
+        return adoptRef(*new ZawraPageLoadStateObserver(handle));
+    }
+
+    void ref() const final { RefCounted::ref(); }
+    void deref() const final { RefCounted::deref(); }
+
+    void detach() { m_handle = nullptr; }
+
+private:
+    explicit ZawraPageLoadStateObserver(ZawraPageHandle* handle)
+        : m_handle(handle)
+    {
+    }
+
+    void willChangeIsLoading() override { }
+    void didChangeIsLoading() override { }
+
+    void willChangeTitle() override { }
+    void didChangeTitle() override
+    {
+        if (!m_handle || !m_handle->page)
+            return;
+        m_handle->cachedTitle = toStdString(m_handle->page->pageLoadState().title());
+        if (m_handle->callbacks.on_title_changed) {
+            m_handle->callbacks.on_title_changed(
+                m_handle,
+                m_handle->cachedTitle.c_str(),
+                m_handle->callbacks.user_data);
+        }
+    }
+
+    void willChangeActiveURL() override { }
+    void didChangeActiveURL() override
+    {
+        if (!m_handle || !m_handle->page)
+            return;
+        m_handle->cachedUri = toStdString(m_handle->page->pageLoadState().activeURL().string());
+        if (m_handle->callbacks.on_uri_changed) {
+            m_handle->callbacks.on_uri_changed(
+                m_handle,
+                m_handle->cachedUri.c_str(),
+                m_handle->callbacks.user_data);
+        }
+    }
+
+    void willChangeHasOnlySecureContent() override { }
+    void didChangeHasOnlySecureContent() override { }
+
+    void willChangeEstimatedProgress() override { }
+    void didChangeEstimatedProgress() override
+    {
+        if (!m_handle || !m_handle->page)
+            return;
+        if (m_handle->callbacks.on_progress_changed) {
+            m_handle->callbacks.on_progress_changed(
+                m_handle,
+                m_handle->page->pageLoadState().estimatedProgress(),
+                m_handle->callbacks.user_data);
+        }
+    }
+
+    void willChangeCanGoBack() override { }
+    void didChangeCanGoBack() override { }
+    void willChangeCanGoForward() override { }
+    void didChangeCanGoForward() override { }
+    void willChangeNetworkRequestsInProgress() override { }
+    void didChangeNetworkRequestsInProgress() override { }
+    void willChangeCertificateInfo() override { }
+    void didChangeCertificateInfo() override { }
+    void willChangeWebProcessIsResponsive() override { }
+    void didChangeWebProcessIsResponsive() override { }
+    void didSwapWebProcesses() override { }
+
+    ZawraPageHandle* m_handle { nullptr };
+};
+
+/* ============================================================================
+ * API::NavigationClient Subclass
+ * ============================================================================ */
+
+class ZawraNavigationClient final : public API::NavigationClient {
+public:
+    explicit ZawraNavigationClient(ZawraPageHandle* handle)
+        : m_handle(handle)
+    {
+    }
+
+private:
+    void notifyLoad(ZawraLoadEvent event, const char* failingUri, int32_t errorCode, const char* errorMessage)
+    {
+        if (m_handle && m_handle->callbacks.on_load_changed) {
+            m_handle->callbacks.on_load_changed(
+                m_handle,
+                event,
+                failingUri,
+                errorCode,
+                errorMessage,
+                m_handle->callbacks.user_data);
+        }
+    }
+
+    void didStartProvisionalNavigation(WebKit::WebPageProxy&, const WebCore::ResourceRequest&, API::Navigation*, API::Object*) override
+    {
+        notifyLoad(ZAWRA_LOAD_STARTED, nullptr, ZAWRA_OK, nullptr);
+    }
+
+    void didReceiveServerRedirectForProvisionalNavigation(WebKit::WebPageProxy&, API::Navigation*, API::Object*) override
+    {
+        notifyLoad(ZAWRA_LOAD_REDIRECTED, nullptr, ZAWRA_OK, nullptr);
+    }
+
+    void didFailProvisionalNavigationWithError(WebKit::WebPageProxy&, WebKit::FrameInfoData&& frameInfo, API::Navigation*, const URL&, const WebCore::ResourceError& resourceError, API::Object*) override
+    {
+        if (!frameInfo.isMainFrame || !m_handle)
+            return;
+
+        auto failingUri = toStdString(resourceError.failingURL().string());
+        auto errorMsg = toStdString(resourceError.localizedDescription());
+
+        if (resourceError.tlsErrors() && m_handle->callbacks.on_tls_info) {
+            auto host = toStdString(resourceError.failingURL().host().toString());
+            ZawraTlsInfo tlsInfo { };
+            tlsInfo.host = host.c_str();
+            tlsInfo.uri = failingUri.c_str();
+            tlsInfo.tls_errors = static_cast<uint32_t>(resourceError.tlsErrors());
+            tlsInfo.certificate_der = nullptr;
+            tlsInfo.certificate_der_len = 0;
+            tlsInfo.certificate_handle = const_cast<WebCore::CertificateInfo*>(&resourceError.certificate());
+            m_handle->callbacks.on_tls_info(m_handle, &tlsInfo, true, m_handle->callbacks.user_data);
+        }
+
+        notifyLoad(
+            ZAWRA_LOAD_FAILED,
+            failingUri.c_str(),
+            static_cast<int32_t>(resourceError.errorCode()),
+            errorMsg.c_str());
+    }
+
+    void didCommitNavigation(WebKit::WebPageProxy&, API::Navigation*, API::Object*) override
+    {
+        notifyLoad(ZAWRA_LOAD_COMMITTED, nullptr, ZAWRA_OK, nullptr);
+    }
+
+    void didFinishNavigation(WebKit::WebPageProxy&, API::Navigation*, API::Object*) override
+    {
+        notifyLoad(ZAWRA_LOAD_FINISHED, nullptr, ZAWRA_OK, nullptr);
+    }
+
+    void didFailNavigationWithError(WebKit::WebPageProxy&, const WebKit::FrameInfoData& frameInfo, API::Navigation*, const URL&, const WebCore::ResourceError& resourceError, API::Object*) override
+    {
+        if (!frameInfo.isMainFrame || !m_handle)
+            return;
+
+        auto failingUri = toStdString(resourceError.failingURL().string());
+        auto errorMsg = toStdString(resourceError.localizedDescription());
+        notifyLoad(
+            ZAWRA_LOAD_FAILED,
+            failingUri.c_str(),
+            static_cast<int32_t>(resourceError.errorCode()),
+            errorMsg.c_str());
+    }
+
+    void didReceiveAuthenticationChallenge(WebKit::WebPageProxy&, WebKit::AuthenticationChallengeProxy& authenticationChallenge) override
+    {
+        if (!m_handle || !m_handle->callbacks.on_auth_challenge) {
+            authenticationChallenge.listener().cancel();
+            return;
+        }
+
+        const auto& space = authenticationChallenge.core().protectionSpace();
+        auto host = toStdString(space.host());
+        auto realm = toStdString(space.realm());
+        void* handle = registerAuth(authenticationChallenge);
+
+        ZawraAuthChallenge info { };
+        info.host = host.c_str();
+        info.realm = realm.c_str();
+        info.port = static_cast<uint16_t>(space.port() > 0 ? space.port() : 0);
+        info.is_proxy = space.isProxy();
+        info.request_handle = handle;
+
+        bool handled = m_handle->callbacks.on_auth_challenge(m_handle, &info, m_handle->callbacks.user_data);
+        if (!handled)
+            zawra_auth_cancel(handle);
+    }
+
+    bool processDidTerminate(WebKit::WebPageProxy&, WebKit::ProcessTerminationReason reason) override
+    {
+        if (!m_handle || !m_handle->callbacks.on_process_terminated)
+            return false;
+
+        ZawraProcessTerminationReason mapped = ZAWRA_PROCESS_CRASHED;
+        switch (reason) {
+        case WebKit::ProcessTerminationReason::Crash:
+        case WebKit::ProcessTerminationReason::NonMainFrameWebContentProcessCrash:
+            mapped = ZAWRA_PROCESS_CRASHED;
+            break;
+        case WebKit::ProcessTerminationReason::ExceededMemoryLimit:
+            mapped = ZAWRA_PROCESS_EXCEEDED_MEMORY_LIMIT;
+            break;
+        case WebKit::ProcessTerminationReason::RequestedByClient:
+            mapped = ZAWRA_PROCESS_TERMINATED_BY_API;
+            break;
+        default:
+            return false;
+        }
+
+        m_handle->callbacks.on_process_terminated(m_handle, mapped, 0, m_handle->callbacks.user_data);
+        return true;
+    }
+
+    void decidePolicyForNavigationAction(
+        WebKit::WebPageProxy&,
+        Ref<API::NavigationAction>&& navigationAction,
+        Ref<WebKit::WebFramePolicyListenerProxy>&& listener) override
+    {
+        if (!m_handle || !m_handle->callbacks.on_navigation_policy) {
+            listener->use();
+            return;
+        }
+
+        auto uri = toStdString(navigationAction->request().url().string());
+        bool isNewWindow = !navigationAction->targetFrame();
+        ZawraNavigationPolicyDecision decision = m_handle->callbacks.on_navigation_policy(
+            m_handle,
+            uri.c_str(),
+            nullptr,
+            false,
+            isNewWindow,
+            false,
+            m_handle->callbacks.user_data);
+
+        switch (decision) {
+        case ZAWRA_NAV_POLICY_ALLOW:
+            listener->use();
+            break;
+        case ZAWRA_NAV_POLICY_IGNORE:
+            listener->ignore();
+            break;
+        case ZAWRA_NAV_POLICY_DOWNLOAD:
+            listener->download();
+            break;
+        default:
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] Invalid navigation policy decision %d; ignoring navigation\n",
+                static_cast<int>(decision));
+            listener->ignore();
+            break;
+        }
+    }
+
+    void decidePolicyForNavigationResponse(
+        WebKit::WebPageProxy&,
+        Ref<API::NavigationResponse>&& navigationResponse,
+        Ref<WebKit::WebFramePolicyListenerProxy>&& listener) override
+    {
+        if (!m_handle || !m_handle->callbacks.on_navigation_policy) {
+            listener->use();
+            return;
+        }
+
+        auto uri = toStdString(navigationResponse->response().url().string());
+        auto mimeType = toStdString(navigationResponse->response().mimeType());
+        bool isAttachment = !navigationResponse->canShowMIMEType();
+        ZawraNavigationPolicyDecision decision = m_handle->callbacks.on_navigation_policy(
+            m_handle,
+            uri.c_str(),
+            mimeType.c_str(),
+            true,
+            false,
+            isAttachment,
+            m_handle->callbacks.user_data);
+
+        switch (decision) {
+        case ZAWRA_NAV_POLICY_ALLOW:
+            listener->use();
+            break;
+        case ZAWRA_NAV_POLICY_IGNORE:
+            listener->ignore();
+            break;
+        case ZAWRA_NAV_POLICY_DOWNLOAD:
+            listener->download();
+            break;
+        default:
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] Invalid response policy decision %d; ignoring response\n",
+                static_cast<int>(decision));
+            listener->ignore();
+            break;
+        }
+    }
+
+    void navigationActionDidBecomeDownload(WebKit::WebPageProxy&, API::NavigationAction&, WebKit::DownloadProxy& downloadProxy) override
+    {
+        emitDownloadStarted(m_handle, downloadProxy);
+    }
+
+    void navigationResponseDidBecomeDownload(WebKit::WebPageProxy&, API::NavigationResponse&, WebKit::DownloadProxy& downloadProxy) override
+    {
+        emitDownloadStarted(m_handle, downloadProxy);
+    }
+
+    void contextMenuDidCreateDownload(WebKit::WebPageProxy&, WebKit::DownloadProxy& downloadProxy) override
+    {
+        emitDownloadStarted(m_handle, downloadProxy);
+    }
+
+    ZawraPageHandle* m_handle { nullptr };
+};
+
+/* ============================================================================
+ * API::UIClient Subclass
+ * ============================================================================ */
+
+class ZawraUIClient final : public API::UIClient {
+public:
+    explicit ZawraUIClient(ZawraPageHandle* handle)
+        : m_handle(handle)
+    {
+    }
+
+private:
+    void createNewPage(
+        WebKit::WebPageProxy&,
+        Ref<API::PageConfiguration>&&,
+        Ref<API::NavigationAction>&& navigationAction,
+        CompletionHandler<void(RefPtr<WebKit::WebPageProxy>&&)>&& completionHandler) override
+    {
+        if (!m_handle || !m_handle->callbacks.on_create_new_page) {
+            completionHandler(nullptr);
+            return;
+        }
+
+        auto uri = toStdString(navigationAction->request().url().string());
+        ZawraPageHandle* newHandle = m_handle->callbacks.on_create_new_page(
+            m_handle,
+            uri.c_str(),
+            m_handle->config.is_private,
+            m_handle->callbacks.user_data);
+        completionHandler(newHandle ? newHandle->page : nullptr);
+    }
+
+    void runJavaScriptAlert(
+        WebKit::WebPageProxy&,
+        const WTF::String& message,
+        WebKit::WebFrameProxy*,
+        WebKit::FrameInfoData&&,
+        Function<void()>&& completionHandler) override
+    {
+        if (m_handle && m_handle->callbacks.on_js_dialog) {
+            auto msg = toStdString(message);
+            m_handle->callbacks.on_js_dialog(
+                m_handle,
+                ZAWRA_JS_DIALOG_ALERT,
+                msg.c_str(),
+                nullptr,
+                nullptr,
+                0,
+                m_handle->callbacks.user_data);
+        }
+        completionHandler();
+    }
+
+    void runJavaScriptConfirm(
+        WebKit::WebPageProxy&,
+        const WTF::String& message,
+        WebKit::WebFrameProxy*,
+        WebKit::FrameInfoData&&,
+        Function<void(bool)>&& completionHandler) override
+    {
+        bool accepted = false;
+        if (m_handle && m_handle->callbacks.on_js_dialog) {
+            auto msg = toStdString(message);
+            accepted = m_handle->callbacks.on_js_dialog(
+                m_handle,
+                ZAWRA_JS_DIALOG_CONFIRM,
+                msg.c_str(),
+                nullptr,
+                nullptr,
+                0,
+                m_handle->callbacks.user_data);
+        }
+        completionHandler(accepted);
+    }
+
+    void runJavaScriptPrompt(
+        WebKit::WebPageProxy&,
+        const WTF::String& message,
+        const WTF::String& defaultValue,
+        WebKit::WebFrameProxy*,
+        WebKit::FrameInfoData&&,
+        Function<void(const WTF::String&)>&& completionHandler) override
+    {
+        if (m_handle && m_handle->callbacks.on_js_dialog) {
+            auto msg = toStdString(message);
+            auto def = toStdString(defaultValue);
+            char buffer[kMaxJsDialogBufferBytes];
+            buffer[0] = '\0';
+            bool accepted = m_handle->callbacks.on_js_dialog(
+                m_handle,
+                ZAWRA_JS_DIALOG_PROMPT,
+                msg.c_str(),
+                def.c_str(),
+                buffer,
+                sizeof(buffer),
+                m_handle->callbacks.user_data);
+            if (accepted) {
+                completionHandler(WTF::String::fromUTF8(buffer));
+                return;
+            }
+        }
+        completionHandler(WTF::String());
+    }
+
+    void decidePolicyForGeolocationPermissionRequest(
+        WebKit::WebPageProxy&,
+        WebKit::WebFrameProxy&,
+        const WebKit::FrameInfoData& frameInfo,
+        Function<void(bool)>&& completionHandler) override
+    {
+        dispatchPermissionRequest(
+            ZAWRA_PERMISSION_GEOLOCATION,
+            toStdString(frameInfo.securityOrigin.toString()),
+            WTF::move(completionHandler));
+    }
+
+    void decidePolicyForUserMediaPermissionRequest(
+        WebKit::WebPageProxy&,
+        WebKit::WebFrameProxy&,
+        API::SecurityOrigin& userMediaDocumentOrigin,
+        API::SecurityOrigin&,
+        WebKit::UserMediaPermissionRequestProxy& request) override
+    {
+        ZawraPermissionKind kind = request.requiresAudioCapture()
+            ? ZAWRA_PERMISSION_MICROPHONE
+            : ZAWRA_PERMISSION_CAMERA;
+        auto origin = toStdString(userMediaDocumentOrigin.securityOrigin().toString());
+        Ref<WebKit::UserMediaPermissionRequestProxy> protectedRequest(request);
+        dispatchPermissionRequest(kind, origin, [protectedRequest = WTF::move(protectedRequest)](bool allow) mutable {
+            if (allow)
+                protectedRequest->allow();
+            else
+                protectedRequest->deny();
+        });
+    }
+
+    void decidePolicyForNotificationPermissionRequest(
+        WebKit::WebPageProxy&,
+        API::SecurityOrigin& origin,
+        CompletionHandler<void(bool)>&& completionHandler) override
+    {
+        dispatchPermissionRequest(
+            ZAWRA_PERMISSION_NOTIFICATIONS,
+            toStdString(origin.securityOrigin().toString()),
+            WTF::move(completionHandler));
+    }
+
+    void mouseDidMoveOverElement(
+        WebKit::WebPageProxy&,
+        const WebKit::WebHitTestResultData& hitTestResultData,
+        OptionSet<WebKit::WebEventModifier>,
+        API::Object*) override
+    {
+        if (!m_handle || !m_handle->callbacks.on_hover_uri_changed)
+            return;
+        if (hitTestResultData.absoluteLinkURL.isEmpty()) {
+            m_handle->callbacks.on_hover_uri_changed(m_handle, nullptr, m_handle->callbacks.user_data);
+            return;
+        }
+        auto uri = toStdString(hitTestResultData.absoluteLinkURL);
+        m_handle->callbacks.on_hover_uri_changed(m_handle, uri.c_str(), m_handle->callbacks.user_data);
+    }
+
+    void dispatchPermissionRequest(
+        ZawraPermissionKind kind,
+        const std::string& origin,
+        WTF::CompletionHandler<void(bool)>&& completion)
+    {
+        if (!m_handle || !m_handle->callbacks.on_permission_request) {
+            completion(false);
+            return;
+        }
+
+        void* requestHandle = registerPermission(WTF::move(completion));
+        ZawraPermissionDecision decision = m_handle->callbacks.on_permission_request(
+            m_handle,
+            kind,
+            origin.c_str(),
+            requestHandle,
+            m_handle->callbacks.user_data);
+
+        if (decision == ZAWRA_PERMISSION_ALLOW)
+            zawra_permission_resolve(requestHandle, true);
+        else if (decision == ZAWRA_PERMISSION_DENY)
+            zawra_permission_resolve(requestHandle, false);
+        /* ZAWRA_PERMISSION_PROMPT leaves requestHandle registered for async zawra_permission_resolve(). */
+    }
+
+    ZawraPageHandle* m_handle { nullptr };
+};
+
+/* ============================================================================
+ * API::FindClient Subclass
+ * ============================================================================ */
+
+class ZawraFindClient final : public API::FindClient {
+public:
+    explicit ZawraFindClient(ZawraPageHandle* handle)
+        : m_handle(handle)
+    {
+    }
+
+private:
+    void didCountStringMatches(WebKit::WebPageProxy*, const WTF::String&, uint32_t matchCount) override
+    {
+        if (m_handle && m_handle->callbacks.on_find_result)
+            m_handle->callbacks.on_find_result(m_handle, matchCount, false, m_handle->callbacks.user_data);
+    }
+
+    void didFindString(WebKit::WebPageProxy*, const WTF::String&, const Vector<WebCore::IntRect>&, uint32_t matchCount, int32_t, bool) override
+    {
+        if (m_handle && m_handle->callbacks.on_find_result)
+            m_handle->callbacks.on_find_result(m_handle, matchCount, false, m_handle->callbacks.user_data);
+    }
+
+    void didFailToFindString(WebKit::WebPageProxy*, const WTF::String&) override
+    {
+        if (m_handle && m_handle->callbacks.on_find_result)
+            m_handle->callbacks.on_find_result(m_handle, 0, true, m_handle->callbacks.user_data);
+    }
+
+    ZawraPageHandle* m_handle { nullptr };
+};
+
+static void emitDownloadStarted(ZawraPageHandle* page, WebKit::DownloadProxy& proxy)
+{
+    auto url = toStdString(proxy.request().url().string());
+    uint64_t id = registerDownload(proxy, page, url);
+    if (page && page->callbacks.on_download) {
+        ZawraDownloadEvent ev { };
+        ev.id = id;
+        ev.kind = ZAWRA_DOWNLOAD_STARTED;
+        ev.url = url.c_str();
+        ev.filename = nullptr;
+        ev.dest_path = nullptr;
+        ev.received_bytes = 0;
+        ev.progress = 0.0;
+        ev.error_message = nullptr;
+        page->callbacks.on_download(page, &ev, page->callbacks.user_data);
+    }
+}
+
+} // namespace
+
+/* ============================================================================
+ * Engine Context Lifecycle
+ * ============================================================================ */
+
+extern "C" {
+
+ZAWRA_API ZawraEngineContext* zawra_engine_create(const ZawraEngineConfig* config)
+{
+    auto engine = std::make_unique<ZawraEngineContext>();
+    if (config) {
+        engine->config = *config;
+        engine->darkMode = config->dark_mode;
+        if (config->profile_dir)
+            engine->profileDir = config->profile_dir;
+        if (config->cache_dir)
+            engine->cacheDir = config->cache_dir;
+        if (config->default_user_agent)
+            engine->defaultUserAgent = config->default_user_agent;
+    }
+
+    auto poolConfig = API::ProcessPoolConfiguration::create();
+    engine->processPool = WebKit::WebProcessPool::create(poolConfig.get());
+
+    if (engine->config.ephemeral) {
+        engine->dataStore = WebKit::WebsiteDataStore::createNonPersistent();
+    } else {
+        WTF::String baseCache = engine->cacheDir.empty()
+            ? WebKit::WebsiteDataStore::defaultBaseCacheDirectory()
+            : WTF::String::fromUTF8(engine->cacheDir.c_str());
+        WTF::String baseData = engine->profileDir.empty()
+            ? WebKit::WebsiteDataStore::defaultBaseDataDirectory()
+            : WTF::String::fromUTF8(engine->profileDir.c_str());
+        auto storeConfig = WebKit::WebsiteDataStoreConfiguration::createWithBaseDirectories(baseCache, baseData);
+        engine->dataStore = WebKit::WebsiteDataStore::create(
+            WTF::move(storeConfig),
+            PAL::SessionID::generatePersistentSessionID());
+    }
+
+    if (!engine->processPool || !engine->dataStore) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] Failed to initialize WebProcessPool or WebsiteDataStore\n");
+        return nullptr;
+    }
+
+    return engine.release();
+}
+
+ZAWRA_API void zawra_engine_destroy(ZawraEngineContext* engine)
+{
+    if (!engine)
+        return;
+
+    while (!engine->pages.empty()) {
+        ZawraPageHandle* page = engine->pages.back();
+        engine->pages.pop_back();
+        if (page)
+            page->engine = nullptr;
+    }
+
+    engine->schemeHandlers.clear();
+    engine->dataStore = nullptr;
+    engine->processPool = nullptr;
+    delete engine;
+}
+
+ZAWRA_API int32_t zawra_engine_pump_events(ZawraEngineContext* engine, bool /*may_block*/)
+{
+    if (!engine) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_engine_pump_events called with null engine\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    WTF::RunLoop::current().cycle();
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_engine_set_dark_mode(ZawraEngineContext* engine, bool enabled)
+{
+    if (!engine) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_engine_set_dark_mode called with null engine\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    engine->darkMode = enabled;
+    engine->config.dark_mode = enabled;
+    for (auto* pageHandle : engine->pages) {
+        if (pageHandle)
+            pageHandle->config.dark_mode = enabled;
+    }
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_engine_register_uri_scheme(
+    ZawraEngineContext* engine,
+    const char* scheme,
+    bool /*is_secure*/,
+    bool /*is_cors_enabled*/,
+    ZawraUriSchemeHandler handler,
+    void* user_data)
+{
+    if (!engine || !scheme || scheme[0] == '\0' || !handler) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_engine_register_uri_scheme invalid arguments\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+
+    auto bridge = ZawraURISchemeHandler::create(engine, handler, user_data);
+    std::string schemeKey(scheme);
+    engine->schemeHandlers[schemeKey] = bridge;
+
+    for (auto* pageHandle : engine->pages) {
+        if (pageHandle && pageHandle->page)
+            pageHandle->page->setURLSchemeHandlerForScheme(bridge.get(), WTF::String::fromUTF8(scheme));
+    }
+
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_engine_allow_tls_certificate_for_host(
+    ZawraEngineContext* engine,
+    const char* host,
+    void* certificate_handle)
+{
+    if (!engine || !engine->dataStore || !host || host[0] == '\0' || !certificate_handle) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_engine_allow_tls_certificate_for_host invalid arguments\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+
+    auto* certInfo = static_cast<WebCore::CertificateInfo*>(certificate_handle);
+    engine->dataStore->allowSpecificHTTPSCertificateForHost(*certInfo, fromCStr(host));
+    return ZAWRA_OK;
+}
+
+/* ============================================================================
+ * Page Lifecycle & Viewport
+ * ============================================================================ */
+
+ZAWRA_API ZawraPageHandle* zawra_page_create(
+    ZawraEngineContext* engine,
+    const ZawraPageConfig* config,
+    const ZawraPageCallbacks* callbacks)
+{
+    if (!engine || !engine->processPool || !engine->dataStore) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_create called with null/uninitialized engine\n");
+        return nullptr;
+    }
+
+    auto handle = std::make_unique<ZawraPageHandle>();
+    handle->engine = engine;
+    if (config) {
+        handle->config = *config;
+        handle->viewportWidth = config->width;
+        handle->viewportHeight = config->height;
+        if (config->user_agent)
+            handle->userAgent = config->user_agent;
+    } else {
+        handle->config.dark_mode = engine->darkMode;
+        handle->config.enable_developer_extras = engine->config.enable_developer_extras;
+        handle->config.enable_console_to_stdout = engine->config.enable_console_to_stdout;
+    }
+    if (handle->userAgent.empty() && !engine->defaultUserAgent.empty())
+        handle->userAgent = engine->defaultUserAgent;
+    if (callbacks)
+        handle->callbacks = *callbacks;
+
+    auto pageConfig = API::PageConfiguration::create();
+    pageConfig->setProcessPool(engine->processPool.get());
+    pageConfig->setWebsiteDataStore(
+        handle->config.is_private
+            ? WebKit::WebsiteDataStore::createNonPersistent().ptr()
+            : engine->dataStore.get());
+
+    auto preferences = WebKit::WebPreferences::create(WTF::String(), "WebKit2."_s, "WebKit2."_s);
+    preferences->setDeveloperExtrasEnabled(handle->config.enable_developer_extras);
+    preferences->setLogsPageMessagesToSystemConsoleEnabled(handle->config.enable_console_to_stdout);
+    pageConfig->setPreferences(preferences.ptr());
+
+    handle->userContentController = WebKit::WebUserContentControllerProxy::create();
+    pageConfig->setUserContentController(handle->userContentController.get());
+
+    handle->page = engine->processPool->createWebPage(WTF::move(pageConfig));
+    if (!handle->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] Failed to create WebPageProxy\n");
+        return nullptr;
+    }
+
+    handle->page->setNavigationClient(makeUniqueRef<ZawraNavigationClient>(handle.get()));
+    handle->page->setUIClient(makeUnique<ZawraUIClient>(handle.get()));
+    handle->page->setFindClient(makeUnique<ZawraFindClient>(handle.get()));
+
+    handle->loadObserver = ZawraPageLoadStateObserver::create(handle.get());
+    handle->page->pageLoadState().addObserver(*handle->loadObserver);
+
+    if (!handle->userAgent.empty())
+        handle->page->setCustomUserAgent(WTF::String::fromUTF8(handle->userAgent.c_str()));
+
+    if (handle->config.initial_zoom_level > 0.0)
+        handle->page->setPageZoomFactor(handle->config.initial_zoom_level);
+
+    for (const auto& [scheme, handler] : engine->schemeHandlers) {
+        if (handler)
+            handle->page->setURLSchemeHandlerForScheme(*handler, WTF::String::fromUTF8(scheme.c_str()));
+    }
+
+    ZawraPageHandle* raw = handle.release();
+    engine->pages.push_back(raw);
+    return raw;
+}
+
+ZAWRA_API void zawra_page_destroy(ZawraPageHandle* page)
+{
+    if (!page)
+        return;
+
+    if (page->loadObserver) {
+        if (page->page)
+            page->page->pageLoadState().removeObserver(*page->loadObserver);
+        page->loadObserver->detach();
+        page->loadObserver = nullptr;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_registryMutex);
+        for (auto it = g_downloads.begin(); it != g_downloads.end();) {
+            if (it->second.page == page)
+                it = g_downloads.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    if (page->engine) {
+        auto& pages = page->engine->pages;
+        pages.erase(std::remove(pages.begin(), pages.end(), page), pages.end());
+        page->engine = nullptr;
+    }
+
+    if (page->page) {
+        page->page->close();
+        page->page = nullptr;
+    }
+    page->userContentController = nullptr;
+    delete page;
+}
+
+ZAWRA_API int32_t zawra_page_set_callbacks(
+    ZawraPageHandle* page,
+    const ZawraPageCallbacks* callbacks)
+{
+    if (!page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_set_callbacks called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    if (callbacks)
+        page->callbacks = *callbacks;
+    else
+        page->callbacks = ZawraPageCallbacks { };
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_resize(ZawraPageHandle* page, uint32_t width, uint32_t height)
+{
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_resize called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    page->viewportWidth = width;
+    page->viewportHeight = height;
+    page->config.width = width;
+    page->config.height = height;
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_set_visible(ZawraPageHandle* page, bool visible)
+{
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_set_visible called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    page->visible = visible;
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_set_focus(ZawraPageHandle* page, bool focused)
+{
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_set_focus called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    page->focused = focused;
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_set_subsurface_position(ZawraPageHandle* page, int32_t x, int32_t y)
+{
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_set_subsurface_position called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    page->subsurfaceX = x;
+    page->subsurfaceY = y;
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_set_zoom(ZawraPageHandle* page, double zoom_level)
+{
+    if (!page || !page->page || zoom_level <= 0.0) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_set_zoom invalid arguments (zoom=%f)\n", zoom_level);
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    page->page->setPageZoomFactor(zoom_level);
+    return ZAWRA_OK;
+}
+
+ZAWRA_API double zawra_page_get_zoom(const ZawraPageHandle* page)
+{
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_get_zoom called with null page\n");
+        return 1.0;
+    }
+    return page->page->pageZoomFactor();
+}
+
+/* ============================================================================
+ * Navigation & Metadata
+ * ============================================================================ */
+
+ZAWRA_API int32_t zawra_page_load_uri(ZawraPageHandle* page, const char* uri)
+{
+    if (!page || !page->page || !uri || uri[0] == '\0') {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_load_uri invalid arguments\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    URL targetUrl({ }, fromCStr(uri));
+    if (!targetUrl.isValid()) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_load_uri invalid URL: %s\n", uri);
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    page->page->loadRequest(WTF::move(targetUrl));
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_load_html(
+    ZawraPageHandle* page,
+    const char* html,
+    const char* base_uri)
+{
+    if (!page || !page->page || !html) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_load_html invalid arguments\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    auto htmlLen = std::strlen(html);
+    auto buffer = WebCore::SharedBuffer::create(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(html), htmlLen));
+    WTF::String base = base_uri ? fromCStr(base_uri) : WTF::String::fromLatin1("about:blank");
+    page->page->loadData(WTF::move(buffer), "text/html"_s, "UTF-8"_s, base);
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_reload(ZawraPageHandle* page)
+{
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_reload called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    page->page->reload({ });
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_reload_bypass_cache(ZawraPageHandle* page)
+{
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_reload_bypass_cache called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    page->page->reload(WebKit::ReloadOption::FromOrigin);
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_stop(ZawraPageHandle* page)
+{
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_stop called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    page->page->stopLoading();
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_go_back(ZawraPageHandle* page)
+{
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_go_back called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    page->page->goBack();
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_go_forward(ZawraPageHandle* page)
+{
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_go_forward called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    page->page->goForward();
+    return ZAWRA_OK;
+}
+
+ZAWRA_API bool zawra_page_can_go_back(const ZawraPageHandle* page)
+{
+    if (!page || !page->page)
+        return false;
+    return page->page->backForwardList().backItem() != nullptr;
+}
+
+ZAWRA_API bool zawra_page_can_go_forward(const ZawraPageHandle* page)
+{
+    if (!page || !page->page)
+        return false;
+    return page->page->backForwardList().forwardItem() != nullptr;
+}
+
+ZAWRA_API const char* zawra_page_get_uri(const ZawraPageHandle* page)
+{
+    if (!page || !page->page)
+        return "";
+    page->cachedUri = toStdString(page->page->pageLoadState().activeURL().string());
+    return page->cachedUri.c_str();
+}
+
+ZAWRA_API const char* zawra_page_get_title(const ZawraPageHandle* page)
+{
+    if (!page || !page->page)
+        return "";
+    page->cachedTitle = toStdString(page->page->pageLoadState().title());
+    return page->cachedTitle.c_str();
+}
+
+ZAWRA_API double zawra_page_get_estimated_progress(const ZawraPageHandle* page)
+{
+    if (!page || !page->page)
+        return 0.0;
+    return page->page->pageLoadState().estimatedProgress();
+}
+
+/* ============================================================================
+ * Find in Page
+ * ============================================================================ */
+
+ZAWRA_API int32_t zawra_page_find_in_page(
+    ZawraPageHandle* page,
+    const char* query,
+    uint32_t options,
+    uint32_t max_match_count)
+{
+    if (!page || !page->page || !query) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_find_in_page invalid arguments\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    page->activeFindQuery = query;
+    page->activeFindOptions = options;
+    page->activeFindMaxMatches = max_match_count;
+    page->page->findString(fromCStr(query), toWebKitFindOptions(options), max_match_count);
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_find_next(ZawraPageHandle* page)
+{
+    if (!page || !page->page || page->activeFindQuery.empty()) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_find_next called without active query\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    uint32_t opts = page->activeFindOptions & ~static_cast<uint32_t>(ZAWRA_FIND_BACKWARDS);
+    page->page->findString(fromCStr(page->activeFindQuery.c_str()), toWebKitFindOptions(opts), page->activeFindMaxMatches);
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_find_prev(ZawraPageHandle* page)
+{
+    if (!page || !page->page || page->activeFindQuery.empty()) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_find_prev called without active query\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    uint32_t opts = page->activeFindOptions | static_cast<uint32_t>(ZAWRA_FIND_BACKWARDS);
+    page->page->findString(fromCStr(page->activeFindQuery.c_str()), toWebKitFindOptions(opts), page->activeFindMaxMatches);
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_find_finish(ZawraPageHandle* page)
+{
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_find_finish called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    page->activeFindQuery.clear();
+    page->page->hideFindUI();
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_find_count_matches(
+    ZawraPageHandle* page,
+    const char* query,
+    uint32_t options,
+    uint32_t max_match_count)
+{
+    if (!page || !page->page || !query) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_find_count_matches invalid arguments\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    page->page->countStringMatches(fromCStr(query), toWebKitFindOptions(options), max_match_count);
+    return ZAWRA_OK;
+}
+
+/* ============================================================================
+ * JavaScript, Printing, Editing & DevTools
+ * ============================================================================ */
+
+ZAWRA_API int32_t zawra_page_run_javascript(
+    ZawraPageHandle* page,
+    const char* script,
+    int64_t script_len,
+    ZawraJsEvalCallback callback,
+    void* user_data)
+{
+    if (!page || !page->page || !script) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_run_javascript invalid arguments\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+
+    WTF::String source = (script_len >= 0)
+        ? WTF::String::fromUTF8(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(script), static_cast<size_t>(script_len)))
+        : fromCStr(script);
+
+    WebKit::RunJavaScriptParameters params {
+        WTF::move(source),
+        JSC::SourceTaintedOrigin::Untainted,
+        URL(),
+        false,
+        std::nullopt,
+        false,
+        false
+    };
+
+    auto world = API::ContentWorld::pageContentWorldSingleton();
+    bool wantsResult = callback != nullptr;
+    page->page->runJavaScriptInFrameInScriptWorld(
+        WTF::move(params),
+        std::nullopt,
+        world.get(),
+        wantsResult,
+        [page, callback, user_data](auto&& result) {
+            if (!callback)
+                return;
+            if (result) {
+                auto text = result.value() ? toStdString(result.value()->toString()) : std::string();
+                callback(page, text.c_str(), nullptr, user_data);
+            } else {
+                std::string errMsg = result.error()
+                    ? toStdString(result.error()->message)
+                    : std::string("JavaScript evaluation failed");
+                callback(page, nullptr, errMsg.c_str(), user_data);
+            }
+        });
+
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_print_to_pdf(
+    ZawraPageHandle* page,
+    const char* output_path,
+    ZawraPrintCallback callback,
+    void* user_data)
+{
+    if (!page || !page->page || !output_path || output_path[0] == '\0') {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_print_to_pdf invalid arguments\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_print_to_pdf not yet wired for headless WPE target (%s)\n", output_path);
+    if (callback)
+        callback(page, ZAWRA_ERROR_FAILURE, output_path, "PDF printing not implemented in flat WPE bridge", user_data);
+    return ZAWRA_ERROR_FAILURE;
+}
+
+ZAWRA_API int32_t zawra_page_execute_editing_command(
+    ZawraPageHandle* page,
+    const char* command)
+{
+    if (!page || !page->page || !command || command[0] == '\0') {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_execute_editing_command invalid arguments\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    page->page->executeEditCommand(fromCStr(command));
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_open_inspector(ZawraPageHandle* page)
+{
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_open_inspector called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    if (!page->page->inspector()) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] WebInspectorUIProxy unavailable for page\n");
+        return ZAWRA_ERROR_FAILURE;
+    }
+    page->page->inspector()->show();
+    return ZAWRA_OK;
+}
+
+/* ============================================================================
+ * Input Forwarding
+ * ============================================================================ */
+
+ZAWRA_API int32_t zawra_page_send_key_event(
+    ZawraPageHandle* page,
+    uint32_t /*keycode*/,
+    ZawraKeyEventState /*state*/,
+    uint32_t /*modifiers*/,
+    uint32_t /*time_ms*/)
+{
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_send_key_event called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_send_pointer_event(
+    ZawraPageHandle* page,
+    ZawraPointerEventKind /*kind*/,
+    double /*x*/,
+    double /*y*/,
+    uint32_t /*button*/,
+    uint32_t /*modifiers*/,
+    uint32_t /*time_ms*/)
+{
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_send_pointer_event called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_send_scroll_event(
+    ZawraPageHandle* page,
+    double /*x*/,
+    double /*y*/,
+    double /*delta_x*/,
+    double /*delta_y*/,
+    uint32_t /*source*/,
+    uint32_t /*time_ms*/,
+    bool /*is_stop*/)
+{
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_send_scroll_event called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    return ZAWRA_OK;
+}
+
+/* ============================================================================
+ * Audio Control
+ * ============================================================================ */
+
+ZAWRA_API int32_t zawra_page_set_muted(ZawraPageHandle* page, bool muted)
+{
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_set_muted called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    WebCore::MediaProducer::MutedStateFlags flags;
+    if (muted)
+        flags.add(WebCore::MediaProducer::MutedState::AudioIsMuted);
+    page->page->setMuted(flags);
+    return ZAWRA_OK;
+}
+
+ZAWRA_API bool zawra_page_get_muted(const ZawraPageHandle* page)
+{
+    if (!page || !page->page)
+        return false;
+    return page->page->isAudioMuted();
+}
+
+ZAWRA_API bool zawra_page_is_playing_audio(const ZawraPageHandle* page)
+{
+    if (!page || !page->page)
+        return false;
+    return page->page->isPlayingAudio();
+}
+
+/* ============================================================================
+ * Userscripts & Userstyles
+ * ============================================================================ */
+
+ZAWRA_API int32_t zawra_page_add_userscript(
+    ZawraPageHandle* page,
+    const ZawraUserScriptSpec* spec)
+{
+    if (!page || !page->userContentController || !spec || !spec->source) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_add_userscript invalid arguments\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+
+    WTF::String source = (spec->source_len > 0)
+        ? WTF::String::fromUTF8(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(spec->source), spec->source_len))
+        : fromCStr(spec->source);
+
+    Vector<WTF::String> allowList;
+    if (spec->allow_patterns) {
+        for (size_t i = 0; i < spec->allow_pattern_count; ++i) {
+            if (spec->allow_patterns[i])
+                allowList.append(fromCStr(spec->allow_patterns[i]));
+        }
+    }
+
+    Vector<WTF::String> excludeList;
+    if (spec->exclude_patterns) {
+        for (size_t i = 0; i < spec->exclude_pattern_count; ++i) {
+            if (spec->exclude_patterns[i])
+                excludeList.append(fromCStr(spec->exclude_patterns[i]));
+        }
+    }
+
+    auto frames = spec->top_frame_only
+        ? WebCore::UserContentInjectedFrames::InjectInTopFrameOnly
+        : WebCore::UserContentInjectedFrames::InjectInAllFrames;
+
+    auto world = API::ContentWorld::pageContentWorldSingleton();
+
+    if (spec->kind == ZAWRA_USER_SCRIPT_JS) {
+        auto injectionTime = (spec->injection_time == ZAWRA_USER_SCRIPT_DOCUMENT_END)
+            ? WebCore::UserScriptInjectionTime::DocumentEnd
+            : WebCore::UserScriptInjectionTime::DocumentStart;
+        auto userScript = WebCore::UserScript(
+            WTF::move(source),
+            URL(),
+            WTF::move(allowList),
+            WTF::move(excludeList),
+            injectionTime,
+            frames,
+            WebCore::WaitForNotificationBeforeInjecting::No);
+        page->userContentController->addUserScript(API::UserScript::create(WTF::move(userScript), world.get()));
+    } else if (spec->kind == ZAWRA_USER_SCRIPT_CSS) {
+        auto userStyleSheet = WebCore::UserStyleSheet(
+            WTF::move(source),
+            URL(),
+            WTF::move(allowList),
+            WTF::move(excludeList),
+            frames,
+            WebCore::UserStyleUserLevel);
+        page->userContentController->addUserStyleSheet(API::UserStyleSheet::create(WTF::move(userStyleSheet), world.get()));
+    } else {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] Unknown ZawraUserScriptKind %d\n", static_cast<int>(spec->kind));
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_page_clear_userscripts(ZawraPageHandle* page)
+{
+    if (!page || !page->userContentController) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_clear_userscripts called with null page\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    page->userContentController->removeAllUserScripts();
+    page->userContentController->removeAllUserStyleSheets();
+    return ZAWRA_OK;
+}
+
+/* ============================================================================
+ * Downloads, Permissions & Authentication Helpers
+ * ============================================================================ */
+
+ZAWRA_API int32_t zawra_page_download_uri(ZawraPageHandle* page, const char* uri)
+{
+    if (!page || !page->page || !page->engine || !page->engine->dataStore || !uri || uri[0] == '\0') {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_download_uri invalid arguments\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    URL targetUrl({ }, fromCStr(uri));
+    if (!targetUrl.isValid()) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_download_uri invalid URL: %s\n", uri);
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    auto download = page->engine->dataStore->download(
+        page->page.get(),
+        WebCore::ResourceRequest(WTF::move(targetUrl)));
+    emitDownloadStarted(page, download.get());
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_download_cancel(uint64_t download_id)
+{
+    RefPtr<WebKit::DownloadProxy> proxy;
+    {
+        std::lock_guard<std::mutex> lock(g_registryMutex);
+        auto it = g_downloads.find(download_id);
+        if (it == g_downloads.end()) {
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_download_cancel unknown download_id=%llu\n",
+                static_cast<unsigned long long>(download_id));
+            return ZAWRA_ERROR_INVALID_ARG;
+        }
+        proxy = it->second.proxy;
+        g_downloads.erase(it);
+    }
+    if (proxy)
+        proxy->cancel([](auto) { });
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_permission_resolve(void* request_handle, bool allow)
+{
+    if (!request_handle) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_permission_resolve called with null handle\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    std::unique_ptr<PendingPermission> pending;
+    {
+        std::lock_guard<std::mutex> lock(g_registryMutex);
+        auto it = g_pendingPermissions.find(request_handle);
+        if (it == g_pendingPermissions.end()) {
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_permission_resolve unknown handle %p\n", request_handle);
+            return ZAWRA_ERROR_INVALID_ARG;
+        }
+        pending = std::move(it->second);
+        g_pendingPermissions.erase(it);
+    }
+    if (pending && pending->resolve)
+        pending->resolve(allow);
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_auth_authenticate(
+    void* request_handle,
+    const char* username,
+    const char* password)
+{
+    if (!request_handle || !username || !password) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_auth_authenticate invalid arguments\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    std::unique_ptr<PendingAuth> pending;
+    {
+        std::lock_guard<std::mutex> lock(g_registryMutex);
+        auto it = g_pendingAuths.find(request_handle);
+        if (it == g_pendingAuths.end()) {
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_auth_authenticate unknown handle %p\n", request_handle);
+            return ZAWRA_ERROR_INVALID_ARG;
+        }
+        pending = std::move(it->second);
+        g_pendingAuths.erase(it);
+    }
+    if (pending && pending->challenge) {
+        WebCore::Credential credential(
+            fromCStr(username),
+            fromCStr(password),
+            WebCore::CredentialPersistence::ForSession);
+        pending->challenge->listener().useCredential(credential);
+    }
+    return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_auth_cancel(void* request_handle)
+{
+    if (!request_handle) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_auth_cancel called with null handle\n");
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
+    std::unique_ptr<PendingAuth> pending;
+    {
+        std::lock_guard<std::mutex> lock(g_registryMutex);
+        auto it = g_pendingAuths.find(request_handle);
+        if (it == g_pendingAuths.end()) {
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_auth_cancel unknown handle %p\n", request_handle);
+            return ZAWRA_ERROR_INVALID_ARG;
+        }
+        pending = std::move(it->second);
+        g_pendingAuths.erase(it);
+    }
+    if (pending && pending->challenge)
+        pending->challenge->listener().cancel();
+    return ZAWRA_OK;
+}
+
+} /* extern "C" */

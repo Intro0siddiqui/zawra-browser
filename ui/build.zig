@@ -123,18 +123,18 @@ pub fn build(b: *std.Build) void {
     });
     const run_state_tests = b.addRunArtifact(state_tests);
 
-    const webview_mod = b.createModule(.{
-        .root_source_file = b.path("webview.zig"),
+    const engine_mod = b.createModule(.{
+        .root_source_file = b.path("engine.zig"),
         .target = target,
         .optimize = optimize,
     });
-    webview_mod.addImport("zrt", zrt_mod);
-    webview_mod.link_libc = true;
+    engine_mod.addImport("zrt", zrt_mod);
+    engine_mod.link_libc = true;
 
-    const webview_tests = b.addTest(.{
-        .root_module = webview_mod,
+    const engine_tests = b.addTest(.{
+        .root_module = engine_mod,
     });
-    const run_webview_tests = b.addRunArtifact(webview_tests);
+    const run_engine_tests = b.addRunArtifact(engine_tests);
 
     const blackbox_mod = b.createModule(.{
         .root_source_file = b.path("tests/blackbox.zig"),
@@ -224,7 +224,7 @@ pub fn build(b: *std.Build) void {
 
     const context_menu_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("webview/context_menu.zig"),
+            .root_source_file = b.path("engine/context_menu.zig"),
             .target = target,
             .optimize = optimize,
         }),
@@ -233,7 +233,7 @@ pub fn build(b: *std.Build) void {
 
     const permissions_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("webview/permissions.zig"),
+            .root_source_file = b.path("engine/permissions.zig"),
             .target = target,
             .optimize = optimize,
         }),
@@ -242,7 +242,7 @@ pub fn build(b: *std.Build) void {
 
     const userscripts_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("webview/userscripts.zig"),
+            .root_source_file = b.path("engine/userscripts.zig"),
             .target = target,
             .optimize = optimize,
         }),
@@ -251,7 +251,7 @@ pub fn build(b: *std.Build) void {
 
     const print_view_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("webview/print_view.zig"),
+            .root_source_file = b.path("engine/print_view.zig"),
             .target = target,
             .optimize = optimize,
         }),
@@ -272,7 +272,7 @@ pub fn build(b: *std.Build) void {
 
     const test_headless_step = b.step("test-headless", "Run headless UI unit & blackbox tests without Wayland/Vulkan/shaders");
     test_headless_step.dependOn(&run_state_tests.step);
-    test_headless_step.dependOn(&run_webview_tests.step);
+    test_headless_step.dependOn(&run_engine_tests.step);
     test_headless_step.dependOn(&run_blackbox_tests.step);
     test_headless_step.dependOn(&run_renderer_tests.step);
     test_headless_step.dependOn(&run_control_socket_tests.step);

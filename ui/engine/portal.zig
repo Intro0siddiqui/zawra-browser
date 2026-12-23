@@ -7,8 +7,15 @@
 
 const std = @import("std");
 const zrt = @import("zrt");
-const symbols = @import("symbols.zig");
-const WpeSymbols = symbols.WpeSymbols;
+pub const PortalSymbols = struct {
+    webkit_file_chooser_request_select_files: ?*const fn (?*anyopaque, [*c]const [*c]const u8) callconv(.c) void = null,
+    webkit_file_chooser_request_cancel: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_file_chooser_request_get_select_multiple: ?*const fn (?*anyopaque) callconv(.c) c_int = null,
+    g_object_ref: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    g_object_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
+};
+
+const WpeSymbols = PortalSymbols;
 
 var bound_syms: ?*const WpeSymbols = null;
 

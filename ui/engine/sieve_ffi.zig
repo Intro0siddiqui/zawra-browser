@@ -7,10 +7,21 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const zrt = @import("zrt");
-const symbols = @import("symbols.zig");
-const WpeSymbols = symbols.WpeSymbols;
+pub const SieveSymbols = struct {
+    webkit_web_view_get_user_content_manager: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_user_content_manager_remove_all_scripts: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_user_content_manager_remove_all_style_sheets: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_user_script_new: ?*const fn ([*:0]const u8, c_int, c_int, ?*const anyopaque, ?*const anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_user_content_manager_add_script: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void = null,
+    webkit_user_script_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
+    webkit_user_style_sheet_new: ?*const fn ([*:0]const u8, c_int, c_int, ?*const anyopaque, ?*const anyopaque) callconv(.c) ?*anyopaque = null,
+    webkit_user_content_manager_add_style_sheet: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void = null,
+    webkit_user_style_sheet_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
+};
 
-// Keep in sync with MAX_URL_LEN in state.zig / webview.zig.
+const WpeSymbols = SieveSymbols;
+
+// Keep in sync with MAX_URL_LEN in state.zig / engine.zig.
 const MAX_URL_LEN: usize = 16384;
 
 pub const WebKitCookieInserterFn = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, [*:0]const u8, i64, c_int, c_int) callconv(.c) void;

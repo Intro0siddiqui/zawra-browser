@@ -55,6 +55,9 @@ USE_VULKAN="${USE_VULKAN:-OFF}"
 #   Removes libwpe / wpebackend-fdo (libwayland-egl) and qtwpe (Epoxy) linkage.
 # - ENABLE_WEBGL=OFF, ENABLE_WEBXR=OFF:
 #   Sets USE_ANGLE=OFF (eliminates ANGLE EGL/GLES) and disables XR_USE_PLATFORM_EGL.
+# - ENABLE_WPE_PLATFORM_WAYLAND=OFF:
+#   Wayland subsurface embedding is retired in favor of ZawraPageAPI + z-graphics compositing.
+#   ENABLE_WPE_PLATFORM=ON and ENABLE_WPE_PLATFORM_HEADLESS=ON remain enabled for upstream WPE headless.
 # - USE_SKIA is PRIVATE ON by default in WPE 2.54 (CPU rasterization at runtime via
 #   WEBKIT_SKIA_ENABLE_CPU_RENDERING=1 and WEBKIT_DISABLE_DMABUF_RENDERER=1).
 # - Note: USE_GSTREAMER_GL was removed upstream in WebKit 2.48+, and upstream WPE 2.54
@@ -85,7 +88,7 @@ cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja \
     -DENABLE_WPE_PLATFORM=ON \
     -DENABLE_WPE_PLATFORM_DRM=OFF \
     -DENABLE_WPE_PLATFORM_HEADLESS=ON \
-    -DENABLE_WPE_PLATFORM_WAYLAND=ON \
+    -DENABLE_WPE_PLATFORM_WAYLAND=OFF \
     -DENABLE_WPE_LEGACY_API=OFF \
     -DENABLE_WPE_QT_API=OFF \
     -DENABLE_WEBGL=OFF \

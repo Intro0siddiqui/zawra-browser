@@ -1,5 +1,5 @@
 const std = @import("std");
-pub const wpe = @import("webview.zig");
+pub const wpe = @import("engine.zig");
 pub const storage_ffi = @import("state/storage_ffi.zig");
 pub const layout_mod = @import("state/layout.zig");
 pub const input_mod = @import("state/input.zig");
@@ -872,8 +872,7 @@ pub const ShellState = struct {
             @memcpy(self.pending_internal_nav_url_buf[0..copy_len], url[0..copy_len]);
             self.pending_internal_nav_url_len = copy_len;
             self.pending_internal_nav_t0_ns = types.getMonotonicNs();
-            wpe.setSubsurfaceVisible(false);
-            wpe.detachSubsurfaceBuffer();
+            wpe.setVisible(false);
             if (is_hist) {
                 self.loadRecentHistory();
             } else if (is_bmark) {
@@ -918,7 +917,7 @@ pub const ShellState = struct {
                 }
             }
             wpe.loadUrl(url);
-            wpe.setSubsurfaceVisible(!self.history_open);
+            wpe.setVisible(!self.history_open);
         }
         if (!active_is_private) {
             self.saveSession();
@@ -934,7 +933,7 @@ pub const ShellState = struct {
     }
 
     /// Emit the pending internal-navigation [PERF-NAV] line (same format as
-    /// ui/webview.zig onLoadChanged) once, when the shell has shown the page.
+    /// ui/engine.zig onLoadChanged) once, when the shell has shown the page.
     /// Called every frame by the shell loop; no-op when nothing is pending
     /// or the active tab no longer shows the pending internal URL.
     pub fn flushPendingInternalNavPerf(self: *ShellState) void {

@@ -1,5 +1,5 @@
 const std = @import("std");
-const wpe = @import("../webview.zig");
+const wpe = @import("../engine.zig");
 const types = @import("types.zig");
 const url_nav = @import("url_nav.zig");
 
@@ -81,7 +81,7 @@ pub fn addNewTab(self: anytype) !void {
     try self.tabs.append(self.allocator, tab);
     if (wpe.isInitialized()) {
         const vp = getViewportCoords(self);
-        wpe.createTabView(tab.id, vp.x, vp.y, vp.w, vp.h) catch |err| {
+        wpe.createTabView(tab.id, vp.w, vp.h) catch |err| {
             std.debug.print("[ZAWRA-STATE] createTabView({d}) failed: {}\n", .{ tab.id, err });
         };
     }
@@ -132,7 +132,7 @@ pub fn addTab(self: anytype, title: []const u8, url: []const u8) !void {
     try self.tabs.append(self.allocator, tab);
     if (wpe.isInitialized()) {
         const vp = getViewportCoords(self);
-        wpe.createTabView(tab.id, vp.x, vp.y, vp.w, vp.h) catch |err| {
+        wpe.createTabView(tab.id, vp.w, vp.h) catch |err| {
             std.debug.print("[ZAWRA-STATE] createTabView({d}) failed: {}\n", .{ tab.id, err });
         };
     }

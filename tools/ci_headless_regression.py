@@ -1663,12 +1663,12 @@ def main():
 
         # 35. Find-in-Page ABI gate.
         #     Note: ui/shell.zig currently has no headless CLI/IPC/JS trigger to
-        #     drive openFindBar() / wpe.findText() at runtime, and ui/webview.zig
+        #     drive openFindBar() / wpe.findText() at runtime, and ui/engine/page.zig
         #     does not connect WebKitFindController's found-text /
         #     failed-to-find-text / counted-matches signals. Until a trigger
         #     hook (e.g. --find=<query> with signal logging) is added in
-        #     ui/shell.zig + ui/webview.zig, this gate verifies the exact required
-        #     C ABI symbols (matching ui/webview/symbols.zig:134-138) are exported
+        #     ui/shell.zig + ui/engine/page.zig, this gate verifies the exact required
+        #     C ABI symbols (matching ui/engine.zig / ZawraPageAPI.h) are exported
         #     by lib/libWPEWebKit-2.0.so rather than faking a no-op runtime test.
         def test_find_in_page_abi():
             wk_lib = os.path.join(root, "lib", "libWPEWebKit-2.0.so")

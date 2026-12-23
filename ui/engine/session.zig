@@ -36,7 +36,7 @@ fn logErr(comptime fmt: []const u8, args: anytype) void {
 }
 
 /// Maximum concurrent tab slots managed by a session.
-/// Matches `MAX_TAB_VIEWS` in `ui/webview/context.zig`.
+/// Maximum number of concurrent tab views managed by the session.
 pub const MAX_TABS: usize = 32;
 
 /// Default find-in-page options matching shell expectations.

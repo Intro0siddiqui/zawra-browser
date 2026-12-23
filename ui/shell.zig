@@ -3,7 +3,7 @@ const zrt = @import("zrt");
 const zgraphics = @import("lib");
 const state_mod = @import("state.zig");
 const renderer_mod = @import("renderer.zig");
-const wpe = @import("webview.zig");
+const wpe = @import("engine.zig");
 const control_socket_mod = @import("control_socket.zig");
 
 pub fn installFatalSignalHandler() void {
@@ -389,12 +389,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     // z-graphics falls back to a headless surface (window == null) when no
     // display is available even without --headless; gate pacing/crash checks
     // on the actual window state so such limited runs are not unpaced.
-    // A non-null window with a null Wayland display handle is headless too:
-    // wpe.init derives is_headless_mode from wl_display == null, so
-    // auto-headless (no --headless flag) must take the identical headless
-    // path as explicit --headless whenever wl_display is unavailable.
-    const wl_display_probe = if (window) |win| zgraphics.ZG_GetWaylandDisplay(win) else null;
-    const effective_headless = headless or window == null or wl_display_probe == null;
+    const effective_headless = headless or window == null;
     if (effective_headless) {
         if (window) |win| {
             zgraphics.ZG_DestroyWindow(win);
@@ -456,49 +451,28 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     }
 
     const initial_is_internal = if (target_url) |url| state_mod.isNativeInternalPage(url) else true;
-    const sub_x: i32 = 260;
-    const sub_y: i32 = 0;
+    const init_vp_x: i32 = @intFromFloat(@max(0.0, shell_state.layout.viewport_rect.x));
+    const init_vp_w: u32 = if (shell_state.layout.viewport_rect.w > 0) @intFromFloat(shell_state.layout.viewport_rect.w) else 1;
+    const init_vp_h: u32 = if (shell_state.layout.viewport_rect.h > 0) @intFromFloat(shell_state.layout.viewport_rect.h) else 1;
 
-    if (window != null and wl_display_probe != null) {
-        const win = window.?;
-        const wl_disp = zgraphics.ZG_GetWaylandDisplay(win);
-        const wl_surf = zgraphics.ZG_GetWaylandSurface(win);
-        const wl_subcomp = zgraphics.ZG_GetWaylandSubcompositor(win);
-        const wl_comp = zgraphics.ZG_GetWaylandCompositor(win);
-        const vp_w: i32 = if (width > 260) @intCast(width - 260) else 100;
-        const vp_h: i32 = @intCast(height);
-        std.debug.print("[ZAWRA-SHELL] Wayland handles: disp={?*anyopaque}, surf={?*anyopaque}, subcomp={?*anyopaque}, comp={?*anyopaque}\n", .{ wl_disp, wl_surf, wl_subcomp, wl_comp });
-        std.debug.print("[ZAWRA-SHELL] Initializing WebKit Wayland Subsurface ({}, {}, {}x{})...\n", .{ sub_x, sub_y, vp_w, vp_h });
-        wpe.init(wl_disp, wl_surf, wl_subcomp, wl_comp, sub_x, sub_y, vp_w, vp_h) catch |err| {
-            std.debug.print("[ZAWRA-SHELL] WPE init failed: {}\n", .{err});
-        };
-        wpe.setDarkMode(shell_state.web_dark_mode);
-        if (shell_state.getActiveTabConst()) |first_tab| {
-            const safe_w: u32 = if (vp_w > 0) @intCast(vp_w) else 1;
-            const safe_h: u32 = if (vp_h > 0) @intCast(vp_h) else 1;
-            wpe.createTabView(first_tab.id, sub_x, sub_y, safe_w, safe_h) catch |err| {
-                std.debug.print("[ZAWRA-SHELL] Initial createTabView({d}) failed: {}\n", .{ first_tab.id, err });
-            };
-            wpe.setActiveTab(first_tab.id, !initial_is_internal, sub_x, sub_y, safe_w, safe_h);
-        }
-    } else {
-        const vp_w: i32 = if (width > 0) @intCast(width) else 1;
-        const vp_h: i32 = if (height > 0) @intCast(height) else 1;
-        std.debug.print("[ZAWRA-SHELL] Initializing WebKit Headless WPEPlatform ({}x{})...\n", .{ vp_w, vp_h });
-        wpe.init(null, null, null, null, 0, 0, vp_w, vp_h) catch |err| {
-            std.debug.print("[ZAWRA-SHELL] FATAL: Headless mode requires WPE WebKit, but WPE headless init failed ({}) — exiting.\n", .{err});
+    std.debug.print("[ZAWRA-SHELL] Initializing OS-agnostic Engine ({}x{}, headless={})...\n", .{ init_vp_w, init_vp_h, effective_headless });
+    wpe.init(surface, init_vp_w, init_vp_h, effective_headless) catch |err| {
+        if (effective_headless) {
+            std.debug.print("[ZAWRA-SHELL] FATAL: Headless engine init failed ({}) — exiting.\n", .{err});
             return err;
-        };
-        wpe.setDarkMode(shell_state.web_dark_mode);
-        if (shell_state.getActiveTabConst()) |first_tab| {
-            const safe_w: u32 = if (width > 0) width else 1;
-            const safe_h: u32 = if (height > 0) height else 1;
-            wpe.createTabView(first_tab.id, 0, 0, safe_w, safe_h) catch |err| {
+        }
+        std.debug.print("[ZAWRA-SHELL] Engine init failed: {}\n", .{err});
+    };
+    wpe.setDarkMode(shell_state.web_dark_mode);
+    if (shell_state.getActiveTabConst()) |first_tab| {
+        wpe.createTabView(first_tab.id, init_vp_w, init_vp_h) catch |err| {
+            if (effective_headless) {
                 std.debug.print("[ZAWRA-SHELL] FATAL: Headless mode failed to create initial tab view ({d}): {} — exiting.\n", .{ first_tab.id, err });
                 return err;
-            };
-            wpe.setActiveTab(first_tab.id, !initial_is_internal, 0, 0, safe_w, safe_h);
-        }
+            }
+            std.debug.print("[ZAWRA-SHELL] Initial createTabView({d}) failed: {}\n", .{ first_tab.id, err });
+        };
+        wpe.setActiveTab(first_tab.id, !initial_is_internal, init_vp_x, 0, init_vp_w, init_vp_h);
     }
 
     if (target_url) |url| {
@@ -559,16 +533,12 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             break;
         }
 
-        // 2. Poll Wayland window events (only if WPE is not initialized)
-        // Once WPE is initialized, WPEDisplayWayland's GSource is the sole reader/dispatcher on wl_display
+        // 2. Poll window events unconditionally (engine no longer owns a custom Wayland display)
         if (!effective_headless) {
             if (window) |win| {
                 const wl_start_ns = getMonotonicNs();
-                if (!wpe.isInitialized() or !wpe.ownsCustomWaylandDisplay()) {
-                    zgraphics.ZG_PollEvents(win);
-                } else {
-                    zgraphics.ZG_Flush(win);
-                }
+                zgraphics.ZG_PollEvents(win);
+                zgraphics.ZG_Flush(win);
                 if (zgraphics.ZG_ShouldClose(win)) {
                     std.debug.print("[ZAWRA-SHELL] Close requested by compositor (xdg_toplevel::close); exiting cleanly.\n", .{});
                     break;
@@ -588,7 +558,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             }
         }
 
-        // Keep WPE subsurface position and size synchronized with viewport_rect (window resize + sidebar collapse)
+        // Keep engine viewport size synchronized with viewport_rect (window resize + sidebar collapse)
         const vp_rect = shell_state.layout.viewport_rect;
         const vp_x: i32 = @intFromFloat(vp_rect.x);
         const vp_w: u32 = if (vp_rect.w > 0) @intFromFloat(vp_rect.w) else 1;
@@ -597,11 +567,10 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             current_vp_x = vp_x;
             current_vp_w = vp_w;
             current_vp_h = vp_h;
-            wpe.setSubsurfacePosition(vp_x, 0);
             wpe.resize(vp_w, vp_h);
         }
 
-        // 3. Keep WebKit subsurface visibility synchronized with internal pages & drawer visibility
+        // 3. Keep engine page visibility synchronized with internal pages & drawer visibility
         const active_tab = shell_state.getActiveTabConst();
         const active_tab_ptr: ?*const anyopaque = if (active_tab) |tab| @ptrCast(tab) else null;
         if (active_tab_ptr != current_active_tab_ptr) {
@@ -612,11 +581,8 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         const hide_subsurface = is_internal or shell_state.history_open or shell_state.context_menu.open or shell_state.hasPendingPrompt();
         if (hide_subsurface != current_hide_subsurface) {
             pointer_captured_by_web = false;
-            if (hide_subsurface and !current_hide_subsurface) {
-                wpe.detachSubsurfaceBuffer();
-            }
             current_hide_subsurface = hide_subsurface;
-            wpe.setSubsurfaceVisible(!hide_subsurface);
+            wpe.setVisible(!hide_subsurface);
             shell_state.ui_dirty = true;
         }
 

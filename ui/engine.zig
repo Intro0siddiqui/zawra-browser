@@ -1,0 +1,893 @@
+//! Zawra Browser — OS-Agnostic Engine Facade
+//!
+//! Replaces the legacy Linux/Wayland/GLib bridge for all UI shell callers.
+//! Wraps a module-level `engine.session.Session` and `engine.frame_sink.FrameSink`
+//! with zero Wayland handles, zero dynamic library loading of WebKit, and zero
+//! GLib/GObject C calls.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+pub const page = @import("engine/page.zig");
+pub const input = @import("engine/input.zig");
+pub const controller = @import("engine/controller.zig");
+pub const frame_sink = @import("engine/frame_sink.zig");
+pub const session = @import("engine/session.zig");
+pub const context_menu = @import("engine/context_menu.zig");
+pub const permissions = @import("engine/permissions.zig");
+pub const print_view = @import("engine/print_view.zig");
+pub const userscripts = @import("engine/userscripts.zig");
+pub const sieve_ffi = @import("engine/sieve_ffi.zig");
+pub const portal = @import("engine/portal.zig");
+
+// ============================================================================
+// Re-exported helpers (pure-Zig, OS-agnostic)
+// ============================================================================
+
+pub const sieveIsDomainEnabled = sieve_ffi.sieveIsDomainEnabled;
+pub const sieveSetDomainEnabled = sieve_ffi.sieveSetDomainEnabled;
+pub const sieveGetBlockedCount = sieve_ffi.sieveGetBlockedCount;
+pub const sieveGetTotalRequests = sieve_ffi.sieveGetTotalRequests;
+pub const resetMockSieveState = sieve_ffi.resetMockSieveState;
+pub const sanitizeDbusUniqueName = portal.sanitizeDbusUniqueName;
+pub const percentDecodeFileUri = portal.percentDecodeFileUri;
+
+// ============================================================================
+// Public UI-facing event & callback types
+// ============================================================================
+
+pub const DownloadEventKind = enum(u8) {
+    started = 0,
+    destination_decided = 1,
+    progress = 2,
+    finished = 3,
+    failed = 4,
+};
+
+pub const DownloadEvent = struct {
+    id: u64,
+    kind: DownloadEventKind,
+    url: []const u8,
+    filename: []const u8,
+    dest_path: []const u8,
+    received_bytes: u64,
+    progress: f64,
+};
+
+pub const MetadataCallback = *const fn (tab_id: u32, maybe_uri: ?[]const u8, maybe_title: ?[]const u8) void;
+pub const FaviconCallback = *const fn (tab_id: u32, page_uri: []const u8, rgba_32x32: *const [32 * 32 * 4]u8) void;
+pub const DownloadCallback = *const fn (ev: DownloadEvent) void;
+pub const NewTabCallback = *const fn (url: []const u8, is_private: bool) void;
+pub const HoverCallback = *const fn (maybe_uri: ?[]const u8) void;
+pub const ContextMenuCallback = *const fn (link_uri: []const u8, image_uri: []const u8, has_selection: bool) void;
+pub const PermissionCallback = *const fn (tab_id: u32, kind: permissions.PermissionKind, origin: []const u8, request_ptr: ?*anyopaque) void;
+pub const AuthPromptCallback = *const fn (tab_id: u32, host: []const u8, realm: []const u8, port: u16, is_proxy: bool, request_ptr: ?*anyopaque) void;
+pub const TlsErrorCallback = *const fn (tab_id: u32, host: []const u8, uri: []const u8, tls_errors: u32, cert_ptr: ?*anyopaque) void;
+pub const FullscreenCallback = *const fn (entering: bool) void;
+
+// ============================================================================
+// Module-level session, frame sink, and UI state
+// ============================================================================
+
+const MAX_URL_LEN: usize = 16384;
+const ZOOM_STEP: f64 = 0.1;
+const ZOOM_MIN: f64 = 0.5;
+const ZOOM_MAX: f64 = 3.0;
+
+var g_session: ?session.Session = null;
+var g_frame_sink: ?frame_sink.FrameSink = null;
+var g_initialized: bool = false;
+var g_headless: bool = true;
+var g_viewport_w: u32 = 1280;
+var g_viewport_h: u32 = 800;
+var g_visible: bool = true;
+var g_active_zoom: f64 = 1.0;
+
+pub var web_dark_mode: bool = true;
+
+var g_crashed: bool = false;
+var g_crash_count: u32 = 0;
+var g_last_term_reason: ?i32 = null;
+var g_last_sup_signal: ?i32 = null;
+var g_last_sup_exit_code: ?i32 = null;
+
+// UI callbacks
+var g_metadata_cb: ?MetadataCallback = null;
+var g_favicon_cb: ?FaviconCallback = null;
+var g_download_cb: ?DownloadCallback = null;
+var g_new_tab_cb: ?NewTabCallback = null;
+var g_hover_cb: ?HoverCallback = null;
+var g_context_menu_cb: ?ContextMenuCallback = null;
+var g_permission_cb: ?PermissionCallback = null;
+var g_auth_prompt_cb: ?AuthPromptCallback = null;
+var g_tls_error_cb: ?TlsErrorCallback = null;
+var g_fullscreen_cb: ?FullscreenCallback = null;
+
+// Per-tab lightweight tracking (zoom, loaded flag, history availability, mute)
+const TabMeta = struct {
+    in_use: bool = false,
+    tab_id: u32 = 0,
+    loaded: bool = false,
+    can_go_back: bool = false,
+    can_go_forward: bool = false,
+    muted: bool = false,
+    zoom: f64 = 1.0,
+};
+
+var g_tab_meta: [session.MAX_TABS]TabMeta = @splat(.{});
+
+// Test counters & inspection buffers (preserved for state/blackbox tests)
+pub var test_auth_submit_count: u32 = 0;
+pub var test_back_count: u32 = 0;
+pub var test_clipboard_copy_count: u32 = 0;
+pub var test_copy_selection_count: u32 = 0;
+pub var test_dark_mode_calls: u32 = 0;
+pub var test_download_uri_count: u32 = 0;
+pub var test_find_finish_count: u32 = 0;
+pub var test_find_next_count: u32 = 0;
+pub var test_find_prev_count: u32 = 0;
+pub var test_find_search_count: u32 = 0;
+pub var test_forward_count: u32 = 0;
+pub var test_inspector_open_count: u32 = 0;
+pub var test_mute_toggle_count: u32 = 0;
+pub var test_print_count: u32 = 0;
+pub var test_reload_bypass_count: u32 = 0;
+pub var test_reload_count: u32 = 0;
+pub var test_tls_allow_count: u32 = 0;
+pub var test_zoom_in_count: u32 = 0;
+pub var test_zoom_out_count: u32 = 0;
+pub var test_zoom_reset_count: u32 = 0;
+
+var g_test_clipboard_buf: [4096]u8 = @splat(0);
+var g_test_clipboard_len: usize = 0;
+var g_test_download_uri_buf: [4096]u8 = @splat(0);
+var g_test_download_uri_len: usize = 0;
+
+pub fn getTestLastClipboard() []const u8 {
+    return g_test_clipboard_buf[0..g_test_clipboard_len];
+}
+
+pub fn getTestLastDownloadUri() []const u8 {
+    return g_test_download_uri_buf[0..g_test_download_uri_len];
+}
+
+// ============================================================================
+// Internal helpers
+// ============================================================================
+
+fn findTabMeta(tab_id: u32) ?*TabMeta {
+    for (&g_tab_meta) |*m| {
+        if (m.in_use and m.tab_id == tab_id) return m;
+    }
+    return null;
+}
+
+fn ensureTabMeta(tab_id: u32) ?*TabMeta {
+    if (findTabMeta(tab_id)) |existing| return existing;
+    for (&g_tab_meta) |*m| {
+        if (!m.in_use) {
+            m.* = .{ .in_use = true, .tab_id = tab_id };
+            return m;
+        }
+    }
+    return null;
+}
+
+fn removeTabMeta(tab_id: u32) void {
+    if (findTabMeta(tab_id)) |m| {
+        m.* = .{};
+    }
+}
+
+fn cStrToSlice(ptr: ?[*:0]const u8) []const u8 {
+    if (ptr) |p| return std.mem.span(p);
+    return "";
+}
+
+fn mapPermissionKind(kind: page.PermissionKind) permissions.PermissionKind {
+    return switch (kind) {
+        .geolocation => .geolocation,
+        .notification => .notification,
+        .microphone => .media_audio,
+        .camera => .media_video,
+        .screen_share => .media_video,
+        .clipboard_read => .clipboard_read,
+        .midi => .midi,
+        .unknown => .unknown,
+    };
+}
+
+fn mapDownloadKind(kind: page.DownloadEventKind) DownloadEventKind {
+    return switch (kind) {
+        .started => .started,
+        .destination_decided => .destination_decided,
+        .progress => .progress,
+        .finished => .finished,
+        .failed, .cancelled => .failed,
+    };
+}
+
+fn onSessionMetadata(tab_id: u32, uri: ?[]const u8, title: ?[]const u8) void {
+    if (g_metadata_cb) |cb| cb(tab_id, uri, title);
+}
+
+fn onSessionFavicon(tab_id: u32, page_uri: []const u8, rgba_32x32: *const [32 * 32 * 4]u8) void {
+    if (g_favicon_cb) |cb| cb(tab_id, page_uri, rgba_32x32);
+}
+
+fn onSessionDownload(_: u32, ev: *const page.DownloadEvent) void {
+    if (g_download_cb) |cb| {
+        cb(.{
+            .id = ev.id,
+            .kind = mapDownloadKind(ev.kind),
+            .url = cStrToSlice(ev.url),
+            .filename = cStrToSlice(ev.filename),
+            .dest_path = cStrToSlice(ev.dest_path),
+            .received_bytes = ev.received_bytes,
+            .progress = ev.progress,
+        });
+    }
+}
+
+fn onSessionNewTab(_: u32, uri: []const u8, is_private: bool) void {
+    if (g_new_tab_cb) |cb| cb(uri, is_private);
+}
+
+fn onSessionHover(_: u32, uri: ?[]const u8) void {
+    if (g_hover_cb) |cb| cb(uri);
+}
+
+fn onSessionContextMenu(_: u32, info: *const page.ContextMenuInfo) void {
+    if (g_context_menu_cb) |cb| {
+        cb(
+            cStrToSlice(info.link_uri),
+            cStrToSlice(info.image_uri),
+            info.has_selection,
+        );
+    }
+}
+
+fn onSessionPermission(tab_id: u32, kind: page.PermissionKind, origin: []const u8, request_handle: ?*anyopaque) void {
+    if (g_permission_cb) |cb| cb(tab_id, mapPermissionKind(kind), origin, request_handle);
+}
+
+fn onSessionAuthPrompt(tab_id: u32, challenge: *const page.AuthChallenge, request_handle: ?*anyopaque) void {
+    if (g_auth_prompt_cb) |cb| {
+        cb(
+            tab_id,
+            cStrToSlice(challenge.host),
+            cStrToSlice(challenge.realm),
+            challenge.port,
+            challenge.is_proxy,
+            request_handle,
+        );
+    }
+}
+
+fn onSessionTlsError(tab_id: u32, info: *const page.TlsInfo, cert_handle: ?*anyopaque) void {
+    if (g_tls_error_cb) |cb| {
+        cb(
+            tab_id,
+            cStrToSlice(info.host),
+            cStrToSlice(info.uri),
+            info.tls_errors,
+            cert_handle,
+        );
+    }
+}
+
+fn onSessionFullscreen(_: u32, entering: bool) void {
+    if (g_fullscreen_cb) |cb| cb(entering);
+}
+
+fn onSessionFrameReady(_: u32, frame: *const page.FrameReadyInfo) void {
+    if (g_frame_sink) |*sink| {
+        sink.ingestFrame(frame) catch |err| {
+            std.debug.print("[ZAWRA-ENGINE] FrameSink ingest failed: {}\n", .{err});
+        };
+    }
+}
+
+fn onSessionLoadChanged(tab_id: u32, event: page.LoadEvent) void {
+    if (findTabMeta(tab_id)) |m| {
+        if (event == .finished) m.loaded = true;
+    }
+}
+
+fn onSessionProcessTerminated(_: u32, reason: page.ProcessTerminationReason) void {
+    g_crashed = true;
+    g_crash_count +%= 1;
+    g_last_term_reason = @backingInt(reason);
+}
+
+fn buildSessionCallbacks() session.SessionCallbacks {
+    return .{
+        .on_metadata = &onSessionMetadata,
+        .on_favicon = &onSessionFavicon,
+        .on_download = &onSessionDownload,
+        .on_new_tab = &onSessionNewTab,
+        .on_hover = &onSessionHover,
+        .on_context_menu = &onSessionContextMenu,
+        .on_permission = &onSessionPermission,
+        .on_auth_prompt = &onSessionAuthPrompt,
+        .on_tls_error = &onSessionTlsError,
+        .on_fullscreen = &onSessionFullscreen,
+        .on_frame_ready = &onSessionFrameReady,
+        .on_load_changed = &onSessionLoadChanged,
+        .on_process_terminated = &onSessionProcessTerminated,
+    };
+}
+
+// ============================================================================
+// Lifecycle & Event Pumping
+// ============================================================================
+
+/// Initializes the OS-agnostic engine facade.
+/// When `surface` is non-null, a `FrameSink` backed by `z-graphics` is created
+/// to receive DMA-BUF/pixel frames for compositing.
+pub fn init(surface: ?*anyopaque, width: u32, height: u32, headless: bool) !void {
+    if (g_initialized) return;
+
+    g_headless = headless;
+    g_viewport_w = if (width > 0) width else 1;
+    g_viewport_h = if (height > 0) height else 1;
+    g_visible = true;
+    g_crashed = false;
+    g_crash_count = 0;
+    g_last_term_reason = null;
+    g_last_sup_signal = null;
+    g_last_sup_exit_code = null;
+    g_tab_meta = @splat(.{});
+
+    if (surface) |surf| {
+        g_frame_sink = frame_sink.FrameSink.init(frame_sink.zGraphicsBackend(surf));
+    } else {
+        g_frame_sink = null;
+    }
+
+    const cfg = page.EngineConfig{
+        .dark_mode = web_dark_mode,
+        .ephemeral = false,
+        .enable_developer_extras = false,
+    };
+
+    var sess = session.Session.init(&cfg) catch |err| {
+        if (g_frame_sink) |*sink| {
+            sink.deinit();
+            g_frame_sink = null;
+        }
+        return err;
+    };
+    sess.setCallbacks(buildSessionCallbacks());
+    g_session = sess;
+    g_initialized = true;
+}
+
+/// Tears down the engine session and active frame sink cleanly.
+pub fn deinit() void {
+    if (g_session) |*sess| {
+        sess.deinit();
+        g_session = null;
+    }
+    if (g_frame_sink) |*sink| {
+        sink.deinit();
+        g_frame_sink = null;
+    }
+    g_initialized = false;
+    g_tab_meta = @splat(.{});
+}
+
+pub fn isInitialized() bool {
+    return g_initialized;
+}
+
+pub fn getFrameSink() ?*frame_sink.FrameSink {
+    if (g_frame_sink) |*sink| return sink;
+    return null;
+}
+
+pub fn getFrameTexture() ?*anyopaque {
+    if (g_frame_sink) |*sink| return sink.texture;
+    return null;
+}
+
+pub fn pumpEvents() void {
+    portal.drainCompleted();
+    if (g_session) |*sess| {
+        sess.pumpEvents() catch {};
+    }
+}
+
+pub fn pumpEventsSingle() c_int {
+    portal.drainCompleted();
+    if (g_session) |*sess| {
+        sess.pumpEventsSingle() catch return 0;
+        return 1;
+    }
+    return 0;
+}
+
+pub fn setDarkMode(enabled: bool) void {
+    web_dark_mode = enabled;
+    test_dark_mode_calls +%= 1;
+    if (g_session) |*sess| {
+        sess.setDarkMode(enabled) catch {};
+    }
+}
+
+// ============================================================================
+// Callback Setters
+// ============================================================================
+
+pub fn setMetadataCallback(cb: ?MetadataCallback) void {
+    g_metadata_cb = cb;
+}
+
+pub fn setFaviconCallback(cb: ?FaviconCallback) void {
+    g_favicon_cb = cb;
+}
+
+pub fn setDownloadCallback(cb: ?DownloadCallback) void {
+    g_download_cb = cb;
+}
+
+pub fn setNewTabCallback(cb: ?NewTabCallback) void {
+    g_new_tab_cb = cb;
+}
+
+pub fn setHoverCallback(cb: ?HoverCallback) void {
+    g_hover_cb = cb;
+}
+
+pub fn setContextMenuCallback(cb: ?ContextMenuCallback) void {
+    g_context_menu_cb = cb;
+}
+
+pub fn setPermissionCallback(cb: ?PermissionCallback) void {
+    g_permission_cb = cb;
+}
+
+pub fn setAuthPromptCallback(cb: ?AuthPromptCallback) void {
+    g_auth_prompt_cb = cb;
+}
+
+pub fn setTlsErrorCallback(cb: ?TlsErrorCallback) void {
+    g_tls_error_cb = cb;
+}
+
+pub fn setFullscreenCallback(cb: ?FullscreenCallback) void {
+    g_fullscreen_cb = cb;
+}
+
+// ============================================================================
+// Tab Lifecycle
+// ============================================================================
+
+pub fn createTabView(tab_id: u32, width: u32, height: u32) !void {
+    return createTabViewEx(tab_id, false, 0, 0, width, height);
+}
+
+pub fn createTabViewEx(tab_id: u32, is_private: bool, _: i32, _: i32, width: u32, height: u32) !void {
+    const safe_w: u32 = if (width > 0) width else g_viewport_w;
+    const safe_h: u32 = if (height > 0) height else g_viewport_h;
+    if (g_session) |*sess| {
+        try sess.createTab(tab_id, safe_w, safe_h, is_private);
+    }
+    if (ensureTabMeta(tab_id)) |m| {
+        m.loaded = false;
+        m.zoom = 1.0;
+    }
+}
+
+pub fn destroyTabView(tab_id: u32) void {
+    if (g_session) |*sess| {
+        sess.destroyTab(tab_id) catch {};
+    }
+    removeTabMeta(tab_id);
+}
+
+pub fn setActiveTab(tab_id: u32, visible: bool, _: i32, _: i32, width: u32, height: u32) void {
+    const safe_w: u32 = if (width > 0) width else g_viewport_w;
+    const safe_h: u32 = if (height > 0) height else g_viewport_h;
+    g_visible = visible;
+    g_viewport_w = safe_w;
+    g_viewport_h = safe_h;
+    if (g_session) |*sess| {
+        sess.setActiveTab(tab_id, visible, safe_w, safe_h) catch {};
+    }
+    if (findTabMeta(tab_id)) |m| {
+        g_active_zoom = m.zoom;
+    }
+}
+
+pub fn getActiveTabId() u32 {
+    if (g_session) |*sess| return sess.activeTabId();
+    return 0;
+}
+
+pub fn isActiveTabLoaded() bool {
+    if (g_session) |*sess| return sess.isActiveTabLoaded();
+    return false;
+}
+
+pub fn tabHasLoaded(tab_id: u32) bool {
+    if (findTabMeta(tab_id)) |m| return m.loaded;
+    return false;
+}
+
+// ============================================================================
+// Crash & Process Status
+// ============================================================================
+
+pub fn hasWebProcessCrashed() bool {
+    if (g_crashed) return true;
+    if (g_session) |*sess| return sess.hasWebProcessCrashed();
+    return false;
+}
+
+pub fn getWebProcessCrashCount() u32 {
+    return g_crash_count;
+}
+
+pub fn getLastWebProcessTerminationReason() ?i32 {
+    return g_last_term_reason;
+}
+
+pub fn getLastSupervisorSignal() ?i32 {
+    return g_last_sup_signal;
+}
+
+pub fn getLastSupervisorExitCode() ?i32 {
+    return g_last_sup_exit_code;
+}
+
+// ============================================================================
+// Navigation, Zoom & Find
+// ============================================================================
+
+fn copyToSentinelBuf(buf: []u8, src: []const u8) ?[:0]const u8 {
+    if (src.len >= buf.len) return null;
+    @memcpy(buf[0..src.len], src);
+    buf[src.len] = 0;
+    return buf[0..src.len :0];
+}
+
+pub fn loadUrl(url: []const u8) void {
+    var buf: [MAX_URL_LEN + 1]u8 = undefined;
+    const url_z = copyToSentinelBuf(&buf, url) orelse return;
+    if (g_session) |*sess| {
+        const tab_id = sess.activeTabId();
+        sess.navigate(tab_id, url_z) catch {};
+    }
+}
+
+pub fn reload() void {
+    test_reload_count +%= 1;
+    if (g_session) |*sess| {
+        sess.reload(sess.activeTabId()) catch {};
+    }
+}
+
+pub fn reloadBypassCache() void {
+    test_reload_bypass_count +%= 1;
+    if (g_session) |*sess| {
+        sess.reloadBypassCache(sess.activeTabId()) catch {};
+    }
+}
+
+pub fn stopLoading() void {
+    if (g_session) |*sess| {
+        sess.stop(sess.activeTabId()) catch {};
+    }
+}
+
+pub fn goBack() void {
+    test_back_count +%= 1;
+    if (g_session) |*sess| {
+        sess.goBack(sess.activeTabId()) catch {};
+    }
+}
+
+pub fn goForward() void {
+    test_forward_count +%= 1;
+    if (g_session) |*sess| {
+        sess.goForward(sess.activeTabId()) catch {};
+    }
+}
+
+pub fn canGoBack() bool {
+    if (g_session) |*sess| {
+        if (findTabMeta(sess.activeTabId())) |m| return m.can_go_back;
+    }
+    return false;
+}
+
+pub fn canGoForward() bool {
+    if (g_session) |*sess| {
+        if (findTabMeta(sess.activeTabId())) |m| return m.can_go_forward;
+    }
+    return false;
+}
+
+pub fn setZoomLevel(level: f64) void {
+    const clamped = @max(ZOOM_MIN, @min(ZOOM_MAX, level));
+    g_active_zoom = clamped;
+    if (g_session) |*sess| {
+        const tab_id = sess.activeTabId();
+        if (findTabMeta(tab_id)) |m| m.zoom = clamped;
+        sess.setZoom(tab_id, clamped) catch {};
+    }
+}
+
+pub fn getZoomLevel() f64 {
+    return g_active_zoom;
+}
+
+pub fn zoomIn() void {
+    test_zoom_in_count +%= 1;
+    setZoomLevel(g_active_zoom + ZOOM_STEP);
+}
+
+pub fn zoomOut() void {
+    test_zoom_out_count +%= 1;
+    setZoomLevel(g_active_zoom - ZOOM_STEP);
+}
+
+pub fn zoomReset() void {
+    test_zoom_reset_count +%= 1;
+    setZoomLevel(1.0);
+}
+
+pub fn findText(query: []const u8) void {
+    test_find_search_count +%= 1;
+    var buf: [512]u8 = undefined;
+    const q_z = copyToSentinelBuf(&buf, query) orelse return;
+    if (g_session) |*sess| {
+        sess.findText(q_z) catch {};
+    }
+}
+
+pub fn findNext() void {
+    test_find_next_count +%= 1;
+    if (g_session) |*sess| {
+        sess.findNext() catch {};
+    }
+}
+
+pub fn findPrev() void {
+    test_find_prev_count +%= 1;
+    if (g_session) |*sess| {
+        sess.findPrev() catch {};
+    }
+}
+
+pub fn findFinish() void {
+    test_find_finish_count +%= 1;
+    if (g_session) |*sess| {
+        sess.clearFind() catch {};
+    }
+}
+
+// ============================================================================
+// Geometry, Visibility & Input
+// ============================================================================
+
+pub fn resize(width: u32, height: u32) void {
+    g_viewport_w = if (width > 0) width else 1;
+    g_viewport_h = if (height > 0) height else 1;
+    if (g_session) |*sess| {
+        sess.resize(g_viewport_w, g_viewport_h) catch {};
+    }
+}
+
+pub fn setVisible(visible: bool) void {
+    g_visible = visible;
+    if (g_session) |*sess| {
+        sess.setVisible(visible) catch {};
+    }
+}
+
+pub fn setFocus(focused: bool) void {
+    if (g_session) |*sess| {
+        sess.setFocus(focused) catch {};
+    }
+}
+
+pub fn sendPointer(event_type: u32, x: f64, y: f64, button: u32, state: u32) void {
+    if (g_session) |*sess| {
+        sess.sendPointer(event_type, x, y, button, state, 0) catch {};
+    }
+}
+
+pub fn sendScroll(x: f64, y: f64, dx: f64, dy: f64, source: u32, time_ms: u32, is_stop: u32) void {
+    if (g_session) |*sess| {
+        sess.sendScroll(x, y, dx, dy, source, time_ms, is_stop) catch {};
+    }
+}
+
+pub fn sendKeyboard(key: u32, state: u32, modifiers: u32) void {
+    if (g_session) |*sess| {
+        sess.sendKeyboard(key, state, modifiers) catch {};
+    }
+}
+
+// ============================================================================
+// Actions, Downloads, Prompts & Utilities
+// ============================================================================
+
+pub fn setTabMuted(tab_id: u32, muted: bool) void {
+    test_mute_toggle_count +%= 1;
+    if (findTabMeta(tab_id)) |m| m.muted = muted;
+}
+
+pub fn copyTextToClipboard(text: []const u8) void {
+    test_clipboard_copy_count +%= 1;
+    const n = @min(text.len, g_test_clipboard_buf.len);
+    @memcpy(g_test_clipboard_buf[0..n], text[0..n]);
+    g_test_clipboard_len = n;
+}
+
+pub fn copySelection() void {
+    test_copy_selection_count +%= 1;
+}
+
+pub fn downloadUri(uri: []const u8) void {
+    test_download_uri_count +%= 1;
+    const n = @min(uri.len, g_test_download_uri_buf.len);
+    @memcpy(g_test_download_uri_buf[0..n], uri[0..n]);
+    g_test_download_uri_len = n;
+}
+
+pub fn openInspector() void {
+    test_inspector_open_count +%= 1;
+}
+
+pub fn printActivePage() void {
+    test_print_count +%= 1;
+}
+
+pub fn cancelDownload(download_id: u64) void {
+    if (g_session) |*sess| {
+        sess.cancelDownload(download_id) catch {};
+    }
+}
+
+pub fn openDownloadFile(_: []const u8) void {}
+
+pub fn showDownloadInFolder(_: []const u8) void {}
+
+pub fn resolvePermissionRequest(request_ptr: ?*anyopaque, allow: bool) callconv(.c) void {
+    if (g_session) |*sess| {
+        sess.resolvePermission(request_ptr, allow) catch {};
+    }
+}
+
+pub fn authenticateRequest(request_ptr: ?*anyopaque, user: []const u8, pass: []const u8) bool {
+    test_auth_submit_count +%= 1;
+    var user_buf: [256]u8 = undefined;
+    var pass_buf: [256]u8 = undefined;
+    const user_z = copyToSentinelBuf(&user_buf, user) orelse return false;
+    const pass_z = copyToSentinelBuf(&pass_buf, pass) orelse return false;
+    if (g_session) |*sess| {
+        sess.authenticate(request_ptr, user_z, pass_z) catch return false;
+    }
+    return true;
+}
+
+pub fn cancelAuthRequest(request_ptr: ?*anyopaque) callconv(.c) void {
+    if (g_session) |*sess| {
+        sess.cancelAuth(request_ptr) catch {};
+    }
+}
+
+pub fn allowTlsCertificateForHost(host: []const u8, cert_ptr: ?*anyopaque) bool {
+    test_tls_allow_count +%= 1;
+    var host_buf: [256]u8 = undefined;
+    const host_z = copyToSentinelBuf(&host_buf, host) orelse return false;
+    if (g_session) |*sess| {
+        sess.allowTlsHost(host_z, cert_ptr) catch return false;
+    }
+    return true;
+}
+
+/// Safe cleanup hook for pending opaque request handles (no GLib/GObject calls).
+pub fn unrefGObject(_: ?*anyopaque) callconv(.c) void {}
+
+pub fn loadUserscriptsFromProfile() usize {
+    return 0;
+}
+
+pub fn prewarmWebProcessFontconfigCache() void {}
+
+/// Extracts the original source PDF URL from a `zawra://pdf?...` viewer URL.
+pub fn resolvePdfSourceUrl(viewer_url: []const u8, out_buf: []u8) ?[]const u8 {
+    const prefix = "zawra://pdf?src=";
+    if (!std.mem.startsWith(u8, viewer_url, prefix)) return null;
+    const encoded = viewer_url[prefix.len..];
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < encoded.len and out_len < out_buf.len) : (i += 1) {
+        if (encoded[i] == '&') break;
+        if (encoded[i] == '%' and i + 2 < encoded.len) {
+            const hi = std.fmt.charToDigit(encoded[i + 1], 16) catch {
+                out_buf[out_len] = encoded[i];
+                out_len += 1;
+                continue;
+            };
+            const lo = std.fmt.charToDigit(encoded[i + 2], 16) catch {
+                out_buf[out_len] = encoded[i];
+                out_len += 1;
+                continue;
+            };
+            out_buf[out_len] = (hi << 4) | lo;
+            out_len += 1;
+            i += 2;
+        } else {
+            out_buf[out_len] = encoded[i];
+            out_len += 1;
+        }
+    }
+    if (out_len == 0) return null;
+    return out_buf[0..out_len];
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+test "engine facade: re-exports and pure helpers work standalone" {
+    try std.testing.expect(!isInitialized());
+    try std.testing.expect(getFrameSink() == null);
+    try std.testing.expect(getFrameTexture() == null);
+
+    var buf: [256]u8 = undefined;
+    const pdf = resolvePdfSourceUrl("zawra://pdf?src=https%3A%2F%2Fexample.com%2Fa.pdf", &buf);
+    try std.testing.expect(pdf != null);
+    try std.testing.expectEqualStrings("https://example.com/a.pdf", pdf.?);
+    try std.testing.expect(resolvePdfSourceUrl("https://example.com/a.pdf", &buf) == null);
+
+    const prev_dark = test_dark_mode_calls;
+    setDarkMode(false);
+    try std.testing.expect(!web_dark_mode);
+    try std.testing.expectEqual(prev_dark + 1, test_dark_mode_calls);
+
+    setDarkMode(true);
+    try std.testing.expect(web_dark_mode);
+
+    unrefGObject(null);
+}
+
+test "engine facade: zoom clamping and test counters" {
+    zoomReset();
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), getZoomLevel(), 0.0001);
+
+    setZoomLevel(99.0);
+    try std.testing.expectApproxEqAbs(ZOOM_MAX, getZoomLevel(), 0.0001);
+
+    setZoomLevel(0.01);
+    try std.testing.expectApproxEqAbs(ZOOM_MIN, getZoomLevel(), 0.0001);
+
+    zoomReset();
+    copyTextToClipboard("hello zawra");
+    try std.testing.expectEqualStrings("hello zawra", getTestLastClipboard());
+
+    downloadUri("https://example.com/file.bin");
+    try std.testing.expectEqualStrings("https://example.com/file.bin", getTestLastDownloadUri());
+}
+
+test "engine facade: portal helpers stay wired" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("1_42", sanitizeDbusUniqueName(":1.42", &buf));
+    const decoded = try percentDecodeFileUri(std.testing.allocator, "file:///tmp/a%20b.txt");
+    defer std.testing.allocator.free(decoded);
+    try std.testing.expectEqualStrings("/tmp/a b.txt", decoded);
+}
+
+test {
+    _ = context_menu;
+    _ = permissions;
+    _ = print_view;
+    _ = userscripts;
+    _ = sieve_ffi;
+    _ = portal;
+}

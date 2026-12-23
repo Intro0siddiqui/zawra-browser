@@ -92,7 +92,7 @@ pub const ModifierFlags = extern struct {
         return (self.bits & MOD_NUM_LOCK) != 0;
     }
 
-    /// Converts legacy Zig shell modifier bit layout (`ui/webview/input.zig`):
+    /// Converts legacy Zig shell modifier bit layout:
     /// bit 0 = Shift, bit 1 = Alt, bit 2 = Control.
     pub fn fromUiModifiers(raw: u32) ModifierFlags {
         var out_bits: u32 = MOD_NONE;
@@ -102,7 +102,7 @@ pub const ModifierFlags = extern struct {
         return .{ .bits = out_bits };
     }
 
-    /// Converts to WPE modifier bit layout (`ui/webview/input.zig`):
+    /// Converts to WPE modifier bit layout:
     /// bit 0 = Control, bit 1 = Shift, bit 2 = Alt.
     pub fn toWpeModifiers(self: ModifierFlags) u32 {
         var out_bits: u32 = 0;

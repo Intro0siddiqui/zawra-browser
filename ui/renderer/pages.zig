@@ -2,7 +2,7 @@ const std = @import("std");
 const zrt = @import("zrt");
 const font = @import("../font.zig");
 const state_mod = @import("../state.zig");
-const wpe = @import("../webview.zig");
+const wpe = @import("../engine.zig");
 const widgets = @import("widgets.zig");
 
 const Rect = state_mod.Rect;

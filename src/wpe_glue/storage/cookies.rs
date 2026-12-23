@@ -1,0 +1,184 @@
+use std::ffi::{c_char, CStr};
+
+use browserdb::CookieEntry;
+
+use super::{GLOBAL_DB, NS_ERROR_FAILURE, NS_ERROR_INVALID_ARG, NS_ERROR_NOT_FOUND, NS_OK};
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// Cookie Store
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+/// Store a single cookie.
+///
+/// # Safety
+/// `name`, `value`, `path`, and `domain` must be valid NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Z_Cookie_Put(
+    domain_hash_hi: u64,
+    domain_hash_lo: u64,
+    name:           *const c_char,
+    value:          *const c_char,
+    path:           *const c_char,
+    domain:         *const c_char,
+    expiry:         u64,
+    flags:          u8,
+) -> i32 {
+    if name.is_null() || value.is_null() { return NS_ERROR_INVALID_ARG; }
+    let domain_hash = ((domain_hash_hi as u128) << 64) | (domain_hash_lo as u128);
+    let name_str  = unsafe { CStr::from_ptr(name).to_string_lossy().into_owned() };
+    let value_str = unsafe { CStr::from_ptr(value).to_string_lossy().into_owned() };
+    let path_str = if path.is_null() { String::new() } else {
+        unsafe { CStr::from_ptr(path).to_string_lossy().into_owned() }
+    };
+    let domain_str = if domain.is_null() { String::new() } else {
+        unsafe { CStr::from_ptr(domain).to_string_lossy().into_owned() }
+    };
+    let entry = CookieEntry {
+        domain_hash,
+        name: name_str,
+        value: value_str,
+        path: path_str,
+        domain: domain_str,
+        expiry,
+        flags,
+    };
+    match db!().cookies().insert(&entry) {
+        Ok(_) => NS_OK,
+        Err(_) => NS_ERROR_FAILURE,
+    }
+}
+
+/// Retrieve a cookie by domain hash and name.
+///
+/// On success copies the NUL-terminated value into `out_buf`.
+///
+/// # Safety
+/// `name`, `out_buf` must be valid; `out_buf_len` must be its allocated capacity.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Z_Cookie_Get(
+    domain_hash_hi: u64,
+    domain_hash_lo: u64,
+    name:           *const c_char,
+    out_buf:        *mut c_char,
+    out_buf_len:    usize,
+) -> i32 {
+    if name.is_null() || out_buf.is_null() || out_buf_len == 0 {
+        return NS_ERROR_INVALID_ARG;
+    }
+    let domain_hash = ((domain_hash_hi as u128) << 64) | (domain_hash_lo as u128);
+    let name_str = match unsafe { CStr::from_ptr(name).to_str() } {
+        Ok(s) => s,
+        Err(_) => return NS_ERROR_INVALID_ARG,
+    };
+
+    match db!().cookies().get(domain_hash, &name_str) {
+        Err(_) => NS_ERROR_FAILURE,
+        Ok(None) => NS_ERROR_NOT_FOUND,
+        Ok(Some(entry)) => {
+            let bytes = entry.value.as_bytes();
+            let copy_len = bytes.len().min(out_buf_len - 1);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr() as *const c_char,
+                    out_buf,
+                    copy_len,
+                );
+                *out_buf.add(copy_len) = 0;
+            }
+            NS_OK
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Z_Cookie_GetForDomain(
+    domain_hash_hi: u64,
+    domain_hash_lo: u64,
+    path:           *const c_char,
+    out_buf:        *mut c_char,
+    out_buf_len:    usize,
+) -> i32 {
+    if out_buf.is_null() || out_buf_len == 0 { return NS_ERROR_INVALID_ARG; }
+    let domain_hash = ((domain_hash_hi as u128) << 64) | (domain_hash_lo as u128);
+    let path_str = if path.is_null() { String::new() } else {
+        unsafe { CStr::from_ptr(path).to_string_lossy().into_owned() }
+    };
+    match db!().cookies().get_by_domain(domain_hash) {
+        Err(_) => NS_ERROR_FAILURE,
+        Ok(entries) => {
+            let filtered: Vec<&CookieEntry> = if path_str.is_empty() {
+                entries.iter().collect()
+            } else {
+                entries.iter().filter(|e| {
+                    e.path.is_empty() || e.path == "/" || path_str.starts_with(&e.path)
+                }).collect()
+            };
+            if filtered.is_empty() { return NS_ERROR_NOT_FOUND; }
+            let combined: String = filtered.iter()
+                .map(|e| format!("{}={}", e.name, e.value))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let bytes = combined.as_bytes();
+            let copy_len = bytes.len().min(out_buf_len - 1);
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, out_buf, copy_len);
+                *out_buf.add(copy_len) = 0;
+            }
+            NS_OK
+        }
+    }
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// Delete all cookies for a domain.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Z_Cookie_DeleteForDomain(
+    domain_hash_hi: u64,
+    domain_hash_lo: u64,
+) -> i32 {
+    let domain_hash = ((domain_hash_hi as u128) << 64) | (domain_hash_lo as u128);
+    match db!().cookies().get_by_domain(domain_hash) {
+        Err(_) => NS_ERROR_FAILURE,
+        Ok(entries) => {
+            for entry in entries {
+                let _ = db!().cookies().delete(domain_hash, &entry.name);
+            }
+            NS_OK
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Z_Cookie_Delete(
+    domain_hash_hi: u64,
+    domain_hash_lo: u64,
+    name: *const c_char,
+) -> i32 {
+    if name.is_null() {
+        return NS_ERROR_INVALID_ARG;
+    }
+    let domain_hash = ((domain_hash_hi as u128) << 64) | (domain_hash_lo as u128);
+    let name_str = match unsafe { CStr::from_ptr(name) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return NS_ERROR_INVALID_ARG,
+    };
+    match db!().cookies().delete(domain_hash, name_str) {
+        Ok(_) => NS_OK,
+        Err(_) => NS_ERROR_FAILURE,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Z_Cookie_DeleteAll() -> i32 {
+    match db!().cookies().get_all() {
+        Err(_) => NS_ERROR_FAILURE,
+        Ok(entries) => {
+            for entry in &entries {
+                let _ = db!().cookies().delete(entry.domain_hash, &entry.name);
+            }
+            NS_OK
+        }
+    }
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

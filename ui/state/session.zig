@@ -507,12 +507,15 @@ pub fn openExternalUri(uri: []const u8) bool {
     const pid = std.c.fork();
     if (pid < 0) return false;
     if (pid == 0) {
+        const C = struct {
+            extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+        };
         const argv = [_:null]?[*:0]const u8{
             "xdg-open",
             @ptrCast(&uri_z),
             null,
         };
-        _ = std.c.execvp("xdg-open", @ptrCast(&argv));
+        _ = C.execvp("xdg-open", &argv);
         std.c._exit(127);
     }
     return true;

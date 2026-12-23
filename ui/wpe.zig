@@ -669,26 +669,40 @@ pub fn loadUserscriptsFromDir(dir_path: []const u8) usize {
 }
 
 pub fn loadUserscriptsFromProfile() usize {
+    const alloc = std.heap.c_allocator;
     var path_buf: [512]u8 = undefined;
-    if (zrt.env.get("ZAWRA_PROFILE_DIR")) |pdir| {
-        const path = std.fmt.bufPrint(&path_buf, "{s}/userscripts", .{pdir}) catch return 0;
-        return loadUserscriptsFromDir(path);
+    if (zrt.env.get(alloc, "ZAWRA_PROFILE_DIR") catch null) |pdir| {
+        defer alloc.free(pdir);
+        if (pdir.len > 0) {
+            const path = std.fmt.bufPrint(&path_buf, "{s}/userscripts", .{pdir}) catch return 0;
+            return loadUserscriptsFromDir(path);
+        }
     }
-    if (zrt.env.get("HOME")) |home| {
-        const path = std.fmt.bufPrint(&path_buf, "{s}/.zawra/userscripts", .{home}) catch return 0;
-        return loadUserscriptsFromDir(path);
+    if (zrt.env.get(alloc, "HOME") catch null) |home| {
+        defer alloc.free(home);
+        if (home.len > 0) {
+            const path = std.fmt.bufPrint(&path_buf, "{s}/.zawra/userscripts", .{home}) catch return 0;
+            return loadUserscriptsFromDir(path);
+        }
     }
     return 0;
 }
 
 pub fn loadAdblockListsFromProfile() adblock_bridge.LoadSummary {
+    const alloc = std.heap.c_allocator;
     var path_buf: [512]u8 = undefined;
     const dir_path: []const u8 = blk: {
-        if (zrt.env.get("ZAWRA_PROFILE_DIR")) |pdir| {
-            break :blk std.fmt.bufPrint(&path_buf, "{s}/adblock", .{pdir}) catch return .{};
+        if (zrt.env.get(alloc, "ZAWRA_PROFILE_DIR") catch null) |pdir| {
+            defer alloc.free(pdir);
+            if (pdir.len > 0) {
+                break :blk std.fmt.bufPrint(&path_buf, "{s}/adblock", .{pdir}) catch return .{};
+            }
         }
-        if (zrt.env.get("HOME")) |home| {
-            break :blk std.fmt.bufPrint(&path_buf, "{s}/.zawra/adblock", .{home}) catch return .{};
+        if (zrt.env.get(alloc, "HOME") catch null) |home| {
+            defer alloc.free(home);
+            if (home.len > 0) {
+                break :blk std.fmt.bufPrint(&path_buf, "{s}/.zawra/adblock", .{home}) catch return .{};
+            }
         }
         return .{};
     };

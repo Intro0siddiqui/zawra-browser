@@ -49,17 +49,13 @@
 #include <wtf/text/StringBuilder.h>
 #include <wtf/text/StringToIntegerConversion.h>
 
-#if USE(LIBSECRET)
-#include <glib/gi18n-lib.h>
-#define SECRET_WITH_UNSTABLE 1
-#define SECRET_API_SUBJECT_TO_CHANGE 1
-#include <libsecret/secret.h>
-#include <wtf/glib/GRefPtr.h>
+#include <cstdio>
 
-namespace WTF {
-WTF_DEFINE_GREF_TRAITS_INLINE(SecretValue, secret_value_ref, secret_value_unref)
+extern "C" {
+int32_t Z_Vault_StoreCredential(const uint8_t* originPtr, size_t originLen, const uint8_t* userPtr, size_t userLen, const uint8_t* passPtr, size_t passLen);
+int32_t Z_Vault_GetCredential(const uint8_t* originPtr, size_t originLen, uint8_t** outUserPtr, size_t* outUserLen, uint8_t** outPassPtr, size_t* outPassLen);
+void Z_Vault_FreeBuffer(uint8_t* ptr, size_t len);
 }
-#endif
 
 namespace WebCore {
 
@@ -323,7 +319,6 @@ void NetworkStorageSession::setCookieObserverHandler(Function<void ()>&& handler
     m_cookieObserverHandler = WTF::move(handler);
 }
 
-#if USE(LIBSECRET)
 static ASCIILiteral schemeFromProtectionSpaceServerType(ProtectionSpace::ServerType serverType)
 {
     switch (serverType) {
@@ -371,87 +366,92 @@ static ASCIILiteral authTypeFromProtectionSpaceAuthenticationScheme(ProtectionSp
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-struct SecretServiceSearchData {
-    WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(SecretServiceSearchData);
-    SecretServiceSearchData(GCancellable* cancellable, Function<void (Credential&&)>&& completionHandler)
-        : cancellable(cancellable)
-        , completionHandler(WTF::move(completionHandler))
-    {
-    }
-
-    ~SecretServiceSearchData() = default;
-
-    GRefPtr<GCancellable> cancellable;
-    Function<void (Credential&&)> completionHandler;
-};
-#endif // USE(LIBSECRET)
+static String buildVaultCredentialKey(const ProtectionSpace& protectionSpace)
+{
+    StringBuilder builder;
+    builder.append(schemeFromProtectionSpaceServerType(protectionSpace.serverType()));
+    builder.append("://"_s);
+    builder.append(protectionSpace.host().convertToASCIILowercase());
+    builder.append(':');
+    builder.append(protectionSpace.port());
+    builder.append('|');
+    builder.append(authTypeFromProtectionSpaceAuthenticationScheme(protectionSpace.authenticationScheme()));
+    builder.append('|');
+    builder.append(protectionSpace.realm());
+    return builder.toString();
+}
 
 void NetworkStorageSession::getCredentialFromPersistentStorage(const ProtectionSpace& protectionSpace, GCancellable* cancellable, Function<void (Credential&&)>&& completionHandler)
 {
     ASSERT(!m_isInMemoryCookieStore);
 
-#if USE(LIBSECRET)
     if (m_sessionID.isEphemeral()) {
         completionHandler({ });
         return;
     }
 
+    if (cancellable && g_cancellable_is_cancelled(cancellable)) {
+        completionHandler({ });
+        return;
+    }
+
     const String& realm = protectionSpace.realm();
-    if (realm.isEmpty()) {
+    if (realm.isEmpty() || protectionSpace.host().isEmpty()) {
         completionHandler({ });
         return;
     }
 
-    GRefPtr<GHashTable> attributes = adoptGRef(secret_attributes_build(SECRET_SCHEMA_COMPAT_NETWORK,
-        "domain", realm.utf8().data(),
-        "server", protectionSpace.host().utf8().data(),
-        "port", protectionSpace.port(),
-        "protocol", schemeFromProtectionSpaceServerType(protectionSpace.serverType()).characters(),
-        "authtype", authTypeFromProtectionSpaceAuthenticationScheme(protectionSpace.authenticationScheme()).characters(),
-        nullptr));
-    if (!attributes) {
+    CString keyUtf8 = buildVaultCredentialKey(protectionSpace).utf8();
+    uint8_t* userPtr = nullptr;
+    size_t userLen = 0;
+    uint8_t* passPtr = nullptr;
+    size_t passLen = 0;
+
+    int32_t rc = Z_Vault_GetCredential(
+        reinterpret_cast<const uint8_t*>(keyUtf8.data()),
+        keyUtf8.length(),
+        &userPtr,
+        &userLen,
+        &passPtr,
+        &passLen);
+
+    if (rc < 0) {
+        std::fprintf(stderr, "[ZAWRA-VAULT] Z_Vault_GetCredential failed (%d) for key %s\n", rc, keyUtf8.data());
+        Z_Vault_FreeBuffer(userPtr, userLen);
+        Z_Vault_FreeBuffer(passPtr, passLen);
         completionHandler({ });
         return;
     }
 
-    auto data = makeUnique<SecretServiceSearchData>(cancellable, WTF::move(completionHandler));
-    secret_service_search(nullptr, SECRET_SCHEMA_COMPAT_NETWORK, attributes.get(),
-        static_cast<SecretSearchFlags>(SECRET_SEARCH_UNLOCK | SECRET_SEARCH_LOAD_SECRETS), cancellable,
-        [](GObject* source, GAsyncResult* result, gpointer userData) {
-            auto data = std::unique_ptr<SecretServiceSearchData>(static_cast<SecretServiceSearchData*>(userData));
-            GUniqueOutPtr<GError> error;
-            GUniquePtr<GList> elements(secret_service_search_finish(SECRET_SERVICE(source), result, &error.outPtr()));
-            if (g_cancellable_is_cancelled(data->cancellable.get()) || error || !elements || !elements->data) {
-                data->completionHandler({ });
-                return;
-            }
+    if (rc == 0) {
+        Z_Vault_FreeBuffer(userPtr, userLen);
+        Z_Vault_FreeBuffer(passPtr, passLen);
+        completionHandler({ });
+        return;
+    }
 
-            GRefPtr<SecretItem> secretItem = static_cast<SecretItem*>(elements->data);
-            g_list_foreach(elements.get(), reinterpret_cast<GFunc>(reinterpret_cast<GCallback>(g_object_unref)), nullptr);
-            GRefPtr<GHashTable> attributes = adoptGRef(secret_item_get_attributes(secretItem.get()));
-            String user = String::fromUTF8(static_cast<const char*>(g_hash_table_lookup(attributes.get(), "user")));
-            if (user.isEmpty()) {
-                data->completionHandler({ });
-                return;
-            }
+    String user = (userPtr && userLen > 0)
+        ? String::fromUTF8(unsafeMakeSpan(reinterpret_cast<const char*>(userPtr), userLen))
+        : emptyString();
+    String password = (passPtr && passLen > 0)
+        ? String::fromUTF8(unsafeMakeSpan(reinterpret_cast<const char*>(passPtr), passLen))
+        : emptyString();
 
-            size_t length;
-            GRefPtr<SecretValue> secretValue = adoptGRef(secret_item_get_secret(secretItem.get()));
-            const char* passwordData = secret_value_get(secretValue.get(), &length);
-            data->completionHandler(Credential(user, String::fromUTF8(unsafeMakeSpan(passwordData, length)), CredentialPersistence::Permanent));
-        }, data.release());
-#else
-    UNUSED_PARAM(protectionSpace);
-    UNUSED_PARAM(cancellable);
-    completionHandler({ });
-#endif
+    Z_Vault_FreeBuffer(userPtr, userLen);
+    Z_Vault_FreeBuffer(passPtr, passLen);
+
+    if (user.isEmpty()) {
+        completionHandler({ });
+        return;
+    }
+
+    completionHandler(Credential(std::move(user), std::move(password), CredentialPersistence::Permanent));
 }
 
 void NetworkStorageSession::saveCredentialToPersistentStorage(const ProtectionSpace& protectionSpace, const Credential& credential)
 {
     ASSERT(!m_isInMemoryCookieStore);
 
-#if USE(LIBSECRET)
     if (m_sessionID.isEphemeral())
         return;
 
@@ -459,28 +459,27 @@ void NetworkStorageSession::saveCredentialToPersistentStorage(const ProtectionSp
         return;
 
     const String& realm = protectionSpace.realm();
-    if (realm.isEmpty())
+    if (realm.isEmpty() || protectionSpace.host().isEmpty())
         return;
 
-    GRefPtr<GHashTable> attributes = adoptGRef(secret_attributes_build(SECRET_SCHEMA_COMPAT_NETWORK,
-        "domain", realm.utf8().data(),
-        "server", protectionSpace.host().utf8().data(),
-        "port", protectionSpace.port(),
-        "protocol", schemeFromProtectionSpaceServerType(protectionSpace.serverType()).characters(),
-        "authtype", authTypeFromProtectionSpaceAuthenticationScheme(protectionSpace.authenticationScheme()).characters(),
-        nullptr));
-    if (!attributes)
-        return;
+    CString keyUtf8 = buildVaultCredentialKey(protectionSpace).utf8();
+    CString userUtf8 = credential.user().utf8();
+    CString passUtf8 = credential.password().utf8();
 
-    g_hash_table_insert(attributes.get(), g_strdup("user"), g_strdup(credential.user().utf8().data()));
-    CString utf8Password = credential.password().utf8();
-    GRefPtr<SecretValue> newSecretValue = adoptGRef(secret_value_new(utf8Password.data(), utf8Password.length(), "text/plain"));
-    secret_service_store(nullptr, SECRET_SCHEMA_COMPAT_NETWORK, attributes.get(), SECRET_COLLECTION_DEFAULT, _("WebKitGTK password"),
-        newSecretValue.get(), nullptr, nullptr, nullptr);
-#else
-    UNUSED_PARAM(protectionSpace);
-    UNUSED_PARAM(credential);
-#endif
+    static const uint8_t emptyByte = 0;
+    const uint8_t* userData = userUtf8.data() ? reinterpret_cast<const uint8_t*>(userUtf8.data()) : &emptyByte;
+    const uint8_t* passData = passUtf8.data() ? reinterpret_cast<const uint8_t*>(passUtf8.data()) : &emptyByte;
+
+    int32_t rc = Z_Vault_StoreCredential(
+        reinterpret_cast<const uint8_t*>(keyUtf8.data()),
+        keyUtf8.length(),
+        userData,
+        userUtf8.length(),
+        passData,
+        passUtf8.length());
+
+    if (rc < 0)
+        std::fprintf(stderr, "[ZAWRA-VAULT] Z_Vault_StoreCredential failed (%d) for key %s\n", rc, keyUtf8.data());
 }
 
 HTTPCookieAcceptPolicy NetworkStorageSession::effectiveCookieAcceptPolicy() const

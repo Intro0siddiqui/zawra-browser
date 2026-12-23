@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <utility>
 #include <wtf/FileSystem.h>
 #include <wtf/TZoneMalloc.h>
 
@@ -214,7 +215,7 @@ bool IDBStorageManager::migrateOriginData(const String& oldOriginDirectory, cons
 IDBStorageManager::IDBStorageManager(const String& path, IDBStorageRegistry& registry, QuotaCheckFunction&& quotaCheckFunction, bool useSQLiteMemoryBackingStore)
     : m_path(path)
     , m_registry(registry)
-    , m_quotaCheckFunction(WTF::move(quotaCheckFunction))
+    , m_quotaCheckFunction(std::move(quotaCheckFunction))
     , m_useSQLiteMemoryBackingStore(useSQLiteMemoryBackingStore)
 {
 }
@@ -295,7 +296,7 @@ Vector<WebCore::IDBDatabaseNameAndVersion> IDBStorageManager::getAllDatabaseName
     for (auto& database : m_databases.values()) {
         if (auto nameAndVersion = database->nameAndVersion()) {
             if (seenNames.add(nameAndVersion->name).isNewEntry)
-                result.append(WTF::move(*nameAndVersion));
+                result.append(std::move(*nameAndVersion));
         }
     }
 
@@ -367,7 +368,7 @@ Vector<WebCore::IDBDatabaseNameAndVersion> IDBStorageManager::getAllDatabaseName
 
                 if (name.isNull() || !seenNames.add(name).isNewEntry)
                     continue;
-                result.append(WebCore::IDBDatabaseNameAndVersion { WTF::move(name), version });
+                result.append(WebCore::IDBDatabaseNameAndVersion { std::move(name), version });
             }
             Z_Free_Buffer(buf, bufLen);
         }
@@ -431,7 +432,7 @@ void IDBStorageManager::requestSpace(const WebCore::ClientOrigin&, uint64_t size
 {
     if (m_isClosing)
         return completionHandler(size ? false : true);
-    m_quotaCheckFunction(size, WTF::move(completionHandler));
+    m_quotaCheckFunction(size, std::move(completionHandler));
 }
 
 void IDBStorageManager::handleLowMemoryWarning()

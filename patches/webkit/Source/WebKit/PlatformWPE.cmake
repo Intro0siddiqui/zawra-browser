@@ -55,7 +55,7 @@ add_definitions(-DPKGLIBEXECDIR="${LIBEXEC_INSTALL_DIR}")
 add_definitions(-DDATADIR="${CMAKE_INSTALL_FULL_DATADIR}")
 add_definitions(-DLOCALEDIR="${CMAKE_INSTALL_FULL_LOCALEDIR}")
 
-if (NOT DEVELOPER_MODE AND NOT CMAKE_SYSTEM_NAME MATCHES "Darwin")
+if (NOT DEVELOPER_MODE AND NOT APPLE AND NOT WIN32)
     WEBKIT_ADD_TARGET_PROPERTIES(WebKit LINK_FLAGS "-Wl,--version-script,${CMAKE_CURRENT_SOURCE_DIR}/webkitglib-symbols.map")
     set_property(TARGET WebKit APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/webkitglib-symbols.map")
 endif ()
@@ -68,19 +68,19 @@ add_custom_target(webkitwpe-forwarding-headers
 add_custom_command(
     OUTPUT ${FORWARDING_HEADERS_WPE_DIR}/wpe
     DEPENDS ${WEBKIT_DIR}/UIProcess/API/wpe
-    COMMAND ln -n -s -f ${WEBKIT_DIR}/UIProcess/API/wpe ${FORWARDING_HEADERS_WPE_DIR}/wpe
+    COMMAND ${CMAKE_COMMAND} -E create_symlink ${WEBKIT_DIR}/UIProcess/API/wpe ${FORWARDING_HEADERS_WPE_DIR}/wpe
 )
 
 add_custom_command(
     OUTPUT ${FORWARDING_HEADERS_WPE_EXTENSION_DIR}/wpe
     DEPENDS ${WEBKIT_DIR}/WebProcess/InjectedBundle/API/wpe
-    COMMAND ln -n -s -f ${WEBKIT_DIR}/WebProcess/InjectedBundle/API/wpe ${FORWARDING_HEADERS_WPE_EXTENSION_DIR}/wpe
+    COMMAND ${CMAKE_COMMAND} -E create_symlink ${WEBKIT_DIR}/WebProcess/InjectedBundle/API/wpe ${FORWARDING_HEADERS_WPE_EXTENSION_DIR}/wpe
 )
 
 add_custom_command(
     OUTPUT ${FORWARDING_HEADERS_WPE_JSC_DIR}/jsc
     DEPENDS ${JAVASCRIPTCORE_DIR}/API/glib/
-    COMMAND ln -n -s -f ${JAVASCRIPTCORE_DIR}/API/glib ${FORWARDING_HEADERS_WPE_JSC_DIR}/jsc
+    COMMAND ${CMAKE_COMMAND} -E create_symlink ${JAVASCRIPTCORE_DIR}/API/glib ${FORWARDING_HEADERS_WPE_JSC_DIR}/jsc
     VERBATIM
 )
 
@@ -444,10 +444,8 @@ list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES
     "${WEBKIT_DIR}/UIProcess/Launcher/libwpe"
     "${WEBKIT_DIR}/UIProcess/Notifications/glib/"
     "${WEBKIT_DIR}/UIProcess/Gamepad/wpe"
-    "${WEBKIT_DIR}/UIProcess/geoclue"
     "${WEBKIT_DIR}/UIProcess/glib"
     "${WEBKIT_DIR}/UIProcess/gstreamer"
-    "${WEBKIT_DIR}/UIProcess/linux"
     "${WEBKIT_DIR}/UIProcess/soup"
     "${WEBKIT_DIR}/UIProcess/wpe"
     "${WEBKIT_DIR}/WPEPlatform/wpe"
@@ -464,18 +462,30 @@ list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES
     "${WEBKIT_DIR}/WebProcess/soup"
 )
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES
+        "${WEBKIT_DIR}/UIProcess/geoclue"
+        "${WEBKIT_DIR}/UIProcess/linux"
+    )
+endif ()
+
 list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES
     "${JavaScriptCoreGLib_DERIVED_SOURCES_DIR}/jsc"
     "${CMAKE_SOURCE_DIR}/../../dependencies/z-runtime/include"
 )
 
+if (UNIX)
+    list(APPEND WebKit_LIBRARIES GLib::GioUnix)
+else ()
+    list(APPEND WebKit_LIBRARIES GLib::Gio)
+endif ()
+
 list(APPEND WebKit_LIBRARIES
-    GLib::GioUnix
     GLib::Module
-    "${CMAKE_SOURCE_DIR}/../../dependencies/hajr/zig-out/lib/libhajr_ffi.so"
-    "${CMAKE_SOURCE_DIR}/../../target/release/libzawra_browser.a"
-    "${CMAKE_SOURCE_DIR}/../../dependencies/z-runtime/zig-out/lib/libz_runtime.a"
-    "${CMAKE_SOURCE_DIR}/../../target/release/libbrowserdb.so"
+    "${CMAKE_SOURCE_DIR}/../../dependencies/hajr/zig-out/lib/${CMAKE_SHARED_LIBRARY_PREFIX}hajr_ffi${CMAKE_SHARED_LIBRARY_SUFFIX}"
+    "${CMAKE_SOURCE_DIR}/../../target/release/${CMAKE_STATIC_LIBRARY_PREFIX}zawra_browser${CMAKE_STATIC_LIBRARY_SUFFIX}"
+    "${CMAKE_SOURCE_DIR}/../../dependencies/z-runtime/zig-out/lib/${CMAKE_STATIC_LIBRARY_PREFIX}z_runtime${CMAKE_STATIC_LIBRARY_SUFFIX}"
+    "${CMAKE_SOURCE_DIR}/../../target/release/${CMAKE_SHARED_LIBRARY_PREFIX}browserdb${CMAKE_SHARED_LIBRARY_SUFFIX}"
 )
 
 if (ENABLE_WPE_LEGACY_API)

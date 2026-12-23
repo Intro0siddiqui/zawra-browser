@@ -26,10 +26,6 @@
 #pragma once
 
 #include "NetworkDataTask.h"
-#include <WebCore/ResourceError.h>
-#pragma once
-
-#include "NetworkDataTask.h"
 #include "NetworkLoadParameters.h"
 #include <WebCore/ResourceError.h>
 #include <WebCore/ResourceResponse.h>

@@ -17,19 +17,16 @@ list(APPEND WebCore_UNIFIED_SOURCE_LIST_FILES
 )
 
 list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES
-    "${WEBCORE_DIR}/accessibility/atspi"
     "${WEBCORE_DIR}/crypto/openssl"
     "${WEBCORE_DIR}/platform/audio/glib"
     "${WEBCORE_DIR}/platform/glib"
     "${WEBCORE_DIR}/platform/graphics/android"
     "${WEBCORE_DIR}/platform/graphics/egl"
     "${WEBCORE_DIR}/platform/graphics/epoxy"
-    "${WEBCORE_DIR}/platform/graphics/gbm"
     "${WEBCORE_DIR}/platform/graphics/gstreamer"
     "${WEBCORE_DIR}/platform/graphics/opengl"
     "${WEBCORE_DIR}/platform/graphics/opentype"
     "${WEBCORE_DIR}/platform/graphics/libwpe"
-    "${WEBCORE_DIR}/platform/graphics/wayland"
     "${WEBCORE_DIR}/platform/mock/mediasource"
     "${WEBCORE_DIR}/platform/mediacapabilities"
     "${WEBCORE_DIR}/platform/mediastream/gstreamer"
@@ -42,12 +39,15 @@ list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES
     "${WEBCORE_DIR}/platform/wpe"
 )
 
-list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
-    accessibility/atspi/AccessibilityAtspi.h
-    accessibility/atspi/AccessibilityAtspiEnums.h
-    accessibility/atspi/AccessibilityObjectAtspi.h
-    accessibility/atspi/AccessibilityRootAtspi.h
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES
+        "${WEBCORE_DIR}/accessibility/atspi"
+        "${WEBCORE_DIR}/platform/graphics/gbm"
+        "${WEBCORE_DIR}/platform/graphics/wayland"
+    )
+endif ()
 
+list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
     platform/glib/ApplicationGLib.h
     platform/glib/SelectionData.h
     platform/glib/SystemSettings.h
@@ -62,15 +62,24 @@ list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
     platform/graphics/egl/PlatformDisplayDefault.h
     platform/graphics/egl/PlatformDisplaySurfaceless.h
 
-    platform/graphics/gbm/GBMVersioning.h
-    platform/graphics/gbm/PlatformDisplayGBM.h
-
     platform/graphics/libwpe/PlatformDisplayLibWPE.h
 
     platform/text/enchant/TextCheckerEnchant.h
     platform/network/zawra/ZawraStorageBridge.h
     platform/network/zawra/Z_IDBStore.h
 )
+
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS
+        accessibility/atspi/AccessibilityAtspi.h
+        accessibility/atspi/AccessibilityAtspiEnums.h
+        accessibility/atspi/AccessibilityObjectAtspi.h
+        accessibility/atspi/AccessibilityRootAtspi.h
+
+        platform/graphics/gbm/GBMVersioning.h
+        platform/graphics/gbm/PlatformDisplayGBM.h
+    )
+endif ()
 
 set(WebCore_USER_AGENT_SCRIPTS_DEPENDENCIES ${WEBCORE_DIR}/platform/wpe/RenderThemeWPE.cpp)
 
@@ -80,20 +89,27 @@ list(APPEND WebCore_PRIVATE_LIBRARIES
 
 list(APPEND WebCore_LIBRARIES
     GLib::Module
-    ${UPOWERGLIB_LIBRARIES}
     "${CMAKE_SOURCE_DIR}/../../dependencies/z-graphics/zig-out/lib/libz-graphics.a"
     "${CMAKE_SOURCE_DIR}/../../dependencies/z-runtime/zig-out/lib/libz_runtime.a"
     vulkan
-    X11
 )
+
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND WebCore_LIBRARIES
+        ${UPOWERGLIB_LIBRARIES}
+        X11
+    )
+endif ()
 
 if (ENABLE_WPE_LEGACY_API)
     list(APPEND WebCore_LIBRARIES WPE::libwpe)
 endif ()
 
-list(APPEND WebCore_SYSTEM_INCLUDE_DIRECTORIES
-    ${UPOWERGLIB_INCLUDE_DIRS}
-)
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND WebCore_SYSTEM_INCLUDE_DIRECTORIES
+        ${UPOWERGLIB_INCLUDE_DIRS}
+    )
+endif ()
 
 if (USE_OPENXR)
     list(APPEND WebCore_LIBRARIES ${OPENXR_LIBRARIES})
@@ -110,7 +126,7 @@ if (ENABLE_SPELLCHECK)
     list(APPEND WebCore_LIBRARIES Enchant::Enchant)
 endif ()
 
-if (USE_ATSPI)
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND USE_ATSPI)
     set(WebCore_AtspiInterfaceFiles
         ${WEBCORE_DIR}/accessibility/atspi/xml/Accessible.xml
         ${WEBCORE_DIR}/accessibility/atspi/xml/Action.xml

@@ -28,6 +28,7 @@
 
 #include "Logging.h"
 #include <WebCore/ZawraStorageBridge.h>
+#include <utility>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/WorkQueue.h>
 
@@ -39,12 +40,12 @@ constexpr unsigned maximumSizeForValuesKeptInMemory { 1 * KB };
 
 Ref<BrowserDBStorageArea> BrowserDBStorageArea::create(unsigned quota, const WebCore::ClientOrigin& origin, Ref<WorkQueue>&& workQueue)
 {
-    return adoptRef(*new BrowserDBStorageArea(quota, origin, WTF::move(workQueue)));
+    return adoptRef(*new BrowserDBStorageArea(quota, origin, std::move(workQueue)));
 }
 
 BrowserDBStorageArea::BrowserDBStorageArea(unsigned quota, const WebCore::ClientOrigin& origin, Ref<WorkQueue>&& workQueue)
     : StorageAreaBase(quota, origin)
-    , m_queue(WTF::move(workQueue))
+    , m_queue(std::move(workQueue))
 {
     ASSERT(!isMainRunLoop());
     WebCore::ZSB::hashString(origin.clientOrigin.databaseIdentifier(), m_originHashHi, m_originHashLo);

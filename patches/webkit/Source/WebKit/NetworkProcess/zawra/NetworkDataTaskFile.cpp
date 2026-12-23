@@ -27,10 +27,6 @@
 #include "zawra/NetworkDataTaskFile.h"
 
 #include "AuthenticationManager.h"
-#include "config.h"
-#include "zawra/NetworkDataTaskFile.h"
-
-#include "AuthenticationManager.h"
 #include "Download.h"
 #include "NetworkProcess.h"
 #include "WebErrors.h"
@@ -41,7 +37,9 @@
 #include <WebCore/MIMETypeRegistry.h>
 #include <WebCore/ResourceRequest.h>
 #include <WebCore/SharedBuffer.h>
+#include <cstdio>
 #include <pal/text/TextEncoding.h>
+#include <utility>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringToIntegerConversion.h>
@@ -90,7 +88,7 @@ NetworkDataTask::State NetworkDataTaskFile::state() const
 
 void NetworkDataTaskFile::setPendingDownloadLocation(const String& filename, SandboxExtension::Handle&& sandboxExtensionHandle, bool allowOverwrite)
 {
-    NetworkDataTask::setPendingDownloadLocation(filename, WTF::move(sandboxExtensionHandle), allowOverwrite);
+    NetworkDataTask::setPendingDownloadLocation(filename, std::move(sandboxExtensionHandle), allowOverwrite);
     m_allowOverwriteDownload = allowOverwrite;
 }
 
@@ -180,6 +178,8 @@ void NetworkDataTaskFile::startFetch()
     // the sealed network process.
     GUniqueOutPtr<GError> error;
     GRefPtr<GFileInfo> info = adoptGRef(g_file_query_info(m_file.get(), "standard::type,standard::size", G_FILE_QUERY_INFO_NONE, m_cancellable.get(), &error.outPtr()));
+    if (!info && error && !g_error_matches(error.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        fprintf(stderr, "[ZAWRA-FILE] g_file_query_info failed for url=%s: %s (code=%d)\n", firstRequest().url().string().utf8().data(), error->message ? error->message : "unknown", error->code);
     bool isDirectory = info && g_file_info_get_file_type(info.get()) == G_FILE_TYPE_DIRECTORY;
     bool isRegularFile = info && g_file_info_get_file_type(info.get()) == G_FILE_TYPE_REGULAR;
 
@@ -202,7 +202,7 @@ void NetworkDataTaskFile::startFetch()
             // Extension-based mime type only: querying GIO's content-type
             // attribute triggers listxattr(2) (killed by Hajr seccomp).
             String mimeType = MIMETypeRegistry::mimeTypeForPath(m_response.url().path());
-            m_response.setMimeType(WTF::move(mimeType));
+            m_response.setMimeType(std::move(mimeType));
             if (m_response.mimeType().startsWith("text/"_s))
                 m_response.setTextEncodingName("UTF-8"_s);
             m_response.setExpectedContentLength(g_file_info_get_size(info.get()));
@@ -214,18 +214,26 @@ void NetworkDataTaskFile::startFetch()
     if (isDirectory) {
         GRefPtr<GFileEnumerator> enumerator = adoptGRef(g_file_enumerate_children(m_file.get(), "standard::name,standard::display-name,standard::type,standard::size,time::modified", G_FILE_QUERY_INFO_NONE, m_cancellable.get(), &operationError.outPtr()));
         if (enumerator)
-            inputStream = webkitDirectoryInputStreamNew(WTF::move(enumerator), firstRequest().url().string().utf8());
+            inputStream = webkitDirectoryInputStreamNew(std::move(enumerator), firstRequest().url().string().utf8());
     } else
         inputStream = adoptGRef(G_INPUT_STREAM(g_file_read(m_file.get(), m_cancellable.get(), &operationError.outPtr())));
 
     if (operationError) {
+        if (!g_error_matches(operationError.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED))
+            fprintf(stderr, "[ZAWRA-FILE] %s failed for url=%s: %s (code=%d)\n", isDirectory ? "g_file_enumerate_children" : "g_file_read", firstRequest().url().string().utf8().data(), operationError->message ? operationError->message : "unknown", operationError->code);
         ResourceError resourceError(String::fromLatin1(g_quark_to_string(operationError->domain)), operationError->code, firstRequest().url(), String::fromUTF8(operationError->message));
-        RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, resourceError = WTF::move(resourceError)]() mutable {
-            finishWithErrorOnMainThread(WTF::move(resourceError));
+        RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, resourceError = std::move(resourceError)]() mutable {
+            finishWithErrorOnMainThread(std::move(resourceError));
         });
         return;
     }
-    ASSERT(inputStream);
+    if (!inputStream) {
+        fprintf(stderr, "[ZAWRA-FILE] Failed to open input stream without GError for url=%s\n", firstRequest().url().string().utf8().data());
+        RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }] {
+            finishWithErrorOnMainThread(ResourceError("WebKitNetworkError"_s, 0, firstRequest().url(), "Failed to open input stream"_s));
+        });
+        return;
+    }
 
     int64_t remainingBytes = -1;
     if (!isDirectory && info) {
@@ -240,9 +248,22 @@ void NetworkDataTaskFile::startFetch()
                 m_response.addHTTPHeaderField(HTTPHeaderName::ContentRange, makeString("bytes */"_s, fileSize));
                 m_response.setExpectedContentLength(0);
                 remainingBytes = 0;
+            } else if (!G_IS_SEEKABLE(inputStream.get())) {
+                fprintf(stderr, "[ZAWRA-FILE] Stream is not seekable for Range request url=%s offset=%" G_GINT64_FORMAT "; serving full content\n", firstRequest().url().string().utf8().data(), rangeStart);
             } else {
-                if (G_IS_SEEKABLE(inputStream.get()))
-                    g_seekable_seek(G_SEEKABLE(inputStream.get()), rangeStart, G_SEEK_SET, m_cancellable.get(), nullptr);
+                GUniqueOutPtr<GError> seekError;
+                if (!g_seekable_seek(G_SEEKABLE(inputStream.get()), rangeStart, G_SEEK_SET, m_cancellable.get(), &seekError.outPtr())) {
+                    if (seekError && g_error_matches(seekError.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED))
+                        return;
+                    fprintf(stderr, "[ZAWRA-FILE] g_seekable_seek failed for url=%s offset=%" G_GINT64_FORMAT ": %s (code=%d)\n", firstRequest().url().string().utf8().data(), rangeStart, seekError && seekError->message ? seekError->message : "unknown", seekError ? seekError->code : 0);
+                    ResourceError resourceError = seekError
+                        ? ResourceError(String::fromLatin1(g_quark_to_string(seekError->domain)), seekError->code, firstRequest().url(), String::fromUTF8(seekError->message))
+                        : ResourceError("WebKitNetworkError"_s, 0, firstRequest().url(), "Failed to seek file stream"_s);
+                    RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, resourceError = std::move(resourceError)]() mutable {
+                        finishWithErrorOnMainThread(std::move(resourceError));
+                    });
+                    return;
+                }
                 remainingBytes = rangeEnd - rangeStart + 1;
                 m_response.setHTTPStatusCode(206);
                 m_response.setHTTPStatusText("Partial Content"_s);
@@ -259,7 +280,7 @@ void NetworkDataTaskFile::startFetch()
             m_policySemaphore.signal();
             return;
         }
-        didReceiveResponse(WTF::move(response), NegotiatedLegacyTLS::No, PrivateRelayed::No, std::nullopt, [this](WebCore::PolicyAction action) {
+        didReceiveResponse(std::move(response), NegotiatedLegacyTLS::No, PrivateRelayed::No, std::nullopt, [this](WebCore::PolicyAction action) {
             m_policyAction.store(action);
             if (action == WebCore::PolicyAction::Download)
                 beginDownloadOnMainThread();
@@ -290,11 +311,14 @@ void NetworkDataTaskFile::startFetch()
         GUniqueOutPtr<GError> readError;
         gssize bytesRead = g_input_stream_read(inputStream.get(), m_readBuffer.data(), m_readBuffer.size(), m_cancellable.get(), &readError.outPtr());
         if (bytesRead < 0) {
-            if (g_error_matches(readError.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED))
+            if (readError && g_error_matches(readError.get(), G_IO_ERROR, G_IO_ERROR_CANCELLED))
                 return;
-            ResourceError resourceError(String::fromLatin1(g_quark_to_string(readError->domain)), readError->code, firstRequest().url(), String::fromUTF8(readError->message));
-            RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, resourceError = WTF::move(resourceError)]() mutable {
-                finishWithErrorOnMainThread(WTF::move(resourceError));
+            fprintf(stderr, "[ZAWRA-FILE] g_input_stream_read failed for url=%s: %s (code=%d)\n", firstRequest().url().string().utf8().data(), readError && readError->message ? readError->message : "unknown", readError ? readError->code : 0);
+            ResourceError resourceError = readError
+                ? ResourceError(String::fromLatin1(g_quark_to_string(readError->domain)), readError->code, firstRequest().url(), String::fromUTF8(readError->message))
+                : ResourceError("WebKitNetworkError"_s, 0, firstRequest().url(), "Failed to read file stream"_s);
+            RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, resourceError = std::move(resourceError)]() mutable {
+                finishWithErrorOnMainThread(std::move(resourceError));
             });
             return;
         }
@@ -329,7 +353,7 @@ void NetworkDataTaskFile::startFetch()
             });
         } else {
             auto data = SharedBuffer::create(chunk);
-            RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, data = WTF::move(data)]() mutable {
+            RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }, data = std::move(data)]() mutable {
                 if (m_isCancelled.load())
                     return;
                 if (RefPtr client = this->client())
@@ -377,7 +401,7 @@ void NetworkDataTaskFile::finishWithErrorOnMainThread(ResourceError&& error)
 {
     if (m_isDownloadStarted) {
         if (m_download)
-            m_download->didFail(WTF::move(error), { });
+            m_download->didFail(std::move(error), { });
         m_downloadDestinationFile = { };
         m_state.store(State::Completed);
         return;
@@ -386,7 +410,7 @@ void NetworkDataTaskFile::finishWithErrorOnMainThread(ResourceError&& error)
         return;
     m_state.store(State::Completed);
     if (RefPtr client = this->client())
-        client->didCompleteWithError(WTF::move(error));
+        client->didCompleteWithError(std::move(error));
 }
 
 void NetworkDataTaskFile::finishSuccessfullyOnMainThread()

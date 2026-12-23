@@ -5,7 +5,7 @@ diff --git a/Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp b/Source/We
  #include <drm/drm_fourcc.h>
  #elif USE(LIBDRM)
  #include <drm_fourcc.h>
-+#else
++#elif OS(LINUX)
 +#include <drm/drm_fourcc.h>
  #endif
  

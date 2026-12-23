@@ -30,6 +30,7 @@
 #include "MemoryStorageArea.h"
 #include "StorageAreaRegistry.h"
 #include <WebCore/SecurityOriginData.h>
+#include <utility>
 #include <wtf/FileSystem.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/MakeString.h>
@@ -198,7 +199,7 @@ StorageAreaBase& LocalStorageManager::ensureLocalStorageArea(const WebCore::Clie
     if (!m_localStorageArea) {
         RefPtr<StorageAreaBase> storage;
         if (!m_path.isEmpty())
-            storage = BrowserDBStorageArea::create(localStorageQuotaInBytes, origin, WTF::move(workQueue));
+            storage = BrowserDBStorageArea::create(localStorageQuotaInBytes, origin, std::move(workQueue));
         else
             storage = MemoryStorageArea::create(origin, StorageAreaBase::StorageType::Local);
 
@@ -211,7 +212,7 @@ StorageAreaBase& LocalStorageManager::ensureLocalStorageArea(const WebCore::Clie
 
 StorageAreaIdentifier LocalStorageManager::connectToLocalStorageArea(IPC::Connection::UniqueID connection, StorageAreaMapIdentifier sourceIdentifier, const WebCore::ClientOrigin& origin, Ref<WorkQueue>&& workQueue)
 {
-    Ref localStorageArea = ensureLocalStorageArea(origin, WTF::move(workQueue));
+    Ref localStorageArea = ensureLocalStorageArea(origin, std::move(workQueue));
     ASSERT(m_path.isEmpty() || is<BrowserDBStorageArea>(localStorageArea));
     localStorageArea->addListener(connection, sourceIdentifier);
     return localStorageArea->identifier();
@@ -274,15 +275,15 @@ bool LocalStorageManager::setStorageMap(WebCore::ClientOrigin clientOrigin, Hash
     bool succeeded = true;
 
     if (clientOrigin.topOrigin == clientOrigin.clientOrigin) {
-        Ref localStorageArea = ensureLocalStorageArea(clientOrigin, WTF::move(workQueue));
+        Ref localStorageArea = ensureLocalStorageArea(clientOrigin, std::move(workQueue));
         for (auto& [key, value] : storageMap) {
-            if (!localStorageArea->setItem({ }, { }, WTF::move(key), WTF::move(value), { }))
+            if (!localStorageArea->setItem({ }, { }, std::move(key), std::move(value), { }))
                 succeeded = false;
         }
     } else {
         Ref transientStorageArea = ensureTransientLocalStorageArea(clientOrigin);
         for (auto& [key, value] : storageMap) {
-            if (!transientStorageArea->setItem({ }, { }, WTF::move(key), WTF::move(value), { }))
+            if (!transientStorageArea->setItem({ }, { }, std::move(key), std::move(value), { }))
                 succeeded = false;
         }
     }

@@ -49,7 +49,7 @@ macro_rules! db {
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// nsresult constants (mirror WPE/XPCOM)
+// Status codes (legacy numeric values kept for C-ABI compatibility)
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 const NS_OK:              i32 = 0;

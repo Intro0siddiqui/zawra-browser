@@ -1,16 +1,8 @@
 //! Zawra WPE Networking Bypass — Networking Glue
 //!
 //! This module replaces WPE's built-in networking stack with `z-net`
-//! (lean-net). It achieves this by defining the binary-compatible
-//! vtable layouts for:
-//!
-//!   - `nsISupports`          – ref-counting base
-//!   - `nsIInputStream`       – readable byte stream (backed by BodyRing)
-//!   - `nsIChannel`           – a single network request
-//!   - `nsIProtocolHandler`   – factory that constructs channels for a URI scheme
-//!
-//! The C-ABI entry points at the bottom of this file are what WPE calls
-//! through its component-manager after we register our factory.
+//! (lean-net) via direct C-ABI entry points backed by `OwnedBodyRing`
+//! shared-memory ring buffers.
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::null_mut;
@@ -198,41 +190,18 @@ impl Drop for OwnedBodyRing {
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// nsIInputStream — zero-copy read from BodyRing
+// ZNetInputStream — zero-copy read from BodyRing
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-/// XPCOM-style vtable for nsIInputStream (ABI-compatible layout).
-/// WPE expects: [QueryInterface, AddRef, Release, Close, Available, Read, ReadSegments, IsNonBlocking]
-#[repr(C)]
-pub struct NsIInputStreamVtable {
-    // nsISupports
-    pub query_interface: unsafe extern "C" fn(*mut c_void, *const u8, *mut *mut c_void) -> u32,
-    pub add_ref: unsafe extern "C" fn(*mut c_void) -> u32,
-    pub release: unsafe extern "C" fn(*mut c_void) -> u32,
-    // nsIInputStream
-    pub close: unsafe extern "C" fn(*mut c_void) -> u32,
-    pub available: unsafe extern "C" fn(*mut c_void, *mut u64) -> u32,
-    pub read: unsafe extern "C" fn(*mut c_void, *mut c_char, u32, *mut u32) -> u32,
-    pub read_segments:
-        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, u32, *mut u32) -> u32,
-    pub is_non_blocking: unsafe extern "C" fn(*mut c_void, *mut bool) -> u32,
-}
 
 /// Concrete zero-copy input stream backed by an `OwnedBodyRing`.
 #[repr(C)]
 pub struct ZNetInputStream {
-    vtable: *const NsIInputStreamVtable,
-    ref_count: AtomicI32,
     ring: Arc<Mutex<OwnedBodyRing>>,
 }
 
 impl ZNetInputStream {
     fn new(ring: Arc<Mutex<OwnedBodyRing>>) -> *mut Self {
-        let boxed = Box::new(ZNetInputStream {
-            vtable: &ZNET_INPUT_STREAM_VTABLE,
-            ref_count: AtomicI32::new(1),
-            ring,
-        });
+        let boxed = Box::new(ZNetInputStream { ring });
         Box::into_raw(boxed)
     }
 
@@ -240,78 +209,6 @@ impl ZNetInputStream {
         // SAFETY: Caller guarantees ptr is a valid, aligned non-null pointer to ZNetInputStream
         unsafe { &mut *(ptr as *mut ZNetInputStream) }
     }
-}
-
-// Vtable function implementations for ZNetInputStream
-unsafe extern "C" fn stream_query_interface(
-    this: *mut c_void,
-    iid: *const u8,
-    out: *mut *mut c_void,
-) -> u32 {
-    if out.is_null() { return ns_result::NS_ERROR_INVALID_ARG; }
-    // SAFETY: out pointer is checked non-null
-    unsafe { *out = std::ptr::null_mut(); }
-
-    // SAFETY: iid is provided by XPCOM caller; match_iid checks validity
-    let is_supports = unsafe { match_iid(iid, 0x00000000, 0x0000, 0x0000, [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]) };
-    let is_stream = unsafe { match_iid(iid, 0xfa9c7f6c, 0x61b3, 0x11d4, [0x98, 0x77, 0x00, 0xc0, 0x4f, 0xa0, 0xcf, 0x4a]) };
-
-    if is_supports || is_stream {
-        // SAFETY: out is valid and non-null; stream_add_ref increments refcount
-        unsafe {
-            *out = this;
-            stream_add_ref(this);
-        }
-        ns_result::NS_OK
-    } else {
-        ns_result::NS_NOINTERFACE
-    }
-}
-
-unsafe extern "C" fn stream_add_ref(this: *mut c_void) -> u32 {
-    // SAFETY: this is a valid ZNetInputStream pointer managed by XPCOM refcounting
-    let s = unsafe { ZNetInputStream::from_ptr(this) };
-    s.ref_count.fetch_add(1, Ordering::SeqCst) as u32
-}
-
-unsafe extern "C" fn stream_release(this: *mut c_void) -> u32 {
-    // SAFETY: this is a valid ZNetInputStream pointer
-    let s = unsafe { ZNetInputStream::from_ptr(this) };
-    let prev = s.ref_count.fetch_sub(1, Ordering::SeqCst);
-    if prev == 1 {
-        // SAFETY: refcount reached zero, reclaim ownership of Box
-        unsafe {
-            let _ = Box::from_raw(this as *mut ZNetInputStream);
-        }
-    }
-    (prev - 1).max(0) as u32
-}
-
-unsafe extern "C" fn stream_close(this: *mut c_void) -> u32 {
-    // SAFETY: this is a valid ZNetInputStream pointer
-    let s = unsafe { ZNetInputStream::from_ptr(this) };
-    if let Ok(guard) = s.ring.lock() {
-        guard.descriptor.is_closed.store(true, Ordering::Release);
-    }
-    ns_result::NS_OK
-}
-
-unsafe extern "C" fn stream_available(this: *mut c_void, count: *mut u64) -> u32 {
-    if count.is_null() { return ns_result::NS_ERROR_INVALID_ARG; }
-    // SAFETY: this is a valid ZNetInputStream pointer
-    let s = unsafe { ZNetInputStream::from_ptr(this) };
-    let ring_guard = match s.ring.lock() {
-        Ok(g) => g,
-        Err(_) => return ns_result::NS_ERROR_FAILURE,
-    };
-    let head = ring_guard.descriptor.head.load(Ordering::Acquire);
-    let tail = ring_guard.descriptor.tail.load(Ordering::Acquire);
-    let available = head.wrapping_sub(tail);
-    // SAFETY: count pointer was checked non-null
-    unsafe {
-        *count = available;
-    }
-    ns_result::NS_OK
 }
 
 unsafe extern "C" fn stream_read(
@@ -372,69 +269,15 @@ unsafe extern "C" fn stream_read(
     0 // NS_OK
 }
 
-unsafe extern "C" fn stream_read_segments(
-    _this: *mut c_void,
-    _writer: *mut c_void,
-    _closure: *mut c_void,
-    _count: u32,
-    _bytes_read: *mut u32,
-) -> u32 {
-    0x80004001u32 // NS_ERROR_NOT_IMPLEMENTED
-}
-
-unsafe extern "C" fn stream_is_non_blocking(_this: *mut c_void, non_blocking: *mut bool) -> u32 {
-    if non_blocking.is_null() {
-        return ns_result::NS_ERROR_INVALID_ARG;
-    }
-    // SAFETY: non_blocking checked non-null
-    unsafe {
-        *non_blocking = true;
-    }
-    0
-}
-
-static ZNET_INPUT_STREAM_VTABLE: NsIInputStreamVtable = NsIInputStreamVtable {
-    query_interface: stream_query_interface,
-    add_ref: stream_add_ref,
-    release: stream_release,
-    close: stream_close,
-    available: stream_available,
-    read: stream_read,
-    read_segments: stream_read_segments,
-    is_non_blocking: stream_is_non_blocking,
-};
-
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// nsresult constants
+// C-ABI status codes
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 #[allow(non_upper_case_globals)]
 pub mod ns_result {
     pub const NS_OK: u32 = 0;
     pub const NS_ERROR_FAILURE: u32 = 0x80004005;
-    pub const NS_ERROR_NOT_IMPLEMENTED: u32 = 0x80004001;
     pub const NS_ERROR_INVALID_ARG: u32 = 0x80070057;
-    pub const NS_NOINTERFACE: u32 = 0x80004002;
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct nsID {
-    pub m0: u32,
-    pub m1: u16,
-    pub m2: u16,
-    pub m3: [u8; 8],
-}
-
-pub unsafe fn match_iid(iid: *const u8, m0: u32, m1: u16, m2: u16, m3: [u8; 8]) -> bool {
-    if iid.is_null() {
-        return false;
-    }
-    // SAFETY: Caller provides valid iid pointer conforming to XPCOM nsID layout
-    let ptr = iid as *const nsID;
-    unsafe {
-        (*ptr).m0 == m0 && (*ptr).m1 == m1 && (*ptr).m2 == m2 && (*ptr).m3 == m3
-    }
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -525,58 +368,12 @@ pub fn build_http_request(
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// ZNetChannel — nsIChannel implementation
+// ZNetChannel — z-net request channel
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-/// XPCOM vtable layout for nsIChannel (C-ABI compatible).
-#[repr(C)]
-pub struct NsIChannelVtable {
-    // nsISupports
-    pub query_interface: unsafe extern "C" fn(*mut c_void, *const u8, *mut *mut c_void) -> u32,
-    pub add_ref: unsafe extern "C" fn(*mut c_void) -> u32,
-    pub release: unsafe extern "C" fn(*mut c_void) -> u32,
-    // nsIRequest
-    pub get_name: unsafe extern "C" fn(*mut c_void, *mut *const c_char) -> u32,
-    pub is_pending: unsafe extern "C" fn(*mut c_void, *mut bool) -> u32,
-    pub get_status: unsafe extern "C" fn(*mut c_void, *mut u32) -> u32,
-    pub cancel: unsafe extern "C" fn(*mut c_void, u32) -> u32,
-    pub suspend: unsafe extern "C" fn(*mut c_void) -> u32,
-    pub resume: unsafe extern "C" fn(*mut c_void) -> u32,
-    pub get_load_group: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> u32,
-    pub set_load_group: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
-    pub get_load_flags: unsafe extern "C" fn(*mut c_void, *mut u32) -> u32,
-    pub set_load_flags: unsafe extern "C" fn(*mut c_void, u32) -> u32,
-    pub get_trr_mode: unsafe extern "C" fn(*mut c_void, *mut u32) -> u32,
-    pub set_trr_mode: unsafe extern "C" fn(*mut c_void, u32) -> u32,
-    pub cancel_with_reason: unsafe extern "C" fn(*mut c_void, u32, *const c_char) -> u32,
-    // nsIChannel
-    pub get_original_uri: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> u32,
-    pub set_original_uri: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
-    pub get_uri: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> u32,
-    pub get_owner: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> u32,
-    pub set_owner: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
-    pub get_notif_callbacks: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> u32,
-    pub set_notif_callbacks: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
-    pub get_security_info: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> u32,
-    pub get_content_type: unsafe extern "C" fn(*mut c_void, *mut *const c_char) -> u32,
-    pub set_content_type: unsafe extern "C" fn(*mut c_void, *const c_char) -> u32,
-    pub get_content_charset: unsafe extern "C" fn(*mut c_void, *mut *const c_char) -> u32,
-    pub set_content_charset: unsafe extern "C" fn(*mut c_void, *const c_char) -> u32,
-    pub get_content_length: unsafe extern "C" fn(*mut c_void, *mut i64) -> u32,
-    pub set_content_length: unsafe extern "C" fn(*mut c_void, i64) -> u32,
-    pub open: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> u32,
-    pub async_open: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
-    pub get_content_disp: unsafe extern "C" fn(*mut c_void, *mut u32) -> u32,
-    pub set_content_disp: unsafe extern "C" fn(*mut c_void, u32) -> u32,
-    pub get_content_disp_fn: unsafe extern "C" fn(*mut c_void, *mut *const c_char) -> u32,
-    pub set_content_disp_fn: unsafe extern "C" fn(*mut c_void, *const c_char) -> u32,
-}
-
-/// The concrete nsIChannel implementation backed by a z-net connection.
+/// A network request channel backed by a z-net connection.
 #[repr(C)]
 pub struct ZNetChannel {
-    vtable: *const NsIChannelVtable,
-    ref_count: AtomicI32,
     conn_handle: ConnectionHandle,
     body_ring: Arc<Mutex<OwnedBodyRing>>,
     url: CString,
@@ -594,8 +391,8 @@ pub struct ZNetChannel {
     listener: Mutex<Option<*mut c_void>>,
 }
 
-// SAFETY: ZNetChannel is only accessed through the XPCOM ref-counting
-// protocol. The contained raw pointers are managed by the vtable lifecycle.
+// SAFETY: ZNetChannel is created via Z_Net_CreateChannel and destroyed via
+// Z_Net_DestroyChannel. Interior mutability is synchronized via Mutex/atomics.
 unsafe impl Send for ZNetChannel {}
 unsafe impl Sync for ZNetChannel {}
 
@@ -645,8 +442,6 @@ impl ZNetChannel {
         };
 
         let channel = Box::new(ZNetChannel {
-            vtable: &ZNET_CHANNEL_VTABLE,
-            ref_count: AtomicI32::new(1),
             conn_handle: conn,
             body_ring: ring,
             url: url_c,
@@ -835,68 +630,21 @@ impl ZNetChannel {
     }
 }
 
-// ── nsIChannel vtable functions ─────────────────────────────────────────────
-
-unsafe extern "C" fn chan_query_interface(
-    this: *mut c_void,
-    iid: *const u8,
-    out: *mut *mut c_void,
-) -> u32 {
-    if out.is_null() { return ns_result::NS_ERROR_INVALID_ARG; }
-    // SAFETY: out pointer verified non-null
-    unsafe { *out = std::ptr::null_mut(); }
-
-    // SAFETY: iid is provided by XPCOM caller; match_iid verifies layout
-    let is_supports = unsafe { match_iid(iid, 0x00000000, 0x0000, 0x0000, [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]) };
-    let is_request = unsafe { match_iid(iid, 0xef6bfbd2, 0xfd46, 0x48d8, [0x96, 0xb7, 0x9f, 0x8f, 0x0f, 0xd3, 0x87, 0xfe]) };
-    let is_channel = unsafe { match_iid(iid, 0xc63a0557, 0xa63d, 0x4959, [0xaf, 0x2c, 0xf6, 0xae, 0x49, 0x01, 0x46, 0xa6]) };
-
-    if is_supports || is_request || is_channel {
-        // SAFETY: out is valid and non-null; chan_add_ref increments refcount
-        unsafe {
-            *out = this;
-            chan_add_ref(this);
-        }
-        ns_result::NS_OK
-    } else {
-        ns_result::NS_NOINTERFACE
-    }
-}
-
-unsafe extern "C" fn chan_add_ref(this: *mut c_void) -> u32 {
-    // SAFETY: this is a valid ZNetChannel pointer
-    unsafe { ZNetChannel::from_ptr(this) }
-        .ref_count
-        .fetch_add(1, Ordering::SeqCst) as u32
-}
+// ── ZNetChannel C-ABI helper functions ──────────────────────────────────────
 
 unsafe extern "C" fn chan_release(this: *mut c_void) -> u32 {
-    // SAFETY: this is a valid ZNetChannel pointer
+    // SAFETY: this is a valid ZNetChannel pointer created by Z_Net_CreateChannel
     let c = unsafe { ZNetChannel::from_ptr(this) };
-    let prev = c.ref_count.fetch_sub(1, Ordering::SeqCst);
-    if prev == 1 {
-        c.is_pending.store(false, Ordering::SeqCst);
-        let engine = global_engine();
-        if !engine.is_null() {
-            net_close(engine, c.conn_handle);
-        }
-        // SAFETY: refcount reached zero, reclaim ownership of Box
-        unsafe {
-            let _ = Box::from_raw(this as *mut ZNetChannel);
-        }
+    c.is_pending.store(false, Ordering::SeqCst);
+    let engine = global_engine();
+    if !engine.is_null() {
+        net_close(engine, c.conn_handle);
     }
-    (prev - 1).max(0) as u32
-}
-
-unsafe extern "C" fn chan_get_name(this: *mut c_void, name: *mut *const c_char) -> u32 {
-    if this.is_null() || name.is_null() {
-        return ns_result::NS_ERROR_INVALID_ARG;
-    }
-    // SAFETY: this is a valid ZNetChannel pointer; name is verified non-null
+    // SAFETY: reclaim ownership of Box
     unsafe {
-        *name = ZNetChannel::from_ptr(this).url.as_ptr();
+        let _ = Box::from_raw(this as *mut ZNetChannel);
     }
-    ns_result::NS_OK
+    0
 }
 
 unsafe extern "C" fn chan_is_pending(this: *mut c_void, pending: *mut bool) -> u32 {
@@ -909,86 +657,6 @@ unsafe extern "C" fn chan_is_pending(this: *mut c_void, pending: *mut bool) -> u
     // SAFETY: pending pointer is verified non-null
     unsafe {
         *pending = val;
-    }
-    ns_result::NS_OK
-}
-
-unsafe extern "C" fn chan_get_status(this: *mut c_void, status: *mut u32) -> u32 {
-    if this.is_null() || status.is_null() {
-        return ns_result::NS_ERROR_INVALID_ARG;
-    }
-    // SAFETY: this is a valid ZNetChannel pointer; status is verified non-null
-    unsafe {
-        *status = ZNetChannel::from_ptr(this).status.load(Ordering::SeqCst) as u32;
-    }
-    ns_result::NS_OK
-}
-
-unsafe extern "C" fn chan_cancel(this: *mut c_void, status: u32) -> u32 {
-    if this.is_null() {
-        return ns_result::NS_ERROR_INVALID_ARG;
-    }
-    // SAFETY: this is a valid ZNetChannel pointer
-    let c = unsafe { ZNetChannel::from_ptr(this) };
-    c.status.store(status as i32, Ordering::SeqCst);
-    c.is_pending.store(false, Ordering::SeqCst);
-    let engine = global_engine();
-    if !engine.is_null() {
-        net_close(engine, c.conn_handle);
-    }
-    ns_result::NS_OK
-}
-
-unsafe extern "C" fn chan_nop(_this: *mut c_void) -> u32 {
-    ns_result::NS_OK
-}
-unsafe extern "C" fn chan_nop_u32(_this: *mut c_void, _v: u32) -> u32 {
-    ns_result::NS_OK
-}
-unsafe extern "C" fn chan_nop_ptr_mut(_this: *mut c_void, _a: *mut c_void) -> u32 {
-    ns_result::NS_OK
-}
-unsafe extern "C" fn chan_nop_ptr_const(_this: *mut c_void, _a: *const c_char) -> u32 {
-    ns_result::NS_OK
-}
-unsafe extern "C" fn chan_nop_out_ptr(_this: *mut c_void, _a: *mut *mut c_void) -> u32 {
-    ns_result::NS_OK
-}
-unsafe extern "C" fn chan_nop_out_u32(_this: *mut c_void, _a: *mut u32) -> u32 {
-    ns_result::NS_OK
-}
-
-unsafe extern "C" fn chan_get_content_length(this: *mut c_void, len: *mut i64) -> u32 {
-    if this.is_null() || len.is_null() {
-        return ns_result::NS_ERROR_INVALID_ARG;
-    }
-    // SAFETY: this is a valid ZNetChannel pointer
-    let c = unsafe { ZNetChannel::from_ptr(this) };
-    c.try_parse_response_headers_from_ring();
-    // SAFETY: len is verified non-null
-    unsafe {
-        *len = c.content_len.load(Ordering::SeqCst);
-    }
-    ns_result::NS_OK
-}
-
-unsafe extern "C" fn chan_set_content_length(this: *mut c_void, len: i64) -> u32 {
-    if this.is_null() {
-        return ns_result::NS_ERROR_INVALID_ARG;
-    }
-    // SAFETY: this is a valid ZNetChannel pointer
-    let c = unsafe { ZNetChannel::from_ptr(this) };
-    c.content_len.store(len, Ordering::SeqCst);
-    ns_result::NS_OK
-}
-
-unsafe extern "C" fn chan_get_uri(this: *mut c_void, uri: *mut *mut c_void) -> u32 {
-    if uri.is_null() {
-        return ns_result::NS_ERROR_INVALID_ARG;
-    }
-    // SAFETY: uri pointer is verified non-null
-    unsafe {
-        *uri = this;
     }
     ns_result::NS_OK
 }
@@ -1041,19 +709,6 @@ unsafe extern "C" fn chan_get_content_type(this: *mut c_void, ct: *mut *const c_
     ns_result::NS_OK
 }
 
-unsafe extern "C" fn chan_set_content_type(this: *mut c_void, ct: *const c_char) -> u32 {
-    if this.is_null() || ct.is_null() {
-        return ns_result::NS_ERROR_INVALID_ARG;
-    }
-    // SAFETY: this is a valid ZNetChannel pointer
-    let c = unsafe { ZNetChannel::from_ptr(this) };
-    // SAFETY: ct is verified non-null and is a valid NUL-terminated C string
-    if let Ok(ct_str) = unsafe { CStr::from_ptr(ct) }.to_str() {
-        c.parse_and_apply_content_type(ct_str);
-    }
-    ns_result::NS_OK
-}
-
 unsafe extern "C" fn chan_get_content_charset(this: *mut c_void, cs: *mut *const c_char) -> u32 {
     if this.is_null() || cs.is_null() {
         return ns_result::NS_ERROR_INVALID_ARG;
@@ -1069,75 +724,6 @@ unsafe extern "C" fn chan_get_content_charset(this: *mut c_void, cs: *mut *const
     }
     ns_result::NS_OK
 }
-
-unsafe extern "C" fn chan_set_content_charset(this: *mut c_void, cs: *const c_char) -> u32 {
-    if this.is_null() || cs.is_null() {
-        return ns_result::NS_ERROR_INVALID_ARG;
-    }
-    // SAFETY: this is a valid ZNetChannel pointer
-    let c = unsafe { ZNetChannel::from_ptr(this) };
-    // SAFETY: cs is verified non-null and is a valid NUL-terminated C string
-    if let Ok(cs_str) = unsafe { CStr::from_ptr(cs) }.to_str() {
-        if let Ok(val) = CString::new(cs_str) {
-            if let Ok(mut guard) = c.content_charset.lock() {
-                *guard = val;
-            }
-        }
-    }
-    ns_result::NS_OK
-}
-
-unsafe extern "C" fn chan_cancel_with_reason(
-    this: *mut c_void,
-    status: u32,
-    _reason: *const c_char,
-) -> u32 {
-    // SAFETY: delegates to chan_cancel
-    unsafe { chan_cancel(this, status) }
-}
-
-unsafe extern "C" fn chan_nop_out_const_char(_this: *mut c_void, _out: *mut *const c_char) -> u32 {
-    ns_result::NS_ERROR_NOT_IMPLEMENTED
-}
-
-static ZNET_CHANNEL_VTABLE: NsIChannelVtable = NsIChannelVtable {
-    query_interface: chan_query_interface,
-    add_ref: chan_add_ref,
-    release: chan_release,
-    get_name: chan_get_name,
-    is_pending: chan_is_pending,
-    get_status: chan_get_status,
-    cancel: chan_cancel,
-    suspend: chan_nop,
-    resume: chan_nop,
-    get_load_group: chan_nop_out_ptr,
-    set_load_group: chan_nop_ptr_mut,
-    get_load_flags: chan_nop_out_u32,
-    set_load_flags: chan_nop_u32,
-    get_trr_mode: chan_nop_out_u32,
-    set_trr_mode: chan_nop_u32,
-    cancel_with_reason: chan_cancel_with_reason,
-    get_original_uri: chan_get_uri,
-    set_original_uri: chan_nop_ptr_mut,
-    get_uri: chan_get_uri,
-    get_owner: chan_nop_out_ptr,
-    set_owner: chan_nop_ptr_mut,
-    get_notif_callbacks: chan_nop_out_ptr,
-    set_notif_callbacks: chan_nop_ptr_mut,
-    get_security_info: chan_nop_out_ptr,
-    get_content_type: chan_get_content_type,
-    set_content_type: chan_set_content_type,
-    get_content_charset: chan_get_content_charset,
-    set_content_charset: chan_set_content_charset,
-    get_content_length: chan_get_content_length,
-    set_content_length: chan_set_content_length,
-    open: chan_open,
-    async_open: chan_async_open,
-    get_content_disp: chan_nop_out_u32,
-    set_content_disp: chan_nop_u32,
-    get_content_disp_fn: chan_nop_out_const_char,
-    set_content_disp_fn: chan_nop_ptr_const,
-};
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // URL parsing helper
@@ -1202,7 +788,7 @@ pub unsafe extern "C" fn Z_Net_DestroyChannel(channel: *mut c_void) {
     unsafe { chan_release(channel) };
 }
 
-/// Synchronously open the channel and return an `nsIInputStream*`.
+/// Synchronously open the channel and return a `ZNetInputStream*`.
 ///
 /// # Safety
 /// `channel` must be a valid `ZNetChannel*`.
@@ -1228,7 +814,7 @@ pub unsafe extern "C" fn Z_Net_AsyncOpen(channel: *mut c_void, listener: *mut c_
     unsafe { chan_async_open(channel, listener) as i32 }
 }
 
-/// Read bytes from an `nsIInputStream` obtained via `Z_Net_Open`.
+/// Read bytes from a `ZNetInputStream` obtained via `Z_Net_Open`.
 ///
 /// # Safety
 /// All pointers must be valid.

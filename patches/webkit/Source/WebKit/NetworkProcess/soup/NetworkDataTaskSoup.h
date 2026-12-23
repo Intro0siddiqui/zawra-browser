@@ -81,9 +81,6 @@ private:
 
     static void preconnectCallback(SoupSession*, GAsyncResult*, NetworkDataTaskSoup*);
 
-    static gboolean acceptCertificateCallback(SoupMessage*, GTlsCertificate*, GTlsCertificateFlags, NetworkDataTaskSoup*);
-    bool acceptCertificate(GTlsCertificate*, GTlsCertificateFlags);
-
     static void didSniffContentCallback(SoupMessage*, const char* contentType, GHashTable* parameters, NetworkDataTaskSoup*);
     void didSniffContent(CString&&);
 

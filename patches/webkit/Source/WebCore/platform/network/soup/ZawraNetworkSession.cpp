@@ -24,7 +24,6 @@
  */
 
 #include "config.h"
-#include "config.h"
 
 #if USE(SOUP)
 
@@ -34,14 +33,13 @@
 #include "CertificateInfo.h"
 #include "Logging.h"
 #include "ResourceError.h"
-#include <filesystem>
 #include <cstdio>
+#include <filesystem>
 #include <pal/crypto/CryptoDigest.h>
 #include <wtf/FileSystem.h>
 #include <wtf/HashSet.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/TZoneMallocInlines.h>
-#include <wtf/glib/GSpanExtras.h>
 #include <wtf/text/Base64.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/StringBuilder.h>
@@ -59,30 +57,39 @@ static CString& initialAcceptLanguages()
 
 class HostTLSCertificateSet {
 public:
-    void add(GTlsCertificate* certificate)
+    void add(const ZawraCertificateInfo& certificate)
     {
         String certificateHash = computeCertificateHash(certificate);
         if (!certificateHash.isEmpty())
             m_certificates.add(certificateHash);
+        else
+            std::fprintf(stderr, "[ZAWRA-NET WARN] HostTLSCertificateSet::add: empty certificate chain; ignoring\n");
     }
 
-    bool contains(GTlsCertificate* certificate) const
+    bool contains(const ZawraCertificateInfo& certificate) const
     {
-        return m_certificates.contains(computeCertificateHash(certificate));
+        String certificateHash = computeCertificateHash(certificate);
+        if (certificateHash.isEmpty())
+            return false;
+        return m_certificates.contains(certificateHash);
     }
 
 private:
-    static String computeCertificateHash(GTlsCertificate* certificate)
+    static String computeCertificateHash(const ZawraCertificateInfo& certificate)
     {
-        GRefPtr<GByteArray> certificateData;
-        g_object_get(G_OBJECT(certificate), "certificate", &certificateData.outPtr(), nullptr);
-        if (!certificateData)
-            return String();
+        if (!certificate.derChain.isEmpty() && !certificate.derChain[0].isEmpty()) {
+            auto digest = PAL::Crypto::CryptoDigest::create(PAL::Crypto::CryptoDigest::Algorithm::SHA_256);
+            digest->addBytes(certificate.derChain[0].span());
+            return base64EncodeToString(digest->computeHash());
+        }
 
-        auto digest = PAL::Crypto::CryptoDigest::create(PAL::Crypto::CryptoDigest::Algorithm::SHA_256);
-        digest->addBytes(span(certificateData));
+        if (!certificate.pemChain.isEmpty() && !certificate.pemChain[0].isNull()) {
+            auto digest = PAL::Crypto::CryptoDigest::create(PAL::Crypto::CryptoDigest::Algorithm::SHA_256);
+            digest->addBytes(certificate.pemChain[0].span());
+            return base64EncodeToString(digest->computeHash());
+        }
 
-        return base64EncodeToString(digest->computeHash());
+        return String();
     }
 
     HashSet<String> m_certificates;
@@ -295,7 +302,7 @@ static StringView hostForComparison(const URL& requestURL)
     return host;
 }
 
-std::optional<ResourceError> ZawraNetworkSession::checkTLSErrors(const URL& requestURL, GTlsCertificate* certificate, GTlsCertificateFlags tlsErrors)
+std::optional<ResourceError> ZawraNetworkSession::checkTLSErrors(const URL& requestURL, const ZawraCertificateInfo& certificate, uint32_t tlsErrors)
 {
     if (m_ignoreTLSErrors || !tlsErrors)
         return std::nullopt;
@@ -309,7 +316,7 @@ std::optional<ResourceError> ZawraNetworkSession::checkTLSErrors(const URL& requ
 
 void ZawraNetworkSession::allowSpecificHTTPSCertificateForHost(const CertificateInfo& certificateInfo, const String& host)
 {
-    m_allowedCertificates.add(host, HostTLSCertificateSet()).iterator->value.add(certificateInfo.certificate().get());
+    m_allowedCertificates.add(host, HostTLSCertificateSet()).iterator->value.add(certificateInfo.certificate());
 }
 
 } // namespace WebCore

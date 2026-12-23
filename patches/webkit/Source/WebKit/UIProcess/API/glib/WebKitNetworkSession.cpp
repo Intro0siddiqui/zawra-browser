@@ -38,7 +38,9 @@
 #include <glib/gi18n-lib.h>
 #include <pal/HysteresisActivity.h>
 #include <wtf/HashSet.h>
+#include <WebCore/CertificateInfo.h>
 #include <wtf/glib/GRefPtr.h>
+#include <wtf/glib/GSpanExtras.h>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/glib/WTFGType.h>
 
@@ -477,13 +479,43 @@ WebKitTLSErrorsPolicy webkit_network_session_get_tls_errors_policy(WebKitNetwork
  *
  * Since: 2.40
  */
+static WebCore::ZawraCertificateInfo zawraCertificateInfoFromGTlsCertificate(GTlsCertificate* certificate)
+{
+    WebCore::ZawraCertificateInfo info;
+    if (!certificate)
+        return info;
+
+    for (auto* current = certificate; current; current = g_tls_certificate_get_issuer(current)) {
+        GRefPtr<GByteArray> derBytes;
+        GUniqueOutPtr<char> pem;
+        g_object_get(current, "certificate", &derBytes.outPtr(), "certificate-pem", &pem.outPtr(), nullptr);
+        if (derBytes && derBytes->len > 0)
+            info.derChain.append(Vector<uint8_t>(span(derBytes)));
+        if (pem && pem.get()[0])
+            info.pemChain.append(CString(pem.get()));
+    }
+
+    GUniqueOutPtr<char> privateKey;
+    GUniqueOutPtr<char> privateKeyPKCS11Uri;
+    g_object_get(certificate, "private-key-pem", &privateKey.outPtr(), "private-key-pkcs11-uri", &privateKeyPKCS11Uri.outPtr(), nullptr);
+    if (privateKey)
+        info.privateKeyPEM = CString(privateKey.get());
+    if (privateKeyPKCS11Uri)
+        info.privateKeyPKCS11URI = CString(privateKeyPKCS11Uri.get());
+
+    if (info.isEmpty())
+        g_warning("[ZAWRA-TLS WARN] zawraCertificateInfoFromGTlsCertificate: GTlsCertificate yielded no DER or PEM bytes");
+
+    return info;
+}
+
 void webkit_network_session_allow_tls_certificate_for_host(WebKitNetworkSession* session, GTlsCertificate* certificate, const char* host)
 {
     g_return_if_fail(WEBKIT_IS_NETWORK_SESSION(session));
     g_return_if_fail(G_IS_TLS_CERTIFICATE(certificate));
     g_return_if_fail(host);
 
-    auto certificateInfo = WebCore::CertificateInfo(certificate, static_cast<GTlsCertificateFlags>(0));
+    auto certificateInfo = WebCore::CertificateInfo(zawraCertificateInfoFromGTlsCertificate(certificate), WebCore::ZawraTLSCertificateFlagNone);
     Ref websiteDataStore = webkitWebsiteDataManagerGetDataStore(session->priv->websiteDataManager.get());
     websiteDataStore->allowSpecificHTTPSCertificateForHost(certificateInfo, String::fromUTF8(host));
 }

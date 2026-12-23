@@ -48,7 +48,7 @@ void ResourceResponse::copyToHeaders(HTTPHeaderMap& headers) const
 
 CertificateInfo ResourceResponse::platformCertificateInfo(std::span<const std::byte>) const
 {
-    return CertificateInfo(m_certificate.get(), m_tlsErrors);
+    return CertificateInfo(m_certificate.isolatedCopy(), m_tlsErrors);
 }
 
 static String sanitizeFilename(const String& filename)

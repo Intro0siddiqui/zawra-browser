@@ -413,6 +413,8 @@ struct _WebKitWebViewPrivate {
     GRefPtr<WebKitFindController> findController;
 
     GRefPtr<WebKitWebResource> mainResource;
+    GRefPtr<GTlsCertificate> cachedTLSCertificate;
+    WebCore::ZawraCertificateInfo cachedTLSCertificateInfo;
     std::unique_ptr<WebKitWebResourceLoadManager> resourceLoadManager;
 
     WebKitScriptDialog* currentScriptDialog;
@@ -5284,6 +5286,34 @@ WebKitDownload* webkit_web_view_download_uri(WebKitWebView* webView, const char*
  * Returns: %TRUE if the @web_view connection uses HTTPS and a response has been received
  *    from the server, or %FALSE otherwise.
  */
+static GRefPtr<GTlsCertificate> gTlsCertificateFromZawraCertificateInfo(const WebCore::ZawraCertificateInfo& info)
+{
+    if (info.pemChain.isEmpty())
+        return nullptr;
+
+    GType certificateType = g_tls_backend_get_certificate_type(g_tls_backend_get_default());
+    GRefPtr<GTlsCertificate> certificate;
+    GTlsCertificate* issuer = nullptr;
+    for (size_t i = info.pemChain.size(); i > 0; --i) {
+        size_t idx = i - 1;
+        const auto& pem = info.pemChain[idx];
+        GUniqueOutPtr<GError> error;
+        certificate = adoptGRef(G_TLS_CERTIFICATE(g_initable_new(
+            certificateType, nullptr, &error.outPtr(),
+            "certificate-pem", pem.data(),
+            "issuer", issuer,
+            "private-key-pem", (idx == 0 && !info.privateKeyPEM.isNull()) ? info.privateKeyPEM.data() : nullptr,
+            "private-key-pkcs11-uri", (idx == 0 && !info.privateKeyPKCS11URI.isNull()) ? info.privateKeyPKCS11URI.data() : nullptr,
+            nullptr)));
+        if (!certificate) {
+            g_warning("[ZAWRA-TLS WARN] gTlsCertificateFromZawraCertificateInfo: failed at chain index %zu: %s", idx, error ? error->message : "unknown error");
+            return nullptr;
+        }
+        issuer = certificate.get();
+    }
+    return certificate;
+}
+
 gboolean webkit_web_view_get_tls_info(WebKitWebView* webView, GTlsCertificate** certificate, GTlsCertificateFlags* errors)
 {
     g_return_val_if_fail(WEBKIT_IS_WEB_VIEW(webView), FALSE);
@@ -5293,12 +5323,23 @@ gboolean webkit_web_view_get_tls_info(WebKitWebView* webView, GTlsCertificate** 
         return FALSE;
 
     const auto& certificateInfo = mainFrame->certificateInfo();
-    if (certificate)
-        *certificate = certificateInfo.certificate().get();
+    if (certificate) {
+        if (certificateInfo.isEmpty()) {
+            webView->priv->cachedTLSCertificate = nullptr;
+            webView->priv->cachedTLSCertificateInfo = { };
+            *certificate = nullptr;
+        } else {
+            if (!webView->priv->cachedTLSCertificate || !(webView->priv->cachedTLSCertificateInfo == certificateInfo.certificate())) {
+                webView->priv->cachedTLSCertificate = gTlsCertificateFromZawraCertificateInfo(certificateInfo.certificate());
+                webView->priv->cachedTLSCertificateInfo = certificateInfo.certificate().isolatedCopy();
+            }
+            *certificate = webView->priv->cachedTLSCertificate.get();
+        }
+    }
     if (errors)
-        *errors = certificateInfo.tlsErrors();
+        *errors = static_cast<GTlsCertificateFlags>(certificateInfo.tlsErrors());
 
-    return !!certificateInfo.certificate();
+    return !certificateInfo.isEmpty();
 }
 
 #if PLATFORM(GTK) || ENABLE(2022_GLIB_API)

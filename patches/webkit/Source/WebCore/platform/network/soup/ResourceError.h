@@ -30,9 +30,9 @@
 #if USE(SOUP)
 
 #include <WebCore/CertificateInfo.h>
-#include <wtf/glib/GRefPtr.h>
+#include <utility>
 
-typedef struct _GTlsCertificate GTlsCertificate;
+typedef struct _GError GError;
 
 namespace WebCore {
 
@@ -59,13 +59,14 @@ public:
 
     static ResourceError transportError(const URL&, int statusCode, const String& reasonPhrase);
     static ResourceError genericGError(const URL&, GError*);
-    static ResourceError tlsError(const URL&, unsigned tlsErrors, GTlsCertificate*);
+    static ResourceError tlsError(const URL&, unsigned tlsErrors, const ZawraCertificateInfo&);
     static ResourceError timeoutError(const URL& failingURL);
 
     unsigned tlsErrors() const { return m_tlsErrors; }
     void setTLSErrors(unsigned tlsErrors) { m_tlsErrors = tlsErrors; }
-    GTlsCertificate* certificate() const { return m_certificate.get(); }
-    void setCertificate(GTlsCertificate* certificate) { m_certificate = certificate; }
+    const ZawraCertificateInfo& certificate() const { return m_certificate; }
+    void setCertificate(const ZawraCertificateInfo& certificate) { m_certificate = certificate; }
+    void setCertificate(ZawraCertificateInfo&& certificate) { m_certificate = std::move(certificate); }
 
     ErrorRecoveryMethod errorRecoveryMethod() const { return ErrorRecoveryMethod::NoRecovery; }
 
@@ -76,7 +77,7 @@ private:
     void doPlatformIsolatedCopy(const ResourceError&);
 
     unsigned m_tlsErrors { 0 };
-    GRefPtr<GTlsCertificate> m_certificate;
+    ZawraCertificateInfo m_certificate;
 };
 
 } // namespace WebCore

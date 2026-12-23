@@ -31,15 +31,44 @@
 
 #include <ResourceError.h>
 #include <ResourceResponse.h>
-#include <gio/gio.h>
-#include <wtf/glib/GSpanExtras.h>
+#include <utility>
 
 namespace WebCore {
 
-CertificateInfo::CertificateInfo()
-    : m_tlsErrors(static_cast<GTlsCertificateFlags>(0))
+ZawraCertificateInfo ZawraCertificateInfo::isolatedCopy() const
 {
+    ZawraCertificateInfo copy;
+    copy.derChain.reserveInitialCapacity(derChain.size());
+    for (const auto& cert : derChain)
+        copy.derChain.append(cert);
+
+    copy.pemChain.reserveInitialCapacity(pemChain.size());
+    for (const auto& pem : pemChain)
+        copy.pemChain.append(pem.data());
+
+    if (!privateKeyPEM.isNull())
+        copy.privateKeyPEM = CString(privateKeyPEM.data());
+    if (!privateKeyPKCS11URI.isNull())
+        copy.privateKeyPKCS11URI = CString(privateKeyPKCS11URI.data());
+
+    if (summary) {
+        CertificateSummary summaryCopy;
+        summaryCopy.subject = summary->subject.isolatedCopy();
+        summaryCopy.validFrom = summary->validFrom;
+        summaryCopy.validUntil = summary->validUntil;
+        summaryCopy.dnsNames.reserveInitialCapacity(summary->dnsNames.size());
+        for (const auto& dnsName : summary->dnsNames)
+            summaryCopy.dnsNames.append(dnsName.isolatedCopy());
+        summaryCopy.ipAddresses.reserveInitialCapacity(summary->ipAddresses.size());
+        for (const auto& ipAddress : summary->ipAddresses)
+            summaryCopy.ipAddresses.append(ipAddress.isolatedCopy());
+        copy.summary = std::move(summaryCopy);
+    }
+
+    return copy;
 }
+
+CertificateInfo::CertificateInfo() = default;
 
 CertificateInfo::CertificateInfo(const ResourceResponse& response)
     : m_certificate(response.certificate())
@@ -49,12 +78,12 @@ CertificateInfo::CertificateInfo(const ResourceResponse& response)
 
 CertificateInfo::CertificateInfo(const ResourceError& resourceError)
     : m_certificate(resourceError.certificate())
-    , m_tlsErrors(static_cast<GTlsCertificateFlags>(resourceError.tlsErrors()))
+    , m_tlsErrors(resourceError.tlsErrors())
 {
 }
 
-CertificateInfo::CertificateInfo(GRefPtr<GTlsCertificate>&& certificate, GTlsCertificateFlags tlsErrors)
-    : m_certificate(WTF::move(certificate))
+CertificateInfo::CertificateInfo(ZawraCertificateInfo&& certificate, uint32_t tlsErrors)
+    : m_certificate(std::move(certificate))
     , m_tlsErrors(tlsErrors)
 {
 }
@@ -63,88 +92,18 @@ CertificateInfo::~CertificateInfo() = default;
 
 CertificateInfo CertificateInfo::isolatedCopy() const
 {
-    if (!m_certificate)
+    if (isEmpty())
         return { };
 
-    Vector<GUniquePtr<char>> certificatesDataList;
-    for (auto* nextCertificate = m_certificate.get(); nextCertificate; nextCertificate = g_tls_certificate_get_issuer(nextCertificate)) {
-        GUniqueOutPtr<char> certificateData;
-        g_object_get(nextCertificate, "certificate-pem", &certificateData.outPtr(), nullptr);
-        certificatesDataList.append(certificateData.release());
-    }
-
-    GUniqueOutPtr<char> privateKey;
-    GUniqueOutPtr<char> privateKeyPKCS11Uri;
-    g_object_get(m_certificate.get(), "private-key-pem", &privateKey.outPtr(), "private-key-pkcs11-uri", &privateKeyPKCS11Uri.outPtr(), nullptr);
-
-    GType certificateType = g_tls_backend_get_certificate_type(g_tls_backend_get_default());
-    GRefPtr<GTlsCertificate> certificate;
-    GTlsCertificate* issuer = nullptr;
-    while (!certificatesDataList.isEmpty()) {
-        auto certificateData = certificatesDataList.takeLast();
-        certificate = adoptGRef(G_TLS_CERTIFICATE(g_initable_new(
-            certificateType, nullptr, nullptr,
-            "certificate-pem", certificateData.get(),
-            "issuer", issuer,
-            "private-key-pem", certificatesDataList.isEmpty() ? privateKey.get() : nullptr,
-            "private-key-pkcs11-uri", certificatesDataList.isEmpty() ? privateKeyPKCS11Uri.get() : nullptr,
-            nullptr)));
-        RELEASE_ASSERT(certificate);
-        issuer = certificate.get();
-    }
-
-    return CertificateInfo(certificate.get(), m_tlsErrors);
-}
-
-// GLib's GTlsCertificate::subject-name property returns a full RFC 2253 distinguished name
-// (e.g. "CN=example.com,O=Org,C=US"). Extract a human-readable summary by preferring the
-// CN attribute, then O, to match the behaviour of SecCertificateCopySubjectSummary on macOS.
-static String subjectSummaryFromDN(const String& dn)
-{
-    String organization;
-    for (auto& component : dn.split(',')) {
-        auto equalsPos = component.find('=');
-        if (equalsPos == notFound)
-            continue;
-        auto type = component.left(equalsPos).trim(isASCIIWhitespace<char16_t>);
-        auto value = component.substring(equalsPos + 1).trim(isASCIIWhitespace<char16_t>);
-        if (type == "CN"_s)
-            return value;
-        if (type == "O"_s && organization.isEmpty())
-            organization = value;
-    }
-    return organization.isEmpty() ? dn : organization;
+    return CertificateInfo(m_certificate.isolatedCopy(), m_tlsErrors);
 }
 
 std::optional<CertificateSummary> CertificateInfo::summary() const
 {
-    if (!m_certificate)
+    if (isEmpty())
         return std::nullopt;
 
-    CertificateSummary summaryInfo;
-
-    GRefPtr<GDateTime> validNotBefore;
-    GRefPtr<GDateTime> validNotAfter;
-    GUniqueOutPtr<char> subjectName;
-    GRefPtr<GPtrArray> dnsNames;
-    GRefPtr<GPtrArray> ipAddresses;
-    g_object_get(m_certificate.get(), "not-valid-before", &validNotBefore.outPtr(), "not-valid-after", &validNotAfter.outPtr(),
-        "subject-name", &subjectName.outPtr(), "dns-names", &dnsNames.outPtr(), "ip-addresses", &ipAddresses.outPtr(), nullptr);
-
-    if (validNotBefore)
-        summaryInfo.validFrom = Seconds(static_cast<double>(g_date_time_to_unix(validNotBefore.get())));
-    if (validNotAfter)
-        summaryInfo.validUntil = Seconds(static_cast<double>(g_date_time_to_unix(validNotAfter.get())));
-    if (subjectName)
-        summaryInfo.subject = subjectSummaryFromDN(String::fromUTF8(subjectName.get()));
-    for (auto dnsName : span<GBytes*>(dnsNames))
-        summaryInfo.dnsNames.append(String(byteCast<Latin1Character>(span(dnsName))));
-    for (auto address : span<GInetAddress*>(ipAddresses)) {
-        GUniquePtr<char> ipAddress(g_inet_address_to_string(address));
-        summaryInfo.ipAddresses.append(String::fromUTF8(ipAddress.get()));
-    }
-
-    return summaryInfo;
+    return m_certificate.summary;
 }
 
 } // namespace WebCore

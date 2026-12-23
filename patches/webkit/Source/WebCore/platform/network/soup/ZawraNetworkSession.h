@@ -24,18 +24,15 @@
  */
 
 #pragma once
-#pragma once
 
 #include "ZawraNetworkProxySettings.h"
-#include <gio/gio.h>
-#include <glib-object.h>
+#include <cstdint>
 #include <pal/SessionID.h>
 #include <wtf/Function.h>
 #include <wtf/HashMap.h>
 #include <wtf/Noncopyable.h>
 #include <wtf/TZoneMalloc.h>
 #include <wtf/WallTime.h>
-#include <wtf/glib/GRefPtr.h>
 #include <wtf/text/StringHash.h>
 #include <wtf/text/WTFString.h>
 
@@ -44,6 +41,7 @@ namespace WebCore {
 class CertificateInfo;
 class HostTLSCertificateSet;
 class ResourceError;
+struct ZawraCertificateInfo;
 
 // Zawra-native replacement for ZawraNetworkSession. The former libsoup
 // SoupSession (transport, proxy resolver, cookie jar feature, HSTS enforcer
@@ -72,7 +70,7 @@ public:
 
     WEBCORE_EXPORT void setIgnoreTLSErrors(bool);
     bool ignoreTLSErrors() const { return m_ignoreTLSErrors; }
-    std::optional<ResourceError> checkTLSErrors(const URL&, GTlsCertificate*, GTlsCertificateFlags);
+    std::optional<ResourceError> checkTLSErrors(const URL&, const ZawraCertificateInfo&, uint32_t tlsErrors);
     void allowSpecificHTTPSCertificateForHost(const CertificateInfo&, const String& host);
 
     void getHostNamesWithHSTSCache(HashSet<String>&);

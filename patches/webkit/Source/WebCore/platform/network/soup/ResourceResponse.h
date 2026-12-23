@@ -25,9 +25,10 @@
 
 #pragma once
 
+#include <WebCore/CertificateInfo.h>
 #include <WebCore/ResourceResponseBase.h>
 
-#include <wtf/glib/GRefPtr.h>
+#include <cstdint>
 #include <wtf/text/CString.h>
 
 namespace WebCore {
@@ -50,15 +51,15 @@ public:
     void updateFromHeaders(const HTTPHeaderMap&);
     void copyToHeaders(HTTPHeaderMap&) const;
 
-    GTlsCertificate* certificate() const { return m_certificate.get(); }
-    GTlsCertificateFlags tlsErrors() const { return m_tlsErrors; }
+    const ZawraCertificateInfo& certificate() const { return m_certificate; }
+    uint32_t tlsErrors() const { return m_tlsErrors; }
 
 private:
     friend class ResourceResponseBase;
 
     String m_sniffedContentType;
-    GRefPtr<GTlsCertificate> m_certificate;
-    GTlsCertificateFlags m_tlsErrors { static_cast<GTlsCertificateFlags>(0) };
+    ZawraCertificateInfo m_certificate;
+    uint32_t m_tlsErrors { 0 };
 
     void doUpdateResourceResponse() { }
     String platformSuggestedFilename() const;

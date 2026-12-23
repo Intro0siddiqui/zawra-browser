@@ -29,7 +29,7 @@
 #if USE(SOUP)
 
 #include "LocalizedStrings.h"
-#include <wtf/glib/GUniquePtr.h>
+#include <glib.h>
 #include <wtf/text/CString.h>
 
 namespace WebCore {
@@ -52,7 +52,7 @@ ResourceError ResourceError::fromIPCData(std::optional<IPCData>&& ipcData)
         ipcData->type,
         ipcData->isSanitized
     };
-    error.setCertificate(ipcData->certificateInfo.certificate().get());
+    error.setCertificate(ipcData->certificateInfo.certificate());
     error.setTLSErrors(ipcData->certificateInfo.tlsErrors());
     return error;
 }
@@ -85,9 +85,13 @@ ResourceError ResourceError::genericGError(const URL& failingURL, GError* error)
     return ResourceError(String::fromLatin1(g_quark_to_string(error->domain)), error->code, failingURL, String::fromUTF8(error->message));
 }
 
-ResourceError ResourceError::tlsError(const URL& failingURL, unsigned tlsErrors, GTlsCertificate* certificate)
+ResourceError ResourceError::tlsError(const URL& failingURL, unsigned tlsErrors, const ZawraCertificateInfo& certificate)
 {
-    ResourceError resourceError(String::fromLatin1(g_quark_to_string(G_TLS_ERROR)), G_TLS_ERROR_BAD_CERTIFICATE, failingURL, unacceptableTLSCertificate());
+    // Canonical GLib G_TLS_ERROR quark string and G_TLS_ERROR_BAD_CERTIFICATE value
+    // preserved as literals so error domains/codes remain identical across IPC.
+    static constexpr auto tlsErrorDomain = "g-tls-error-quark"_s;
+    static constexpr int tlsErrorBadCertificate = 2;
+    ResourceError resourceError(tlsErrorDomain, tlsErrorBadCertificate, failingURL, unacceptableTLSCertificate());
     resourceError.setTLSErrors(tlsErrors);
     resourceError.setCertificate(certificate);
     return resourceError;
@@ -106,7 +110,7 @@ ResourceError ResourceError::timeoutError(const URL& failingURL)
 
 void ResourceError::doPlatformIsolatedCopy(const ResourceError& other)
 {
-    m_certificate = other.m_certificate;
+    m_certificate = other.m_certificate.isolatedCopy();
     m_tlsErrors = other.m_tlsErrors;
 }
 

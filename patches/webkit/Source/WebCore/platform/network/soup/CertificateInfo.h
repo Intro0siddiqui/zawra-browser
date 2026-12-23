@@ -28,53 +28,88 @@
 
 #include <WebCore/CertificateSummary.h>
 #include <WebCore/NotImplemented.h>
-#include <gio/gio.h>
+#include <cstdint>
+#include <optional>
+#include <utility>
 #include <wtf/Vector.h>
-#include <wtf/glib/GRefPtr.h>
 #include <wtf/persistence/PersistentCoders.h>
 #include <wtf/persistence/PersistentDecoder.h>
 #include <wtf/persistence/PersistentEncoder.h>
+#include <wtf/text/CString.h>
 
 namespace WebCore {
 
 class ResourceError;
 class ResourceResponse;
 
+// Bitmask values intentionally match GLib's GTlsCertificateFlags so the
+// public GLib API edge shim can convert without remapping individual bits.
+enum ZawraTLSCertificateFlags : uint32_t {
+    ZawraTLSCertificateFlagNone = 0,
+    ZawraTLSCertificateFlagUnknownCA = 1u << 0,
+    ZawraTLSCertificateFlagBadIdentity = 1u << 1,
+    ZawraTLSCertificateFlagNotActivated = 1u << 2,
+    ZawraTLSCertificateFlagExpired = 1u << 3,
+    ZawraTLSCertificateFlagRevoked = 1u << 4,
+    ZawraTLSCertificateFlagInsecure = 1u << 5,
+    ZawraTLSCertificateFlagGenericError = 1u << 6,
+};
+
+struct ZawraCertificateInfo {
+    Vector<Vector<uint8_t>> derChain;
+    Vector<CString> pemChain;
+    CString privateKeyPEM;
+    CString privateKeyPKCS11URI;
+    std::optional<CertificateSummary> summary;
+
+    bool isEmpty() const { return derChain.isEmpty() && pemChain.isEmpty(); }
+
+    ZawraCertificateInfo isolatedCopy() const;
+
+    bool operator==(const ZawraCertificateInfo& other) const
+    {
+        return derChain == other.derChain
+            && pemChain == other.pemChain
+            && privateKeyPEM == other.privateKeyPEM
+            && privateKeyPKCS11URI == other.privateKeyPKCS11URI;
+    }
+};
+
 class CertificateInfo {
 public:
     CertificateInfo();
     explicit CertificateInfo(const WebCore::ResourceResponse&);
     explicit CertificateInfo(const WebCore::ResourceError&);
-    CertificateInfo(GRefPtr<GTlsCertificate>&&, GTlsCertificateFlags);
+    CertificateInfo(ZawraCertificateInfo&&, uint32_t tlsErrors = 0);
     WEBCORE_EXPORT ~CertificateInfo();
 
     CertificateInfo isolatedCopy() const;
 
-    const GRefPtr<GTlsCertificate>& certificate() const { return m_certificate; }
-    void setCertificate(GTlsCertificate* certificate) { m_certificate = certificate; }
-    GTlsCertificateFlags tlsErrors() const { return m_tlsErrors; }
-    void setTLSErrors(GTlsCertificateFlags tlsErrors) { m_tlsErrors = tlsErrors; }
+    const ZawraCertificateInfo& certificate() const { return m_certificate; }
+    void setCertificate(ZawraCertificateInfo&& certificate) { m_certificate = std::move(certificate); }
+    void setCertificate(const ZawraCertificateInfo& certificate) { m_certificate = certificate; }
+    uint32_t tlsErrors() const { return m_tlsErrors; }
+    void setTLSErrors(uint32_t tlsErrors) { m_tlsErrors = tlsErrors; }
+
+    const Vector<uint8_t>* leafCertificateDER() const
+    {
+        return m_certificate.derChain.isEmpty() ? nullptr : &m_certificate.derChain[0];
+    }
 
     bool containsNonRootSHA1SignedCertificate() const { notImplemented(); return false; }
 
     std::optional<CertificateSummary> summary() const;
 
-    bool isEmpty() const { return !m_certificate; }
+    bool isEmpty() const { return m_certificate.isEmpty(); }
 
     bool operator==(const CertificateInfo& other) const
     {
-        if (tlsErrors() != other.tlsErrors())
-            return false;
-
-        if (m_certificate.get() == other.m_certificate.get())
-            return true;
-
-        return m_certificate && other.m_certificate && g_tls_certificate_is_same(m_certificate.get(), other.m_certificate.get());
+        return m_tlsErrors == other.m_tlsErrors && m_certificate == other.m_certificate;
     }
 
 private:
-    GRefPtr<GTlsCertificate> m_certificate;
-    GTlsCertificateFlags m_tlsErrors;
+    ZawraCertificateInfo m_certificate;
+    uint32_t m_tlsErrors { 0 };
 };
 
 } // namespace WebCore

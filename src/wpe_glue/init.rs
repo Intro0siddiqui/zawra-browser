@@ -31,6 +31,62 @@ fn resolve_default_profile_dir() -> String {
         .into_owned()
 }
 
+/// Discover a valid `WEBKIT_INJECTED_BUNDLE_PATH` directory without mutating the
+/// process environment. Safe to call from any thread.
+pub fn discover_injected_bundle_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        let android_bundle_dirs = [
+            std::env::var("ZAWRA_NATIVE_LIB_DIR").ok(),
+            Some("/data/data/com.zawra.browser/lib".to_string()),
+            Some("/data/local/tmp".to_string()),
+        ];
+        for maybe_dir in &android_bundle_dirs {
+            if let Some(dir) = maybe_dir {
+                let p = PathBuf::from(dir);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mac_bundle_dirs = [
+            std::env::current_exe().ok().and_then(|exe| {
+                exe.parent().map(|p| p.join("../Frameworks"))
+            }),
+            Some(PathBuf::from("/opt/homebrew/lib")),
+            Some(PathBuf::from("/usr/local/lib")),
+        ];
+        for maybe_dir in &mac_bundle_dirs {
+            if let Some(dir) = maybe_dir {
+                if dir.is_dir() {
+                    return Some(dir.clone());
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
+    {
+        let mut bundle_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(build_dir) = std::env::var("ZAWRA_WEBKIT_BUILD_DIR") {
+            if !build_dir.is_empty() {
+                bundle_dirs.push(PathBuf::from(build_dir).join("lib"));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                bundle_dirs.push(dir.join("../lib"));
+                bundle_dirs.push(dir.join("lib"));
+            }
+        }
+        bundle_dirs.into_iter().find(|dir| dir.is_dir())
+    }
+}
+
 /// Initialise both the `z-net` engine and `BrowserDB`.
 ///
 /// `profile_path` – NUL-terminated UTF-8 path to the WPE profile directory (or NULL/empty
@@ -42,87 +98,26 @@ fn resolve_default_profile_dir() -> String {
 /// valid for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_Init_Subsystems(profile_path: *const c_char) -> i32 {
-    // Default WPE WebKit runtime to Skia CPU rendering without EGL/DMA-BUF unless overridden.
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-        unsafe {
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-        }
-    }
-    if std::env::var_os("WEBKIT_SKIA_ENABLE_CPU_RENDERING").is_none() {
-        unsafe {
-            std::env::set_var("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1");
-        }
-    }
-
-    // Ensure WEBKIT_INJECTED_BUNDLE_PATH is populated so WPEWebProcess finds libWPEInjectedBundle.so
+    // NOTE: Do NOT call std::env::set_var here. Mutating the environment is UB
+    // once other threads are running, and Z_Init_Subsystems may run in already-
+    // threaded contexts (auxiliary processes inherit the exported values).
+    // Process-wide defaults (WEBKIT_DISABLE_DMABUF_RENDERER,
+    // WEBKIT_SKIA_ENABLE_CPU_RENDERING, WEBKIT_INJECTED_BUNDLE_PATH,
+    // ZAWRA_PROFILE_DIR, ZAWRA_PROFILE) are exported by the single-threaded
+    // early launcher in `src/bin/zawra.rs` before any threads are spawned.
     if std::env::var_os("WEBKIT_INJECTED_BUNDLE_PATH").is_none() {
-        #[cfg(target_os = "android")]
-        {
-            let android_bundle_dirs = [
-                std::env::var("ZAWRA_NATIVE_LIB_DIR").ok(),
-                Some("/data/data/com.zawra.browser/lib".to_string()),
-                Some("/data/local/tmp".to_string()),
-            ];
-            for maybe_dir in &android_bundle_dirs {
-                if let Some(dir) = maybe_dir {
-                    if std::path::Path::new(dir).is_dir() {
-                        unsafe {
-                            std::env::set_var("WEBKIT_INJECTED_BUNDLE_PATH", dir);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let mac_bundle_dirs = [
-                std::env::current_exe().ok().and_then(|exe| {
-                    exe.parent().map(|p| p.join("../Frameworks"))
-                }),
-                Some(PathBuf::from("/opt/homebrew/lib")),
-                Some(PathBuf::from("/usr/local/lib")),
-            ];
-            for maybe_dir in &mac_bundle_dirs {
-                if let Some(dir) = maybe_dir {
-                    if dir.is_dir() {
-                        unsafe {
-                            std::env::set_var("WEBKIT_INJECTED_BUNDLE_PATH", dir);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        #[cfg(not(any(target_os = "android", target_os = "macos")))]
-        {
-            let mut bundle_dirs: Vec<PathBuf> = Vec::new();
-            if let Ok(build_dir) = std::env::var("ZAWRA_WEBKIT_BUILD_DIR") {
-                if !build_dir.is_empty() {
-                    bundle_dirs.push(PathBuf::from(build_dir).join("lib"));
-                }
-            }
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(dir) = exe.parent() {
-                    bundle_dirs.push(dir.join("../lib"));
-                    bundle_dirs.push(dir.join("lib"));
-                }
-            }
-            for dir in bundle_dirs {
-                if dir.is_dir() {
-                    unsafe {
-                        std::env::set_var("WEBKIT_INJECTED_BUNDLE_PATH", &dir);
-                    }
-                    break;
-                }
-            }
-        }
+        eprintln!(
+            "[zawra-init] Warning: WEBKIT_INJECTED_BUNDLE_PATH is unset (expected single-threaded launcher to export it)"
+        );
     }
 
     // ── 1. Resolve DB path ──────────────────────────────────────────────────
     let profile_str = if profile_path.is_null() {
         resolve_default_profile_dir()
     } else {
+        // SAFETY: Caller guarantees `profile_path` is non-null (checked above),
+        // properly aligned, and points to a valid NUL-terminated C string for
+        // the duration of this call.
         match unsafe { CStr::from_ptr(profile_path).to_str() } {
             Ok(s) if !s.is_empty() => {
                 std::fs::create_dir_all(s).ok();
@@ -161,6 +156,7 @@ pub unsafe extern "C" fn Z_Init_Subsystems(profile_path: *const c_char) -> i32 {
             return NS_ERROR_FAILURE;
         }
     };
+    // SAFETY: `db_path_c` is a valid NUL-terminated CString that outlives this call.
     let db_ret = unsafe { Z_Storage_Init(db_path_c.as_ptr()) };
     if db_ret != NS_OK {
         // Degrade, don't abort: a second instance on the same profile fails
@@ -174,6 +170,9 @@ pub unsafe extern "C" fn Z_Init_Subsystems(profile_path: *const c_char) -> i32 {
     }
 
     // ── 3. Init z-net engine ────────────────────────────────────────────────
+    // SAFETY: `init_net_engine` initializes the global networking engine once
+    // during subsystem startup (declared `pub unsafe fn` in `networking.rs`,
+    // which is outside this track's owned files).
     if !unsafe { init_net_engine() } {
         eprintln!("[zawra] z-net engine init failed");
         return NS_ERROR_FAILURE;
@@ -185,6 +184,8 @@ pub unsafe extern "C" fn Z_Init_Subsystems(profile_path: *const c_char) -> i32 {
         #[link_name = "ZG_Initialize"]
         fn Z_Graphics_Initialize() -> bool;
     }
+    // SAFETY: `ZG_Initialize` takes no pointers and initializes the z-graphics
+    // subsystem during startup.
     if !unsafe { Z_Graphics_Initialize() } {
         eprintln!("[zawra] z-graphics engine init failed");
         return NS_ERROR_FAILURE;
@@ -195,6 +196,8 @@ pub unsafe extern "C" fn Z_Init_Subsystems(profile_path: *const c_char) -> i32 {
     unsafe extern "C" {
         fn hajr_trace_init();
     }
+    // SAFETY: `hajr_trace_init` takes no pointers and binds the trace ring if
+    // `HAJR_TRACE_FILE` is set in the environment.
     unsafe { hajr_trace_init(); }
     eprintln!("[zawra] hajr trace initialized (if HAJR_TRACE_FILE set)");
 
@@ -235,18 +238,28 @@ pub extern "C" fn Zawra_Shutdown_Subsystems() {
 ///
 /// `data_dir` – directory for database and storage (e.g. `Context.getFilesDir().getAbsolutePath()`).
 /// `injected_bundle_dir` – directory where `libWPEInjectedBundle.so` resides (e.g. app native lib dir).
+///
+/// # Safety
+/// Must be called once during process startup before spawning worker threads,
+/// and non-null pointers must refer to valid NUL-terminated UTF-8 C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_Android_Init(
     data_dir: *const c_char,
     injected_bundle_dir: *const c_char,
 ) -> i32 {
     if !injected_bundle_dir.is_null() {
+        // SAFETY: `injected_bundle_dir` is checked non-null; caller guarantees
+        // it points to a valid NUL-terminated C string for the duration of this call.
         if let Ok(bundle_str) = unsafe { CStr::from_ptr(injected_bundle_dir).to_str() } {
+            // SAFETY: Caller contract requires invoking `Z_Android_Init` once
+            // during single-threaded Android startup before worker threads start.
             unsafe {
                 std::env::set_var("WEBKIT_INJECTED_BUNDLE_PATH", bundle_str);
             }
         }
     }
+    // SAFETY: Caller guarantees `data_dir` is null or a valid NUL-terminated
+    // UTF-8 C string for the duration of this call.
     unsafe { Z_Init_Subsystems(data_dir) }
 }
 
@@ -263,6 +276,8 @@ pub unsafe extern "C" fn Z_Hajr_MapBootstrapRingWithSignal(
     id: u64,
     signal_fd: i32,
 ) -> *mut std::ffi::c_void {
+    // SAFETY: Caller guarantees `id` refers to a valid Hajr anonymous ring and
+    // `signal_fd` is a valid open file descriptor (or -1 to omit signaling).
     unsafe { __hajr_map_anonymous_ring_ex(id, signal_fd) }
 }
 
@@ -271,6 +286,8 @@ pub unsafe extern "C" fn Z_Hajr_GetRingSignalFD(ring_ptr: *mut std::ffi::c_void)
     if ring_ptr.is_null() {
         return -1;
     }
+    // SAFETY: `ring_ptr` is verified non-null; caller guarantees it points to a
+    // live ring handle returned by `__hajr_map_anonymous_ring*`.
     unsafe { hajr_ring_get_signal_fd(ring_ptr) }
 }
 
@@ -284,13 +301,21 @@ pub struct Zawra_Hajr_RingPair {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_Hajr_CreateRingPair(size: usize) -> Zawra_Hajr_RingPair {
+    // SAFETY: `__hajr_create_anonymous_ring` allocates a new anonymous ring of
+    // `size` bytes; caller guarantees `size` satisfies Hajr ring constraints.
     let id1 = unsafe { __hajr_create_anonymous_ring(size) };
+    // SAFETY: Same precondition as `id1` above.
     let id2 = unsafe { __hajr_create_anonymous_ring(size) };
 
+    // SAFETY: `id1` and `id2` were just returned by `__hajr_create_anonymous_ring`.
     let ring1 = unsafe { __hajr_map_anonymous_ring(id1) };
+    // SAFETY: `id2` was just returned by `__hajr_create_anonymous_ring`.
     let ring2 = unsafe { __hajr_map_anonymous_ring(id2) };
 
+    // SAFETY: `Z_Hajr_GetRingSignalFD` checks for null and reads the signal FD
+    // from a ring handle just returned by `__hajr_map_anonymous_ring`.
     let fd1 = unsafe { Z_Hajr_GetRingSignalFD(ring1) };
+    // SAFETY: Same precondition as `fd1` above.
     let fd2 = unsafe { Z_Hajr_GetRingSignalFD(ring2) };
 
     Zawra_Hajr_RingPair {
@@ -309,6 +334,8 @@ pub unsafe extern "C" fn Z_Hajr_CreateRingPair(size: usize) -> Zawra_Hajr_RingPa
 /// This is an unsafe FFI function called by WebKit.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_Hajr_MemAlloc(size: usize) -> *mut std::ffi::c_void {
+    // SAFETY: Forwards allocation request to Hajr's C-ABI allocator; caller
+    // handles null return on OOM.
     unsafe { Zawra_Hajr_MemAlloc(size) }
 }
 
@@ -325,6 +352,8 @@ pub unsafe extern "C" fn Z_Hajr_MemProtect(
     read: bool,
     write: bool,
 ) -> i32 {
+    // SAFETY: Caller guarantees `ptr` and `size` describe a valid memory mapping
+    // whose protection bits may safely be updated.
     match unsafe { crate::zrt::mem_protect(ptr, size, read, write, false) } {
         Ok(()) => 0,
         Err(_) => -1,

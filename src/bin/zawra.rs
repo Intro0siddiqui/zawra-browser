@@ -22,6 +22,68 @@ fn print_usage() {
     println!("    --import-cookies <brave|firefox>  Import cookies before startup");
 }
 
+/// Apply process-wide default environment variables before any threads,
+/// WebKit subsystems, or FFI calls are initialized.
+///
+/// # Safety
+/// Must only be called once at the start of `main()` while the process is
+/// strictly single-threaded.
+unsafe fn init_early_process_env(
+    profile: &str,
+    import_cookies: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    use zawra_browser::wpe_glue::{init, launcher};
+
+    // SAFETY: Caller guarantees the process is strictly single-threaded at this point.
+    unsafe {
+        std::env::set_var("ZAWRA_PROFILE_DIR", profile);
+        std::env::set_var("ZAWRA_PROFILE", profile);
+
+        // Default WPE WebKit runtime to Skia CPU rendering without EGL/DMA-BUF unless overridden.
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+        if std::env::var_os("WEBKIT_SKIA_ENABLE_CPU_RENDERING").is_none() {
+            std::env::set_var("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1");
+        }
+
+        // Prevent GStreamer from spawning gst-plugin-scanner (fork/execve blocked by Hajr seccomp).
+        if std::env::var_os("GST_REGISTRY_FORK").is_none() {
+            std::env::set_var("GST_REGISTRY_FORK", "no");
+        }
+    }
+
+    // Configure WPE paths (WEBKIT_EXEC_PATH, WEBKIT_INJECTED_BUNDLE_PATH, ZAWRA_WPE_LIB_PATH).
+    let wpe_lib = launcher::discover_wpe_environment().map(|env| {
+        // SAFETY: Caller guarantees the process is strictly single-threaded at this point.
+        unsafe {
+            for (key, val) in env.env_vars {
+                std::env::set_var(key, val);
+            }
+        }
+        env.wpe_lib_path
+    });
+
+    // Ensure WEBKIT_INJECTED_BUNDLE_PATH is populated so WPEWebProcess finds libWPEInjectedBundle.so.
+    if std::env::var_os("WEBKIT_INJECTED_BUNDLE_PATH").is_none() {
+        if let Some(bundle_dir) = init::discover_injected_bundle_dir() {
+            // SAFETY: Caller guarantees the process is strictly single-threaded at this point.
+            unsafe {
+                std::env::set_var("WEBKIT_INJECTED_BUNDLE_PATH", bundle_dir);
+            }
+        }
+    }
+
+    if let Some(src) = import_cookies {
+        // SAFETY: Caller guarantees the process is strictly single-threaded at this point.
+        unsafe {
+            std::env::set_var("ZAWRA_IMPORT_COOKIES", src);
+        }
+    }
+
+    wpe_lib
+}
+
 fn main() {
     let raw_args: Vec<String> = std::env::args().collect();
     let mut filtered_args: Vec<String> = Vec::with_capacity(raw_args.len());
@@ -91,6 +153,8 @@ fn main() {
         i += 1;
     }
 
+    // SAFETY: Setting the process role tag in hajr tracing before any threads or
+    // subsystems are initialized is sound and required by AGENTS.md §10.
     unsafe {
         hajr_trace_set_process_kind(1); // 1 = UIProcess
     }
@@ -103,17 +167,20 @@ fn main() {
 
     // Resolve profile directory (honors ZAWRA_PROFILE_DIR / ZAWRA_PROFILE / $HOME,
     // absolutized so UIProcess and auxiliary processes agree on the BrowserDB path).
-    // Export under both names: auxiliary processes may only inherit one of them.
+    // Export all process-wide defaults now while strictly single-threaded, before
+    // Zawra_UI_PrewarmFontconfigCache() or bootstrap_zawra() spawn any threads.
     let profile = launcher::resolve_profile_dir().to_string_lossy().into_owned();
-    unsafe {
-        std::env::set_var("ZAWRA_PROFILE_DIR", &profile);
-        std::env::set_var("ZAWRA_PROFILE", &profile);
-    }
+    // SAFETY: No threads, WebKit subsystems, or FFI worker pools have been spawned yet.
+    let discovered_wpe_lib = unsafe { init_early_process_env(&profile, import_cookies.as_deref()) };
 
     eprintln!("[zawra] Profile: {}", profile);
+    if let Some(wpe_lib) = discovered_wpe_lib {
+        eprintln!("[zawra] Discovered WPE library: {}", wpe_lib.display());
+    }
 
     // Pre-warm the WebProcess-private Fontconfig cache while single-threaded
     // (before bootstrap_zawra spawns worker threads, as setenv/unsetenv are not thread-safe).
+    // SAFETY: Called on the main thread before bootstrap_zawra spawns worker threads.
     unsafe {
         Zawra_UI_PrewarmFontconfigCache();
     }
@@ -125,25 +192,14 @@ fn main() {
     }
     eprintln!("[zawra] All subsystems ready ✓");
 
-    // Configure WPE paths (WEBKIT_EXEC_PATH, WEBKIT_INJECTED_BUNDLE_PATH, ZAWRA_WPE_LIB_PATH)
-    // Prevent GStreamer from spawning gst-plugin-scanner (fork/execve blocked by Hajr seccomp).
-    if std::env::var_os("GST_REGISTRY_FORK").is_none() {
-        unsafe { std::env::set_var("GST_REGISTRY_FORK", "no") };
-    }
-    if let Some(wpe_lib) = launcher::resolve_wpe_environment() {
-        eprintln!("[zawra] Discovered WPE library: {}", wpe_lib.display());
-    }
-
-    if let Some(src) = import_cookies {
-        unsafe { std::env::set_var("ZAWRA_IMPORT_COOKIES", src) };
-    }
-
     // Run the native Vulkan UI Shell on the main thread (Wayland requirement)
     let args: Vec<std::ffi::CString> = filtered_args
         .into_iter()
         .map(|arg| std::ffi::CString::new(arg).unwrap_or_default())
         .collect();
     let c_args: Vec<*const std::ffi::c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
+    // SAFETY: `c_args` holds valid pointers into `args` (all NUL-terminated CStrings)
+    // which remain alive for the entire duration of `Zawra_UI_Run`.
     let exit_code = unsafe { Zawra_UI_Run(c_args.len() as std::ffi::c_int, c_args.as_ptr()) };
     eprintln!("[zawra] UI Shell exited with code {}", exit_code);
 

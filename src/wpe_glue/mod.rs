@@ -42,5 +42,6 @@ pub mod streaming;
 pub mod zero_copy_bridge;
 pub mod threading;
 pub mod crypto;
+pub mod ffi;
 pub mod settings;
 pub mod vault;

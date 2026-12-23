@@ -205,9 +205,9 @@ impl ZNetInputStream {
         Box::into_raw(boxed)
     }
 
-    unsafe fn from_ptr<'a>(ptr: *mut c_void) -> &'a mut Self {
-        // SAFETY: Caller guarantees ptr is a valid, aligned non-null pointer to ZNetInputStream
-        unsafe { &mut *(ptr as *mut ZNetInputStream) }
+    unsafe fn from_ptr<'a>(ptr: *mut c_void) -> &'a Self {
+        // SAFETY: Caller guarantees ptr is a valid, aligned non-null pointer to a live ZNetInputStream
+        unsafe { &*(ptr as *const ZNetInputStream) }
     }
 }
 
@@ -239,6 +239,9 @@ unsafe extern "C" fn stream_read(
 
     let to_copy = available.min(count as usize);
     let cap = ring_guard.descriptor.capacity;
+    if cap == 0 || ring_guard.descriptor.buffer_ptr.is_null() {
+        return ns_result::NS_ERROR_FAILURE;
+    }
     let tail_idx = (tail % cap as u64) as usize;
     let contiguous = cap - tail_idx;
     let first_chunk = to_copy.min(contiguous);
@@ -386,8 +389,8 @@ pub struct ZNetChannel {
     is_pending: AtomicBool,
     status: AtomicI32,
     pub content_len: AtomicI64,
-    content_type: Mutex<CString>,
-    content_charset: Mutex<CString>,
+    content_type: Mutex<Vec<Box<CStr>>>,
+    content_charset: Mutex<Vec<Box<CStr>>>,
     listener: Mutex<Option<*mut c_void>>,
 }
 
@@ -454,17 +457,17 @@ impl ZNetChannel {
             is_pending: AtomicBool::new(false),
             status: AtomicI32::new(0),
             content_len: AtomicI64::new(-1),
-            content_type: Mutex::new(default_content_type),
-            content_charset: Mutex::new(default_charset),
+            content_type: Mutex::new(vec![default_content_type.into_boxed_c_str()]),
+            content_charset: Mutex::new(vec![default_charset.into_boxed_c_str()]),
             listener: Mutex::new(None),
         });
 
         Some(Box::into_raw(channel))
     }
 
-    pub unsafe fn from_ptr<'a>(ptr: *mut c_void) -> &'a mut Self {
+    pub unsafe fn from_ptr<'a>(ptr: *mut c_void) -> &'a Self {
         // SAFETY: Caller guarantees ptr is a valid, aligned non-null pointer to a live ZNetChannel
-        unsafe { &mut *(ptr as *mut ZNetChannel) }
+        unsafe { &*(ptr as *const ZNetChannel) }
     }
 
     pub fn set_method(&self, method: &str) {
@@ -500,13 +503,17 @@ impl ZNetChannel {
         let (mime, charset_opt) = parse_content_type_header(raw);
         if let Ok(c_mime) = CString::new(mime) {
             if let Ok(mut ct) = self.content_type.lock() {
-                *ct = c_mime;
+                if ct.last().map(|s| s.as_ref()) != Some(c_mime.as_c_str()) {
+                    ct.push(c_mime.into_boxed_c_str());
+                }
             }
         }
         if let Some(cs) = charset_opt {
             if let Ok(c_cs) = CString::new(cs) {
                 if let Ok(mut cs_guard) = self.content_charset.lock() {
-                    *cs_guard = c_cs;
+                    if cs_guard.last().map(|s| s.as_ref()) != Some(c_cs.as_c_str()) {
+                        cs_guard.push(c_cs.into_boxed_c_str());
+                    }
                 }
             }
         }
@@ -519,6 +526,9 @@ impl ZNetChannel {
             let available = head.wrapping_sub(tail) as usize;
             if available > 0 {
                 let cap = ring_guard.descriptor.capacity;
+                if cap == 0 || ring_guard.descriptor.buffer_ptr.is_null() {
+                    return;
+                }
                 let tail_idx = (tail % cap as u64) as usize;
                 let contiguous = (cap - tail_idx).min(available);
                 // SAFETY: buffer_ptr points to `cap` allocated bytes in ring descriptor
@@ -701,9 +711,13 @@ unsafe extern "C" fn chan_get_content_type(this: *mut c_void, ct: *mut *const c_
     let c = unsafe { ZNetChannel::from_ptr(this) };
     c.try_parse_response_headers_from_ring();
     if let Ok(guard) = c.content_type.lock() {
-        // SAFETY: ct pointer is verified non-null
-        unsafe {
-            *ct = guard.as_ptr();
+        if let Some(last) = guard.last() {
+            // SAFETY: ct pointer is verified non-null; `content_type` is append-only
+            // and stores heap-allocated `Box<CStr>` values whose addresses remain
+            // valid until `ZNetChannel` is dropped.
+            unsafe {
+                *ct = last.as_ptr();
+            }
         }
     }
     ns_result::NS_OK
@@ -717,9 +731,13 @@ unsafe extern "C" fn chan_get_content_charset(this: *mut c_void, cs: *mut *const
     let c = unsafe { ZNetChannel::from_ptr(this) };
     c.try_parse_response_headers_from_ring();
     if let Ok(guard) = c.content_charset.lock() {
-        // SAFETY: cs pointer is verified non-null
-        unsafe {
-            *cs = guard.as_ptr();
+        if let Some(last) = guard.last() {
+            // SAFETY: cs pointer is verified non-null; `content_charset` is append-only
+            // and stores heap-allocated `Box<CStr>` values whose addresses remain
+            // valid until `ZNetChannel` is dropped.
+            unsafe {
+                *cs = last.as_ptr();
+            }
         }
     }
     ns_result::NS_OK
@@ -868,11 +886,12 @@ pub unsafe extern "C" fn Z_Net_SetRequestHeader(
     if channel.is_null() || name.is_null() || value.is_null() {
         return ns_result::NS_ERROR_INVALID_ARG as i32;
     }
-    // SAFETY: name and value checked non-null
+    // SAFETY: name checked non-null and caller guarantees a valid NUL-terminated C string
     let name_str = match unsafe { CStr::from_ptr(name) }.to_str() {
         Ok(s) => s,
         Err(_) => return ns_result::NS_ERROR_INVALID_ARG as i32,
     };
+    // SAFETY: value checked non-null and caller guarantees a valid NUL-terminated C string
     let value_str = match unsafe { CStr::from_ptr(value) }.to_str() {
         Ok(s) => s,
         Err(_) => return ns_result::NS_ERROR_INVALID_ARG as i32,

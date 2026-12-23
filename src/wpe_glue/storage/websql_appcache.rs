@@ -1,11 +1,40 @@
-use std::ffi::{c_char, CStr};
+use std::ffi::c_char;
 
 use browserdb::LocalStoreEntry;
+
+use crate::wpe_glue::ffi;
 
 use super::{
     decode_base64, encode_base64_into, GLOBAL_DB, NS_ERROR_FAILURE, NS_ERROR_INVALID_ARG,
     NS_ERROR_NOT_FOUND, NS_OK,
 };
+
+/// Resolve a WebSQL database name from `(db_name, db_name_len)`.
+///
+/// When `db_name_len > 0`, reads strictly within `db_name_len` bytes via
+/// [`ffi::c_str_with_len`] to avoid out-of-bounds reads on non-NUL-terminated
+/// buffers. When `db_name_len == 0`, falls back to NUL-terminated
+/// [`ffi::c_str`] for legacy callers.
+///
+/// # Safety
+/// If `db_name_len > 0`, `db_name` must be valid for reads of `db_name_len`
+/// bytes for `'a`. Otherwise, if non-null, `db_name` must point to a valid
+/// NUL-terminated string live for `'a`.
+#[inline]
+unsafe fn read_db_name<'a>(db_name: *const c_char, db_name_len: u32) -> Option<&'a str> {
+    if db_name.is_null() {
+        return None;
+    }
+    if db_name_len > 0 {
+        // SAFETY: `db_name` is non-null and caller guarantees `db_name_len`
+        // readable bytes for `'a`.
+        unsafe { ffi::c_str_with_len(db_name, db_name_len as usize) }
+    } else {
+        // SAFETY: `db_name` is non-null and caller guarantees a valid
+        // NUL-terminated string live for `'a`.
+        unsafe { ffi::c_str(db_name) }
+    }
+}
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // WebSQL BrowserDB bridge
@@ -16,20 +45,23 @@ use super::{
 /// Stores database metadata at key "ws:meta:<origin>:<db_name>".
 ///
 /// # Safety
-/// `db_name` must point to `db_name_len` valid UTF-8 bytes.
+/// `db_name` must point to `db_name_len` valid UTF-8 bytes (or a valid
+/// NUL-terminated UTF-8 string when `db_name_len == 0`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_WebSQL_Open(
     origin_hash_hi: u64,
     origin_hash_lo: u64,
     db_name: *const c_char,
-    _db_name_len: u32,
+    db_name_len: u32,
     version: i32,
 ) -> i32 {
     if db_name.is_null() { return NS_ERROR_INVALID_ARG; }
     let origin_hash = ((origin_hash_hi as u128) << 64) | (origin_hash_lo as u128);
-    let name = match unsafe { CStr::from_ptr(db_name).to_str() } {
-        Ok(s) => s,
-        Err(_) => return NS_ERROR_INVALID_ARG,
+    // SAFETY: Caller guarantees `db_name` is valid for `db_name_len` bytes (or
+    // NUL-terminated when `db_name_len == 0`) for the duration of this call.
+    let name = match unsafe { read_db_name(db_name, db_name_len) } {
+        Some(s) => s,
+        None => return NS_ERROR_INVALID_ARG,
     };
     let key = format!("ws:meta:{}:{}", origin_hash, name);
     let value = version.to_string();
@@ -82,9 +114,10 @@ pub unsafe extern "C" fn Z_WebSQL_ExecSQL(
     if result_buf.is_null() || result_written.is_null() { return NS_ERROR_INVALID_ARG; }
     let empty = b"[]";
     let len = std::cmp::min(empty.len(), result_buf_len as usize);
-    unsafe {
-        std::ptr::copy_nonoverlapping(empty.as_ptr(), result_buf, len);
-        *result_written = len as u32;
+    // SAFETY: `result_buf` and `result_written` are verified non-null, caller
+    // guarantees `result_buf_len` writable bytes and aligned `result_written`.
+    if unsafe { ffi::write_out_bytes(&empty[..len], result_buf, result_buf_len as usize, result_written) }.is_err() {
+        return NS_ERROR_INVALID_ARG;
     }
     NS_OK
 }
@@ -94,19 +127,22 @@ pub unsafe extern "C" fn Z_WebSQL_ExecSQL(
 /// Returns the version as an i32, or -1 if not found.
 ///
 /// # Safety
-/// `db_name` must point to `db_name_len` valid UTF-8 bytes.
+/// `db_name` must point to `db_name_len` valid UTF-8 bytes (or a valid
+/// NUL-terminated UTF-8 string when `db_name_len == 0`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_WebSQL_GetVersion(
     origin_hash_hi: u64,
     origin_hash_lo: u64,
     db_name: *const c_char,
-    _db_name_len: u32,
+    db_name_len: u32,
 ) -> i32 {
     if db_name.is_null() { return -1; }
     let origin_hash = ((origin_hash_hi as u128) << 64) | (origin_hash_lo as u128);
-    let name = match unsafe { CStr::from_ptr(db_name).to_str() } {
-        Ok(s) => s,
-        Err(_) => return -1,
+    // SAFETY: Caller guarantees `db_name` is valid for `db_name_len` bytes (or
+    // NUL-terminated when `db_name_len == 0`) for the duration of this call.
+    let name = match unsafe { read_db_name(db_name, db_name_len) } {
+        Some(s) => s,
+        None => return -1,
     };
     let key = format!("ws:meta:{}:{}", origin_hash, name);
     match db!().localstore().get(origin_hash, &key) {
@@ -120,20 +156,23 @@ pub unsafe extern "C" fn Z_WebSQL_GetVersion(
 /// Set the version for a WebSQL database.
 ///
 /// # Safety
-/// `db_name` must point to `db_name_len` valid UTF-8 bytes.
+/// `db_name` must point to `db_name_len` valid UTF-8 bytes (or a valid
+/// NUL-terminated UTF-8 string when `db_name_len == 0`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_WebSQL_SetVersion(
     origin_hash_hi: u64,
     origin_hash_lo: u64,
     db_name: *const c_char,
-    _db_name_len: u32,
+    db_name_len: u32,
     version: i32,
 ) -> i32 {
     if db_name.is_null() { return NS_ERROR_INVALID_ARG; }
     let origin_hash = ((origin_hash_hi as u128) << 64) | (origin_hash_lo as u128);
-    let name = match unsafe { CStr::from_ptr(db_name).to_str() } {
-        Ok(s) => s,
-        Err(_) => return NS_ERROR_INVALID_ARG,
+    // SAFETY: Caller guarantees `db_name` is valid for `db_name_len` bytes (or
+    // NUL-terminated when `db_name_len == 0`) for the duration of this call.
+    let name = match unsafe { read_db_name(db_name, db_name_len) } {
+        Some(s) => s,
+        None => return NS_ERROR_INVALID_ARG,
     };
     let key = format!("ws:meta:{}:{}", origin_hash, name);
     let value = version.to_string();
@@ -151,19 +190,22 @@ pub unsafe extern "C" fn Z_WebSQL_SetVersion(
 /// Delete a WebSQL database and all its data.
 ///
 /// # Safety
-/// `db_name` must point to `db_name_len` valid UTF-8 bytes.
+/// `db_name` must point to `db_name_len` valid UTF-8 bytes (or a valid
+/// NUL-terminated UTF-8 string when `db_name_len == 0`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_WebSQL_DeleteDatabase(
     origin_hash_hi: u64,
     origin_hash_lo: u64,
     db_name: *const c_char,
-    _db_name_len: u32,
+    db_name_len: u32,
 ) -> i32 {
     if db_name.is_null() { return NS_ERROR_INVALID_ARG; }
     let origin_hash = ((origin_hash_hi as u128) << 64) | (origin_hash_lo as u128);
-    let name = match unsafe { CStr::from_ptr(db_name).to_str() } {
-        Ok(s) => s,
-        Err(_) => return NS_ERROR_INVALID_ARG,
+    // SAFETY: Caller guarantees `db_name` is valid for `db_name_len` bytes (or
+    // NUL-terminated when `db_name_len == 0`) for the duration of this call.
+    let name = match unsafe { read_db_name(db_name, db_name_len) } {
+        Some(s) => s,
+        None => return NS_ERROR_INVALID_ARG,
     };
     let key = format!("ws:meta:{}:{}", origin_hash, name);
     match db!().localstore().remove(origin_hash, &key) {
@@ -189,11 +231,20 @@ pub unsafe extern "C" fn Z_AppCache_StoreManifest(
 ) -> i32 {
     if manifest_url.is_null() || manifest_data.is_null() { return NS_ERROR_INVALID_ARG; }
     let origin_hash = ((origin_hi as u128) << 64) | (origin_lo as u128);
-    let url = match std::str::from_utf8(unsafe { std::slice::from_raw_parts(manifest_url, manifest_url_len as usize) }) {
+    // SAFETY: Caller guarantees `manifest_url` is readable for `manifest_url_len` bytes.
+    let url_bytes = match unsafe { ffi::c_bytes(manifest_url, manifest_url_len as usize) } {
+        Some(b) => b,
+        None => return NS_ERROR_INVALID_ARG,
+    };
+    let url = match std::str::from_utf8(url_bytes) {
         Ok(s) => s.to_owned(),
         Err(_) => return NS_ERROR_INVALID_ARG,
     };
-    let data = unsafe { std::slice::from_raw_parts(manifest_data, manifest_data_len as usize) };
+    // SAFETY: Caller guarantees `manifest_data` is readable for `manifest_data_len` bytes.
+    let data = match unsafe { ffi::c_bytes(manifest_data, manifest_data_len as usize) } {
+        Some(b) => b,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     let encoded = {
         let mut s = String::with_capacity(data.len() * 4 / 3 + 4);
         encode_base64_into(data, &mut s);
@@ -224,7 +275,12 @@ pub unsafe extern "C" fn Z_AppCache_GetManifest(
 ) -> i32 {
     if manifest_url.is_null() || result_buf.is_null() || result_written.is_null() { return NS_ERROR_INVALID_ARG; }
     let origin_hash = ((origin_hi as u128) << 64) | (origin_lo as u128);
-    let url = match std::str::from_utf8(unsafe { std::slice::from_raw_parts(manifest_url, manifest_url_len as usize) }) {
+    // SAFETY: Caller guarantees `manifest_url` is readable for `manifest_url_len` bytes.
+    let url_bytes = match unsafe { ffi::c_bytes(manifest_url, manifest_url_len as usize) } {
+        Some(b) => b,
+        None => return NS_ERROR_INVALID_ARG,
+    };
+    let url = match std::str::from_utf8(url_bytes) {
         Ok(s) => s,
         Err(_) => return NS_ERROR_INVALID_ARG,
     };
@@ -232,7 +288,9 @@ pub unsafe extern "C" fn Z_AppCache_GetManifest(
     match db!().localstore().get(origin_hash, &key) {
         Err(_) => NS_ERROR_FAILURE,
         Ok(None) => {
-            unsafe { *result_written = 0; }
+            // SAFETY: `result_buf` and `result_written` are verified non-null
+            // and caller guarantees they are valid for writes.
+            let _ = unsafe { ffi::write_out_bytes(&[], result_buf, result_buf_len as usize, result_written) };
             NS_ERROR_NOT_FOUND
         }
         Ok(Some(entry)) => {
@@ -241,9 +299,10 @@ pub unsafe extern "C" fn Z_AppCache_GetManifest(
                 None => return NS_ERROR_FAILURE,
             };
             let len = std::cmp::min(decoded.len(), result_buf_len as usize);
-            unsafe {
-                std::ptr::copy_nonoverlapping(decoded.as_ptr(), result_buf, len);
-                *result_written = len as u32;
+            // SAFETY: `result_buf` and `result_written` are verified non-null,
+            // caller guarantees `result_buf_len` writable bytes and aligned `result_written`.
+            if unsafe { ffi::write_out_bytes(&decoded[..len], result_buf, result_buf_len as usize, result_written) }.is_err() {
+                return NS_ERROR_INVALID_ARG;
             }
             NS_OK
         }
@@ -263,11 +322,20 @@ pub unsafe extern "C" fn Z_AppCache_StoreResource(
 ) -> i32 {
     if resource_url.is_null() || resource_data.is_null() { return NS_ERROR_INVALID_ARG; }
     let origin_hash = ((origin_hi as u128) << 64) | (origin_lo as u128);
-    let url = match std::str::from_utf8(unsafe { std::slice::from_raw_parts(resource_url, resource_url_len as usize) }) {
+    // SAFETY: Caller guarantees `resource_url` is readable for `resource_url_len` bytes.
+    let url_bytes = match unsafe { ffi::c_bytes(resource_url, resource_url_len as usize) } {
+        Some(b) => b,
+        None => return NS_ERROR_INVALID_ARG,
+    };
+    let url = match std::str::from_utf8(url_bytes) {
         Ok(s) => s.to_owned(),
         Err(_) => return NS_ERROR_INVALID_ARG,
     };
-    let data = unsafe { std::slice::from_raw_parts(resource_data, resource_data_len as usize) };
+    // SAFETY: Caller guarantees `resource_data` is readable for `resource_data_len` bytes.
+    let data = match unsafe { ffi::c_bytes(resource_data, resource_data_len as usize) } {
+        Some(b) => b,
+        None => return NS_ERROR_INVALID_ARG,
+    };
     let encoded = {
         let mut s = String::with_capacity(data.len() * 4 / 3 + 4);
         encode_base64_into(data, &mut s);
@@ -298,7 +366,12 @@ pub unsafe extern "C" fn Z_AppCache_GetResource(
 ) -> i32 {
     if resource_url.is_null() || result_buf.is_null() || result_written.is_null() { return NS_ERROR_INVALID_ARG; }
     let origin_hash = ((origin_hi as u128) << 64) | (origin_lo as u128);
-    let url = match std::str::from_utf8(unsafe { std::slice::from_raw_parts(resource_url, resource_url_len as usize) }) {
+    // SAFETY: Caller guarantees `resource_url` is readable for `resource_url_len` bytes.
+    let url_bytes = match unsafe { ffi::c_bytes(resource_url, resource_url_len as usize) } {
+        Some(b) => b,
+        None => return NS_ERROR_INVALID_ARG,
+    };
+    let url = match std::str::from_utf8(url_bytes) {
         Ok(s) => s,
         Err(_) => return NS_ERROR_INVALID_ARG,
     };
@@ -306,7 +379,9 @@ pub unsafe extern "C" fn Z_AppCache_GetResource(
     match db!().localstore().get(origin_hash, &key) {
         Err(_) => NS_ERROR_FAILURE,
         Ok(None) => {
-            unsafe { *result_written = 0; }
+            // SAFETY: `result_buf` and `result_written` are verified non-null
+            // and caller guarantees they are valid for writes.
+            let _ = unsafe { ffi::write_out_bytes(&[], result_buf, result_buf_len as usize, result_written) };
             NS_ERROR_NOT_FOUND
         }
         Ok(Some(entry)) => {
@@ -315,9 +390,10 @@ pub unsafe extern "C" fn Z_AppCache_GetResource(
                 None => return NS_ERROR_FAILURE,
             };
             let len = std::cmp::min(decoded.len(), result_buf_len as usize);
-            unsafe {
-                std::ptr::copy_nonoverlapping(decoded.as_ptr(), result_buf, len);
-                *result_written = len as u32;
+            // SAFETY: `result_buf` and `result_written` are verified non-null,
+            // caller guarantees `result_buf_len` writable bytes and aligned `result_written`.
+            if unsafe { ffi::write_out_bytes(&decoded[..len], result_buf, result_buf_len as usize, result_written) }.is_err() {
+                return NS_ERROR_INVALID_ARG;
             }
             NS_OK
         }
@@ -345,4 +421,3 @@ pub unsafe extern "C" fn Z_AppCache_DeleteOrigin(
         }
     }
 }
-

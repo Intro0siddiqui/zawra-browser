@@ -2012,12 +2012,24 @@ pub fn loadUrl(url: []const u8) void {
     const load_fn = syms.webkit_web_view_load_uri orelse return;
 
     var buf: [MAX_URL_LEN + 1:0]u8 = undefined;
-    if (url.len >= buf.len) {
-        std.debug.print("[ZAWRA-WPE] URL too long ({} bytes)\n", .{url.len});
-        return;
+    var effective_url: []const u8 = url;
+    if (std.mem.startsWith(u8, url, "file://") and pdf_scheme.isInlinePdfResponse("", url)) {
+        if (pdf_scheme.buildViewerUrl(url, buf[0..MAX_URL_LEN])) |viewer_url| {
+            buf[viewer_url.len] = 0;
+            effective_url = buf[0..viewer_url.len];
+            std.debug.print("[ZAWRA-PDF] Pre-routed local PDF '{s}' -> '{s}'\n", .{ url, effective_url });
+        } else {
+            std.debug.print("[ZAWRA-PDF] ERROR: buildViewerUrl failed for local PDF '{s}'\n", .{url});
+        }
     }
-    @memcpy(buf[0..url.len], url);
-    buf[url.len] = 0;
+    if (effective_url.ptr != buf[0..].ptr) {
+        if (url.len >= buf.len) {
+            std.debug.print("[ZAWRA-WPE] URL too long ({} bytes)\n", .{url.len});
+            return;
+        }
+        @memcpy(buf[0..url.len], url);
+        buf[url.len] = 0;
+    }
 
     // Zero stale-frame flash: if this tab was showing an internal page (detached),
     // keep its wl_surface detached until WebKit emits WEBKIT_LOAD_COMMITTED.
@@ -2027,17 +2039,17 @@ pub fn loadUrl(url: []const u8) void {
     }
     tv.has_loaded = true;
 
-    sieve_ffi.applySieveForUrlOnView(&syms, view, url);
+    sieve_ffi.applySieveForUrlOnView(&syms, view, effective_url);
 
     nav_t0_ns = getMonotonicNs();
     nav_started_ms = 0.0;
     nav_committed_ms = 0.0;
     nav_finished_ms = 0.0;
-    @memcpy(nav_url_buf[0..url.len], url);
-    nav_url_len = url.len;
+    @memcpy(nav_url_buf[0..effective_url.len], effective_url);
+    nav_url_len = effective_url.len;
 
     var load_url_buf: [MAX_URL_LEN]u8 = undefined;
-    std.debug.print("[ZAWRA-WPE] Tab {d} loading URL: {s}\n", .{ tv.tab_id, url_util.stripUrlUserinfo(buf[0..url.len], &load_url_buf) });
+    std.debug.print("[ZAWRA-WPE] Tab {d} loading URL: {s}\n", .{ tv.tab_id, url_util.stripUrlUserinfo(buf[0..effective_url.len], &load_url_buf) });
     load_fn(view, &buf);
 }
 

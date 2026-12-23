@@ -93,20 +93,44 @@
 #include <utility>
 #include <vector>
 
+extern "C" {
+// Rust helpers from src/engine/page_registry.rs (also declared in include/zawra_ffi.h)
+uint64_t Z_PageReg_AllocDownloadId(void);
+int32_t Z_PageReg_RegisterDownload(uint64_t download_id, uint64_t page_key);
+bool Z_PageReg_UnregisterDownload(uint64_t download_id);
+size_t Z_PageReg_RemoveDownloadsForPage(uint64_t page_key);
+int32_t Z_PageReg_RegisterPermission(uint64_t handle_key, uint64_t page_key);
+bool Z_PageReg_TakePermission(uint64_t handle_key);
+int32_t Z_PageReg_RegisterAuth(uint64_t handle_key, uint64_t page_key);
+bool Z_PageReg_TakeAuth(uint64_t handle_key);
+double Z_PageReg_NormalizeScaleFactor(double scale);
+double Z_PageReg_NormalizeZoomLevel(double zoom);
+bool Z_PageReg_ShouldUpdateScale(double new_scale, double current_scale);
+uint32_t Z_PageReg_ComputeActivityStateMask(bool visible, bool focused);
+uint32_t Z_PageReg_DiffActivityStateMask(bool prev_visible, bool prev_focused, bool new_visible, bool new_focused);
+uint8_t Z_PageReg_MapMouseButton(uint32_t button);
+uint16_t Z_PageReg_MapMouseButtons(uint32_t button, uint32_t kind);
+int32_t Z_PageReg_MapKeyEventType(uint32_t state);
+bool Z_PageReg_IsPrintableAsciiKey(uint32_t state, uint32_t keycode);
+int32_t Z_PageReg_MapNavPolicyDecision(int32_t decision);
+int32_t Z_PageReg_MapPermissionDecision(int32_t decision);
+uint32_t Z_PageReg_AdjustFindOptions(uint32_t base_options, bool backwards);
+uint16_t Z_PageReg_ClampPort(int32_t port);
+}
+
 namespace {
 
 constexpr size_t kMaxJsDialogBufferBytes = 4096;
 
 /* ============================================================================
  * Handle-Keyed Registries (Downloads, Permissions, HTTP Auth)
+ * ID allocation and page-scoped membership tracking live in Rust page_registry.rs.
  * ============================================================================ */
 
 struct DownloadEntry {
     RefPtr<WebKit::DownloadProxy> proxy;
     ZawraPageHandle* page { nullptr };
     std::string url;
-    std::string filename;
-    std::string destPath;
 };
 
 struct PendingPermission {
@@ -118,7 +142,6 @@ struct PendingAuth {
 };
 
 std::mutex g_registryMutex;
-std::atomic<uint64_t> g_nextDownloadId { 1 };
 std::unordered_map<uint64_t, DownloadEntry> g_downloads;
 std::unordered_map<void*, std::unique_ptr<PendingPermission>> g_pendingPermissions;
 std::unordered_map<void*, std::unique_ptr<PendingAuth>> g_pendingAuths;
@@ -170,63 +193,51 @@ static OptionSet<WebKit::WebEventModifier> toWebEventModifiers(uint32_t modifier
 
 static WebKit::WebMouseEventButton toWebMouseEventButton(uint32_t button)
 {
-    switch (button) {
-    case 1:
-        return WebKit::WebMouseEventButton::Left;
-    case 2:
-        return WebKit::WebMouseEventButton::Middle;
-    case 3:
-        return WebKit::WebMouseEventButton::Right;
-    default:
-        return WebKit::WebMouseEventButton::None;
+    switch (Z_PageReg_MapMouseButton(button)) {
+    case 1: return WebKit::WebMouseEventButton::Left;
+    case 2: return WebKit::WebMouseEventButton::Middle;
+    case 3: return WebKit::WebMouseEventButton::Right;
+    default: return WebKit::WebMouseEventButton::None;
     }
 }
 
 static unsigned short toWebMouseEventButtons(uint32_t button, ZawraPointerEventKind kind)
 {
-    if (kind == ZAWRA_POINTER_BUTTON_UP)
-        return 0;
-    switch (button) {
-    case 1:
-        return 1; // Left
-    case 2:
-        return 4; // Middle
-    case 3:
-        return 2; // Right
-    default:
-        return 0;
-    }
+    return static_cast<unsigned short>(Z_PageReg_MapMouseButtons(button, static_cast<uint32_t>(kind)));
+}
+
+static OptionSet<WebCore::ActivityState> activityStateFromMask(uint32_t mask)
+{
+    OptionSet<WebCore::ActivityState> state;
+    if (mask & (1u << 0)) state.add(WebCore::ActivityState::IsVisible);
+    if (mask & (1u << 1)) state.add(WebCore::ActivityState::IsInWindow);
+    if (mask & (1u << 2)) state.add(WebCore::ActivityState::IsFocused);
+    if (mask & (1u << 3)) state.add(WebCore::ActivityState::WindowIsActive);
+    return state;
 }
 
 static OptionSet<WebCore::ActivityState> computeActivityState(bool visible, bool focused)
 {
-    OptionSet<WebCore::ActivityState> state;
-    if (visible) {
-        state.add(WebCore::ActivityState::IsVisible);
-        state.add(WebCore::ActivityState::IsInWindow);
-    }
-    if (focused) {
-        state.add(WebCore::ActivityState::IsFocused);
-        state.add(WebCore::ActivityState::WindowIsActive);
-    }
-    return state;
+    return activityStateFromMask(Z_PageReg_ComputeActivityStateMask(visible, focused));
 }
 
-static void* registerPermission(WTF::CompletionHandler<void(bool)>&& resolver)
+static void* registerPermission(ZawraPageHandle* page, WTF::CompletionHandler<void(bool)>&& resolver)
 {
     auto entry = std::make_unique<PendingPermission>();
     entry->resolve = std::move(resolver);
     void* handle = entry.get();
+    Z_PageReg_RegisterPermission(reinterpret_cast<uint64_t>(handle), reinterpret_cast<uint64_t>(page));
     std::lock_guard<std::mutex> lock(g_registryMutex);
     g_pendingPermissions.emplace(handle, std::move(entry));
     return handle;
 }
 
-static void* registerAuth(WebKit::AuthenticationChallengeProxy& challenge)
+static void* registerAuth(ZawraPageHandle* page, WebKit::AuthenticationChallengeProxy& challenge)
 {
     auto entry = std::make_unique<PendingAuth>();
     entry->challenge = &challenge;
     void* handle = entry.get();
+    Z_PageReg_RegisterAuth(reinterpret_cast<uint64_t>(handle), reinterpret_cast<uint64_t>(page));
     std::lock_guard<std::mutex> lock(g_registryMutex);
     g_pendingAuths.emplace(handle, std::move(entry));
     return handle;
@@ -234,7 +245,8 @@ static void* registerAuth(WebKit::AuthenticationChallengeProxy& challenge)
 
 static uint64_t registerDownload(WebKit::DownloadProxy& proxy, ZawraPageHandle* page, const std::string& url)
 {
-    uint64_t id = g_nextDownloadId.fetch_add(1, std::memory_order_relaxed);
+    uint64_t id = Z_PageReg_AllocDownloadId();
+    Z_PageReg_RegisterDownload(id, reinterpret_cast<uint64_t>(page));
     std::lock_guard<std::mutex> lock(g_registryMutex);
     DownloadEntry entry;
     entry.proxy = &proxy;
@@ -549,12 +561,12 @@ private:
         const auto& space = authenticationChallenge.core().protectionSpace();
         auto host = toStdString(space.host());
         auto realm = toStdString(space.realm());
-        void* handle = registerAuth(authenticationChallenge);
+        void* handle = registerAuth(m_handle, authenticationChallenge);
 
         ZawraAuthChallenge info { };
         info.host = host.c_str();
         info.realm = realm.c_str();
-        info.port = static_cast<uint16_t>(space.port() > 0 ? space.port() : 0);
+        info.port = Z_PageReg_ClampPort(space.port());
         info.is_proxy = space.isProxy();
         info.request_handle = handle;
 
@@ -588,6 +600,19 @@ private:
         return true;
     }
 
+    static void applyNavPolicyDecision(WebKit::WebFramePolicyListenerProxy& listener, ZawraNavigationPolicyDecision decision, const char* context)
+    {
+        switch (Z_PageReg_MapNavPolicyDecision(static_cast<int32_t>(decision))) {
+        case 0: listener.use(); break;
+        case 1: listener.ignore(); break;
+        case 2: listener.download(); break;
+        default:
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] Invalid %s policy decision %d; ignoring\n", context, static_cast<int>(decision));
+            listener.ignore();
+            break;
+        }
+    }
+
     void decidePolicyForNavigationAction(
         WebKit::WebPageProxy&,
         Ref<API::NavigationAction>&& navigationAction,
@@ -601,30 +626,8 @@ private:
         auto uri = toStdString(navigationAction->request().url().string());
         bool isNewWindow = !navigationAction->targetFrame();
         ZawraNavigationPolicyDecision decision = m_handle->callbacks.on_navigation_policy(
-            m_handle,
-            uri.c_str(),
-            nullptr,
-            false,
-            isNewWindow,
-            false,
-            m_handle->callbacks.user_data);
-
-        switch (decision) {
-        case ZAWRA_NAV_POLICY_ALLOW:
-            listener->use();
-            break;
-        case ZAWRA_NAV_POLICY_IGNORE:
-            listener->ignore();
-            break;
-        case ZAWRA_NAV_POLICY_DOWNLOAD:
-            listener->download();
-            break;
-        default:
-            std::fprintf(stderr, "[ZAWRA-PAGE-API] Invalid navigation policy decision %d; ignoring navigation\n",
-                static_cast<int>(decision));
-            listener->ignore();
-            break;
-        }
+            m_handle, uri.c_str(), nullptr, false, isNewWindow, false, m_handle->callbacks.user_data);
+        applyNavPolicyDecision(listener.get(), decision, "navigation");
     }
 
     void decidePolicyForNavigationResponse(
@@ -641,30 +644,8 @@ private:
         auto mimeType = toStdString(navigationResponse->response().mimeType());
         bool isAttachment = !navigationResponse->canShowMIMEType();
         ZawraNavigationPolicyDecision decision = m_handle->callbacks.on_navigation_policy(
-            m_handle,
-            uri.c_str(),
-            mimeType.c_str(),
-            true,
-            false,
-            isAttachment,
-            m_handle->callbacks.user_data);
-
-        switch (decision) {
-        case ZAWRA_NAV_POLICY_ALLOW:
-            listener->use();
-            break;
-        case ZAWRA_NAV_POLICY_IGNORE:
-            listener->ignore();
-            break;
-        case ZAWRA_NAV_POLICY_DOWNLOAD:
-            listener->download();
-            break;
-        default:
-            std::fprintf(stderr, "[ZAWRA-PAGE-API] Invalid response policy decision %d; ignoring response\n",
-                static_cast<int>(decision));
-            listener->ignore();
-            break;
-        }
+            m_handle, uri.c_str(), mimeType.c_str(), true, false, isAttachment, m_handle->callbacks.user_data);
+        applyNavPolicyDecision(listener.get(), decision, "response");
     }
 
     void navigationActionDidBecomeDownload(WebKit::WebPageProxy&, API::NavigationAction&, WebKit::DownloadProxy& downloadProxy) override
@@ -858,7 +839,7 @@ private:
             return;
         }
 
-        void* requestHandle = registerPermission(std::move(completion));
+        void* requestHandle = registerPermission(m_handle, std::move(completion));
         ZawraPermissionDecision decision = m_handle->callbacks.on_permission_request(
             m_handle,
             kind,
@@ -866,11 +847,16 @@ private:
             requestHandle,
             m_handle->callbacks.user_data);
 
-        if (decision == ZAWRA_PERMISSION_ALLOW)
+        int32_t mapped = Z_PageReg_MapPermissionDecision(static_cast<int32_t>(decision));
+        if (mapped == 1)
             zawra_permission_resolve(requestHandle, true);
-        else if (decision == ZAWRA_PERMISSION_DENY)
+        else if (mapped == 2)
             zawra_permission_resolve(requestHandle, false);
-        /* ZAWRA_PERMISSION_PROMPT leaves requestHandle registered for async zawra_permission_resolve(). */
+        else if (mapped < 0) {
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] Invalid permission decision %d; denying\n", static_cast<int>(decision));
+            zawra_permission_resolve(requestHandle, false);
+        }
+        /* mapped == 0 (ZAWRA_PERMISSION_PROMPT) leaves requestHandle registered for async zawra_permission_resolve(). */
     }
 
     ZawraPageHandle* m_handle { nullptr };
@@ -1080,7 +1066,7 @@ ZAWRA_API ZawraPageHandle* zawra_page_create(
         handle->height = config->height;
         handle->viewportWidth = config->width;
         handle->viewportHeight = config->height;
-        handle->scaleFactor = (config->device_scale_factor > 0.0) ? config->device_scale_factor : 1.0;
+        handle->scaleFactor = Z_PageReg_NormalizeScaleFactor(config->device_scale_factor);
         if (config->user_agent)
             handle->userAgent = config->user_agent;
     } else {
@@ -1124,8 +1110,9 @@ ZAWRA_API ZawraPageHandle* zawra_page_create(
     if (!handle->userAgent.empty())
         handle->page->setCustomUserAgent(WTF::String::fromUTF8(handle->userAgent.c_str()));
 
-    if (handle->config.initial_zoom_level > 0.0)
-        handle->page->setPageZoomFactor(handle->config.initial_zoom_level);
+    double initialZoom = Z_PageReg_NormalizeZoomLevel(handle->config.initial_zoom_level);
+    if (initialZoom > 0.0)
+        handle->page->setPageZoomFactor(initialZoom);
 
     if (handle->scaleFactor > 0.0)
         handle->page->setIntrinsicDeviceScaleFactor(static_cast<float>(handle->scaleFactor));
@@ -1152,6 +1139,7 @@ ZAWRA_API void zawra_page_destroy(ZawraPageHandle* page)
         page->loadObserver = nullptr;
     }
 
+    Z_PageReg_RemoveDownloadsForPage(reinterpret_cast<uint64_t>(page));
     {
         std::lock_guard<std::mutex> lock(g_registryMutex);
         for (auto it = g_downloads.begin(); it != g_downloads.end();) {
@@ -1205,8 +1193,7 @@ ZAWRA_API int32_t zawra_page_resize(ZawraPageHandle* page, uint32_t width, uint3
     page->config.width = width;
     page->config.height = height;
 
-    if (page->config.device_scale_factor > 0.0
-        && std::fabs(page->config.device_scale_factor - page->scaleFactor) > 1e-6) {
+    if (Z_PageReg_ShouldUpdateScale(page->config.device_scale_factor, page->scaleFactor)) {
         page->scaleFactor = page->config.device_scale_factor;
         page->page->setIntrinsicDeviceScaleFactor(static_cast<float>(page->scaleFactor));
     }
@@ -1224,12 +1211,10 @@ ZAWRA_API int32_t zawra_page_set_visible(ZawraPageHandle* page, bool visible)
         return ZAWRA_ERROR_INVALID_ARG;
     }
 
-    auto previousState = computeActivityState(page->visible, page->focused);
+    uint32_t diffMask = Z_PageReg_DiffActivityStateMask(page->visible, page->focused, visible, page->focused);
     page->visible = visible;
-    auto newState = computeActivityState(page->visible, page->focused);
-    auto changed = previousState ^ newState;
-    if (changed)
-        page->page->activityStateDidChange(changed);
+    if (diffMask)
+        page->page->activityStateDidChange(activityStateFromMask(diffMask));
     return ZAWRA_OK;
 }
 
@@ -1240,12 +1225,10 @@ ZAWRA_API int32_t zawra_page_set_focus(ZawraPageHandle* page, bool focused)
         return ZAWRA_ERROR_INVALID_ARG;
     }
 
-    auto previousState = computeActivityState(page->visible, page->focused);
+    uint32_t diffMask = Z_PageReg_DiffActivityStateMask(page->visible, page->focused, page->visible, focused);
     page->focused = focused;
-    auto newState = computeActivityState(page->visible, page->focused);
-    auto changed = previousState ^ newState;
-    if (changed)
-        page->page->activityStateDidChange(changed);
+    if (diffMask)
+        page->page->activityStateDidChange(activityStateFromMask(diffMask));
     return ZAWRA_OK;
 }
 
@@ -1262,11 +1245,12 @@ ZAWRA_API int32_t zawra_page_set_subsurface_position(ZawraPageHandle* page, int3
 
 ZAWRA_API int32_t zawra_page_set_zoom(ZawraPageHandle* page, double zoom_level)
 {
-    if (!page || !page->page || zoom_level <= 0.0) {
+    double normalized = Z_PageReg_NormalizeZoomLevel(zoom_level);
+    if (!page || !page->page || normalized <= 0.0) {
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_set_zoom invalid arguments (zoom=%f)\n", zoom_level);
         return ZAWRA_ERROR_INVALID_ARG;
     }
-    page->page->setPageZoomFactor(zoom_level);
+    page->page->setPageZoomFactor(normalized);
     return ZAWRA_OK;
 }
 
@@ -1429,7 +1413,7 @@ ZAWRA_API int32_t zawra_page_find_next(ZawraPageHandle* page)
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_find_next called without active query\n");
         return ZAWRA_ERROR_INVALID_ARG;
     }
-    uint32_t opts = page->activeFindOptions & ~static_cast<uint32_t>(ZAWRA_FIND_BACKWARDS);
+    uint32_t opts = Z_PageReg_AdjustFindOptions(page->activeFindOptions, false);
     page->page->findString(fromCStr(page->activeFindQuery.c_str()), toWebKitFindOptions(opts), page->activeFindMaxMatches);
     return ZAWRA_OK;
 }
@@ -1440,7 +1424,7 @@ ZAWRA_API int32_t zawra_page_find_prev(ZawraPageHandle* page)
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_find_prev called without active query\n");
         return ZAWRA_ERROR_INVALID_ARG;
     }
-    uint32_t opts = page->activeFindOptions | static_cast<uint32_t>(ZAWRA_FIND_BACKWARDS);
+    uint32_t opts = Z_PageReg_AdjustFindOptions(page->activeFindOptions, true);
     page->page->findString(fromCStr(page->activeFindQuery.c_str()), toWebKitFindOptions(opts), page->activeFindMaxMatches);
     return ZAWRA_OK;
 }
@@ -1582,18 +1566,17 @@ ZAWRA_API int32_t zawra_page_send_key_event(
         return ZAWRA_ERROR_INVALID_ARG;
     }
 
-    WebKit::WebEventType eventType = WebKit::WebEventType::KeyDown;
-    if (state == ZAWRA_KEY_PRESSED) {
-        eventType = WebKit::WebEventType::KeyDown;
-    } else if (state == ZAWRA_KEY_RELEASED) {
-        eventType = WebKit::WebEventType::KeyUp;
-    } else {
+    int32_t mappedState = Z_PageReg_MapKeyEventType(static_cast<uint32_t>(state));
+    if (mappedState < 0) {
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_send_key_event invalid state=%d\n", static_cast<int>(state));
         return ZAWRA_ERROR_INVALID_ARG;
     }
+    WebKit::WebEventType eventType = mappedState == 1
+        ? WebKit::WebEventType::KeyDown
+        : WebKit::WebEventType::KeyUp;
 
     WTF::String text;
-    if (state == ZAWRA_KEY_PRESSED && keycode >= 0x20 && keycode <= 0x7E) {
+    if (Z_PageReg_IsPrintableAsciiKey(static_cast<uint32_t>(state), keycode)) {
         char asciiChar = static_cast<char>(keycode);
         text = WTF::String::fromLatin1(std::span<const char>(&asciiChar, 1));
     }
@@ -1853,17 +1836,19 @@ ZAWRA_API int32_t zawra_page_download_uri(ZawraPageHandle* page, const char* uri
 
 ZAWRA_API int32_t zawra_download_cancel(uint64_t download_id)
 {
+    if (!Z_PageReg_UnregisterDownload(download_id)) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_download_cancel unknown download_id=%llu\n",
+            static_cast<unsigned long long>(download_id));
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
     RefPtr<WebKit::DownloadProxy> proxy;
     {
         std::lock_guard<std::mutex> lock(g_registryMutex);
         auto it = g_downloads.find(download_id);
-        if (it == g_downloads.end()) {
-            std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_download_cancel unknown download_id=%llu\n",
-                static_cast<unsigned long long>(download_id));
-            return ZAWRA_ERROR_INVALID_ARG;
+        if (it != g_downloads.end()) {
+            proxy = it->second.proxy;
+            g_downloads.erase(it);
         }
-        proxy = it->second.proxy;
-        g_downloads.erase(it);
     }
     if (proxy)
         proxy->cancel([](auto) { });
@@ -1876,20 +1861,37 @@ ZAWRA_API int32_t zawra_permission_resolve(void* request_handle, bool allow)
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_permission_resolve called with null handle\n");
         return ZAWRA_ERROR_INVALID_ARG;
     }
+    if (!Z_PageReg_TakePermission(reinterpret_cast<uint64_t>(request_handle))) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_permission_resolve unknown handle %p\n", request_handle);
+        return ZAWRA_ERROR_INVALID_ARG;
+    }
     std::unique_ptr<PendingPermission> pending;
     {
         std::lock_guard<std::mutex> lock(g_registryMutex);
         auto it = g_pendingPermissions.find(request_handle);
-        if (it == g_pendingPermissions.end()) {
-            std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_permission_resolve unknown handle %p\n", request_handle);
-            return ZAWRA_ERROR_INVALID_ARG;
+        if (it != g_pendingPermissions.end()) {
+            pending = std::move(it->second);
+            g_pendingPermissions.erase(it);
         }
-        pending = std::move(it->second);
-        g_pendingPermissions.erase(it);
     }
     if (pending && pending->resolve)
         pending->resolve(allow);
     return ZAWRA_OK;
+}
+
+static std::unique_ptr<PendingAuth> takePendingAuth(void* request_handle, const char* caller)
+{
+    if (!Z_PageReg_TakeAuth(reinterpret_cast<uint64_t>(request_handle))) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] %s unknown handle %p\n", caller, request_handle);
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_registryMutex);
+    auto it = g_pendingAuths.find(request_handle);
+    if (it == g_pendingAuths.end())
+        return nullptr;
+    auto pending = std::move(it->second);
+    g_pendingAuths.erase(it);
+    return pending;
 }
 
 ZAWRA_API int32_t zawra_auth_authenticate(
@@ -1901,18 +1903,10 @@ ZAWRA_API int32_t zawra_auth_authenticate(
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_auth_authenticate invalid arguments\n");
         return ZAWRA_ERROR_INVALID_ARG;
     }
-    std::unique_ptr<PendingAuth> pending;
-    {
-        std::lock_guard<std::mutex> lock(g_registryMutex);
-        auto it = g_pendingAuths.find(request_handle);
-        if (it == g_pendingAuths.end()) {
-            std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_auth_authenticate unknown handle %p\n", request_handle);
-            return ZAWRA_ERROR_INVALID_ARG;
-        }
-        pending = std::move(it->second);
-        g_pendingAuths.erase(it);
-    }
-    if (pending && pending->challenge) {
+    auto pending = takePendingAuth(request_handle, "zawra_auth_authenticate");
+    if (!pending)
+        return ZAWRA_ERROR_INVALID_ARG;
+    if (pending->challenge) {
         WebCore::Credential credential(
             fromCStr(username),
             fromCStr(password),
@@ -1928,18 +1922,10 @@ ZAWRA_API int32_t zawra_auth_cancel(void* request_handle)
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_auth_cancel called with null handle\n");
         return ZAWRA_ERROR_INVALID_ARG;
     }
-    std::unique_ptr<PendingAuth> pending;
-    {
-        std::lock_guard<std::mutex> lock(g_registryMutex);
-        auto it = g_pendingAuths.find(request_handle);
-        if (it == g_pendingAuths.end()) {
-            std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_auth_cancel unknown handle %p\n", request_handle);
-            return ZAWRA_ERROR_INVALID_ARG;
-        }
-        pending = std::move(it->second);
-        g_pendingAuths.erase(it);
-    }
-    if (pending && pending->challenge)
+    auto pending = takePendingAuth(request_handle, "zawra_auth_cancel");
+    if (!pending)
+        return ZAWRA_ERROR_INVALID_ARG;
+    if (pending->challenge)
         pending->challenge->listener().cancel();
     return ZAWRA_OK;
 }

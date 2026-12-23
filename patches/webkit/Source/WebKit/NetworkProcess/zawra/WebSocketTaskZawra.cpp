@@ -57,12 +57,37 @@ int64_t net_ws_connect(const uint8_t* hostPtr, size_t hostLen, uint16_t port, in
 ssize_t net_ws_send_raw(int64_t handle, const uint8_t* dataPtr, size_t dataLen);
 ssize_t net_ws_recv_raw(int64_t handle, uint8_t* outPtr, size_t outCap, uint32_t timeoutMs);
 int32_t net_ws_close_conn(int64_t handle);
+// Rust helpers from src/engine/page_registry.rs (also declared in include/zawra_ffi.h)
+void Z_PageReg_FreeBuffer(uint8_t* ptr, size_t len);
+uint16_t Z_WS_DefaultPort(bool isSecure);
+int32_t Z_WS_NormalizeHostHeader(const uint8_t* hostPtr, size_t hostLen, uint16_t port, bool isSecure, uint8_t** outPtr, size_t* outLen);
+int32_t Z_WS_NormalizeRequestPath(const uint8_t* pathPtr, size_t pathLen, const uint8_t* queryPtr, size_t queryLen, uint8_t** outPtr, size_t* outLen);
+int32_t Z_WS_NormalizeSubprotocols(const uint8_t* rawPtr, size_t rawLen, uint8_t** outPtr, size_t* outLen);
+bool Z_WS_IsReservedHandshakeHeader(const uint8_t* namePtr, size_t nameLen);
+int32_t Z_WS_FormatExtraHeader(const uint8_t* namePtr, size_t nameLen, const uint8_t* valPtr, size_t valLen, uint8_t** outPtr, size_t* outLen);
+bool Z_WS_HeaderContainsToken(const uint8_t* valuePtr, size_t valueLen, const uint8_t* tokenPtr, size_t tokenLen);
+bool Z_WS_ValidateCloseCode(uint16_t code);
+bool Z_WS_ValidateUtf8(const uint8_t* ptr, size_t len);
+ssize_t Z_WS_FindHeaderEnd(const uint8_t* bufPtr, size_t bufLen);
+int32_t Z_WS_ParseStatusLine(const uint8_t* linePtr, size_t lineLen, int32_t* outStatusCode, uint8_t** outVerPtr, size_t* outVerLen, uint8_t** outReasonPtr, size_t* outReasonLen);
+bool Z_WS_ValidateUpgradeResponse(int32_t statusCode, const uint8_t* upgradePtr, size_t upgradeLen, const uint8_t* connPtr, size_t connLen, int32_t acceptResult);
+int32_t Z_WS_BuildClosePayload(uint16_t code, const uint8_t* reasonPtr, size_t reasonLen, uint8_t** outPtr, size_t* outLen);
+uint16_t Z_WS_MapCloseCodeOnEof(uint8_t state, uint16_t sentCloseCode, bool isError);
 }
 
 namespace WebKit {
 using namespace WebCore;
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(WebSocketTask);
+
+static String takeRustString(uint8_t* ptr, size_t len)
+{
+    if (!ptr || !len)
+        return String();
+    String s = String::fromUTF8(std::span<const uint8_t>(ptr, len));
+    Z_PageReg_FreeBuffer(ptr, len);
+    return s;
+}
 
 static bool headerNameEquals(StringView name, ASCIILiteral expected)
 {
@@ -80,12 +105,10 @@ static String headerValue(const Vector<std::pair<String, String>>& headers, ASCI
 
 static bool headerValueContainsToken(const Vector<std::pair<String, String>>& headers, ASCIILiteral name, ASCIILiteral token)
 {
-    String value = headerValue(headers, name);
-    for (auto& part : value.split(',')) {
-        if (equalLettersIgnoringASCIICase(part.trim(isASCIIWhitespace<char16_t>), token))
-            return true;
-    }
-    return false;
+    CString valUtf8 = headerValue(headers, name).utf8();
+    return Z_WS_HeaderContainsToken(
+        reinterpret_cast<const uint8_t*>(valUtf8.data()), valUtf8.length(),
+        reinterpret_cast<const uint8_t*>(token.characters()), token.length());
 }
 
 Ref<WebSocketTask> WebSocketTask::create(NetworkSocketChannel& channel, WebCore::ResourceRequest&& request, const String& protocol, bool shouldBlockCookies)
@@ -124,7 +147,7 @@ void WebSocketTask::startConnect()
     const URL& url = m_request.url();
     bool isSecure = url.protocolIs("wss"_s);
     String host = url.host().toString();
-    unsigned port = url.port().value_or(isSecure ? 443 : 80);
+    unsigned port = url.port().value_or(Z_WS_DefaultPort(isSecure));
     CString hostUtf8 = host.utf8();
 
     constexpr uint32_t kConnectTimeoutMs = 10000;
@@ -156,10 +179,19 @@ void WebSocketTask::sendHandshakeRequest()
     m_state = State::Handshaking;
 
     const URL& url = m_request.url();
-    String host = url.host().toString();
-    unsigned defaultPort = url.protocolIs("wss"_s) ? 443 : 80;
-    unsigned port = url.port().value_or(defaultPort);
-    String hostHeader = port != defaultPort ? makeString(host, ':', String::number(port)) : host;
+    bool isSecure = url.protocolIs("wss"_s);
+    CString rawHostUtf8 = url.host().toString().utf8();
+    uint16_t port = static_cast<uint16_t>(url.port().value_or(0));
+    uint8_t* normHostPtr = nullptr;
+    size_t normHostLen = 0;
+    String hostHeader;
+    if (Z_WS_NormalizeHostHeader(reinterpret_cast<const uint8_t*>(rawHostUtf8.data()), rawHostUtf8.length(), port, isSecure, &normHostPtr, &normHostLen) == 0)
+        hostHeader = takeRustString(normHostPtr, normHostLen);
+    else {
+        fprintf(stderr, "[ZAWRA-WS] Z_WS_NormalizeHostHeader failed for host=%s\n", rawHostUtf8.data());
+        didFail("WebSocket invalid host header"_s);
+        return;
+    }
 
     // 16-byte random nonce, base64-encoded.
     unsigned char randomBytes[16];
@@ -186,8 +218,22 @@ void WebSocketTask::sendHandshakeRequest()
             channel->didSendHandshakeRequest(WTF::move(handshakeRequest));
     }
 
-    String path = url.path().isEmpty() ? "/"_s : url.path().toString();
-    String requestPath = url.hasQuery() ? makeString(path, '?', url.query()) : path;
+    CString rawPathUtf8 = url.path().toString().utf8();
+    CString rawQueryUtf8 = url.hasQuery() ? url.query().toString().utf8() : CString();
+    uint8_t* normPathPtr = nullptr;
+    size_t normPathLen = 0;
+    String requestPath;
+    if (Z_WS_NormalizeRequestPath(
+            reinterpret_cast<const uint8_t*>(rawPathUtf8.data()), rawPathUtf8.length(),
+            reinterpret_cast<const uint8_t*>(rawQueryUtf8.data()), rawQueryUtf8.length(),
+            &normPathPtr, &normPathLen) == 0)
+        requestPath = takeRustString(normPathPtr, normPathLen);
+    else {
+        fprintf(stderr, "[ZAWRA-WS] Z_WS_NormalizeRequestPath failed\n");
+        didFail("WebSocket invalid request path"_s);
+        return;
+    }
+
     CString hostUtf8 = hostHeader.utf8();
     CString pathUtf8 = requestPath.utf8();
     CString keyUtf8 = m_websocketKey.utf8();
@@ -207,25 +253,24 @@ void WebSocketTask::sendHandshakeRequest()
     requestBytes.shrink(static_cast<size_t>(builtLen));
 
     StringBuilder extraHeaders;
-    String protocolList;
-    for (auto& subprotocol : m_protocolParameter.split(',')) {
-        auto trimmed = subprotocol.trim(isASCIIWhitespace<char16_t>);
-        if (trimmed.isEmpty())
-            continue;
-        if (!protocolList.isEmpty())
-            protocolList = makeString(protocolList, ", "_s);
-        protocolList = makeString(protocolList, trimmed);
-    }
-    if (!protocolList.isEmpty())
-        extraHeaders.append("Sec-WebSocket-Protocol: "_s, protocolList, "\r\n"_s);
+    CString protoUtf8 = m_protocolParameter.utf8();
+    uint8_t* normProtoPtr = nullptr;
+    size_t normProtoLen = 0;
+    if (Z_WS_NormalizeSubprotocols(reinterpret_cast<const uint8_t*>(protoUtf8.data()), protoUtf8.length(), &normProtoPtr, &normProtoLen) == 0 && normProtoLen > 0)
+        extraHeaders.append("Sec-WebSocket-Protocol: "_s, takeRustString(normProtoPtr, normProtoLen), "\r\n"_s);
 
     for (auto& field : m_request.httpHeaderFields()) {
-        StringView key(field.key);
-        if (headerNameEquals(key, "host"_s) || headerNameEquals(key, "connection"_s) || headerNameEquals(key, "upgrade"_s)
-            || headerNameEquals(key, "sec-websocket-key"_s) || headerNameEquals(key, "sec-websocket-version"_s)
-            || headerNameEquals(key, "sec-websocket-protocol"_s) || headerNameEquals(key, "content-length"_s))
+        CString kUtf8 = field.key.utf8();
+        if (Z_WS_IsReservedHandshakeHeader(reinterpret_cast<const uint8_t*>(kUtf8.data()), kUtf8.length()))
             continue;
-        extraHeaders.append(field.key, ": "_s, field.value, "\r\n"_s);
+        CString vUtf8 = field.value.utf8();
+        uint8_t* hdrPtr = nullptr;
+        size_t hdrLen = 0;
+        if (Z_WS_FormatExtraHeader(
+                reinterpret_cast<const uint8_t*>(kUtf8.data()), kUtf8.length(),
+                reinterpret_cast<const uint8_t*>(vUtf8.data()), vUtf8.length(),
+                &hdrPtr, &hdrLen) == 0 && hdrLen > 0)
+            extraHeaders.append(takeRustString(hdrPtr, hdrLen));
     }
 
     if (!extraHeaders.isEmpty() && requestBytes.size() >= 2) {
@@ -273,7 +318,7 @@ void WebSocketTask::handleReadResult(ssize_t bytesRead)
         if (m_cancelled)
             return;
         if (m_state == State::Closing) {
-            didClose(m_sentCloseCode ? m_sentCloseCode : static_cast<unsigned short>(WebCore::ThreadableWebSocketChannel::CloseEventCodeNoStatusRcvd), m_sentCloseReason);
+            didClose(Z_WS_MapCloseCodeOnEof(static_cast<uint8_t>(m_state), m_sentCloseCode, true), m_sentCloseReason);
             return;
         }
         String msg = makeString("WebSocket connection error ("_s, static_cast<long long>(bytesRead), ')');
@@ -285,10 +330,8 @@ void WebSocketTask::handleReadResult(ssize_t bytesRead)
     }
 
     if (!bytesRead) {
-        if (m_state == State::Closing)
-            didClose(m_sentCloseCode ? m_sentCloseCode : static_cast<unsigned short>(WebCore::ThreadableWebSocketChannel::CloseEventCodeAbnormalClosure), m_sentCloseReason);
-        else if (m_state == State::Open)
-            didClose(static_cast<unsigned short>(WebCore::ThreadableWebSocketChannel::CloseEventCodeAbnormalClosure), { });
+        if (m_state == State::Closing || m_state == State::Open)
+            didClose(Z_WS_MapCloseCodeOnEof(static_cast<uint8_t>(m_state), m_sentCloseCode, false), m_state == State::Closing ? m_sentCloseReason : String());
         else if (m_state == State::Handshaking)
             didFailConnectionError("Connection closed during WebSocket handshake"_s);
         return;
@@ -304,19 +347,15 @@ void WebSocketTask::handleReadResult(ssize_t bytesRead)
 
 void WebSocketTask::processHandshakeBytes()
 {
-    // Find the end of the HTTP header block.
-    size_t headerEnd = notFound;
-    for (size_t i = 0; i + 3 < m_receiveBuffer.size(); ++i) {
-        if (m_receiveBuffer[i] == '\r' && m_receiveBuffer[i + 1] == '\n' && m_receiveBuffer[i + 2] == '\r' && m_receiveBuffer[i + 3] == '\n') {
-            headerEnd = i;
-            break;
-        }
-    }
-    if (headerEnd == notFound) {
-        if (m_receiveBuffer.size() > 64 * 1024)
-            didFail("WebSocket handshake response too large"_s);
+    // Find the end of the HTTP header block via Rust helper (enforces 64 KiB cap).
+    ssize_t headerEndRc = Z_WS_FindHeaderEnd(m_receiveBuffer.span().data(), m_receiveBuffer.size());
+    if (headerEndRc == -2) {
+        didFail("WebSocket handshake response too large"_s);
         return;
     }
+    if (headerEndRc < 0)
+        return;
+    size_t headerEnd = static_cast<size_t>(headerEndRc);
 
     String headerText = String::fromUTF8(m_receiveBuffer.span().subspan(0, headerEnd));
     m_receiveBuffer.removeAt(0, headerEnd + 4);
@@ -328,21 +367,19 @@ void WebSocketTask::processHandshakeBytes()
     }
 
     // Status line: "HTTP/1.1 101 Switching Protocols".
+    CString statusLineUtf8 = lines[0].utf8();
+    int32_t statusCode = 0;
+    uint8_t* verPtr = nullptr;
+    size_t verLen = 0;
+    uint8_t* reasonPtr = nullptr;
+    size_t reasonLen = 0;
     String httpVersion = "HTTP/1.1"_s;
-    int statusCode = 0;
     String reasonPhrase;
-    {
-        auto firstSpace = lines[0].find(' ');
-        if (firstSpace != notFound) {
-            httpVersion = lines[0].left(firstSpace);
-            auto rest = lines[0].substring(firstSpace + 1);
-            auto secondSpace = rest.find(' ');
-            if (secondSpace != notFound) {
-                statusCode = parseInteger<int>(rest.left(secondSpace)).value_or(0);
-                reasonPhrase = rest.substring(secondSpace + 1);
-            } else
-                statusCode = parseInteger<int>(rest).value_or(0);
-        }
+    if (Z_WS_ParseStatusLine(
+            reinterpret_cast<const uint8_t*>(statusLineUtf8.data()), statusLineUtf8.length(),
+            &statusCode, &verPtr, &verLen, &reasonPtr, &reasonLen) == 0) {
+        httpVersion = takeRustString(verPtr, verLen);
+        reasonPhrase = takeRustString(reasonPtr, reasonLen);
     }
 
     Vector<std::pair<String, String>> headers;
@@ -384,7 +421,7 @@ void WebSocketTask::processHandshakeBytes()
         }
     }
 
-    // Validate the upgrade response (RFC 6455 section 4.2.2) via z-net.
+    // Validate the upgrade response (RFC 6455 section 4.2.2) via z-net + page_registry.
     String accept = headerValue(headers, "sec-websocket-accept"_s).trim(isASCIIWhitespace<char16_t>);
     CString keyUtf8 = m_websocketKey.utf8();
     CString acceptUtf8 = accept.utf8();
@@ -394,10 +431,13 @@ void WebSocketTask::processHandshakeBytes()
     if (acceptResult < 0)
         fprintf(stderr, "[ZAWRA-WS] net_ws_verify_accept error: rc=%d\n", acceptResult);
 
-    bool valid = statusCode == 101
-        && headerValueContainsToken(headers, "upgrade"_s, "websocket"_s)
-        && headerValueContainsToken(headers, "connection"_s, "upgrade"_s)
-        && acceptResult == 1;
+    CString upgradeUtf8 = headerValue(headers, "upgrade"_s).utf8();
+    CString connUtf8 = headerValue(headers, "connection"_s).utf8();
+    bool valid = Z_WS_ValidateUpgradeResponse(
+        statusCode,
+        reinterpret_cast<const uint8_t*>(upgradeUtf8.data()), upgradeUtf8.length(),
+        reinterpret_cast<const uint8_t*>(connUtf8.data()), connUtf8.length(),
+        acceptResult);
 
     if (!valid) {
         ensureHandshakeResponseSent(ResourceResponse(m_handshakeResponse));
@@ -452,12 +492,19 @@ bool WebSocketTask::processOneFrame()
         String reason;
         if (payload.size() >= 2) {
             code = (static_cast<unsigned short>(payload[0]) << 8) | payload[1];
+            if (!Z_WS_ValidateCloseCode(code)) {
+                fprintf(stderr, "[ZAWRA-WS] invalid close code received: %u\n", static_cast<unsigned>(code));
+                didFail("WebSocket protocol error: invalid close code"_s);
+                return false;
+            }
             if (payload.size() > 2) {
-                reason = String::fromUTF8(std::span<const uint8_t>(payload.span().data() + 2, payload.size() - 2));
-                if (reason.isNull()) {
+                const uint8_t* reasonPtr = payload.span().data() + 2;
+                size_t reasonLen = payload.size() - 2;
+                if (!Z_WS_ValidateUtf8(reasonPtr, reasonLen)) {
                     didFail("WebSocket protocol error: invalid UTF-8 in close reason"_s);
                     return false;
                 }
+                reason = String::fromUTF8(std::span<const uint8_t>(reasonPtr, reasonLen));
             }
         }
         if (m_state == State::Open) {
@@ -506,11 +553,11 @@ bool WebSocketTask::processOneFrame()
             return false;
         if (opcode == 0x1) {
             // Payload here is the completed (possibly reassembled) message.
-            String text = String::fromUTF8(payload.span());
-            if (text.isNull() && !payload.isEmpty()) {
+            if (!payload.isEmpty() && !Z_WS_ValidateUtf8(payload.span().data(), payload.size())) {
                 didFail("WebSocket protocol error: invalid UTF-8 in text message"_s);
                 return false;
             }
+            String text = payload.isEmpty() ? String() : String::fromUTF8(payload.span());
             channel->didReceiveText(WTF::move(text));
         } else
             channel->didReceiveBinaryData(payload.span());
@@ -599,15 +646,21 @@ void WebSocketTask::close(int32_t code, const String& reason)
         code = WebCore::ThreadableWebSocketChannel::CloseEventCodeNoStatusRcvd;
 
     if (m_state == State::Open) {
-        Vector<uint8_t> payload;
-        payload.append(static_cast<uint8_t>((code >> 8) & 0xff));
-        payload.append(static_cast<uint8_t>(code & 0xff));
         CString utf8 = reason.utf8();
-        size_t reasonLength = std::min<size_t>(utf8.length(), 123);
-        payload.append(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(utf8.data()), reasonLength));
+        uint8_t* payloadPtr = nullptr;
+        size_t payloadLen = 0;
+        if (Z_WS_BuildClosePayload(
+                static_cast<uint16_t>(code),
+                reinterpret_cast<const uint8_t*>(utf8.data()), utf8.length(),
+                &payloadPtr, &payloadLen) != 0) {
+            fprintf(stderr, "[ZAWRA-WS] Z_WS_BuildClosePayload failed: code=%d\n", code);
+            didFail("WebSocket close payload build failed"_s);
+            return;
+        }
         m_sentCloseCode = static_cast<unsigned short>(code);
         m_sentCloseReason = reason;
-        sendFrame(0x8, payload.span());
+        sendFrame(0x8, std::span<const uint8_t>(payloadPtr, payloadLen));
+        Z_PageReg_FreeBuffer(payloadPtr, payloadLen);
         m_state = State::Closing;
     }
 }

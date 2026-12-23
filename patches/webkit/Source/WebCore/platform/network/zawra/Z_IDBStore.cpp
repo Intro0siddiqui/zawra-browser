@@ -29,6 +29,41 @@ static void checkIdbResult(const char* op, int32_t rc)
         fprintf(stderr, "[ZAWRA-IDB] %s failed with rc=%d\n", op, rc);
 }
 
+struct Z_IDBObjectStoreMeta {
+    uint64_t os_id;
+    const uint8_t* name_ptr;
+    size_t name_len;
+    const uint8_t* key_path_ptr;
+    size_t key_path_len;
+    uint8_t auto_increment;
+};
+
+struct Z_IDBIndexMeta {
+    uint64_t index_id;
+    uint64_t os_id;
+    const uint8_t* name_ptr;
+    size_t name_len;
+    const uint8_t* key_path_ptr;
+    size_t key_path_len;
+    uint8_t unique;
+    uint8_t multi_entry;
+};
+
+struct Z_IDBScanEntry {
+    const uint8_t* key_ptr;
+    size_t key_len;
+    const uint8_t* val_ptr;
+    size_t val_len;
+};
+
+struct Z_IDBIndexKeyParts {
+    uint64_t index_id;
+    const uint8_t* index_key_ptr;
+    size_t index_key_len;
+    const uint8_t* primary_key_ptr;
+    size_t primary_key_len;
+};
+
 extern "C" {
     int32_t Z_IDBStore_Put(const uint8_t* key, size_t key_len, const uint8_t* value, size_t value_len);
     int32_t Z_IDBStore_Get(const uint8_t* key, size_t key_len, uint8_t** out_ptr, size_t* out_len);
@@ -38,6 +73,31 @@ extern "C" {
     int32_t Z_IDBStore_Clear();
     int32_t Z_Storage_Flush();
     void Z_Free_Buffer(uint8_t* ptr, size_t len);
+
+    void Z_IDBCodec_FreeBuffer(uint8_t* ptr, size_t len);
+    uint64_t Z_IDBCodec_HashIdentifier(const uint8_t* client_origin, size_t client_len, const uint8_t* top_origin, size_t top_len, const uint8_t* db_name, size_t db_len);
+    int32_t Z_IDBCodec_BuildRegistryKey(const uint8_t* top_origin, size_t top_len, const uint8_t* client_origin, size_t client_len, const uint8_t* db_name, size_t db_len, uint8_t** out_ptr, size_t* out_len);
+    size_t Z_IDBCodec_BuildPrefixKey(uint64_t db_id, uint8_t key_type, uint8_t* out_buf, size_t out_cap);
+    size_t Z_IDBCodec_BuildOSPrefixKey(uint64_t db_id, uint8_t key_type, uint64_t os_id, uint8_t* out_buf, size_t out_cap);
+    size_t Z_IDBCodec_BuildIndexPrefixKey(uint64_t db_id, uint8_t key_type, uint64_t os_id, uint64_t index_id, uint8_t* out_buf, size_t out_cap);
+    int32_t Z_IDBCodec_BuildRecordKey(uint64_t db_id, uint64_t os_id, const uint8_t* key_ptr, size_t key_len, uint8_t** out_ptr, size_t* out_len);
+    int32_t Z_IDBCodec_BuildIndexRecordKey(uint64_t db_id, uint64_t os_id, uint64_t index_id, const uint8_t* index_key_ptr, size_t index_key_len, const uint8_t* primary_key_ptr, size_t primary_key_len, uint8_t** out_ptr, size_t* out_len);
+    size_t Z_IDBCodec_WriteU64LE(uint64_t val, uint8_t* out_buf, size_t out_cap);
+    size_t Z_IDBCodec_WriteU32LE(uint32_t val, uint8_t* out_buf, size_t out_cap);
+    uint64_t Z_IDBCodec_ReadU64LE(const uint8_t* buf, size_t buf_len, size_t* cursor);
+    uint32_t Z_IDBCodec_ReadU32LE(const uint8_t* buf, size_t buf_len, size_t* cursor);
+    size_t Z_IDBCodec_EncodeDatabaseMeta(uint64_t version, uint64_t max_index_id, uint64_t max_os_id, uint8_t* out_buf, size_t out_cap);
+    int32_t Z_IDBCodec_DecodeDatabaseMeta(const uint8_t* buf, size_t buf_len, uint64_t* out_version, uint64_t* out_max_index_id, uint64_t* out_max_os_id);
+    int32_t Z_IDBCodec_EncodeObjectStoreMeta(uint64_t os_id, const uint8_t* name_ptr, size_t name_len, const uint8_t* key_path_ptr, size_t key_path_len, uint8_t auto_increment, uint8_t** out_ptr, size_t* out_len);
+    int32_t Z_IDBCodec_DecodeObjectStoreMeta(const uint8_t* buf, size_t buf_len, Z_IDBObjectStoreMeta* out_meta);
+    int32_t Z_IDBCodec_EncodeIndexMeta(uint64_t index_id, uint64_t os_id, const uint8_t* name_ptr, size_t name_len, const uint8_t* key_path_ptr, size_t key_path_len, uint8_t unique, uint8_t multi_entry, uint8_t** out_ptr, size_t* out_len);
+    int32_t Z_IDBCodec_DecodeIndexMeta(const uint8_t* buf, size_t buf_len, Z_IDBIndexMeta* out_meta);
+    int32_t Z_IDBCodec_EncodeLenPrefixed(const uint8_t* data_ptr, size_t data_len, uint8_t** out_ptr, size_t* out_len);
+    int32_t Z_IDBCodec_DecodeLenPrefixed(const uint8_t* buf, size_t buf_len, const uint8_t** out_data_ptr, size_t* out_data_len);
+    int32_t Z_IDBCodec_NextScanEntry(const uint8_t* buf, size_t buf_len, size_t* cursor, uint8_t require_nonzero_val, Z_IDBScanEntry* out_entry);
+    int32_t Z_IDBCodec_ParseIndexKeySuffix(const uint8_t* key, size_t key_len, size_t prefix_len, uint8_t has_index_id, Z_IDBIndexKeyParts* out_parts);
+    int32_t Z_IDBCodec_NextGeneratorValue(uint64_t current, uint64_t* out_next);
+    int32_t Z_IDBCodec_MaybeUpdateGeneratorValue(uint64_t current, double candidate, uint64_t* out_new);
 }
 
 namespace WebCore {
@@ -47,44 +107,90 @@ using enum WebCore::ExceptionCode;
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(Z_IDBStore);
 
-static const uint64_t maxGeneratorValue = 0x20000000000000;
+struct ZIdbCodecBuffer {
+    uint8_t* ptr { nullptr };
+    size_t len { 0 };
+    ZIdbCodecBuffer() = default;
+    ZIdbCodecBuffer(const ZIdbCodecBuffer&) = delete;
+    ZIdbCodecBuffer& operator=(const ZIdbCodecBuffer&) = delete;
+    ~ZIdbCodecBuffer() { if (ptr) Z_IDBCodec_FreeBuffer(ptr, len); }
+    std::span<const uint8_t> span() const { return { ptr, len }; }
+};
+
+struct ZIdbStoreBuffer {
+    uint8_t* ptr { nullptr };
+    size_t len { 0 };
+    ZIdbStoreBuffer() = default;
+    ZIdbStoreBuffer(const ZIdbStoreBuffer&) = delete;
+    ZIdbStoreBuffer& operator=(const ZIdbStoreBuffer&) = delete;
+    ~ZIdbStoreBuffer() { if (ptr) Z_Free_Buffer(ptr, len); }
+};
 
 static uint64_t hashIdentifier(const IDBDatabaseIdentifier& identifier)
 {
-    // Key the database by origin as well as name: same-named databases from
-    // different origins must not share keys in the binarystore.
-    WTF::StringBuilder materialBuilder;
-    materialBuilder.append(identifier.origin().clientOrigin.databaseIdentifier());
-    materialBuilder.append('|');
-    materialBuilder.append(identifier.origin().topOrigin.databaseIdentifier());
-    materialBuilder.append('|');
-    materialBuilder.append(identifier.databaseName());
-    String material = materialBuilder.toString();
-    auto utf8 = material.utf8();
-    uint64_t hash = 5381;
-    for (size_t i = 0; i < utf8.length(); ++i)
-        hash = ((hash << 5) + hash) + static_cast<uint8_t>(utf8.data()[i]);
-    return hash;
+    auto client = identifier.origin().clientOrigin.databaseIdentifier().utf8();
+    auto top = identifier.origin().topOrigin.databaseIdentifier().utf8();
+    auto dbName = identifier.databaseName().utf8();
+    return Z_IDBCodec_HashIdentifier(
+        reinterpret_cast<const uint8_t*>(client.data()), client.length(),
+        reinterpret_cast<const uint8_t*>(top.data()), top.length(),
+        reinterpret_cast<const uint8_t*>(dbName.data()), dbName.length());
 }
 
 static Vector<uint8_t> idbRegistryKey(const IDBDatabaseIdentifier& identifier)
 {
-    // Key format (shared with the FFI enumeration reader -- do not change):
-    // "zawra_idb_registry:" + topOrigin + "|" + clientOrigin + "|" + databaseName
-    static const char prefix[] = "zawra_idb_registry:";
+    auto top = identifier.origin().topOrigin.databaseIdentifier().utf8();
+    auto client = identifier.origin().clientOrigin.databaseIdentifier().utf8();
+    auto dbName = identifier.databaseName().utf8();
+    ZIdbCodecBuffer buf;
     Vector<uint8_t> key;
-    key.append(std::span { reinterpret_cast<const uint8_t*>(prefix), sizeof(prefix) - 1 });
-    auto appendUTF8 = [&key](const String& value) {
-        auto utf8 = value.utf8();
-        if (utf8.length())
-            key.append(std::span { reinterpret_cast<const uint8_t*>(utf8.data()), utf8.length() });
-    };
-    appendUTF8(identifier.origin().topOrigin.databaseIdentifier());
-    key.append(static_cast<uint8_t>('|'));
-    appendUTF8(identifier.origin().clientOrigin.databaseIdentifier());
-    key.append(static_cast<uint8_t>('|'));
-    appendUTF8(identifier.databaseName());
+    if (Z_IDBCodec_BuildRegistryKey(
+        reinterpret_cast<const uint8_t*>(top.data()), top.length(),
+        reinterpret_cast<const uint8_t*>(client.data()), client.length(),
+        reinterpret_cast<const uint8_t*>(dbName.data()), dbName.length(),
+        &buf.ptr, &buf.len) == 0 && buf.ptr && buf.len)
+        key.append(buf.span());
     return key;
+}
+
+static Vector<uint8_t> encodeObjectStoreMetaValue(uint64_t osID, const String& name, const std::optional<IDBKeyPath>& keyPath, bool autoIncrement)
+{
+    auto keyPathBuffer = serializeIDBKeyPath(keyPath);
+    auto nameUTF8 = name.utf8();
+    std::span<const uint8_t> kpSpan;
+    if (keyPathBuffer)
+        kpSpan = keyPathBuffer->span();
+    ZIdbCodecBuffer buf;
+    Vector<uint8_t> val;
+    if (Z_IDBCodec_EncodeObjectStoreMeta(
+        osID,
+        reinterpret_cast<const uint8_t*>(nameUTF8.data()), nameUTF8.length(),
+        kpSpan.data(), kpSpan.size(),
+        autoIncrement ? 1 : 0,
+        &buf.ptr, &buf.len) == 0 && buf.ptr && buf.len)
+        val.append(buf.span());
+    return val;
+}
+
+static Vector<uint8_t> encodeIndexMetaValue(const IDBIndexInfo& idxInfo, const String& name)
+{
+    auto keyPathBuffer = serializeIDBKeyPath(idxInfo.keyPath());
+    auto nameUTF8 = name.utf8();
+    std::span<const uint8_t> kpSpan;
+    if (keyPathBuffer)
+        kpSpan = keyPathBuffer->span();
+    ZIdbCodecBuffer buf;
+    Vector<uint8_t> val;
+    if (Z_IDBCodec_EncodeIndexMeta(
+        idxInfo.identifier().toRawValue(),
+        idxInfo.objectStoreIdentifier().toRawValue(),
+        reinterpret_cast<const uint8_t*>(nameUTF8.data()), nameUTF8.length(),
+        kpSpan.data(), kpSpan.size(),
+        idxInfo.unique() ? 1 : 0,
+        idxInfo.multiEntry() ? 1 : 0,
+        &buf.ptr, &buf.len) == 0 && buf.ptr && buf.len)
+        val.append(buf.span());
+    return val;
 }
 
 // Per-transaction undo journal, keyed by (backing store instance,
@@ -142,16 +248,13 @@ static void journalPriorValue(const Z_IDBStore* store, const IDBResourceIdentifi
     Z_IDBJournalEntry entry;
     entry.key.append(keySpan);
 
-    uint8_t* outPtr = nullptr;
-    size_t outLen = 0;
-    if (Z_IDBStore_Get(keySpan.data(), keySpan.size(), &outPtr, &outLen) == 0) {
+    ZIdbStoreBuffer outBuf;
+    if (Z_IDBStore_Get(keySpan.data(), keySpan.size(), &outBuf.ptr, &outBuf.len) == 0) {
         Vector<uint8_t> priorValue;
-        if (outPtr && outLen)
-            priorValue.append(std::span<const uint8_t> { outPtr, outLen });
+        if (outBuf.ptr && outBuf.len)
+            priorValue.append(std::span<const uint8_t> { outBuf.ptr, outBuf.len });
         entry.priorValue = WTF::move(priorValue);
     }
-    if (outPtr)
-        Z_Free_Buffer(outPtr, outLen);
 
     Locker locker { s_idbTransactionJournalsLock };
     auto& journal = journalForTransactionLocked(store, transactionIdentifier);
@@ -178,6 +281,44 @@ static IDBError journaledDelete(const Z_IDBStore* store, const IDBResourceIdenti
     return IDBError { };
 }
 
+static IDBError deleteEntriesWithPrefix(const Z_IDBStore* store, const IDBResourceIdentifier& transactionIdentifier, const Vector<uint8_t>& prefix, const String& scanErrorMessage)
+{
+    ZIdbStoreBuffer scanBuf;
+    if (Z_IDBStore_ScanPrefix_Dynamic(prefix.span().data(), prefix.size(), &scanBuf.ptr, &scanBuf.len) != 0)
+        return IDBError { UnknownError, scanErrorMessage };
+    if (!scanBuf.ptr || !scanBuf.len)
+        return IDBError { };
+    size_t cursor = 0;
+    Z_IDBScanEntry entry { };
+    while (Z_IDBCodec_NextScanEntry(scanBuf.ptr, scanBuf.len, &cursor, 0, &entry)) {
+        if (auto err = journaledDelete(store, transactionIdentifier, std::span<const uint8_t> { entry.key_ptr, entry.key_len }); !err.isNull())
+            return err;
+    }
+    return IDBError { };
+}
+
+static IDBError putIndexRecord(const Z_IDBStore* store, const IDBResourceIdentifier& transactionIdentifier, uint64_t dbID, uint64_t osID, uint64_t indexID, const IDBKeyData& indexKey, const IDBKeyData& primaryKey)
+{
+    auto idxKeyBuf = serializeIDBKeyData(indexKey);
+    if (!idxKeyBuf)
+        return IDBError { };
+    auto pkBuffer = serializeIDBKeyData(primaryKey);
+    if (!pkBuffer)
+        return IDBError { };
+
+    auto idxKeySpan = idxKeyBuf->span();
+    auto pkSpan = pkBuffer->span();
+    ZIdbCodecBuffer idxFullKey;
+    if (Z_IDBCodec_BuildIndexRecordKey(dbID, osID, indexID, idxKeySpan.data(), idxKeySpan.size(), pkSpan.data(), pkSpan.size(), &idxFullKey.ptr, &idxFullKey.len) != 0)
+        return IDBError { UnknownError, "Failed to encode IndexedDB index key"_s };
+
+    ZIdbCodecBuffer idxVal;
+    if (Z_IDBCodec_EncodeLenPrefixed(pkSpan.data(), pkSpan.size(), &idxVal.ptr, &idxVal.len) != 0)
+        return IDBError { UnknownError, "Failed to encode IndexedDB index value"_s };
+
+    return journaledPut(store, transactionIdentifier, idxFullKey.span(), idxVal.span());
+}
+
 static bool keyMatchesRange(const IDBKeyData& key, const IDBKeyRangeData& range)
 {
     if (range.isExactlyOneKey())
@@ -198,18 +339,16 @@ static Vector<IDBKeyData> extractIndexKeys(const IDBIndexInfo& indexInfo, const 
 
 void Z_IDBStore::writeU64(Vector<uint8_t>& buf, uint64_t val)
 {
-    for (int i = 0; i < 8; ++i) {
-        buf.append(static_cast<uint8_t>(val & 0xFF));
-        val >>= 8;
-    }
+    uint8_t tmp[8];
+    Z_IDBCodec_WriteU64LE(val, tmp, sizeof(tmp));
+    buf.append(std::span<const uint8_t> { tmp, sizeof(tmp) });
 }
 
 void Z_IDBStore::writeU32(Vector<uint8_t>& buf, uint32_t val)
 {
-    for (int i = 0; i < 4; ++i) {
-        buf.append(static_cast<uint8_t>(val & 0xFF));
-        val >>= 8;
-    }
+    uint8_t tmp[4];
+    Z_IDBCodec_WriteU32LE(val, tmp, sizeof(tmp));
+    buf.append(std::span<const uint8_t> { tmp, sizeof(tmp) });
 }
 
 Vector<uint8_t> Z_IDBStore::packU64(uint64_t val)
@@ -228,50 +367,46 @@ Vector<uint8_t> Z_IDBStore::packU32(uint32_t val)
 
 uint64_t Z_IDBStore::readU64(const uint8_t*& data, const uint8_t* end)
 {
-    if (data + 8 > end)
-        return 0;
-    uint64_t val = 0;
-    for (int i = 0; i < 8; ++i)
-        val |= static_cast<uint64_t>(data[i]) << (i * 8);
-    data += 8;
+    size_t cur = 0;
+    size_t len = (end > data) ? static_cast<size_t>(end - data) : 0;
+    uint64_t val = Z_IDBCodec_ReadU64LE(data, len, &cur);
+    data += cur;
     return val;
 }
 
 uint32_t Z_IDBStore::readU32(const uint8_t*& data, const uint8_t* end)
 {
-    if (data + 4 > end)
-        return 0;
-    uint32_t val = 0;
-    for (int i = 0; i < 4; ++i)
-        val |= static_cast<uint32_t>(data[i]) << (i * 8);
-    data += 4;
+    size_t cur = 0;
+    size_t len = (end > data) ? static_cast<size_t>(end - data) : 0;
+    uint32_t val = Z_IDBCodec_ReadU32LE(data, len, &cur);
+    data += cur;
     return val;
 }
 
 Vector<uint8_t> Z_IDBStore::makeKey(uint8_t type) const
 {
+    uint8_t tmp[9];
+    size_t n = Z_IDBCodec_BuildPrefixKey(m_databaseID, type, tmp, sizeof(tmp));
     Vector<uint8_t> key;
-    writeU64(key, m_databaseID);
-    key.append(type);
+    key.append(std::span<const uint8_t> { tmp, n });
     return key;
 }
 
 Vector<uint8_t> Z_IDBStore::makeKeyWithOS(uint8_t type, uint64_t osID) const
 {
+    uint8_t tmp[17];
+    size_t n = Z_IDBCodec_BuildOSPrefixKey(m_databaseID, type, osID, tmp, sizeof(tmp));
     Vector<uint8_t> key;
-    writeU64(key, m_databaseID);
-    key.append(type);
-    writeU64(key, osID);
+    key.append(std::span<const uint8_t> { tmp, n });
     return key;
 }
 
 Vector<uint8_t> Z_IDBStore::makeKeyWithOSAndIndex(uint8_t type, uint64_t osID, uint64_t indexID) const
 {
+    uint8_t tmp[25];
+    size_t n = Z_IDBCodec_BuildIndexPrefixKey(m_databaseID, type, osID, indexID, tmp, sizeof(tmp));
     Vector<uint8_t> key;
-    writeU64(key, m_databaseID);
-    key.append(type);
-    writeU64(key, osID);
-    writeU64(key, indexID);
+    key.append(std::span<const uint8_t> { tmp, n });
     return key;
 }
 
@@ -296,133 +431,68 @@ IDBError Z_IDBStore::getOrEstablishDatabaseInfo(IDBDatabaseInfo& info)
     }
 
     auto metaKey = makeKey(0x01);
-    uint8_t* outPtr = nullptr;
-    size_t outLen = 0;
-
-    if (Z_IDBStore_Get(metaKey.span().data(), metaKey.size(), &outPtr, &outLen) == 0 && outPtr && outLen > 0) {
-        const uint8_t* data = outPtr;
-        const uint8_t* end = outPtr + outLen;
-
-        uint64_t version = readU64(data, end);
-        uint64_t maxIndexID = readU64(data, end);
-        uint64_t maxObjectStoreID = readU64(data, end);
+    ZIdbStoreBuffer outBuf;
+    if (Z_IDBStore_Get(metaKey.span().data(), metaKey.size(), &outBuf.ptr, &outBuf.len) == 0 && outBuf.ptr && outBuf.len > 0) {
+        uint64_t version = 0;
+        uint64_t maxIndexID = 0;
+        uint64_t maxObjectStoreID = 0;
+        Z_IDBCodec_DecodeDatabaseMeta(outBuf.ptr, outBuf.len, &version, &maxIndexID, &maxObjectStoreID);
         m_maxIndexID = maxIndexID;
         m_maxObjectStoreID = maxObjectStoreID;
-
         m_databaseInfo = makeUnique<IDBDatabaseInfo>(m_identifier.databaseName(), version, maxIndexID);
-
-        Z_Free_Buffer(outPtr, outLen);
     } else {
-        if (outPtr)
-            Z_Free_Buffer(outPtr, outLen);
         m_databaseInfo = makeUnique<IDBDatabaseInfo>(m_identifier.databaseName(), 0, 0);
-
-        auto metaKey = makeKey(0x01);
-        Vector<uint8_t> val;
-        writeU64(val, 0ULL);
-        writeU64(val, 0ULL);
-        writeU64(val, 0ULL);
-        checkIdbResult("Z_IDBStore_Put(meta-init)", Z_IDBStore_Put(metaKey.span().data(), metaKey.size(), val.span().data(), val.size()));
+        uint8_t val[24];
+        size_t valLen = Z_IDBCodec_EncodeDatabaseMeta(0ULL, 0ULL, 0ULL, val, sizeof(val));
+        checkIdbResult("Z_IDBStore_Put(meta-init)", Z_IDBStore_Put(metaKey.span().data(), metaKey.size(), val, valLen));
     }
 
     auto osPrefix = makeKey(0x02);
-    uint8_t* osScanBuf = nullptr;
-    size_t osScanBufLen = 0;
-    int32_t scanResult = Z_IDBStore_ScanPrefix_Dynamic(osPrefix.span().data(), osPrefix.size(), &osScanBuf, &osScanBufLen);
-    if (scanResult == 0 && osScanBuf) {
-        const uint8_t* sdata = osScanBuf;
-        const uint8_t* send = osScanBuf + osScanBufLen;
-        while (sdata + 4 <= send) {
-            uint32_t klen = readU32(sdata, send);
-            if (!klen || sdata + klen > send)
-                break;
-            const uint8_t* keyStart = sdata;
-            sdata += klen;
-            if (sdata + 4 > send)
-                break;
-            uint32_t vlen = readU32(sdata, send);
-            if (!vlen || sdata + vlen > send)
-                break;
-            const uint8_t* vdata = sdata;
-            sdata += vlen;
-
-            const uint8_t* vptr = vdata;
-            const uint8_t* vend = vdata + vlen;
-
-            uint64_t osID = readU64(vptr, vend);
-            uint32_t nameLen = readU32(vptr, vend);
+    ZIdbStoreBuffer osScanBuf;
+    if (Z_IDBStore_ScanPrefix_Dynamic(osPrefix.span().data(), osPrefix.size(), &osScanBuf.ptr, &osScanBuf.len) == 0 && osScanBuf.ptr) {
+        size_t cursor = 0;
+        Z_IDBScanEntry entry { };
+        while (Z_IDBCodec_NextScanEntry(osScanBuf.ptr, osScanBuf.len, &cursor, 1, &entry)) {
+            Z_IDBObjectStoreMeta meta { };
+            Z_IDBCodec_DecodeObjectStoreMeta(entry.val_ptr, entry.val_len, &meta);
             String osName;
-            if (nameLen && vptr + nameLen <= vend) {
-                osName = String::fromUTF8(std::span { reinterpret_cast<const char*>(vptr), static_cast<size_t>(nameLen) });
-                vptr += nameLen;
-            }
+            if (meta.name_ptr && meta.name_len)
+                osName = String::fromUTF8(std::span { reinterpret_cast<const char*>(meta.name_ptr), meta.name_len });
             std::optional<IDBKeyPath> keyPath;
-            if (vptr + 4 <= vend) {
-                uint32_t kpLen = readU32(vptr, vend);
-                if (kpLen && vptr + kpLen <= vend) {
-                    deserializeIDBKeyPath(std::span { vptr, static_cast<size_t>(kpLen) }, keyPath);
-                    vptr += kpLen;
-                }
-            }
-            bool autoInc = (vptr < vend) ? (*vptr++ != 0) : false;
+            if (meta.key_path_ptr && meta.key_path_len)
+                deserializeIDBKeyPath(std::span { meta.key_path_ptr, meta.key_path_len }, keyPath);
 
-            IDBObjectStoreInfo osInfo(IDBObjectStoreIdentifier(osID), osName, WTF::move(keyPath), autoInc);
+            IDBObjectStoreInfo osInfo(IDBObjectStoreIdentifier(meta.os_id), osName, WTF::move(keyPath), meta.auto_increment != 0);
             m_databaseInfo->addExistingObjectStore(osInfo);
-            m_objectStoreInfoCache.set(IDBObjectStoreIdentifier(osID), WTF::move(osInfo));
-            m_maxObjectStoreID = std::max(m_maxObjectStoreID, osID);
+            m_objectStoreInfoCache.set(IDBObjectStoreIdentifier(meta.os_id), WTF::move(osInfo));
+            m_maxObjectStoreID = std::max(m_maxObjectStoreID, meta.os_id);
         }
-        Z_Free_Buffer(osScanBuf, osScanBufLen);
     }
 
     // Reload index metadata (0x04) written by addIndex(); without this,
     // indexes vanish on reopen while their records remain.
     auto idxPrefix = makeKey(0x04);
-    uint8_t* idxPtr = nullptr;
-    size_t idxLen = 0;
-    if (Z_IDBStore_ScanPrefix_Dynamic(idxPrefix.span().data(), idxPrefix.size(), &idxPtr, &idxLen) == 0 && idxPtr) {
-        const uint8_t* sdata = idxPtr;
-        const uint8_t* send = idxPtr + idxLen;
-        while (sdata + 4 <= send) {
-            uint32_t klen = readU32(sdata, send);
-            if (!klen || sdata + klen > send)
-                break;
-            sdata += klen;
-            if (sdata + 4 > send)
-                break;
-            uint32_t vlen = readU32(sdata, send);
-            if (!vlen || sdata + vlen > send)
-                break;
-            const uint8_t* vptr = sdata;
-            const uint8_t* vend = sdata + vlen;
-            sdata += vlen;
-
-            uint64_t indexID = readU64(vptr, vend);
-            uint64_t osID = readU64(vptr, vend);
-            uint32_t nameLen = readU32(vptr, vend);
+    ZIdbStoreBuffer idxScanBuf;
+    if (Z_IDBStore_ScanPrefix_Dynamic(idxPrefix.span().data(), idxPrefix.size(), &idxScanBuf.ptr, &idxScanBuf.len) == 0 && idxScanBuf.ptr) {
+        size_t cursor = 0;
+        Z_IDBScanEntry entry { };
+        while (Z_IDBCodec_NextScanEntry(idxScanBuf.ptr, idxScanBuf.len, &cursor, 1, &entry)) {
+            Z_IDBIndexMeta meta { };
+            Z_IDBCodec_DecodeIndexMeta(entry.val_ptr, entry.val_len, &meta);
             String idxName;
-            if (nameLen && vptr + nameLen <= vend) {
-                idxName = String::fromUTF8(std::span { reinterpret_cast<const char*>(vptr), static_cast<size_t>(nameLen) });
-                vptr += nameLen;
-            }
+            if (meta.name_ptr && meta.name_len)
+                idxName = String::fromUTF8(std::span { reinterpret_cast<const char*>(meta.name_ptr), meta.name_len });
             std::optional<IDBKeyPath> keyPath;
-            if (vptr + 4 <= vend) {
-                uint32_t kpLen = readU32(vptr, vend);
-                if (kpLen && vptr + kpLen <= vend) {
-                    deserializeIDBKeyPath(std::span { vptr, static_cast<size_t>(kpLen) }, keyPath);
-                    vptr += kpLen;
-                }
-            }
-            bool unique = (vptr < vend) ? (*vptr++ != 0) : false;
-            bool multiEntry = (vptr < vend) ? (*vptr++ != 0) : false;
+            if (meta.key_path_ptr && meta.key_path_len)
+                deserializeIDBKeyPath(std::span { meta.key_path_ptr, meta.key_path_len }, keyPath);
 
-            if (auto* osInfo = m_databaseInfo->infoForExistingObjectStore(IDBObjectStoreIdentifier(osID))) {
-                IDBIndexInfo idxInfo(IDBIndexIdentifier(indexID), IDBObjectStoreIdentifier(osID), idxName, keyPath ? WTF::move(*keyPath) : IDBKeyPath(), unique, multiEntry);
+            if (auto* osInfo = m_databaseInfo->infoForExistingObjectStore(IDBObjectStoreIdentifier(meta.os_id))) {
+                IDBIndexInfo idxInfo(IDBIndexIdentifier(meta.index_id), IDBObjectStoreIdentifier(meta.os_id), idxName, keyPath ? WTF::move(*keyPath) : IDBKeyPath(), meta.unique != 0, meta.multi_entry != 0);
                 osInfo->addExistingIndex(idxInfo);
-                m_maxIndexID = std::max(m_maxIndexID, indexID);
+                m_maxIndexID = std::max(m_maxIndexID, meta.index_id);
                 m_databaseInfo->setMaxIndexID(m_maxIndexID);
             }
         }
-        Z_Free_Buffer(idxPtr, idxLen);
     }
 
     info = *m_databaseInfo;
@@ -439,11 +509,9 @@ void Z_IDBStore::persistDatabaseMeta()
     if (!m_databaseInfo)
         return;
     auto metaKey = makeKey(0x01);
-    Vector<uint8_t> val;
-    writeU64(val, m_databaseInfo->version());
-    writeU64(val, m_maxIndexID);
-    writeU64(val, m_maxObjectStoreID);
-    checkIdbResult("Z_IDBStore_Put(meta-save)", Z_IDBStore_Put(metaKey.span().data(), metaKey.size(), val.span().data(), val.size()));
+    uint8_t val[24];
+    size_t valLen = Z_IDBCodec_EncodeDatabaseMeta(m_databaseInfo->version(), m_maxIndexID, m_maxObjectStoreID, val, sizeof(val));
+    checkIdbResult("Z_IDBStore_Put(meta-save)", Z_IDBStore_Put(metaKey.span().data(), metaKey.size(), val, valLen));
 
     auto registryKey = idbRegistryKey(m_identifier);
     auto versionVal = packU64(m_databaseInfo->version());
@@ -526,22 +594,7 @@ IDBError Z_IDBStore::createObjectStore(const IDBResourceIdentifier& transactionI
     if (m_databaseInfo->hasObjectStore(info.name()))
         return IDBError { ConstraintError };
 
-    auto keyPathBuffer = serializeIDBKeyPath(info.keyPath());
-
-    Vector<uint8_t> val;
-    writeU64(val, info.identifier().toRawValue());
-    auto nameUTF8 = info.name().utf8();
-    writeU32(val, nameUTF8.length());
-    val.append(std::span { reinterpret_cast<const uint8_t*>(nameUTF8.data()), nameUTF8.length() });
-    if (keyPathBuffer) {
-        auto span = keyPathBuffer->span();
-        writeU32(val, span.size());
-        val.append(span);
-    } else {
-        writeU32(val, 0);
-    }
-    val.append(static_cast<uint8_t>(info.autoIncrement() ? 1 : 0));
-
+    auto val = encodeObjectStoreMetaValue(info.identifier().toRawValue(), info.name(), info.keyPath(), info.autoIncrement());
     auto key = makeKeyWithOS(0x02, info.identifier().toRawValue());
     if (auto err = journaledPut(this, transactionIdentifier, key.span(), val.span()); !err.isNull())
         return err;
@@ -568,54 +621,15 @@ IDBError Z_IDBStore::deleteObjectStore(const IDBResourceIdentifier& transactionI
         return IDBError { ConstraintError };
 
     uint64_t rawOSID = objectStoreIdentifier.toRawValue();
-    auto metaKey = makeKeyWithOS(0x02, rawOSID);
-    if (auto err = journaledDelete(this, transactionIdentifier, metaKey.span()); !err.isNull())
+    if (auto err = journaledDelete(this, transactionIdentifier, makeKeyWithOS(0x02, rawOSID).span()); !err.isNull())
         return err;
-
-    auto genKey = makeKeyWithOS(0x07, rawOSID);
-    if (auto err = journaledDelete(this, transactionIdentifier, genKey.span()); !err.isNull())
+    if (auto err = journaledDelete(this, transactionIdentifier, makeKeyWithOS(0x07, rawOSID).span()); !err.isNull())
         return err;
-
-    auto deletePrefixEntries = [&](const Vector<uint8_t>& prefix) -> IDBError {
-        uint8_t* scanBuf = nullptr;
-        size_t scanBufLen = 0;
-        if (Z_IDBStore_ScanPrefix_Dynamic(prefix.span().data(), prefix.size(), &scanBuf, &scanBufLen) != 0) {
-            if (scanBuf)
-                Z_Free_Buffer(scanBuf, scanBufLen);
-            return IDBError { UnknownError, "Failed to scan object store entries for deletion"_s };
-        }
-        if (!scanBuf || !scanBufLen) {
-            if (scanBuf)
-                Z_Free_Buffer(scanBuf, scanBufLen);
-            return IDBError { };
-        }
-        const uint8_t* sdata = scanBuf;
-        const uint8_t* send = scanBuf + scanBufLen;
-        IDBError err;
-        while (sdata + 4 <= send) {
-            uint32_t klen = readU32(sdata, send);
-            if (!klen || klen > static_cast<size_t>(send - sdata))
-                break;
-            err = journaledDelete(this, transactionIdentifier, std::span<const uint8_t> { sdata, static_cast<size_t>(klen) });
-            if (!err.isNull())
-                break;
-            sdata += klen;
-            if (sdata + 4 > send)
-                break;
-            uint32_t vlen = readU32(sdata, send);
-            if (vlen > static_cast<size_t>(send - sdata))
-                break;
-            sdata += vlen;
-        }
-        Z_Free_Buffer(scanBuf, scanBufLen);
+    if (auto err = deleteEntriesWithPrefix(this, transactionIdentifier, makeKeyWithOS(0x03, rawOSID), "Failed to scan object store entries for deletion"_s); !err.isNull())
         return err;
-    };
-
-    if (auto err = deletePrefixEntries(makeKeyWithOS(0x03, rawOSID)); !err.isNull())
+    if (auto err = deleteEntriesWithPrefix(this, transactionIdentifier, makeKeyWithOS(0x04, rawOSID), "Failed to scan object store entries for deletion"_s); !err.isNull())
         return err;
-    if (auto err = deletePrefixEntries(makeKeyWithOS(0x04, rawOSID)); !err.isNull())
-        return err;
-    if (auto err = deletePrefixEntries(makeKeyWithOS(0x05, rawOSID)); !err.isNull())
+    if (auto err = deleteEntriesWithPrefix(this, transactionIdentifier, makeKeyWithOS(0x05, rawOSID), "Failed to scan object store entries for deletion"_s); !err.isNull())
         return err;
 
     m_databaseInfo->deleteObjectStore(objectStoreIdentifier);
@@ -640,28 +654,13 @@ IDBError Z_IDBStore::renameObjectStore(const IDBResourceIdentifier& transactionI
     if (!updatedInfo)
         return IDBError { UnknownError };
 
-    auto keyPathBuffer = serializeIDBKeyPath(updatedInfo->keyPath());
-    Vector<uint8_t> val;
-    writeU64(val, updatedInfo->identifier().toRawValue());
-    auto nameUTF8 = newName.utf8();
-    writeU32(val, nameUTF8.length());
-    val.append(std::span { reinterpret_cast<const uint8_t*>(nameUTF8.data()), nameUTF8.length() });
-    if (keyPathBuffer) {
-        auto span = keyPathBuffer->span();
-        writeU32(val, span.size());
-        val.append(span);
-    } else {
-        writeU32(val, 0);
-    }
-    val.append(static_cast<uint8_t>(updatedInfo->autoIncrement() ? 1 : 0));
-
+    auto val = encodeObjectStoreMetaValue(updatedInfo->identifier().toRawValue(), newName, updatedInfo->keyPath(), updatedInfo->autoIncrement());
     if (auto err = journaledPut(this, transactionIdentifier, metaKey.span(), val.span()); !err.isNull())
         return err;
 
     auto it = m_objectStoreInfoCache.find(objectStoreIdentifier);
-    if (it != m_objectStoreInfoCache.end()) {
+    if (it != m_objectStoreInfoCache.end())
         it->value.rename(newName);
-    }
 
     return IDBError { };
 }
@@ -670,44 +669,9 @@ IDBError Z_IDBStore::clearObjectStore(const IDBResourceIdentifier& transactionId
 {
     LOG(IndexedDB, "Z_IDBStore::clearObjectStore - %" PRIu64, objectStoreIdentifier.toRawValue());
 
-    auto clearPrefixEntries = [&](const Vector<uint8_t>& prefix) -> IDBError {
-        uint8_t* scanBuf = nullptr;
-        size_t scanBufLen = 0;
-        if (Z_IDBStore_ScanPrefix_Dynamic(prefix.span().data(), prefix.size(), &scanBuf, &scanBufLen) != 0) {
-            if (scanBuf)
-                Z_Free_Buffer(scanBuf, scanBufLen);
-            return IDBError { UnknownError, "Failed to scan entries while clearing object store"_s };
-        }
-        if (!scanBuf || !scanBufLen) {
-            if (scanBuf)
-                Z_Free_Buffer(scanBuf, scanBufLen);
-            return IDBError { };
-        }
-        const uint8_t* sdata = scanBuf;
-        const uint8_t* send = scanBuf + scanBufLen;
-        IDBError err;
-        while (sdata + 4 <= send) {
-            uint32_t klen = readU32(sdata, send);
-            if (!klen || klen > static_cast<size_t>(send - sdata))
-                break;
-            err = journaledDelete(this, transactionIdentifier, std::span<const uint8_t> { sdata, static_cast<size_t>(klen) });
-            if (!err.isNull())
-                break;
-            sdata += klen;
-            if (sdata + 4 > send)
-                break;
-            uint32_t vlen = readU32(sdata, send);
-            if (vlen > static_cast<size_t>(send - sdata))
-                break;
-            sdata += vlen;
-        }
-        Z_Free_Buffer(scanBuf, scanBufLen);
+    if (auto err = deleteEntriesWithPrefix(this, transactionIdentifier, makeKeyWithOS(0x03, objectStoreIdentifier.toRawValue()), "Failed to scan entries while clearing object store"_s); !err.isNull())
         return err;
-    };
-
-    if (auto err = clearPrefixEntries(makeKeyWithOS(0x03, objectStoreIdentifier.toRawValue())); !err.isNull())
-        return err;
-    if (auto err = clearPrefixEntries(makeKeyWithOS(0x05, objectStoreIdentifier.toRawValue())); !err.isNull())
+    if (auto err = deleteEntriesWithPrefix(this, transactionIdentifier, makeKeyWithOS(0x05, objectStoreIdentifier.toRawValue()), "Failed to scan entries while clearing object store"_s); !err.isNull())
         return err;
 
     return IDBError { };
@@ -722,24 +686,7 @@ IDBError Z_IDBStore::addIndex(const IDBResourceIdentifier& transactionIdentifier
     if (!osInfo)
         return IDBError { ConstraintError };
 
-    auto keyPathBuffer = serializeIDBKeyPath(info.keyPath());
-
-    Vector<uint8_t> val;
-    writeU64(val, info.identifier().toRawValue());
-    writeU64(val, info.objectStoreIdentifier().toRawValue());
-    auto nameUTF8 = info.name().utf8();
-    writeU32(val, nameUTF8.length());
-    val.append(std::span { reinterpret_cast<const uint8_t*>(nameUTF8.data()), nameUTF8.length() });
-    if (keyPathBuffer) {
-        auto span = keyPathBuffer->span();
-        writeU32(val, span.size());
-        val.append(span);
-    } else {
-        writeU32(val, 0);
-    }
-    val.append(static_cast<uint8_t>(info.unique() ? 1 : 0));
-    val.append(static_cast<uint8_t>(info.multiEntry() ? 1 : 0));
-
+    auto val = encodeIndexMetaValue(info, info.name());
     auto key = makeKeyWithOSAndIndex(0x04, info.objectStoreIdentifier().toRawValue(), info.identifier().toRawValue());
     if (auto err = journaledPut(this, transactionIdentifier, key.span(), val.span()); !err.isNull())
         return err;
@@ -773,46 +720,12 @@ IDBError Z_IDBStore::deleteIndex(const IDBResourceIdentifier& transactionIdentif
     uint64_t rawOSID = objectStoreIdentifier.toRawValue();
     uint64_t rawIdxID = indexIdentifier.toRawValue();
 
-    auto metaKey = makeKeyWithOSAndIndex(0x04, rawOSID, rawIdxID);
-    if (auto err = journaledDelete(this, transactionIdentifier, metaKey.span()); !err.isNull())
+    if (auto err = journaledDelete(this, transactionIdentifier, makeKeyWithOSAndIndex(0x04, rawOSID, rawIdxID).span()); !err.isNull())
+        return err;
+    if (auto err = deleteEntriesWithPrefix(this, transactionIdentifier, makeKeyWithOSAndIndex(0x05, rawOSID, rawIdxID), "Failed to scan index records for deletion"_s); !err.isNull())
         return err;
 
-    auto idxRecPrefix = makeKeyWithOSAndIndex(0x05, rawOSID, rawIdxID);
-    uint8_t* idxRecScanBuf = nullptr;
-    size_t idxRecScanBufLen = 0;
-    if (Z_IDBStore_ScanPrefix_Dynamic(idxRecPrefix.span().data(), idxRecPrefix.size(), &idxRecScanBuf, &idxRecScanBufLen) != 0) {
-        if (idxRecScanBuf)
-            Z_Free_Buffer(idxRecScanBuf, idxRecScanBufLen);
-        return IDBError { UnknownError, "Failed to scan index records for deletion"_s };
-    }
-    if (idxRecScanBuf && idxRecScanBufLen) {
-        const uint8_t* sdata = idxRecScanBuf;
-        const uint8_t* send = idxRecScanBuf + idxRecScanBufLen;
-        IDBError err;
-        while (sdata + 4 <= send) {
-            uint32_t klen = readU32(sdata, send);
-            if (!klen || klen > static_cast<size_t>(send - sdata))
-                break;
-            err = journaledDelete(this, transactionIdentifier, std::span<const uint8_t> { sdata, static_cast<size_t>(klen) });
-            if (!err.isNull())
-                break;
-            sdata += klen;
-            if (sdata + 4 > send)
-                break;
-            uint32_t vlen = readU32(sdata, send);
-            if (vlen > static_cast<size_t>(send - sdata))
-                break;
-            sdata += vlen;
-        }
-        Z_Free_Buffer(idxRecScanBuf, idxRecScanBufLen);
-        if (!err.isNull())
-            return err;
-    } else if (idxRecScanBuf) {
-        Z_Free_Buffer(idxRecScanBuf, idxRecScanBufLen);
-    }
-
     osInfo->deleteIndex(indexIdentifier);
-
     return IDBError { };
 }
 
@@ -831,23 +744,7 @@ IDBError Z_IDBStore::renameIndex(const IDBResourceIdentifier& transactionIdentif
 
     idxInfo->rename(newName);
 
-    auto keyPathBuffer = serializeIDBKeyPath(idxInfo->keyPath());
-    Vector<uint8_t> val;
-    writeU64(val, idxInfo->identifier().toRawValue());
-    writeU64(val, idxInfo->objectStoreIdentifier().toRawValue());
-    auto nameUTF8 = newName.utf8();
-    writeU32(val, nameUTF8.length());
-    val.append(std::span { reinterpret_cast<const uint8_t*>(nameUTF8.data()), nameUTF8.length() });
-    if (keyPathBuffer) {
-        auto span = keyPathBuffer->span();
-        writeU32(val, span.size());
-        val.append(span);
-    } else {
-        writeU32(val, 0);
-    }
-    val.append(static_cast<uint8_t>(idxInfo->unique() ? 1 : 0));
-    val.append(static_cast<uint8_t>(idxInfo->multiEntry() ? 1 : 0));
-
+    auto val = encodeIndexMetaValue(*idxInfo, newName);
     auto key = makeKeyWithOSAndIndex(0x04, objectStoreIdentifier.toRawValue(), indexIdentifier.toRawValue());
     if (auto err = journaledPut(this, transactionIdentifier, key.span(), val.span()); !err.isNull())
         return err;
@@ -864,88 +761,41 @@ IDBError Z_IDBStore::keyExistsInObjectStore(const IDBResourceIdentifier&, IDBObj
         return IDBError { UnknownError, "Unable to serialize key"_s };
 
     auto span = keyBuffer->span();
-    Vector<uint8_t> fullKey;
-    writeU64(fullKey, m_databaseID);
-    fullKey.append(0x03);
-    writeU64(fullKey, objectStoreIdentifier.toRawValue());
-    fullKey.append(span);
+    ZIdbCodecBuffer fullKey;
+    if (Z_IDBCodec_BuildRecordKey(m_databaseID, objectStoreIdentifier.toRawValue(), span.data(), span.size(), &fullKey.ptr, &fullKey.len) != 0)
+        return IDBError { UnknownError, "Unable to encode key"_s };
 
-    uint8_t* outPtr = nullptr;
-    size_t outLen = 0;
-    if (Z_IDBStore_Get(fullKey.span().data(), fullKey.size(), &outPtr, &outLen) == 0 && outPtr && outLen > 0) {
-        keyExists = true;
-        Z_Free_Buffer(outPtr, outLen);
-    } else {
-        keyExists = false;
-        if (outPtr)
-            Z_Free_Buffer(outPtr, outLen);
-    }
-
+    ZIdbStoreBuffer outBuf;
+    keyExists = (Z_IDBStore_Get(fullKey.ptr, fullKey.len, &outBuf.ptr, &outBuf.len) == 0 && outBuf.ptr && outBuf.len > 0);
     return IDBError { };
 }
 
 IDBError Z_IDBStore::deleteIndexEntriesForPrimaryKeyRange(const IDBResourceIdentifier& transactionIdentifier, uint64_t objectStoreIdentifier, const IDBKeyRangeData& primaryKeyRange)
 {
     auto idxOSPrefix = makeKeyWithOS(0x05, objectStoreIdentifier);
-    uint8_t* scanBuf = nullptr;
-    size_t scanBufLen = 0;
-    if (Z_IDBStore_ScanPrefix_Dynamic(idxOSPrefix.span().data(), idxOSPrefix.size(), &scanBuf, &scanBufLen) != 0) {
-        if (scanBuf)
-            Z_Free_Buffer(scanBuf, scanBufLen);
+    ZIdbStoreBuffer scanBuf;
+    if (Z_IDBStore_ScanPrefix_Dynamic(idxOSPrefix.span().data(), idxOSPrefix.size(), &scanBuf.ptr, &scanBuf.len) != 0)
         return IDBError { UnknownError, "Failed to scan index records for cleanup"_s };
-    }
-    if (!scanBuf || !scanBufLen) {
-        if (scanBuf)
-            Z_Free_Buffer(scanBuf, scanBufLen);
+    if (!scanBuf.ptr || !scanBuf.len)
         return IDBError { };
-    }
 
-    const uint8_t* sdata = scanBuf;
-    const uint8_t* send = scanBuf + scanBufLen;
-    IDBError err;
-    while (sdata + 4 <= send) {
-        uint32_t klen = readU32(sdata, send);
-        if (!klen || klen > static_cast<size_t>(send - sdata))
-            break;
-
-        const uint8_t* keyStart = sdata;
-        sdata += klen;
-
-        if (sdata + 4 > send)
-            break;
-        uint32_t vlen = readU32(sdata, send);
-        if (vlen > static_cast<size_t>(send - sdata))
-            break;
-        sdata += vlen;
-
-        // 0x05 key layout: (dbID u64, 0x05, osID u64) [idxOSPrefix] +
-        // (indexID u64, u32le indexKeyLen, indexKeyBytes, primaryKeyBytes).
-        if (klen <= idxOSPrefix.size() + 8 + 4)
-            continue;
-        const uint8_t* suffix = keyStart + idxOSPrefix.size() + 8;
-        const uint8_t* suffixEnd = keyStart + klen;
-        uint32_t indexKeyLen = readU32(suffix, suffixEnd);
-        if (!indexKeyLen || indexKeyLen > static_cast<size_t>(suffixEnd - suffix))
-            continue;
-        suffix += indexKeyLen;
-
-        size_t primaryKeyLen = static_cast<size_t>(suffixEnd - suffix);
-        if (!primaryKeyLen)
+    size_t cursor = 0;
+    Z_IDBScanEntry entry { };
+    while (Z_IDBCodec_NextScanEntry(scanBuf.ptr, scanBuf.len, &cursor, 0, &entry)) {
+        Z_IDBIndexKeyParts parts { };
+        if (!Z_IDBCodec_ParseIndexKeySuffix(entry.key_ptr, entry.key_len, idxOSPrefix.size(), 1, &parts))
             continue;
 
         IDBKeyData primaryKey;
-        if (!deserializeIDBKeyData(std::span { suffix, primaryKeyLen }, primaryKey))
+        if (!deserializeIDBKeyData(std::span { parts.primary_key_ptr, parts.primary_key_len }, primaryKey))
             continue;
 
         if (keyMatchesRange(primaryKey, primaryKeyRange)) {
-            err = journaledDelete(this, transactionIdentifier, std::span<const uint8_t> { keyStart, static_cast<size_t>(klen) });
-            if (!err.isNull())
-                break;
+            if (auto err = journaledDelete(this, transactionIdentifier, std::span<const uint8_t> { entry.key_ptr, entry.key_len }); !err.isNull())
+                return err;
         }
     }
-
-    Z_Free_Buffer(scanBuf, scanBufLen);
-    return err;
+    return IDBError { };
 }
 
 IDBError Z_IDBStore::deleteRange(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, const IDBKeyRangeData& range)
@@ -953,57 +803,24 @@ IDBError Z_IDBStore::deleteRange(const IDBResourceIdentifier& transactionIdentif
     LOG(IndexedDB, "Z_IDBStore::deleteRange");
 
     auto recPrefix = makeKeyWithOS(0x03, objectStoreIdentifier.toRawValue());
-    uint8_t* scanBuf = nullptr;
-    size_t scanBufLen = 0;
-    if (Z_IDBStore_ScanPrefix_Dynamic(recPrefix.span().data(), recPrefix.size(), &scanBuf, &scanBufLen) != 0) {
-        if (scanBuf)
-            Z_Free_Buffer(scanBuf, scanBufLen);
+    ZIdbStoreBuffer scanBuf;
+    if (Z_IDBStore_ScanPrefix_Dynamic(recPrefix.span().data(), recPrefix.size(), &scanBuf.ptr, &scanBuf.len) != 0)
         return IDBError { UnknownError, "Failed to scan object store records for deletion"_s };
-    }
-    if (!scanBuf || !scanBufLen) {
-        if (scanBuf)
-            Z_Free_Buffer(scanBuf, scanBufLen);
+    if (!scanBuf.ptr || !scanBuf.len)
         return deleteIndexEntriesForPrimaryKeyRange(transactionIdentifier, objectStoreIdentifier.toRawValue(), range);
-    }
 
-    const uint8_t* sdata = scanBuf;
-    const uint8_t* send = scanBuf + scanBufLen;
-    IDBError err;
-    while (sdata + 4 <= send) {
-        uint32_t klen = readU32(sdata, send);
-        if (!klen || klen > static_cast<size_t>(send - sdata))
-            break;
-
-        const uint8_t* keyStart = sdata;
-        sdata += klen;
-
-        if (sdata + 4 > send)
-            break;
-        uint32_t vlen = readU32(sdata, send);
-        if (vlen > static_cast<size_t>(send - sdata))
-            break;
-        sdata += vlen;
-
-        // Stored record keys are (dbID u64, 0x03, osID u64, serialized key),
-        // so the IDB key starts after the full 17-byte prefix -- the same
-        // recPrefix.size() offset scanObjectStoreRecords() uses.
+    size_t cursor = 0;
+    Z_IDBScanEntry entry { };
+    while (Z_IDBCodec_NextScanEntry(scanBuf.ptr, scanBuf.len, &cursor, 0, &entry)) {
         size_t keyDataOffset = recPrefix.size();
-        size_t keyDataLen = klen > keyDataOffset ? klen - keyDataOffset : 0;
-        if (keyDataLen > 0) {
-            IDBKeyData storedKey;
-            if (deserializeIDBKeyData(std::span { keyStart + keyDataOffset, static_cast<size_t>(keyDataLen) }, storedKey)) {
-                if (keyMatchesRange(storedKey, range)) {
-                    err = journaledDelete(this, transactionIdentifier, std::span<const uint8_t> { keyStart, static_cast<size_t>(klen) });
-                    if (!err.isNull())
-                        break;
-                }
-            }
+        if (entry.key_len <= keyDataOffset)
+            continue;
+        IDBKeyData storedKey;
+        if (deserializeIDBKeyData(std::span { entry.key_ptr + keyDataOffset, entry.key_len - keyDataOffset }, storedKey) && keyMatchesRange(storedKey, range)) {
+            if (auto err = journaledDelete(this, transactionIdentifier, std::span<const uint8_t> { entry.key_ptr, entry.key_len }); !err.isNull())
+                return err;
         }
     }
-
-    Z_Free_Buffer(scanBuf, scanBufLen);
-    if (!err.isNull())
-        return err;
 
     return deleteIndexEntriesForPrimaryKeyRange(transactionIdentifier, objectStoreIdentifier.toRawValue(), range);
 }
@@ -1017,11 +834,9 @@ IDBError Z_IDBStore::overwriteRecord(const IDBResourceIdentifier& transactionIde
         return IDBError { UnknownError, "Unable to serialize key"_s };
 
     auto keySpan = keyBuffer->span();
-    Vector<uint8_t> fullKey;
-    writeU64(fullKey, m_databaseID);
-    fullKey.append(0x03);
-    writeU64(fullKey, objectStoreInfo.identifier().toRawValue());
-    fullKey.append(keySpan);
+    ZIdbCodecBuffer fullKey;
+    if (Z_IDBCodec_BuildRecordKey(m_databaseID, objectStoreInfo.identifier().toRawValue(), keySpan.data(), keySpan.size(), &fullKey.ptr, &fullKey.len) != 0)
+        return IDBError { UnknownError, "Unable to encode key"_s };
 
     // Unique secondary indexes: another record holding the same index key
     // is a ConstraintError. Stock backing stores enforce this here and
@@ -1050,14 +865,13 @@ IDBError Z_IDBStore::overwriteRecord(const IDBResourceIdentifier& transactionIde
     if (auto err = deleteIndexEntriesForPrimaryKeyRange(transactionIdentifier, objectStoreInfo.identifier().toRawValue(), IDBKeyRangeData(keyData)); !err.isNull())
         return err;
 
-    Vector<uint8_t> val;
     const auto* dataPtr = value.data().data();
-    if (dataPtr) {
-        writeU32(val, dataPtr->size());
-        val.append(dataPtr->span());
-    } else {
-        writeU32(val, 0);
-    }
+    std::span<const uint8_t> payloadSpan;
+    if (dataPtr)
+        payloadSpan = dataPtr->span();
+    ZIdbCodecBuffer val;
+    if (Z_IDBCodec_EncodeLenPrefixed(payloadSpan.data(), payloadSpan.size(), &val.ptr, &val.len) != 0)
+        return IDBError { UnknownError, "Unable to encode record value"_s };
 
     if (auto err = journaledPut(this, transactionIdentifier, fullKey.span(), val.span()); !err.isNull())
         return err;
@@ -1071,34 +885,7 @@ IDBError Z_IDBStore::overwriteRecord(const IDBResourceIdentifier& transactionIde
         auto keys = extractIndexKeys(indexIt->value, entry.value);
 
         for (auto& ik : keys) {
-            auto idxKeyBuf = serializeIDBKeyData(ik);
-            if (!idxKeyBuf)
-                continue;
-            auto idxKeySpan = idxKeyBuf->span();
-
-            auto pkBuffer = serializeIDBKeyData(keyData);
-            if (!pkBuffer)
-                continue;
-            auto pkSpan = pkBuffer->span();
-
-            // Key layout: (dbID, 0x05, osID, indexID, u32le indexKeyLen,
-            // indexKeyBytes, primaryKeyBytes). The primary-key suffix makes
-            // equal index keys from different records distinct keys instead
-            // of overwriting each other.
-            Vector<uint8_t> idxFullKey;
-            writeU64(idxFullKey, m_databaseID);
-            idxFullKey.append(0x05);
-            writeU64(idxFullKey, objectStoreInfo.identifier().toRawValue());
-            writeU64(idxFullKey, indexID);
-            writeU32(idxFullKey, idxKeySpan.size());
-            idxFullKey.append(idxKeySpan);
-            idxFullKey.append(pkSpan);
-
-            Vector<uint8_t> idxVal;
-            writeU32(idxVal, pkSpan.size());
-            idxVal.append(pkSpan);
-
-            if (auto err = journaledPut(this, transactionIdentifier, idxFullKey.span(), idxVal.span()); !err.isNull())
+            if (auto err = putIndexRecord(this, transactionIdentifier, m_databaseID, objectStoreInfo.identifier().toRawValue(), indexID, ik, keyData); !err.isNull())
                 return err;
         }
     }
@@ -1260,23 +1047,15 @@ IDBError Z_IDBStore::generateKeyNumber(const IDBResourceIdentifier& transactionI
 
     auto genKey = makeKeyWithOS(0x07, objectStoreIdentifier.toRawValue());
 
-    uint8_t* outPtr = nullptr;
-    size_t outLen = 0;
-    if (Z_IDBStore_Get(genKey.span().data(), genKey.size(), &outPtr, &outLen) == 0 && outPtr && outLen >= 8) {
-        const uint8_t* data = outPtr;
-        const uint8_t* end = outPtr + outLen;
-        uint64_t currentValue = readU64(data, end);
-        if (currentValue + 1 > maxGeneratorValue) {
-            Z_Free_Buffer(outPtr, outLen);
-            return IDBError { ConstraintError, "Cannot generate new key value over 2^53 for object store operation"_s };
-        }
-        keyNumber = currentValue + 1;
-        Z_Free_Buffer(outPtr, outLen);
-    } else {
-        if (outPtr)
-            Z_Free_Buffer(outPtr, outLen);
-        keyNumber = 1;
+    ZIdbStoreBuffer outBuf;
+    uint64_t currentValue = 0;
+    if (Z_IDBStore_Get(genKey.span().data(), genKey.size(), &outBuf.ptr, &outBuf.len) == 0 && outBuf.ptr && outBuf.len >= 8) {
+        size_t cur = 0;
+        currentValue = Z_IDBCodec_ReadU64LE(outBuf.ptr, outBuf.len, &cur);
     }
+
+    if (Z_IDBCodec_NextGeneratorValue(currentValue, &keyNumber) != 0)
+        return IDBError { ConstraintError, "Cannot generate new key value over 2^53 for object store operation"_s };
 
     auto newVal = packU64(keyNumber);
     return journaledPut(this, transactionIdentifier, genKey.span(), newVal.span());
@@ -1300,22 +1079,17 @@ IDBError Z_IDBStore::maybeUpdateKeyGeneratorNumber(const IDBResourceIdentifier& 
 
     auto genKey = makeKeyWithOS(0x07, objectStoreIdentifier.toRawValue());
 
-    uint8_t* outPtr = nullptr;
-    size_t outLen = 0;
+    ZIdbStoreBuffer outBuf;
     uint64_t currentValue = 0;
-    if (Z_IDBStore_Get(genKey.span().data(), genKey.size(), &outPtr, &outLen) == 0 && outPtr && outLen >= 8) {
-        const uint8_t* data = outPtr;
-        const uint8_t* end = outPtr + outLen;
-        currentValue = readU64(data, end);
-        Z_Free_Buffer(outPtr, outLen);
-    } else if (outPtr) {
-        Z_Free_Buffer(outPtr, outLen);
+    if (Z_IDBStore_Get(genKey.span().data(), genKey.size(), &outBuf.ptr, &outBuf.len) == 0 && outBuf.ptr && outBuf.len >= 8) {
+        size_t cur = 0;
+        currentValue = Z_IDBCodec_ReadU64LE(outBuf.ptr, outBuf.len, &cur);
     }
 
-    if (newKeyNumber <= currentValue)
+    uint64_t newVal = 0;
+    if (!Z_IDBCodec_MaybeUpdateGeneratorValue(currentValue, newKeyNumber, &newVal))
         return IDBError { };
 
-    uint64_t newVal = std::min(static_cast<uint64_t>(newKeyNumber), maxGeneratorValue);
     auto val = packU64(newVal);
     return journaledPut(this, transactionIdentifier, genKey.span(), val.span());
 }
@@ -1340,25 +1114,16 @@ IDBError Z_IDBStore::getObjectStoreValue(uint64_t objectStoreIdentifier, const I
         return IDBError { UnknownError };
 
     auto pkSpan = pkBuffer->span();
-    Vector<uint8_t> recFullKey;
-    writeU64(recFullKey, m_databaseID);
-    recFullKey.append(0x03);
-    writeU64(recFullKey, objectStoreIdentifier);
-    recFullKey.append(pkSpan);
+    ZIdbCodecBuffer recFullKey;
+    if (Z_IDBCodec_BuildRecordKey(m_databaseID, objectStoreIdentifier, pkSpan.data(), pkSpan.size(), &recFullKey.ptr, &recFullKey.len) != 0)
+        return IDBError { UnknownError };
 
-    uint8_t* recOutPtr = nullptr;
-    size_t recOutLen = 0;
-    IDBError error;
-    if (Z_IDBStore_Get(recFullKey.span().data(), recFullKey.size(), &recOutPtr, &recOutLen) == 0 && recOutPtr && recOutLen > 0) {
-        const uint8_t* rdata = recOutPtr;
-        const uint8_t* rend = recOutPtr + recOutLen;
-        uint32_t recDataSize = readU32(rdata, rend);
-        if (recDataSize && rdata + recDataSize <= rend) {
-            outBuffer = ThreadSafeDataBuffer::copyData(std::span { rdata, static_cast<size_t>(recDataSize) });
-        }
-        Z_Free_Buffer(recOutPtr, recOutLen);
-    } else if (recOutPtr) {
-        Z_Free_Buffer(recOutPtr, recOutLen);
+    ZIdbStoreBuffer recOut;
+    if (Z_IDBStore_Get(recFullKey.ptr, recFullKey.len, &recOut.ptr, &recOut.len) == 0 && recOut.ptr && recOut.len > 0) {
+        const uint8_t* payloadPtr = nullptr;
+        size_t payloadLen = 0;
+        if (Z_IDBCodec_DecodeLenPrefixed(recOut.ptr, recOut.len, &payloadPtr, &payloadLen) && payloadPtr && payloadLen)
+            outBuffer = ThreadSafeDataBuffer::copyData(std::span { payloadPtr, payloadLen });
     }
 
     return IDBError { };
@@ -1375,130 +1140,66 @@ static void buildCursorRecords(Vector<std::tuple<IDBKeyData, IDBKeyData, ThreadS
 
 IDBError Z_IDBStore::scanObjectStoreRecords(uint64_t objectStoreIdentifier, const IDBKeyRangeData& range, Vector<std::tuple<IDBKeyData, IDBKeyData, ThreadSafeDataBuffer>>& outRecords)
 {
-    uint8_t* scanBuf = nullptr;
-    size_t scanBufLen = 0;
+    ZIdbStoreBuffer scanBuf;
     auto recPrefix = makeKeyWithOS(0x03, objectStoreIdentifier);
-    if (Z_IDBStore_ScanPrefix_Dynamic(recPrefix.span().data(), recPrefix.size(), &scanBuf, &scanBufLen) != 0)
+    if (Z_IDBStore_ScanPrefix_Dynamic(recPrefix.span().data(), recPrefix.size(), &scanBuf.ptr, &scanBuf.len) != 0)
+        return IDBError { };
+    if (!scanBuf.ptr || !scanBuf.len)
         return IDBError { };
 
-    if (!scanBuf || !scanBufLen)
-        return IDBError { };
-
-    const uint8_t* sdata = scanBuf;
-    const uint8_t* send = scanBuf + scanBufLen;
-
-    while (sdata + 4 <= send) {
-        uint32_t klen = readU32(sdata, send);
-        if (!klen || sdata + klen > send)
-            break;
-
-        const uint8_t* storedFullKey = sdata;
-        size_t storedFullKeyLen = klen;
-        sdata += klen;
-
-        if (sdata + 4 > send)
-            break;
-        uint32_t vlen = readU32(sdata, send);
-        if (vlen > static_cast<size_t>(send - sdata))
-            break;
-        const uint8_t* vdata = sdata;
-        sdata += vlen;
-
+    size_t cursor = 0;
+    Z_IDBScanEntry entry { };
+    while (Z_IDBCodec_NextScanEntry(scanBuf.ptr, scanBuf.len, &cursor, 0, &entry)) {
         size_t keyDataOffset = recPrefix.size();
-        size_t keyDataLen = storedFullKeyLen > keyDataOffset ? storedFullKeyLen - keyDataOffset : 0;
-        if (!keyDataLen)
+        if (entry.key_len <= keyDataOffset)
             continue;
 
         IDBKeyData storedKey;
-        if (!deserializeIDBKeyData(std::span { storedFullKey + keyDataOffset, static_cast<size_t>(keyDataLen) }, storedKey))
+        if (!deserializeIDBKeyData(std::span { entry.key_ptr + keyDataOffset, entry.key_len - keyDataOffset }, storedKey))
             continue;
-
         if (!keyMatchesRange(storedKey, range))
             continue;
 
-        const uint8_t* valEnd = vdata + vlen;
-        const uint8_t* valData = vdata;
-        uint32_t dataSize = readU32(valData, valEnd);
+        const uint8_t* payloadPtr = nullptr;
+        size_t payloadLen = 0;
         ThreadSafeDataBuffer valueBuffer;
-        if (dataSize && valData + dataSize <= valEnd) {
-            valueBuffer = ThreadSafeDataBuffer::copyData(std::span { valData, static_cast<size_t>(dataSize) });
-        }
+        if (Z_IDBCodec_DecodeLenPrefixed(entry.val_ptr, entry.val_len, &payloadPtr, &payloadLen) && payloadPtr && payloadLen)
+            valueBuffer = ThreadSafeDataBuffer::copyData(std::span { payloadPtr, payloadLen });
 
         outRecords.append({ IDBKeyData(storedKey), IDBKeyData(storedKey), valueBuffer });
     }
 
     std::sort(outRecords.begin(), outRecords.end(), [](const auto& a, const auto& b) { return std::get<0>(a) < std::get<0>(b); });
-
-    Z_Free_Buffer(scanBuf, scanBufLen);
     return IDBError { };
 }
 
 IDBError Z_IDBStore::scanIndexRecords(uint64_t objectStoreIdentifier, uint64_t indexIdentifier, const IDBKeyRangeData& range, Vector<std::tuple<IDBKeyData, IDBKeyData, ThreadSafeDataBuffer>>& outRecords)
 {
-    uint8_t* scanBuf = nullptr;
-    size_t scanBufLen = 0;
+    ZIdbStoreBuffer scanBuf;
     auto idxRecPrefix = makeKeyWithOSAndIndex(0x05, objectStoreIdentifier, indexIdentifier);
-    if (Z_IDBStore_ScanPrefix_Dynamic(idxRecPrefix.span().data(), idxRecPrefix.size(), &scanBuf, &scanBufLen) != 0) {
-        if (scanBuf)
-            Z_Free_Buffer(scanBuf, scanBufLen);
+    if (Z_IDBStore_ScanPrefix_Dynamic(idxRecPrefix.span().data(), idxRecPrefix.size(), &scanBuf.ptr, &scanBuf.len) != 0)
         return IDBError { UnknownError, "Failed to scan index records"_s };
-    }
-
-    if (!scanBuf || !scanBufLen) {
-        if (scanBuf)
-            Z_Free_Buffer(scanBuf, scanBufLen);
+    if (!scanBuf.ptr || !scanBuf.len)
         return IDBError { };
-    }
 
-    const uint8_t* sdata = scanBuf;
-    const uint8_t* send = scanBuf + scanBufLen;
-
-    while (sdata + 4 <= send) {
-        uint32_t klen = readU32(sdata, send);
-        if (!klen || klen > static_cast<size_t>(send - sdata))
-            break;
-
-        const uint8_t* storedFullKey = sdata;
-        size_t storedFullKeyLen = klen;
-        sdata += klen;
-
-        if (sdata + 4 > send)
-            break;
-        uint32_t vlen = readU32(sdata, send);
-        if (vlen > static_cast<size_t>(send - sdata))
-            break;
-        sdata += vlen;
-
-        // Key suffix after the prefix: u32le indexKeyLen, indexKeyBytes,
-        // then primaryKeyBytes (the remainder of the key). The value still
-        // carries a legacy copy of the primary key and is ignored.
-        size_t keyDataOffset = idxRecPrefix.size();
-        if (storedFullKeyLen <= keyDataOffset + 4)
-            continue;
-        const uint8_t* suffix = storedFullKey + keyDataOffset;
-        const uint8_t* suffixEnd = storedFullKey + storedFullKeyLen;
-        uint32_t indexKeyLen = readU32(suffix, suffixEnd);
-        if (!indexKeyLen || indexKeyLen > static_cast<size_t>(suffixEnd - suffix))
+    size_t cursor = 0;
+    Z_IDBScanEntry entry { };
+    while (Z_IDBCodec_NextScanEntry(scanBuf.ptr, scanBuf.len, &cursor, 0, &entry)) {
+        Z_IDBIndexKeyParts parts { };
+        if (!Z_IDBCodec_ParseIndexKeySuffix(entry.key_ptr, entry.key_len, idxRecPrefix.size(), 0, &parts))
             continue;
 
         IDBKeyData indexKey;
-        if (!deserializeIDBKeyData(std::span { suffix, static_cast<size_t>(indexKeyLen) }, indexKey))
+        if (!deserializeIDBKeyData(std::span { parts.index_key_ptr, parts.index_key_len }, indexKey))
             continue;
-        suffix += indexKeyLen;
-
-        size_t primaryKeyLen = static_cast<size_t>(suffixEnd - suffix);
-        if (!primaryKeyLen)
-            continue;
-
         if (!keyMatchesRange(indexKey, range))
             continue;
 
         IDBKeyData primaryKey;
-        if (!deserializeIDBKeyData(std::span { suffix, primaryKeyLen }, primaryKey))
+        if (!deserializeIDBKeyData(std::span { parts.primary_key_ptr, parts.primary_key_len }, primaryKey))
             continue;
 
-        ThreadSafeDataBuffer valueBuffer;
-        outRecords.append({ WTF::move(indexKey), WTF::move(primaryKey), valueBuffer });
+        outRecords.append({ WTF::move(indexKey), WTF::move(primaryKey), ThreadSafeDataBuffer() });
     }
 
     std::sort(outRecords.begin(), outRecords.end(), [](const auto& a, const auto& b) {
@@ -1506,8 +1207,6 @@ IDBError Z_IDBStore::scanIndexRecords(uint64_t objectStoreIdentifier, uint64_t i
             return std::get<0>(a) < std::get<0>(b);
         return std::get<1>(a) < std::get<1>(b);
     });
-
-    Z_Free_Buffer(scanBuf, scanBufLen);
     return IDBError { };
 }
 
@@ -1742,32 +1441,7 @@ IDBError Z_IDBStore::updateIndexRecordsWithIndexKey(const IDBResourceIdentifier&
     }
 
     for (auto& ik : keys) {
-        auto idxKeyBuf = serializeIDBKeyData(ik);
-        if (!idxKeyBuf)
-            continue;
-        auto idxKeySpan = idxKeyBuf->span();
-
-        auto pkBuffer = serializeIDBKeyData(key);
-        if (!pkBuffer)
-            continue;
-        auto pkSpan = pkBuffer->span();
-
-        // Same key layout as overwriteRecord: u32le indexKeyLen,
-        // indexKeyBytes, primaryKeyBytes after (dbID, 0x05, osID, indexID).
-        Vector<uint8_t> idxFullKey;
-        writeU64(idxFullKey, m_databaseID);
-        idxFullKey.append(0x05);
-        writeU64(idxFullKey, indexInfo.objectStoreIdentifier().toRawValue());
-        writeU64(idxFullKey, indexInfo.identifier().toRawValue());
-        writeU32(idxFullKey, idxKeySpan.size());
-        idxFullKey.append(idxKeySpan);
-        idxFullKey.append(pkSpan);
-
-        Vector<uint8_t> idxVal;
-        writeU32(idxVal, pkSpan.size());
-        idxVal.append(pkSpan);
-
-        if (auto err = journaledPut(this, transactionIdentifier, idxFullKey.span(), idxVal.span()); !err.isNull())
+        if (auto err = putIndexRecord(this, transactionIdentifier, m_databaseID, indexInfo.objectStoreIdentifier().toRawValue(), indexInfo.identifier().toRawValue(), ik, key); !err.isNull())
             return err;
     }
 
@@ -1804,28 +1478,16 @@ void Z_IDBStore::deleteBackingStore()
     // implementation called Z_IDBStore_Clear(), wiping the entire
     // binarystore (Cache API, settings, other IDB databases).
     auto prefix = packU64(m_databaseID);
-    uint8_t* scanPtr = nullptr;
-    size_t scanLen = 0;
-    if (Z_IDBStore_ScanPrefix_Dynamic(prefix.span().data(), prefix.size(), &scanPtr, &scanLen) == 0 && scanPtr) {
+    ZIdbStoreBuffer scanBuf;
+    if (Z_IDBStore_ScanPrefix_Dynamic(prefix.span().data(), prefix.size(), &scanBuf.ptr, &scanBuf.len) == 0 && scanBuf.ptr) {
         Vector<Vector<uint8_t>> keys;
-        const uint8_t* sdata = scanPtr;
-        const uint8_t* send = scanPtr + scanLen;
-        while (sdata + 4 <= send) {
-            uint32_t klen = readU32(sdata, send);
-            if (!klen || sdata + klen > send)
-                break;
+        size_t cursor = 0;
+        Z_IDBScanEntry entry { };
+        while (Z_IDBCodec_NextScanEntry(scanBuf.ptr, scanBuf.len, &cursor, 0, &entry)) {
             Vector<uint8_t> key;
-            key.append(std::span { sdata, static_cast<size_t>(klen) });
+            key.append(std::span { entry.key_ptr, entry.key_len });
             keys.append(WTF::move(key));
-            sdata += klen;
-            if (sdata + 4 > send)
-                break;
-            uint32_t vlen = readU32(sdata, send);
-            if (sdata + vlen > send)
-                break;
-            sdata += vlen;
         }
-        Z_Free_Buffer(scanPtr, scanLen);
         for (auto& key : keys)
             checkIdbResult("Z_IDBStore_Delete(deleteDatabase)", Z_IDBStore_Delete(key.span().data(), key.size()));
     }

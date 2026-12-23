@@ -181,6 +181,185 @@ int32_t Z_NetHelper_BuildDirListingHtml(
 
 void Z_NetHelper_FreeBuffer(uint8_t* ptr, size_t len);
 
+
+/* ============================================================================
+ * Engine IndexedDB Binary Codec (src/engine/idb_codec.rs)
+ * ============================================================================ */
+
+typedef struct Z_IDBObjectStoreMeta {
+    uint64_t os_id;
+    const uint8_t* name_ptr;
+    size_t name_len;
+    const uint8_t* key_path_ptr;
+    size_t key_path_len;
+    uint8_t auto_increment;
+} Z_IDBObjectStoreMeta;
+
+typedef struct Z_IDBIndexMeta {
+    uint64_t index_id;
+    uint64_t os_id;
+    const uint8_t* name_ptr;
+    size_t name_len;
+    const uint8_t* key_path_ptr;
+    size_t key_path_len;
+    uint8_t unique;
+    uint8_t multi_entry;
+} Z_IDBIndexMeta;
+
+typedef struct Z_IDBScanEntry {
+    const uint8_t* key_ptr;
+    size_t key_len;
+    const uint8_t* val_ptr;
+    size_t val_len;
+} Z_IDBScanEntry;
+
+typedef struct Z_IDBIndexKeyParts {
+    uint64_t index_id;
+    const uint8_t* index_key_ptr;
+    size_t index_key_len;
+    const uint8_t* primary_key_ptr;
+    size_t primary_key_len;
+} Z_IDBIndexKeyParts;
+
+void Z_IDBCodec_FreeBuffer(uint8_t* ptr, size_t len);
+uint64_t Z_IDBCodec_HashIdentifier(const uint8_t* client_origin, size_t client_len, const uint8_t* top_origin, size_t top_len, const uint8_t* db_name, size_t db_len);
+int32_t Z_IDBCodec_BuildRegistryKey(const uint8_t* top_origin, size_t top_len, const uint8_t* client_origin, size_t client_len, const uint8_t* db_name, size_t db_len, uint8_t** out_ptr, size_t* out_len);
+size_t Z_IDBCodec_BuildPrefixKey(uint64_t db_id, uint8_t key_type, uint8_t* out_buf, size_t out_cap);
+size_t Z_IDBCodec_BuildOSPrefixKey(uint64_t db_id, uint8_t key_type, uint64_t os_id, uint8_t* out_buf, size_t out_cap);
+size_t Z_IDBCodec_BuildIndexPrefixKey(uint64_t db_id, uint8_t key_type, uint64_t os_id, uint64_t index_id, uint8_t* out_buf, size_t out_cap);
+int32_t Z_IDBCodec_BuildRecordKey(uint64_t db_id, uint64_t os_id, const uint8_t* key_ptr, size_t key_len, uint8_t** out_ptr, size_t* out_len);
+int32_t Z_IDBCodec_BuildIndexRecordKey(uint64_t db_id, uint64_t os_id, uint64_t index_id, const uint8_t* index_key_ptr, size_t index_key_len, const uint8_t* primary_key_ptr, size_t primary_key_len, uint8_t** out_ptr, size_t* out_len);
+size_t Z_IDBCodec_WriteU64LE(uint64_t val, uint8_t* out_buf, size_t out_cap);
+size_t Z_IDBCodec_WriteU32LE(uint32_t val, uint8_t* out_buf, size_t out_cap);
+uint64_t Z_IDBCodec_ReadU64LE(const uint8_t* buf, size_t buf_len, size_t* cursor);
+uint32_t Z_IDBCodec_ReadU32LE(const uint8_t* buf, size_t buf_len, size_t* cursor);
+size_t Z_IDBCodec_EncodeDatabaseMeta(uint64_t version, uint64_t max_index_id, uint64_t max_os_id, uint8_t* out_buf, size_t out_cap);
+int32_t Z_IDBCodec_DecodeDatabaseMeta(const uint8_t* buf, size_t buf_len, uint64_t* out_version, uint64_t* out_max_index_id, uint64_t* out_max_os_id);
+int32_t Z_IDBCodec_EncodeObjectStoreMeta(uint64_t os_id, const uint8_t* name_ptr, size_t name_len, const uint8_t* key_path_ptr, size_t key_path_len, uint8_t auto_increment, uint8_t** out_ptr, size_t* out_len);
+int32_t Z_IDBCodec_DecodeObjectStoreMeta(const uint8_t* buf, size_t buf_len, Z_IDBObjectStoreMeta* out_meta);
+int32_t Z_IDBCodec_EncodeIndexMeta(uint64_t index_id, uint64_t os_id, const uint8_t* name_ptr, size_t name_len, const uint8_t* key_path_ptr, size_t key_path_len, uint8_t unique, uint8_t multi_entry, uint8_t** out_ptr, size_t* out_len);
+int32_t Z_IDBCodec_DecodeIndexMeta(const uint8_t* buf, size_t buf_len, Z_IDBIndexMeta* out_meta);
+int32_t Z_IDBCodec_EncodeLenPrefixed(const uint8_t* data_ptr, size_t data_len, uint8_t** out_ptr, size_t* out_len);
+int32_t Z_IDBCodec_DecodeLenPrefixed(const uint8_t* buf, size_t buf_len, const uint8_t** out_data_ptr, size_t* out_data_len);
+int32_t Z_IDBCodec_NextScanEntry(const uint8_t* buf, size_t buf_len, size_t* cursor, uint8_t require_nonzero_val, Z_IDBScanEntry* out_entry);
+int32_t Z_IDBCodec_ParseIndexKeySuffix(const uint8_t* key, size_t key_len, size_t prefix_len, uint8_t has_index_id, Z_IDBIndexKeyParts* out_parts);
+int32_t Z_IDBCodec_NextGeneratorValue(uint64_t current, uint64_t* out_next);
+int32_t Z_IDBCodec_MaybeUpdateGeneratorValue(uint64_t current, double candidate, uint64_t* out_new);
+
+/* ============================================================================
+ * Engine HTTP Auth & Sieve Request-Type Helpers (src/engine/http_auth.rs)
+ * ============================================================================ */
+
+#define Z_AUTH_SCHEME_NONE   0u
+#define Z_AUTH_SCHEME_BASIC  1u
+#define Z_AUTH_SCHEME_DIGEST 2u
+
+typedef struct ZHttpAuthChallenge {
+    uint8_t* buf_ptr;
+    size_t buf_len;
+    uint32_t scheme;
+    uint8_t has_qop;
+    uint8_t is_md5_sess;
+    size_t realm_offset;
+    size_t realm_len;
+    size_t nonce_offset;
+    size_t nonce_len;
+    size_t opaque_offset;
+    size_t opaque_len;
+    size_t algorithm_offset;
+    size_t algorithm_len;
+} ZHttpAuthChallenge;
+
+const char* Z_HttpAuth_InferSieveRequestType(
+    const char* sec_fetch_dest_ptr,
+    size_t sec_fetch_dest_len,
+    const char* accept_ptr,
+    size_t accept_len,
+    const char* path_ptr,
+    size_t path_len);
+int32_t Z_HttpAuth_Md5Hex(
+    const uint8_t* input_ptr,
+    size_t input_len,
+    uint8_t* out_buf,
+    size_t out_cap);
+bool Z_HttpAuth_SelectChallenge(
+    const char* header_ptr,
+    size_t header_len,
+    ZHttpAuthChallenge* out_challenge);
+int32_t Z_HttpAuth_BuildBasicHeader(
+    const char* user_ptr,
+    size_t user_len,
+    const char* pass_ptr,
+    size_t pass_len,
+    uint8_t** out_ptr,
+    size_t* out_len);
+int32_t Z_HttpAuth_BuildDigestHeader(
+    const char* user_ptr,
+    size_t user_len,
+    const char* pass_ptr,
+    size_t pass_len,
+    const char* method_ptr,
+    size_t method_len,
+    const char* uri_ptr,
+    size_t uri_len,
+    const char* realm_ptr,
+    size_t realm_len,
+    const char* nonce_ptr,
+    size_t nonce_len,
+    const char* opaque_ptr,
+    size_t opaque_len,
+    const char* algorithm_ptr,
+    size_t algorithm_len,
+    const char* cnonce_ptr,
+    size_t cnonce_len,
+    bool has_qop,
+    uint8_t** out_ptr,
+    size_t* out_len);
+void Z_HttpAuth_FreeBuffer(uint8_t* ptr, size_t len);
+
+/* ============================================================================
+ * Engine Page Registry & WebSocket Protocol Helpers (src/engine/page_registry.rs)
+ * ============================================================================ */
+
+void Z_PageReg_FreeBuffer(uint8_t* ptr, size_t len);
+uint16_t Z_WS_DefaultPort(bool is_secure);
+int32_t Z_WS_NormalizeHostHeader(const uint8_t* host_ptr, size_t host_len, uint16_t port, bool is_secure, uint8_t** out_ptr, size_t* out_len);
+int32_t Z_WS_NormalizeRequestPath(const uint8_t* path_ptr, size_t path_len, const uint8_t* query_ptr, size_t query_len, uint8_t** out_ptr, size_t* out_len);
+int32_t Z_WS_NormalizeSubprotocols(const uint8_t* raw_ptr, size_t raw_len, uint8_t** out_ptr, size_t* out_len);
+bool Z_WS_IsReservedHandshakeHeader(const uint8_t* name_ptr, size_t name_len);
+int32_t Z_WS_FormatExtraHeader(const uint8_t* name_ptr, size_t name_len, const uint8_t* val_ptr, size_t val_len, uint8_t** out_ptr, size_t* out_len);
+bool Z_WS_HeaderContainsToken(const uint8_t* value_ptr, size_t value_len, const uint8_t* token_ptr, size_t token_len);
+bool Z_WS_ValidateCloseCode(uint16_t code);
+bool Z_WS_ValidateUtf8(const uint8_t* ptr, size_t len);
+ptrdiff_t Z_WS_FindHeaderEnd(const uint8_t* buf_ptr, size_t buf_len);
+int32_t Z_WS_ParseStatusLine(const uint8_t* line_ptr, size_t line_len, int32_t* out_status_code, uint8_t** out_ver_ptr, size_t* out_ver_len, uint8_t** out_reason_ptr, size_t* out_reason_len);
+bool Z_WS_ValidateUpgradeResponse(int32_t status_code, const uint8_t* upgrade_ptr, size_t upgrade_len, const uint8_t* conn_ptr, size_t conn_len, int32_t accept_result);
+int32_t Z_WS_BuildClosePayload(uint16_t code, const uint8_t* reason_ptr, size_t reason_len, uint8_t** out_ptr, size_t* out_len);
+uint16_t Z_WS_MapCloseCodeOnEof(uint8_t state, uint16_t sent_close_code, bool is_error);
+uint64_t Z_PageReg_AllocDownloadId(void);
+uint64_t Z_PageReg_AllocHandleId(void);
+int32_t Z_PageReg_RegisterDownload(uint64_t download_id, uint64_t page_key);
+bool Z_PageReg_UnregisterDownload(uint64_t download_id);
+bool Z_PageReg_ContainsDownload(uint64_t download_id);
+size_t Z_PageReg_RemoveDownloadsForPage(uint64_t page_key);
+int32_t Z_PageReg_RegisterPermission(uint64_t handle_key, uint64_t page_key);
+bool Z_PageReg_TakePermission(uint64_t handle_key);
+int32_t Z_PageReg_RegisterAuth(uint64_t handle_key, uint64_t page_key);
+bool Z_PageReg_TakeAuth(uint64_t handle_key);
+double Z_PageReg_NormalizeScaleFactor(double scale);
+double Z_PageReg_NormalizeZoomLevel(double zoom);
+bool Z_PageReg_ShouldUpdateScale(double new_scale, double current_scale);
+uint32_t Z_PageReg_ComputeActivityStateMask(bool visible, bool focused);
+uint32_t Z_PageReg_DiffActivityStateMask(bool prev_visible, bool prev_focused, bool new_visible, bool new_focused);
+uint8_t Z_PageReg_MapMouseButton(uint32_t button);
+uint16_t Z_PageReg_MapMouseButtons(uint32_t button, uint32_t kind);
+int32_t Z_PageReg_MapKeyEventType(uint32_t state);
+bool Z_PageReg_IsPrintableAsciiKey(uint32_t state, uint32_t keycode);
+int32_t Z_PageReg_MapNavPolicyDecision(int32_t decision);
+int32_t Z_PageReg_MapPermissionDecision(int32_t decision);
+uint32_t Z_PageReg_AdjustFindOptions(uint32_t base_options, bool backwards);
+uint16_t Z_PageReg_ClampPort(int32_t port);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

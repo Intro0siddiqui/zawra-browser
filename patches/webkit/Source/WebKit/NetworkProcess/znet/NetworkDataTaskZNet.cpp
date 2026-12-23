@@ -18,9 +18,7 @@
 #include <WebCore/ZawraNetworkSession.h>
 #include "../../../WebCore/platform/network/zawra/ZawraUrlSanitizer.h"
 #include <pal/text/TextEncoding.h>
-#include <gcrypt.h>
 #include <wtf/HexNumber.h>
-#include <wtf/text/Base64.h>
 #include <WebCore/FormData.h>
 #include <WebCore/HTTPHeaderNames.h>
 #include <WebCore/HTTPParsers.h>
@@ -101,6 +99,79 @@ char* Zawra_Sieve_GetRedirectPayload(
     const char* http_method
 );
 void Zawra_Sieve_FreeString(char* ptr);
+
+// Safe-Rust HTTP auth & Sieve request-type helpers (src/engine/http_auth.rs).
+#define Z_AUTH_SCHEME_NONE 0u
+#define Z_AUTH_SCHEME_BASIC 1u
+#define Z_AUTH_SCHEME_DIGEST 2u
+
+struct ZHttpAuthChallenge {
+    uint8_t* buf_ptr;
+    size_t buf_len;
+    uint32_t scheme;
+    uint8_t has_qop;
+    uint8_t is_md5_sess;
+    size_t realm_offset;
+    size_t realm_len;
+    size_t nonce_offset;
+    size_t nonce_len;
+    size_t opaque_offset;
+    size_t opaque_len;
+    size_t algorithm_offset;
+    size_t algorithm_len;
+};
+
+const char* Z_HttpAuth_InferSieveRequestType(
+    const char* sec_fetch_dest_ptr,
+    size_t sec_fetch_dest_len,
+    const char* accept_ptr,
+    size_t accept_len,
+    const char* path_ptr,
+    size_t path_len
+);
+int32_t Z_HttpAuth_Md5Hex(
+    const uint8_t* input_ptr,
+    size_t input_len,
+    uint8_t* out_buf,
+    size_t out_cap
+);
+bool Z_HttpAuth_SelectChallenge(
+    const char* header_ptr,
+    size_t header_len,
+    struct ZHttpAuthChallenge* out_challenge
+);
+int32_t Z_HttpAuth_BuildBasicHeader(
+    const char* user_ptr,
+    size_t user_len,
+    const char* pass_ptr,
+    size_t pass_len,
+    uint8_t** out_ptr,
+    size_t* out_len
+);
+int32_t Z_HttpAuth_BuildDigestHeader(
+    const char* user_ptr,
+    size_t user_len,
+    const char* pass_ptr,
+    size_t pass_len,
+    const char* method_ptr,
+    size_t method_len,
+    const char* uri_ptr,
+    size_t uri_len,
+    const char* realm_ptr,
+    size_t realm_len,
+    const char* nonce_ptr,
+    size_t nonce_len,
+    const char* opaque_ptr,
+    size_t opaque_len,
+    const char* algorithm_ptr,
+    size_t algorithm_len,
+    const char* cnonce_ptr,
+    size_t cnonce_len,
+    bool has_qop,
+    uint8_t** out_ptr,
+    size_t* out_len
+);
+void Z_HttpAuth_FreeBuffer(uint8_t* ptr, size_t len);
 }
 
 namespace WebKit {
@@ -149,6 +220,24 @@ struct StreamContext : std::enable_shared_from_this<StreamContext> {
     std::atomic<bool> downloadFailed { false };
 };
 
+struct ZHttpAuthBufferGuard {
+    uint8_t* ptr { nullptr };
+    size_t len { 0 };
+    ZHttpAuthBufferGuard() = default;
+    ZHttpAuthBufferGuard(uint8_t* p, size_t l)
+        : ptr(p)
+        , len(l)
+    {
+    }
+    ZHttpAuthBufferGuard(const ZHttpAuthBufferGuard&) = delete;
+    ZHttpAuthBufferGuard& operator=(const ZHttpAuthBufferGuard&) = delete;
+    ~ZHttpAuthBufferGuard()
+    {
+        if (ptr)
+            Z_HttpAuth_FreeBuffer(ptr, len);
+    }
+};
+
 static const char* inferSieveRequestType(const ResourceRequest& request)
 {
     String secFetchDest;
@@ -159,49 +248,14 @@ static const char* inferSieveRequestType(const ResourceRequest& request)
         else if (equalLettersIgnoringASCIICase(header.key, "accept"_s))
             acceptHeader = header.value;
     }
-
-    if (!secFetchDest.isEmpty()) {
-        if (equalLettersIgnoringASCIICase(secFetchDest, "document"_s))
-            return "document";
-        if (equalLettersIgnoringASCIICase(secFetchDest, "iframe"_s) || equalLettersIgnoringASCIICase(secFetchDest, "frame"_s))
-            return "subdocument";
-        if (equalLettersIgnoringASCIICase(secFetchDest, "script"_s) || equalLettersIgnoringASCIICase(secFetchDest, "worker"_s))
-            return "script";
-        if (equalLettersIgnoringASCIICase(secFetchDest, "style"_s))
-            return "stylesheet";
-        if (equalLettersIgnoringASCIICase(secFetchDest, "image"_s))
-            return "image";
-        if (equalLettersIgnoringASCIICase(secFetchDest, "font"_s))
-            return "font";
-        if (equalLettersIgnoringASCIICase(secFetchDest, "video"_s) || equalLettersIgnoringASCIICase(secFetchDest, "audio"_s))
-            return "media";
-        if (equalLettersIgnoringASCIICase(secFetchDest, "empty"_s))
-            return "xmlhttprequest";
-    }
-
-    if (!acceptHeader.isEmpty()) {
-        if (acceptHeader.contains("text/html"_s))
-            return "document";
-        if (acceptHeader.contains("text/css"_s))
-            return "stylesheet";
-        if (acceptHeader.contains("image/"_s))
-            return "image";
-    }
-
-    StringView path = request.url().path();
-    if (path.endsWithIgnoringASCIICase(".js"_s) || path.endsWithIgnoringASCIICase(".mjs"_s))
-        return "script";
-    if (path.endsWithIgnoringASCIICase(".css"_s))
-        return "stylesheet";
-    if (path.endsWithIgnoringASCIICase(".png"_s) || path.endsWithIgnoringASCIICase(".jpg"_s)
-        || path.endsWithIgnoringASCIICase(".jpeg"_s) || path.endsWithIgnoringASCIICase(".gif"_s)
-        || path.endsWithIgnoringASCIICase(".webp"_s) || path.endsWithIgnoringASCIICase(".svg"_s))
-        return "image";
-    if (path.endsWithIgnoringASCIICase(".woff2"_s) || path.endsWithIgnoringASCIICase(".woff"_s)
-        || path.endsWithIgnoringASCIICase(".ttf"_s))
-        return "font";
-
-    return "other";
+    CString destUtf8 = secFetchDest.utf8();
+    CString acceptUtf8 = acceptHeader.utf8();
+    CString pathUtf8 = request.url().path().utf8();
+    return Z_HttpAuth_InferSieveRequestType(
+        destUtf8.data(), destUtf8.length(),
+        acceptUtf8.data(), acceptUtf8.length(),
+        pathUtf8.data(), pathUtf8.length()
+    );
 }
 
 static NetEngineHandle sharedNetEngine()
@@ -362,9 +416,16 @@ void NetworkDataTaskZNet::resume()
             strippedURL.setUser(emptyString());
             strippedURL.setPassword(emptyString());
             m_firstRequest.setURL(WTF::move(strippedURL));
-            CString credentials = makeString(user, ":"_s, password).utf8();
-            String authorization = makeString("Basic "_s, base64EncodeToString(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(credentials.data()), credentials.length())));
-            m_firstRequest.setHTTPHeaderField(HTTPHeaderName::Authorization, WTF::move(authorization));
+            CString userUtf8 = user.utf8();
+            CString passUtf8 = password.utf8();
+            uint8_t* authPtr = nullptr;
+            size_t authLen = 0;
+            if (Z_HttpAuth_BuildBasicHeader(userUtf8.data(), userUtf8.length(), passUtf8.data(), passUtf8.length(), &authPtr, &authLen) == 0 && authPtr) {
+                ZHttpAuthBufferGuard authGuard(authPtr, authLen);
+                m_firstRequest.setHTTPHeaderField(HTTPHeaderName::Authorization, String::fromUTF8(std::span<const uint8_t>(authPtr, authLen)));
+            } else {
+                WTFLogAlways("NetworkDataTaskZNet: FAILED to build preemptive Basic Authorization header for %s", m_firstRequest.url().string().utf8().data());
+            }
         }
     }
 
@@ -1171,92 +1232,9 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
 }
 
 // ---- HTTP authentication helpers (401/407 challenges) ----
-// Basic and Digest are supported (Digest via libgcrypt MD5). NTLM and
-// Negotiate challenges fall through to normal response handling.
-
-struct ParsedAuthChallenge {
-    String scheme;
-    HashMap<String, String, ASCIICaseInsensitiveHash> parameters;
-};
-
-static Vector<String> splitAuthHeaderValue(const String& value, UChar separator)
-{
-    Vector<String> result;
-    StringBuilder current;
-    bool inQuotes = false;
-    bool escaped = false;
-    for (size_t i = 0; i < value.length(); ++i) {
-        auto character = value[i];
-        if (escaped) {
-            current.append(character);
-            escaped = false;
-            continue;
-        }
-        if (character == '\\' && inQuotes) {
-            current.append(character);
-            escaped = true;
-            continue;
-        }
-        if (character == '"')
-            inQuotes = !inQuotes;
-        if (character == separator && !inQuotes) {
-            result.append(current.toString());
-            current.clear();
-            continue;
-        }
-        current.append(character);
-    }
-    result.append(current.toString());
-    return result;
-}
-
-static String unquoteAuthParameter(String value)
-{
-    value = value.trim(isASCIIWhitespace<char16_t>);
-    if (value.length() >= 2 && value[0] == '"' && value[value.length() - 1] == '"') {
-        StringBuilder builder;
-        bool escaped = false;
-        for (size_t i = 1; i + 1 < value.length(); ++i) {
-            auto character = value[i];
-            if (escaped) {
-                builder.append(character);
-                escaped = false;
-            } else if (character == '\\')
-                escaped = true;
-            else
-                builder.append(character);
-        }
-        return builder.toString();
-    }
-    return value;
-}
-
-static Vector<ParsedAuthChallenge> parseAuthChallenges(const String& headerValue)
-{
-    Vector<ParsedAuthChallenge> challenges;
-    for (auto& segment : splitAuthHeaderValue(headerValue, ',')) {
-        String trimmed = segment.trim(isASCIIWhitespace<char16_t>);
-        if (trimmed.isEmpty())
-            continue;
-        auto spacePosition = trimmed.find(' ');
-        ParsedAuthChallenge challenge;
-        challenge.scheme = spacePosition == notFound ? trimmed : trimmed.left(spacePosition);
-        if (spacePosition != notFound) {
-            String rest = trimmed.substring(spacePosition + 1);
-            for (auto& parameter : splitAuthHeaderValue(rest, ',')) {
-                auto equalsPosition = parameter.find('=');
-                if (equalsPosition == notFound)
-                    continue;
-                String name = parameter.left(equalsPosition).trim(isASCIIWhitespace<char16_t>);
-                String value = unquoteAuthParameter(parameter.substring(equalsPosition + 1));
-                if (!name.isEmpty())
-                    challenge.parameters.set(name, WTF::move(value));
-            }
-        }
-        challenges.append(WTF::move(challenge));
-    }
-    return challenges;
-}
+// Challenge parsing, RFC 1321 MD5, RFC 7617 Basic, and RFC 2617/7616 Digest
+// response generation are delegated to safe Rust (`src/engine/http_auth.rs`).
+// NTLM and Negotiate challenges fall through to normal response handling.
 
 static String authParameter(const HashMap<String, String, ASCIICaseInsensitiveHash>& parameters, ASCIILiteral name, const String& fallback = { })
 {
@@ -1264,53 +1242,11 @@ static String authParameter(const HashMap<String, String, ASCIICaseInsensitiveHa
     return it != parameters.end() ? it->value : fallback;
 }
 
-static String md5Hex(const String& input)
+static String sliceChallengeField(const uint8_t* bufPtr, size_t bufLen, size_t offset, size_t len)
 {
-    static std::once_flag once;
-    std::call_once(once, [] { gcry_check_version(nullptr); });
-
-    CString utf8 = input.utf8();
-    gcry_md_hd_t handle = nullptr;
-    if (gcry_md_open(&handle, GCRY_MD_MD5, 0))
+    if (!bufPtr || len == 0 || offset > bufLen || len > bufLen - offset)
         return { };
-    gcry_md_write(handle, utf8.data(), utf8.length());
-    const unsigned char* digest = gcry_md_read(handle, 0);
-    String result = WTF::toHexString(std::span<const uint8_t>(digest, gcry_md_get_algo_dlen(GCRY_MD_MD5)));
-    gcry_md_close(handle);
-    return result;
-}
-
-static String quoteAuthParameter(const String& value)
-{
-    StringBuilder builder;
-    builder.append('"');
-    for (size_t i = 0; i < value.length(); ++i) {
-        auto character = value[i];
-        if (character == '"' || character == '\\')
-            builder.append('\\');
-        builder.append(character);
-    }
-    builder.append('"');
-    return builder.toString();
-}
-
-static bool digestParametersSupported(const HashMap<String, String, ASCIICaseInsensitiveHash>& parameters)
-{
-    if (authParameter(parameters, "nonce"_s).isEmpty())
-        return false;
-    String algorithm = authParameter(parameters, "algorithm"_s, "MD5"_s);
-    if (!equalLettersIgnoringASCIICase(algorithm, "md5"_s) && !equalLettersIgnoringASCIICase(algorithm, "md5-sess"_s))
-        return false;
-    String qop = authParameter(parameters, "qop"_s);
-    if (!qop.isEmpty()) {
-        bool hasAuth = false;
-        for (auto& token : qop.split(','))
-            if (equalLettersIgnoringASCIICase(token.trim(isASCIIWhitespace<char16_t>), "auth"_s))
-                hasAuth = true;
-        if (!hasAuth)
-            return false;
-    }
-    return true;
+    return String::fromUTF8(std::span<const uint8_t>(bufPtr + offset, len));
 }
 
 bool NetworkDataTaskZNet::handleAuthenticationChallenge(std::shared_ptr<StreamContext> context, const ResourceResponse& response, bool isProxy)
@@ -1319,30 +1255,30 @@ bool NetworkDataTaskZNet::handleAuthenticationChallenge(std::shared_ptr<StreamCo
     if (authHeader.isEmpty())
         return false;
 
-    auto challenges = parseAuthChallenges(authHeader);
-
-    // Prefer Basic, then Digest; other schemes (NTLM, Negotiate, Bearer)
-    // fall through to normal response handling.
-    const ParsedAuthChallenge* selected = nullptr;
-    for (auto& challenge : challenges) {
-        if (equalLettersIgnoringASCIICase(challenge.scheme, "basic"_s)) {
-            selected = &challenge;
-            break;
-        }
-    }
-    if (!selected) {
-        for (auto& challenge : challenges) {
-            if (equalLettersIgnoringASCIICase(challenge.scheme, "digest"_s) && digestParametersSupported(challenge.parameters)) {
-                selected = &challenge;
-                break;
-            }
-        }
-    }
-    if (!selected)
+    CString authHeaderUtf8 = authHeader.utf8();
+    ZHttpAuthChallenge selected { };
+    if (!Z_HttpAuth_SelectChallenge(authHeaderUtf8.data(), authHeaderUtf8.length(), &selected))
         return false;
+    ZHttpAuthBufferGuard challengeGuard(selected.buf_ptr, selected.buf_len);
 
-    ParsedAuthChallenge challenge = *selected;
-    bool isDigest = equalLettersIgnoringASCIICase(challenge.scheme, "digest"_s);
+    bool isDigest = selected.scheme == Z_AUTH_SCHEME_DIGEST;
+    String scheme = isDigest ? "Digest"_s : "Basic"_s;
+    String realm = sliceChallengeField(selected.buf_ptr, selected.buf_len, selected.realm_offset, selected.realm_len);
+    String nonce = sliceChallengeField(selected.buf_ptr, selected.buf_len, selected.nonce_offset, selected.nonce_len);
+    String opaque = sliceChallengeField(selected.buf_ptr, selected.buf_len, selected.opaque_offset, selected.opaque_len);
+    String algorithm = sliceChallengeField(selected.buf_ptr, selected.buf_len, selected.algorithm_offset, selected.algorithm_len);
+
+    HashMap<String, String, ASCIICaseInsensitiveHash> challengeParameters;
+    if (!realm.isEmpty())
+        challengeParameters.set("realm"_s, realm);
+    if (!nonce.isEmpty())
+        challengeParameters.set("nonce"_s, nonce);
+    if (!opaque.isEmpty())
+        challengeParameters.set("opaque"_s, opaque);
+    if (!algorithm.isEmpty())
+        challengeParameters.set("algorithm"_s, algorithm);
+    if (selected.has_qop)
+        challengeParameters.set("qop"_s, "auth"_s);
 
     auto url = response.url();
     auto port = url.port().value_or(defaultPortForProtocol(url.protocol()).value_or(0));
@@ -1352,7 +1288,7 @@ bool NetworkDataTaskZNet::handleAuthenticationChallenge(std::shared_ptr<StreamCo
     else
         serverType = url.protocolIs("https"_s) ? ProtectionSpace::ServerType::HTTPS : ProtectionSpace::ServerType::HTTP;
     ProtectionSpace protectionSpace(url.host().toString(), static_cast<int>(port), serverType,
-        authParameter(challenge.parameters, "realm"_s), isDigest ? ProtectionSpace::AuthenticationScheme::HTTPDigest : ProtectionSpace::AuthenticationScheme::HTTPBasic);
+        realm, isDigest ? ProtectionSpace::AuthenticationScheme::HTTPDigest : ProtectionSpace::AuthenticationScheme::HTTPBasic);
 
     context->authStatusCode = response.httpStatusCode();
     context->authReasonPhrase = response.httpStatusText();
@@ -1360,7 +1296,7 @@ bool NetworkDataTaskZNet::handleAuthenticationChallenge(std::shared_ptr<StreamCo
     auto* session = networkSession();
     auto* storageSession = session ? session->networkStorageSession() : nullptr;
 
-    auto proceedToClientChallenge = [this, context, protectionSpace, responseCopy = ResourceResponse(response), error = ResourceError::transportError(response.url(), response.httpStatusCode(), response.httpStatusText()), challenge, isProxy](Credential&& proposedCredential) mutable {
+    auto proceedToClientChallenge = [this, context, protectionSpace, responseCopy = ResourceResponse(response), error = ResourceError::transportError(response.url(), response.httpStatusCode(), response.httpStatusText()), scheme, challengeParameters, isProxy](Credential&& proposedCredential) mutable {
         auto finishUnableToAuthenticate = [context]() {
             context->authRejected.store(true);
             context->policyAction.store(WebCore::PolicyAction::Ignore);
@@ -1379,7 +1315,7 @@ bool NetworkDataTaskZNet::handleAuthenticationChallenge(std::shared_ptr<StreamCo
 
         AuthenticationChallenge authenticationChallenge(protectionSpace, proposedCredential, static_cast<unsigned>(m_authAttemptCount), responseCopy, error);
         client->didReceiveChallenge(WTF::move(authenticationChallenge), NegotiatedLegacyTLS::No,
-            [this, context, protectionSpace, responseCopy, challenge, isProxy](AuthenticationChallengeDisposition disposition, const Credential& credential) mutable {
+            [this, context, protectionSpace, responseCopy, scheme, challengeParameters, isProxy](AuthenticationChallengeDisposition disposition, const Credential& credential) mutable {
                 if (disposition == AuthenticationChallengeDisposition::UseCredential && !credential.isEmpty()) {
                     if (m_storedCredentialsPolicy == StoredCredentialsPolicy::Use) {
                         if (auto* currentSession = networkSession()) {
@@ -1391,7 +1327,7 @@ bool NetworkDataTaskZNet::handleAuthenticationChallenge(std::shared_ptr<StreamCo
                             }
                         }
                     }
-                    applyCredentialAndRetry(context, credential, challenge.scheme, challenge.parameters, isProxy);
+                    applyCredentialAndRetry(context, credential, scheme, challengeParameters, isProxy);
                     return;
                 }
 
@@ -1422,7 +1358,7 @@ bool NetworkDataTaskZNet::handleAuthenticationChallenge(std::shared_ptr<StreamCo
             Credential storedCredential = storageSession->credentialStorage().get(m_partition, protectionSpace);
             if (!storedCredential.isEmpty() && storedCredential != m_initialCredential) {
                 storageSession->credentialStorage().set(m_partition, storedCredential, protectionSpace, response.url());
-                applyCredentialAndRetry(context, storedCredential, challenge.scheme, challenge.parameters, isProxy);
+                applyCredentialAndRetry(context, storedCredential, scheme, challengeParameters, isProxy);
                 return true;
             }
         }
@@ -1449,17 +1385,23 @@ void NetworkDataTaskZNet::applyCredentialAndRetry(std::shared_ptr<StreamContext>
         context->policySemaphore.signal();
     };
 
-    String authorization;
+    CString userUtf8 = credential.user().utf8();
+    CString passUtf8 = credential.password().utf8();
+    uint8_t* authPtr = nullptr;
+    size_t authLen = 0;
+
     if (equalLettersIgnoringASCIICase(scheme, "basic"_s)) {
-        CString credentials = makeString(credential.user(), ":"_s, credential.password()).utf8();
-        authorization = makeString("Basic "_s, base64EncodeToString(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(credentials.data()), credentials.length())));
+        if (Z_HttpAuth_BuildBasicHeader(userUtf8.data(), userUtf8.length(), passUtf8.data(), passUtf8.length(), &authPtr, &authLen) != 0 || !authPtr) {
+            WTFLogAlways("NetworkDataTaskZNet: FAILED to build Basic Authorization header for %s", firstRequest().url().string().utf8().data());
+            finishRejected();
+            return;
+        }
     } else if (equalLettersIgnoringASCIICase(scheme, "digest"_s)) {
         String realm = authParameter(challengeParameters, "realm"_s);
         String nonce = authParameter(challengeParameters, "nonce"_s);
         String opaque = authParameter(challengeParameters, "opaque"_s);
         String algorithm = authParameter(challengeParameters, "algorithm"_s, "MD5"_s);
-        String qopParameter = authParameter(challengeParameters, "qop"_s);
-        bool hasQop = !qopParameter.isEmpty();
+        bool hasQop = !authParameter(challengeParameters, "qop"_s).isEmpty();
         bool isSessionAlgorithm = equalLettersIgnoringASCIICase(algorithm, "md5-sess"_s);
 
         if (nonce.isEmpty()) {
@@ -1483,28 +1425,39 @@ void NetworkDataTaskZNet::applyCredentialAndRetry(std::shared_ptr<StreamContext>
         String uri = url.path().isEmpty() ? "/"_s : url.path().toString();
         if (url.hasQuery())
             uri = makeString(uri, '?', url.query());
+        String method = firstRequest().httpMethod().isEmpty() ? "GET"_s : firstRequest().httpMethod();
 
-        String ha1 = md5Hex(makeString(credential.user(), ":"_s, realm, ":"_s, credential.password()));
-        if (isSessionAlgorithm)
-            ha1 = md5Hex(makeString(ha1, ":"_s, nonce, ":"_s, cnonce));
-        String ha2 = md5Hex(makeString(firstRequest().httpMethod().isEmpty() ? "GET"_s : firstRequest().httpMethod(), ":"_s, uri));
-        String responseDigest = hasQop
-            ? md5Hex(makeString(ha1, ":"_s, nonce, ":00000001:"_s, cnonce, ":auth:"_s, ha2))
-            : md5Hex(makeString(ha1, ":"_s, nonce, ":"_s, ha2));
+        CString methodUtf8 = method.utf8();
+        CString uriUtf8 = uri.utf8();
+        CString realmUtf8 = realm.utf8();
+        CString nonceUtf8 = nonce.utf8();
+        CString opaqueUtf8 = opaque.utf8();
+        CString algorithmUtf8 = algorithm.utf8();
+        CString cnonceUtf8 = cnonce.utf8();
 
-        StringBuilder builder;
-        builder.append("Digest username="_s, quoteAuthParameter(credential.user()), ", realm="_s, quoteAuthParameter(realm), ", nonce="_s, quoteAuthParameter(nonce), ", uri="_s, quoteAuthParameter(uri), ", response="_s, quoteAuthParameter(responseDigest));
-        if (!opaque.isEmpty())
-            builder.append(", opaque="_s, quoteAuthParameter(opaque));
-        if (!equalLettersIgnoringASCIICase(algorithm, "md5"_s))
-            builder.append(", algorithm="_s, algorithm);
-        if (hasQop)
-            builder.append(", qop=auth, nc=00000001, cnonce="_s, quoteAuthParameter(cnonce));
-        authorization = builder.toString();
+        if (Z_HttpAuth_BuildDigestHeader(
+                userUtf8.data(), userUtf8.length(),
+                passUtf8.data(), passUtf8.length(),
+                methodUtf8.data(), methodUtf8.length(),
+                uriUtf8.data(), uriUtf8.length(),
+                realmUtf8.data(), realmUtf8.length(),
+                nonceUtf8.data(), nonceUtf8.length(),
+                opaqueUtf8.data(), opaqueUtf8.length(),
+                algorithmUtf8.data(), algorithmUtf8.length(),
+                cnonceUtf8.data(), cnonceUtf8.length(),
+                hasQop,
+                &authPtr, &authLen) != 0 || !authPtr) {
+            WTFLogAlways("NetworkDataTaskZNet: FAILED to build Digest Authorization header for %s (algorithm=%s)", firstRequest().url().string().utf8().data(), algorithmUtf8.data());
+            finishRejected();
+            return;
+        }
     } else {
         finishRejected();
         return;
     }
+
+    ZHttpAuthBufferGuard authGuard(authPtr, authLen);
+    String authorization = String::fromUTF8(std::span<const uint8_t>(authPtr, authLen));
 
     context->authRetryRequest = firstRequest();
     String headerName = isProxy ? "Proxy-Authorization"_s : "Authorization"_s;

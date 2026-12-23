@@ -5,15 +5,29 @@
 #include "IPCUtilities.h"
 #include "ProcessExecutablePath.h"
 #include "ProcessProviderLibWPE.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <glib.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <wtf/FileSystem.h>
 #include <wtf/RunLoop.h>
+#include <wtf/SafeStrerror.h>
 #include <wtf/ThreadSafeWeakPtr.h>
 #include <wtf/UniStdExtras.h>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/glib/Sandbox.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/WTFString.h>
+
+#if OS(LINUX)
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#ifndef __NR_pidfd_open
+#define __NR_pidfd_open 434
+#endif
+#endif
 
 #if !USE(SYSTEM_MALLOC) && OS(LINUX)
 #include <bmalloc/valgrind.h>
@@ -59,21 +73,6 @@ static bool isSandboxEnabled(const ProcessLauncher::LaunchOptions& launchOptions
     }
     return launchOptions.extraInitializationData.get<HashTranslatorASCIILiteral>("enable-sandbox"_s) == "true"_s;
 }
-
-#include <errno.h>
-#include <fcntl.h>
-#include <sys/socket.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#include <wtf/SafeStrerror.h>
-
-#if OS(LINUX)
-#include <sys/prctl.h>
-#include <sys/syscall.h>
-#ifndef __NR_pidfd_open
-#define __NR_pidfd_open 434
-#endif
-#endif
 
 static void setHajrEnv(const char* name, const char* value, const char* processTypeName)
 {
@@ -271,7 +270,7 @@ void ProcessLauncher::launchProcess()
         fprintf(stderr, "[HAJR-CONN] didFinishLaunching: processType=%s pid=%d ring1=%" PRIu64 " ring2=%" PRIu64 " sig1=%d sig2=%d serverSocket=%d fdTransferSendFd=%d\n",
             processTypeName, (int)m_processID, ringPair.ring1_id, ringPair.ring2_id,
             ringPair.signal1_fd, ringPair.signal2_fd, serverSocket, fdTransferSendFd);
-        didFinishLaunchingProcess(m_processID, WTF::move(identifier));
+        didFinishLaunchingProcess(m_processID, std::move(identifier));
     });
     fprintf(stderr, "[CRASH-V2] launchProcess: dispatch complete, returning\n");
 }

@@ -29,6 +29,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <unistd.h>
 
 extern "C" int hajr_seal_process(unsigned int);
 
@@ -291,7 +292,7 @@ void WebProcess::platformInitializeWebProcess(WebProcessCreationParameters& para
 
     if (int rc = hajr_seal_process(0); rc != 0) { // HAJR_WEB_PROCESS
         fprintf(stderr, "[HAJR] FATAL: hajr_seal_process(WEB) failed (rc=%d), aborting\n", rc);
-        std::_exit(1);
+        _exit(1);
     }
 }
 

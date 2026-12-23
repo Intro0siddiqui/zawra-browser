@@ -179,7 +179,7 @@ void NetworkProcess::platformInitializeNetworkProcess(const NetworkProcessCreati
 
     if (int rc = hajr_seal_process(1); rc != 0) { // HAJR_NETWORK_PROCESS
         fprintf(stderr, "[HAJR] FATAL: hajr_seal_process(NETWORK) failed (rc=%d), aborting\n", rc);
-        std::_exit(1);
+        _exit(1);
     }
 }
 

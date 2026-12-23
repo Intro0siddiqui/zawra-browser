@@ -2389,11 +2389,9 @@ pub fn resize(width: u32, height: u32) void {
             f(top, @intCast(@min(safe_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(safe_h, @as(u32, std.math.maxInt(c_int)))));
         }
     }
-    if (is_headless_mode) {
-        if (tv.wpe_view) |v| {
-            if (syms.wpe_view_resized) |resized_view| {
-                resized_view(v, @intCast(@min(safe_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(safe_h, @as(u32, std.math.maxInt(c_int)))));
-            }
+    if (tv.wpe_view) |v| {
+        if (syms.wpe_view_resized) |resized_view| {
+            resized_view(v, @intCast(@min(safe_w, @as(u32, std.math.maxInt(c_int)))), @intCast(@min(safe_h, @as(u32, std.math.maxInt(c_int)))));
         }
     }
     tv.last_w = safe_w;

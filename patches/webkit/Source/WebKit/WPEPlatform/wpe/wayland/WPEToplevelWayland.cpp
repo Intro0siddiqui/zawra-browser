@@ -651,7 +651,7 @@ static WPEScreen* wpeToplevelWaylandGetScreen(WPEToplevel* toplevel)
 static gboolean wpeToplevelWaylandResize(WPEToplevel* toplevel, int width, int height)
 {
     auto* priv = WPE_TOPLEVEL_WAYLAND(toplevel)->priv;
-    if (!priv->xdgToplevel)
+    if (!priv->xdgToplevel && !priv->wlSubsurface)
         return FALSE;
 
     wpeToplevelWaylandResized(toplevel, width, height);

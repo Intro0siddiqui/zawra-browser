@@ -151,3 +151,7 @@ The startup sequence across `WebProcessMainWPE`, `NetworkProcessMainSoup`, `GPUP
 *   **PID Namespace Trace Isolation**:
     *   Auxiliary processes run in dedicated Linux user/PID namespaces where `getpid() == 1`.
     *   Never name trace files using raw PIDs alone (e.g. `/tmp/zawra.<pid>.json`). Always qualify trace files with the process kind (`ui`, `net`, `web`, `gpu`) or host PID to prevent child processes from clobbering each other's traces.
+
+### 14. Explicit Code & Fail-Loudly Policy
+*   **Always write explicit code:** Never silently swallow errors, ignore FFI/syscall/API return values (e.g., `gboolean`, `i32`, `nsresult`, `errno`), or fall back to hidden no-ops.
+*   **Log actionable context on failure:** When a symbol is missing, a call returns `FALSE`/non-zero, or an invariant cannot be satisfied, log a clear error/warning with the function name, arguments/dimensions, and return code (or return an explicit error).

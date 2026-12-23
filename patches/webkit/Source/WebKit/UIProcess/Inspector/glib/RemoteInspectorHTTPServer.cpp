@@ -24,7 +24,6 @@
  */
 
 #include "config.h"
-#include "config.h"
 
 #if ENABLE(REMOTE_INSPECTOR)
 
@@ -110,10 +109,14 @@ static bool writeAll(GOutputStream* stream, std::span<const uint8_t> data)
     while (totalWritten < data.size()) {
         GUniqueOutPtr<GError> error;
         gsize written = 0;
-        if (!g_output_stream_write_all(stream, data.data() + totalWritten, data.size() - totalWritten, &written, nullptr, &error.outPtr()))
+        if (!g_output_stream_write_all(stream, data.data() + totalWritten, data.size() - totalWritten, &written, nullptr, &error.outPtr())) {
+            g_warning("Remote inspector write_all failed at offset %zu/%zu: %s", totalWritten, data.size(), error ? error->message : "unknown error");
             return false;
-        if (!written)
+        }
+        if (!written) {
+            g_warning("Remote inspector write_all wrote 0 bytes at offset %zu/%zu", totalWritten, data.size());
             return false;
+        }
         totalWritten += written;
     }
     return true;
@@ -142,8 +145,10 @@ void RemoteInspectorHTTPServer::writeWebSocketFrame(WebSocketConnection& connect
     (void)payloadOffset;
 
     std::lock_guard<std::mutex> lock(connection.writeMutex);
-    if (!connection.closed && connection.outputStream)
-        writeAll(connection.outputStream.get(), frame.span());
+    if (!connection.closed && connection.outputStream) {
+        if (!writeAll(connection.outputStream.get(), frame.span()))
+            g_warning("Remote inspector failed to write WebSocket frame (opcode=0x%x, payloadBytes=%zu)", opcode, payload.size());
+    }
 }
 
 bool RemoteInspectorHTTPServer::start(GRefPtr<GSocketAddress>&& socketAddress, unsigned inspectorPort)
@@ -224,7 +229,7 @@ unsigned RemoteInspectorHTTPServer::handleRequest(const String& path, WebCore::H
         return 200;
     }
 
-    g_warning("Failed to load inspector resource %s: %s", resourcePath.get(), error->message);
+    g_warning("Failed to load inspector resource %s: %s", resourcePath.get(), error ? error->message : "unknown error");
 
     return 404;
 }
@@ -262,8 +267,11 @@ void RemoteInspectorHTTPServer::connectionMainLoop(GRefPtr<GSocketConnection>&& 
         }
         GUniqueOutPtr<GError> error;
         gssize bytesRead = g_input_stream_read(inputStream.get(), chunk.data(), chunk.size(), nullptr, &error.outPtr());
-        if (bytesRead <= 0)
+        if (bytesRead <= 0) {
+            if (bytesRead < 0)
+                g_warning("Remote inspector header read failed: %s", error ? error->message : "unknown error");
             return;
+        }
         if (g_get_monotonic_time() > headerDeadline)
             return;
         buffer.append(std::span<const uint8_t>(chunk.data(), static_cast<size_t>(bytesRead)));
@@ -317,10 +325,13 @@ void RemoteInspectorHTTPServer::connectionMainLoop(GRefPtr<GSocketConnection>&& 
             builder.append(field.key, ": "_s, field.value, "\r\n"_s);
         builder.append(makeString("Content-Length: "_s, String::number(body.size()), "\r\nConnection: close\r\n\r\n"_s));
         CString headerUtf8 = builder.toString().utf8();
-        writeAll(outputStream.get(), std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(headerUtf8.data()), headerUtf8.length()));
-        if (!body.empty())
-            writeAll(outputStream.get(), body);
-        g_output_stream_flush(outputStream.get(), nullptr, nullptr);
+        if (!writeAll(outputStream.get(), std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(headerUtf8.data()), headerUtf8.length())))
+            g_warning("Remote inspector failed to write HTTP %u response headers", statusCode);
+        else if (!body.empty() && !writeAll(outputStream.get(), body))
+            g_warning("Remote inspector failed to write HTTP %u response body (%zu bytes)", statusCode, body.size());
+        GUniqueOutPtr<GError> flushError;
+        if (!g_output_stream_flush(outputStream.get(), nullptr, &flushError.outPtr()))
+            g_warning("Remote inspector failed to flush HTTP %u response: %s", statusCode, flushError ? flushError->message : "unknown error");
     };
 
     // WebSocket upgrade for the inspector socket endpoint.
@@ -354,7 +365,11 @@ void RemoteInspectorHTTPServer::connectionMainLoop(GRefPtr<GSocketConnection>&& 
         CString responseUtf8 = responseBuilder.toString().utf8();
         if (!writeAll(outputStream.get(), std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(responseUtf8.data()), responseUtf8.length())))
             return;
-        g_output_stream_flush(outputStream.get(), nullptr, nullptr);
+        GUniqueOutPtr<GError> flushError;
+        if (!g_output_stream_flush(outputStream.get(), nullptr, &flushError.outPtr())) {
+            g_warning("Remote inspector failed to flush WebSocket handshake: %s", flushError ? flushError->message : "unknown error");
+            return;
+        }
 
         auto wsConnection = std::make_shared<WebSocketConnection>();
         wsConnection->socketConnection = connectionRef;
@@ -379,8 +394,11 @@ void RemoteInspectorHTTPServer::connectionMainLoop(GRefPtr<GSocketConnection>&& 
         while (shouldLoop) {
             GUniqueOutPtr<GError> error;
             gssize bytesRead = g_input_stream_read(inputStream.get(), readChunk.data(), readChunk.size(), nullptr, &error.outPtr());
-            if (bytesRead <= 0)
+            if (bytesRead <= 0) {
+                if (bytesRead < 0)
+                    g_warning("Remote inspector WebSocket read failed: %s", error ? error->message : "unknown error");
                 break;
+            }
             wsConnection->readBuffer.append(std::span<const uint8_t>(readChunk.data(), static_cast<size_t>(bytesRead)));
 
             while (shouldLoop) {
@@ -472,7 +490,11 @@ void RemoteInspectorHTTPServer::connectionMainLoop(GRefPtr<GSocketConnection>&& 
             std::lock_guard<std::mutex> lock(wsConnection->writeMutex);
             wsConnection->closed = true;
         }
-        g_socket_shutdown(g_socket_connection_get_socket(connection), TRUE, TRUE, nullptr);
+        if (GSocket* wsSocket = g_socket_connection_get_socket(connection)) {
+            GUniqueOutPtr<GError> shutdownError;
+            if (!g_socket_shutdown(wsSocket, TRUE, TRUE, &shutdownError.outPtr()))
+                g_warning("Remote inspector WebSocket shutdown failed: %s", shutdownError ? shutdownError->message : "unknown error");
+        }
 
         RunLoop::mainSingleton().dispatch([this, wsConnection = std::shared_ptr<WebSocketConnection>(wsConnection)]() mutable {
             didCloseWebSocket(wsConnection);
@@ -561,8 +583,13 @@ void RemoteInspectorHTTPServer::targetDidClose(uint64_t connectionID, uint64_t t
         std::lock_guard<std::mutex> lock(connection->writeMutex);
         connection->closed = true;
     }
-    if (connection->socketConnection)
-        g_socket_shutdown(g_socket_connection_get_socket(connection->socketConnection.get()), TRUE, TRUE, nullptr);
+    if (connection->socketConnection) {
+        if (GSocket* wsSocket = g_socket_connection_get_socket(connection->socketConnection.get())) {
+            GUniqueOutPtr<GError> shutdownError;
+            if (!g_socket_shutdown(wsSocket, TRUE, TRUE, &shutdownError.outPtr()))
+                g_warning("Remote inspector targetDidClose shutdown failed (connectionID=%" PRIu64 ", targetID=%" PRIu64 "): %s", connectionID, targetID, shutdownError ? shutdownError->message : "unknown error");
+        }
+    }
 }
 
 void RemoteInspectorHTTPServer::didCloseWebSocket(const std::shared_ptr<WebSocketConnection>& connection)

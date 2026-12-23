@@ -29,6 +29,8 @@
 
 #include "AuxiliaryProcessMain.h"
 #include "WebProcess.h"
+#include <cstdint>
+#include <cstdio>
 #include <glib.h>
 #include <skia/core/SkGraphics.h>
 
@@ -97,7 +99,8 @@ int WebProcessMain(int argc, char** argv)
 {
     hajr_trace_set_process_kind(2);
     // Resolve profile directory via ZAWRA_PROFILE_DIR / ZAWRA_PROFILE / $HOME/.zawra/profile (fallback /tmp/zawra-profile)
-    Z_Init_Subsystems(nullptr);
+    if (int rc = Z_Init_Subsystems(nullptr); rc != 0)
+        fprintf(stderr, "[ZAWRA] ERROR: Z_Init_Subsystems(WEB) failed (rc=%d)\n", rc);
     return AuxiliaryProcessMain<WebProcessMainWPE>(argc, argv);
 }
 

@@ -24,7 +24,6 @@
  */
 
 #pragma once
-#pragma once
 
 #if ENABLE(REMOTE_INSPECTOR)
 

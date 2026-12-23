@@ -2,6 +2,7 @@
 #include "ZawraCacheBridge.h"
 #include "../../../WebCore/platform/network/zawra/ZawraUrlSanitizer.h"
 
+#include <cstdio>
 #include <wtf/SHA1.h>
 #include <wtf/WallTime.h>
 #include <wtf/Vector.h>
@@ -45,7 +46,9 @@ void ZawraCacheBridge::storeRecord(const SHA1::Digest& keyHash, WallTime timesta
     if (bodySize)
         buf.append(std::span { bodyData, bodySize });
 
-    Z_CacheStore_Store(keyHash.data(), keyHash.size(), buf.span().data(), buf.size());
+    int32_t rc = Z_CacheStore_Store(keyHash.data(), keyHash.size(), buf.span().data(), buf.size());
+    if (rc != 0)
+        fprintf(stderr, "[ZAWRA-CACHE] Z_CacheStore_Store failed (rc=%d, size=%zu)\n", rc, buf.size());
 }
 
 bool ZawraCacheBridge::retrieveRecord(const SHA1::Digest& keyHash, WallTime& timestamp, Vector<uint8_t>& header, Vector<uint8_t>& body)
@@ -106,12 +109,16 @@ bool ZawraCacheBridge::retrieveRecord(const SHA1::Digest& keyHash, WallTime& tim
 
 void ZawraCacheBridge::removeRecord(const SHA1::Digest& keyHash)
 {
-    Z_CacheStore_Delete(keyHash.data(), keyHash.size());
+    int32_t rc = Z_CacheStore_Delete(keyHash.data(), keyHash.size());
+    if (rc != 0)
+        fprintf(stderr, "[ZAWRA-CACHE] Z_CacheStore_Delete failed (rc=%d)\n", rc);
 }
 
 void ZawraCacheBridge::clearAll()
 {
-    Z_CacheStore_Clear();
+    int32_t rc = Z_CacheStore_Clear();
+    if (rc != 0)
+        fprintf(stderr, "[ZAWRA-CACHE] Z_CacheStore_Clear failed (rc=%d)\n", rc);
 }
 
 }

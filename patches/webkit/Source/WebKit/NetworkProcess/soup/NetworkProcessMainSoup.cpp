@@ -69,9 +69,11 @@ int NetworkProcessMain(int argc, char** argv)
     hajr_trace_set_process_kind(3);
     fprintf(stderr, "[NETCONN-MAIN] NetworkProcessMain ENTER argc=%d pid=%u tid=%llu\n", argc, zrt_process_pid(), (unsigned long long)zrt_process_tid());
     // Resolve profile directory via ZAWRA_PROFILE_DIR / ZAWRA_PROFILE / $HOME/.zawra/profile (fallback /tmp/zawra-profile)
-    Z_Init_Subsystems(nullptr);
+    if (int rc = Z_Init_Subsystems(nullptr); rc != 0)
+        fprintf(stderr, "[ZAWRA] ERROR: Z_Init_Subsystems(NETWORK) failed (rc=%d)\n", rc);
     fprintf(stderr, "[NETCONN-MAIN] NetworkProcessMain Zawra_Init_Subsystems done pid=%u tid=%llu\n", zrt_process_pid(), (unsigned long long)zrt_process_tid());
-    Z_Register_Protocols();
+    if (int rc = Z_Register_Protocols(); rc != 0)
+        fprintf(stderr, "[ZAWRA] ERROR: Z_Register_Protocols(NETWORK) failed (rc=%d)\n", rc);
     fprintf(stderr, "[NETCONN-MAIN] NetworkProcessMain Zawra_Register_Protocols done pid=%u tid=%llu\n", zrt_process_pid(), (unsigned long long)zrt_process_tid());
     int result = AuxiliaryProcessMain<NetworkProcessMainSoup>(argc, argv);
     fprintf(stderr, "[NETCONN-MAIN] NetworkProcessMain AuxiliaryProcessMain returned result=%d pid=%u tid=%llu\n", result, zrt_process_pid(), (unsigned long long)zrt_process_tid());

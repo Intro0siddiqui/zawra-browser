@@ -28,7 +28,7 @@
 #include "NetworkProcess.h"
 
 #include <cstdio>
-#include <unistd.h>
+#include <cstdlib>
 
 extern "C" int hajr_seal_process(unsigned int);
 extern "C" void hajr_seal_process_debug(unsigned int);
@@ -107,6 +107,10 @@ HashSet<String> NetworkProcess::hostNamesWithHSTSCache(PAL::SessionID sessionID)
 {
     HashSet<String> hostNames;
     const auto* session = static_cast<NetworkSessionZawra*>(networkSession(sessionID));
+    if (!session) {
+        fprintf(stderr, "[ZAWRA] WARN: NetworkProcess::hostNamesWithHSTSCache called with unknown sessionID=%" PRIu64 "\n", sessionID.toUInt64());
+        return hostNames;
+    }
     session->zNetworkSession().getHostNamesWithHSTSCache(hostNames);
     return hostNames;
 }
@@ -114,12 +118,20 @@ HashSet<String> NetworkProcess::hostNamesWithHSTSCache(PAL::SessionID sessionID)
 void NetworkProcess::deleteHSTSCacheForHostNames(PAL::SessionID sessionID, const Vector<String>& hostNames)
 {
     const auto* session = static_cast<NetworkSessionZawra*>(networkSession(sessionID));
+    if (!session) {
+        fprintf(stderr, "[ZAWRA] WARN: NetworkProcess::deleteHSTSCacheForHostNames called with unknown sessionID=%" PRIu64 "\n", sessionID.toUInt64());
+        return;
+    }
     session->zNetworkSession().deleteHSTSCacheForHostNames(hostNames);
 }
 
 void NetworkProcess::clearHSTSCache(PAL::SessionID sessionID, WallTime modifiedSince)
 {
     const auto* session = static_cast<NetworkSessionZawra*>(networkSession(sessionID));
+    if (!session) {
+        fprintf(stderr, "[ZAWRA] WARN: NetworkProcess::clearHSTSCache called with unknown sessionID=%" PRIu64 "\n", sessionID.toUInt64());
+        return;
+    }
     session->zNetworkSession().clearHSTSCache(modifiedSince);
 }
 
@@ -167,7 +179,7 @@ void NetworkProcess::platformInitializeNetworkProcess(const NetworkProcessCreati
 
     if (int rc = hajr_seal_process(1); rc != 0) { // HAJR_NETWORK_PROCESS
         fprintf(stderr, "[HAJR] FATAL: hajr_seal_process(NETWORK) failed (rc=%d), aborting\n", rc);
-        _exit(1);
+        std::_exit(1);
     }
 }
 

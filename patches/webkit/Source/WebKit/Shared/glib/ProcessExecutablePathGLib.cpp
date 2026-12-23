@@ -39,6 +39,7 @@ static String findWebKitProcess(const ASCIILiteral processName)
         String processPath = FileSystem::pathByAppendingComponent(FileSystem::stringFromFileSystemRepresentation(execDirectory), processName);
         if (FileSystem::fileExists(processPath))
             return processPath;
+        g_warning("WEBKIT_EXEC_PATH is set to '%s', but auxiliary process '%s' was not found there", execDirectory, processName.characters());
     }
 
     CString currentExec = FileSystem::currentExecutablePath();
@@ -49,7 +50,10 @@ static String findWebKitProcess(const ASCIILiteral processName)
             return processPath;
     }
 
-    return FileSystem::pathByAppendingComponent(FileSystem::stringFromFileSystemRepresentation(PKGLIBEXECDIR), processName);
+    String fallbackPath = FileSystem::pathByAppendingComponent(FileSystem::stringFromFileSystemRepresentation(PKGLIBEXECDIR), processName);
+    if (!FileSystem::fileExists(fallbackPath))
+        g_warning("Auxiliary process '%s' not found in WEBKIT_EXEC_PATH, executable directory, or PKGLIBEXECDIR ('%s')", processName.characters(), PKGLIBEXECDIR);
+    return fallbackPath;
 }
 
 String executablePathOfWebProcess()

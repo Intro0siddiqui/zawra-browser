@@ -66,7 +66,15 @@ bool ZawraGraphicsBridge::initializeFromHostFD(int fd, uint32_t width, uint32_t 
     }
 
     if (m_surfaceHandle) {
-        ZG_BindWpeDMABuf(m_surfaceHandle, fd, width, height);
+#if OS(LINUX)
+        if (!ZG_BindWpeDMABuf(m_surfaceHandle, fd, width, height)) {
+            ZLOG("FATAL: ZG_BindWpeDMABuf failed in initializeFromHostFD (fd=%d, size=%ux%u)", fd, width, height);
+            return false;
+        }
+#else
+        ZLOG("FATAL: ZG_BindWpeDMABuf is only supported on Linux (fd=%d, size=%ux%u)", fd, width, height);
+        return false;
+#endif
     }
     return true;
 }
@@ -81,10 +89,20 @@ bool ZawraGraphicsBridge::initialize(void* windowHandle, int width, int height)
             bool initOk = ZG_Initialize();
             if (!initOk) return false;
             void* handle = ZG_CreateSurface(windowHandle, width, height);
-            if (handle) {
-                m_surfaceHandle = handle;
-                ZG_BindWpeDMABuf(m_surfaceHandle, m_hostFD, width, height);
+            if (!handle) {
+                ZLOG("FATAL: ZG_CreateSurface failed in initialize(hostFD=%d, size=%dx%d)", m_hostFD, width, height);
+                return false;
             }
+            m_surfaceHandle = handle;
+#if OS(LINUX)
+            if (!ZG_BindWpeDMABuf(m_surfaceHandle, m_hostFD, width, height)) {
+                ZLOG("FATAL: ZG_BindWpeDMABuf failed in initialize(hostFD=%d, size=%dx%d)", m_hostFD, width, height);
+                return false;
+            }
+#else
+            ZLOG("FATAL: ZG_BindWpeDMABuf is only supported on Linux (hostFD=%d, size=%dx%d)", m_hostFD, width, height);
+            return false;
+#endif
         }
         return true;
     }
@@ -188,7 +206,8 @@ void ZawraGraphicsBridge::renderLayer(void* state)
 {
     void* targetState = state ? state : m_compositorState;
     if (m_surfaceHandle && targetState) {
-        ZG_CompositorRenderLayer(targetState);
+        if (!ZG_CompositorRenderLayer(targetState))
+            ZLOG("ERROR: ZG_CompositorRenderLayer failed (state=%p)", targetState);
     }
 }
 

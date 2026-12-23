@@ -1,13 +1,21 @@
 #include "config.h"
 #include "ZawraStorageBridge.h"
 #include "ZawraUrlSanitizer.h"
+#include <cstdio>
 #include <cstring>
 #include <span>
+#include <utility>
 // ZSB = ZawraStorageBridge
 #include <wtf/text/CString.h>
 #include <wtf/DateMath.h>
 #include <wtf/WallTime.h>
 #include <wtf/ASCIICType.h>
+
+static void checkZsbResult(const char* op, int32_t rc)
+{
+    if (rc != 0)
+        fprintf(stderr, "[ZAWRA-STORAGE] %s failed with rc=%d\n", op, rc);
+}
 
 extern "C" {
     // Length-based: keys/values may contain embedded NUL (U+0000).
@@ -95,13 +103,13 @@ void ZSB::storeCookie(const URL& url, const String& cookieStr)
         }
     }
 
-    Z_Cookie_Put(hi, lo,
+    checkZsbResult("Z_Cookie_Put", Z_Cookie_Put(hi, lo,
         name.utf8().data(),
         value.utf8().data(),
         cookiePath.utf8().data(),
         cookieDomain.utf8().data(),
         expiry,
-        flags);
+        flags));
 }
 
 String ZSB::getCookies(const URL& url)
@@ -126,21 +134,21 @@ void ZSB::recordHistory(const URL& url, const String& title)
     hashString(safeUrl, hi, lo);
     
     uint64_t ts = static_cast<uint64_t>(WallTime::now().secondsSinceEpoch().value());
-    Z_History_Put(hi, lo, safeUrl.utf8().data(), title.utf8().data(), ts);
+    checkZsbResult("Z_History_Put", Z_History_Put(hi, lo, safeUrl.utf8().data(), title.utf8().data(), ts));
 }
 
 void ZSB::addBookmark(const URL& url, const String& title, const String& folder)
 {
     uint64_t hi, lo;
     hashString(url.string(), hi, lo);
-    Z_Bookmark_Put(hi, lo, url.string().utf8().data(), title.utf8().data(), folder.utf8().data());
+    checkZsbResult("Z_Bookmark_Put", Z_Bookmark_Put(hi, lo, url.string().utf8().data(), title.utf8().data(), folder.utf8().data()));
 }
 
 void ZSB::removeBookmark(const URL& url)
 {
     uint64_t hi, lo;
     hashString(url.string(), hi, lo);
-    Z_Bookmark_Delete(hi, lo);
+    checkZsbResult("Z_Bookmark_Delete", Z_Bookmark_Delete(hi, lo));
 }
 
 String ZSB::getBookmarks()
@@ -155,7 +163,7 @@ void ZSB::deleteCookiesForDomain(const String& domain)
 {
     uint64_t hi, lo;
     hashString(domain, hi, lo);
-    Z_Cookie_DeleteForDomain(hi, lo);
+    checkZsbResult("Z_Cookie_DeleteForDomain", Z_Cookie_DeleteForDomain(hi, lo));
 }
 
 
@@ -163,19 +171,19 @@ void ZSB::deleteCookie(const URL& url, const String& name)
 {
     uint64_t hi, lo;
     hashString(url.host().toString(), hi, lo);
-    Z_Cookie_Delete(hi, lo, name.utf8().data());
+    checkZsbResult("Z_Cookie_Delete", Z_Cookie_Delete(hi, lo, name.utf8().data()));
 }
 
 void ZSB::deleteAllCookies()
 {
-    Z_Cookie_DeleteAll();
+    checkZsbResult("Z_Cookie_DeleteAll", Z_Cookie_DeleteAll());
 }
 
 void ZSB::incrementHistoryVisit(const URL& url)
 {
     uint64_t hi, lo;
     hashString(url.string(), hi, lo);
-    Z_History_Increment(hi, lo, 1);
+    checkZsbResult("Z_History_Increment", Z_History_Increment(hi, lo, 1));
 }
 
 void ZSB::storeDataWithTTL(uint64_t originHashHi, uint64_t originHashLo, const String& key, const String& value, uint64_t ttl)
@@ -183,7 +191,7 @@ void ZSB::storeDataWithTTL(uint64_t originHashHi, uint64_t originHashLo, const S
     (void)ttl;
     auto keyUtf8 = key.utf8();
     auto valueUtf8 = value.utf8();
-    Z_LocalStorage_Put(originHashHi, originHashLo, keyUtf8.data(), keyUtf8.length(), valueUtf8.data(), valueUtf8.length());
+    checkZsbResult("Z_LocalStorage_Put", Z_LocalStorage_Put(originHashHi, originHashLo, keyUtf8.data(), keyUtf8.length(), valueUtf8.data(), valueUtf8.length()));
 }
 
 String ZSB::getData(uint64_t originHashHi, uint64_t originHashLo, const String& key)
@@ -243,7 +251,7 @@ HashMap<String, String> ZSB::getAllData(uint64_t originHashHi, uint64_t originHa
             String value = String::fromUTF8(std::span { data, static_cast<size_t>(*vlen) });
             data += *vlen;
             remaining -= *vlen;
-            items.add(WTF::move(key), WTF::move(value));
+            items.add(std::move(key), std::move(value));
         }
     }
     if (buf)
@@ -254,17 +262,17 @@ HashMap<String, String> ZSB::getAllData(uint64_t originHashHi, uint64_t originHa
 void ZSB::removeData(uint64_t originHashHi, uint64_t originHashLo, const String& key)
 {
     auto keyUtf8 = key.utf8();
-    Z_LocalStorage_Delete(originHashHi, originHashLo, keyUtf8.data(), keyUtf8.length());
+    checkZsbResult("Z_LocalStorage_Delete", Z_LocalStorage_Delete(originHashHi, originHashLo, keyUtf8.data(), keyUtf8.length()));
 }
 
 void ZSB::clearData(uint64_t originHashHi, uint64_t originHashLo)
 {
-    Z_LocalStorage_Clear(originHashHi, originHashLo);
+    checkZsbResult("Z_LocalStorage_Clear", Z_LocalStorage_Clear(originHashHi, originHashLo));
 }
 
 void ZSB::flushStorage()
 {
-    Z_Storage_Flush();
+    checkZsbResult("Z_Storage_Flush", Z_Storage_Flush());
 }
 
 } // namespace WebCore

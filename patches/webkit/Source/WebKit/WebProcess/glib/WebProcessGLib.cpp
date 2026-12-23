@@ -28,7 +28,7 @@
 #include "WebProcess.h"
 
 #include <cstdio>
-#include <unistd.h>
+#include <cstdlib>
 
 extern "C" int hajr_seal_process(unsigned int);
 
@@ -291,7 +291,7 @@ void WebProcess::platformInitializeWebProcess(WebProcessCreationParameters& para
 
     if (int rc = hajr_seal_process(0); rc != 0) { // HAJR_WEB_PROCESS
         fprintf(stderr, "[HAJR] FATAL: hajr_seal_process(WEB) failed (rc=%d), aborting\n", rc);
-        _exit(1);
+        std::_exit(1);
     }
 }
 

@@ -16,11 +16,18 @@
 #include "Logging.h"
 #include "ThreadSafeDataBuffer.h"
 #include <algorithm>
+#include <cstdio>
 #include <tuple>
 #include <wtf/Lock.h>
 #include <wtf/text/StringBuilder.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/StdLibExtras.h>
+
+static void checkIdbResult(const char* op, int32_t rc)
+{
+    if (rc != 0)
+        fprintf(stderr, "[ZAWRA-IDB] %s failed with rc=%d\n", op, rc);
+}
 
 extern "C" {
     int32_t Z_IDBStore_Put(const uint8_t* key, size_t key_len, const uint8_t* value, size_t value_len);
@@ -315,7 +322,7 @@ IDBError Z_IDBStore::getOrEstablishDatabaseInfo(IDBDatabaseInfo& info)
         writeU64(val, 0ULL);
         writeU64(val, 0ULL);
         writeU64(val, 0ULL);
-        Z_IDBStore_Put(metaKey.span().data(), metaKey.size(), val.span().data(), val.size());
+        checkIdbResult("Z_IDBStore_Put(meta-init)", Z_IDBStore_Put(metaKey.span().data(), metaKey.size(), val.span().data(), val.size()));
     }
 
     auto osPrefix = makeKey(0x02);
@@ -436,11 +443,11 @@ void Z_IDBStore::persistDatabaseMeta()
     writeU64(val, m_databaseInfo->version());
     writeU64(val, m_maxIndexID);
     writeU64(val, m_maxObjectStoreID);
-    Z_IDBStore_Put(metaKey.span().data(), metaKey.size(), val.span().data(), val.size());
+    checkIdbResult("Z_IDBStore_Put(meta-save)", Z_IDBStore_Put(metaKey.span().data(), metaKey.size(), val.span().data(), val.size()));
 
     auto registryKey = idbRegistryKey(m_identifier);
     auto versionVal = packU64(m_databaseInfo->version());
-    Z_IDBStore_Put(registryKey.span().data(), registryKey.size(), versionVal.span().data(), versionVal.size());
+    checkIdbResult("Z_IDBStore_Put(registry)", Z_IDBStore_Put(registryKey.span().data(), registryKey.size(), versionVal.span().data(), versionVal.size()));
 }
 
 IDBError Z_IDBStore::beginTransaction(const IDBTransactionInfo& info)
@@ -465,14 +472,14 @@ IDBError Z_IDBStore::abortTransaction(const IDBResourceIdentifier& transactionId
     for (size_t i = journal.size(); i > 0; --i) {
         auto& entry = journal[i - 1];
         if (entry.priorValue)
-            Z_IDBStore_Put(entry.key.span().data(), entry.key.size(), entry.priorValue->span().data(), entry.priorValue->size());
+            checkIdbResult("Z_IDBStore_Put(abort-restore)", Z_IDBStore_Put(entry.key.span().data(), entry.key.size(), entry.priorValue->span().data(), entry.priorValue->size()));
         else
-            Z_IDBStore_Delete(entry.key.span().data(), entry.key.size());
+            checkIdbResult("Z_IDBStore_Delete(abort-restore)", Z_IDBStore_Delete(entry.key.span().data(), entry.key.size()));
     }
     m_pendingVersionChange.remove(transactionIdentifier);
     m_writeTransactions.remove(transactionIdentifier);
     if (hadJournal) {
-        Z_Storage_Flush();
+        checkIdbResult("Z_Storage_Flush", Z_Storage_Flush());
         if (m_databaseInfo) {
             // The in-memory database info is not journaled (object stores /
             // indexes added or removed above still exist there). Rebuild it
@@ -506,7 +513,7 @@ IDBError Z_IDBStore::commitTransaction(const IDBResourceIdentifier& transactionI
         // Durability: the NetworkProcess never flushes on exit (the
         // UIProcess flush truncates the shared WAL), so write SSTs now,
         // while this process is alive, before acknowledging the commit.
-        Z_Storage_Flush();
+        checkIdbResult("Z_Storage_Flush", Z_Storage_Flush());
     }
     return IDBError { };
 }
@@ -1820,11 +1827,11 @@ void Z_IDBStore::deleteBackingStore()
         }
         Z_Free_Buffer(scanPtr, scanLen);
         for (auto& key : keys)
-            Z_IDBStore_Delete(key.span().data(), key.size());
+            checkIdbResult("Z_IDBStore_Delete(deleteDatabase)", Z_IDBStore_Delete(key.span().data(), key.size()));
     }
     auto registryKey = idbRegistryKey(m_identifier);
-    Z_IDBStore_Delete(registryKey.span().data(), registryKey.size());
-    Z_Storage_Flush();
+    checkIdbResult("Z_IDBStore_Delete(registry)", Z_IDBStore_Delete(registryKey.span().data(), registryKey.size()));
+    checkIdbResult("Z_Storage_Flush(deleteDatabase)", Z_Storage_Flush());
     removeStoreJournals(this);
     m_pendingVersionChange.clear();
     m_writeTransactions.clear();

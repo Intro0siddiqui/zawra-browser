@@ -26,8 +26,9 @@
 #include "config.h"
 #include "GPUProcessMain.h"
 
+#include <cstdint>
 #include <cstdio>
-#include <unistd.h>
+#include <cstdlib>
 
 #if ENABLE(GPU_PROCESS) && (PLATFORM(GTK) || PLATFORM(WPE))
 #include "AuxiliaryProcessMain.h"
@@ -57,10 +58,11 @@ int GPUProcessMain(int argc, char** argv)
     hajr_trace_set_process_kind(4);
     if (int rc = hajr_seal_process(HAJR_GPU_PROCESS); rc != 0) {
         fprintf(stderr, "[HAJR] FATAL: hajr_seal_process(GPU) failed (rc=%d), aborting\n", rc);
-        _exit(1);
+        std::_exit(1);
     }
     // Resolve profile directory via ZAWRA_PROFILE_DIR / ZAWRA_PROFILE / $HOME/.zawra/profile (fallback /tmp/zawra-profile)
-    Z_Init_Subsystems(nullptr);
+    if (int rc = Z_Init_Subsystems(nullptr); rc != 0)
+        fprintf(stderr, "[ZAWRA] ERROR: Z_Init_Subsystems(GPU) failed (rc=%d)\n", rc);
 #if ENABLE(GPU_PROCESS) && (PLATFORM(GTK) || PLATFORM(WPE))
     return AuxiliaryProcessMain<GPUProcessMainGLib>(argc, argv);
 #else

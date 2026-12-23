@@ -41,7 +41,7 @@
 #include <WebCore/ThreadableWebSocketChannel.h>
 #include <WebCore/ZawraNetworkSession.h>
 #include <cstdio>
-#include <glib.h>
+#include <random>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/Base64.h>
 #include <wtf/text/MakeString.h>
@@ -163,12 +163,11 @@ void WebSocketTask::sendHandshakeRequest()
 
     // 16-byte random nonce, base64-encoded.
     unsigned char randomBytes[16];
-    GRand* random = g_rand_new();
+    std::random_device rd;
     for (size_t i = 0; i < sizeof(randomBytes); i += 4) {
-        guint32 chunk = g_rand_int(random);
+        uint32_t chunk = rd();
         memcpy(randomBytes + i, &chunk, std::min<size_t>(4, sizeof(randomBytes) - i));
     }
-    g_rand_free(random);
     m_websocketKey = base64EncodeToString(std::span<const uint8_t>(randomBytes, sizeof(randomBytes)));
 
     // Notify the channel about the handshake request, with the WebSocket
@@ -522,7 +521,8 @@ bool WebSocketTask::processOneFrame()
 void WebSocketTask::sendFrame(uint8_t opcode, std::span<const uint8_t> payload)
 {
     uint8_t maskKey[4];
-    guint32 randomValue = g_random_int();
+    std::random_device rd;
+    uint32_t randomValue = rd();
     memcpy(maskKey, &randomValue, sizeof(maskKey));
 
     Vector<uint8_t> frame(payload.size() + 14);

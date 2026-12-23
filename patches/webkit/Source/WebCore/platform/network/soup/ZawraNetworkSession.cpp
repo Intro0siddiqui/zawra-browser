@@ -34,14 +34,14 @@
 #include "CertificateInfo.h"
 #include "Logging.h"
 #include "ResourceError.h"
-#include <glib/gstdio.h>
+#include <filesystem>
+#include <cstdio>
 #include <pal/crypto/CryptoDigest.h>
 #include <wtf/FileSystem.h>
 #include <wtf/HashSet.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/glib/GSpanExtras.h>
-#include <wtf/glib/GUniquePtr.h>
 #include <wtf/text/Base64.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/StringBuilder.h>
@@ -114,8 +114,8 @@ void ZawraNetworkSession::setHSTSPersistentStorage(const String& directory)
 static String hstsStorageFilePath(const String& directory)
 {
     CString storagePath = FileSystem::fileSystemRepresentation(directory);
-    GUniquePtr<char> filename(g_build_filename(storagePath.data(), "hsts-storage.txt", nullptr));
-    return String::fromUTF8(filename.get());
+    auto filename = (std::filesystem::path(storagePath.data()) / "hsts-storage.txt").u8string();
+    return String::fromUTF8(std::span<const char>(reinterpret_cast<const char*>(filename.data()), filename.size()));
 }
 
 void ZawraNetworkSession::loadHSTSPoliciesFromPersistentStorage()
@@ -233,22 +233,27 @@ static inline bool stringIsNumeric(const std::string_view& str)
 void ZawraNetworkSession::clearOldCache(const String& cacheDirectory)
 {
     CString cachePath = FileSystem::fileSystemRepresentation(cacheDirectory);
-    GUniquePtr<char> cacheFile(g_build_filename(cachePath.data(), "soup.cache2", nullptr));
-    if (!g_file_test(cacheFile.get(), G_FILE_TEST_IS_REGULAR))
+    std::filesystem::path dirPath(cachePath.data());
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(dirPath / "soup.cache2", ec))
         return;
 
-    GUniquePtr<GDir> dir(g_dir_open(cachePath.data(), 0, nullptr));
-    if (!dir)
-        return;
-
-    while (const char* name = g_dir_read_name(dir.get())) {
-        const auto nameView = std::string_view(name);
+    for (const auto& entry : std::filesystem::directory_iterator(dirPath, ec)) {
+        if (ec) {
+            std::fprintf(stderr, "[ZAWRA-NET WARN] clearOldCache directory_iterator error path=%s err=%s\n", cachePath.data(), ec.message().c_str());
+            break;
+        }
+        auto nameStr = entry.path().filename().string();
+        std::string_view nameView(nameStr);
         if (!nameView.starts_with("soup.cache") && !stringIsNumeric(nameView))
             continue;
 
-        GUniquePtr<gchar> filename(g_build_filename(cachePath.data(), name, nullptr));
-        if (g_file_test(filename.get(), G_FILE_TEST_IS_REGULAR))
-            g_unlink(filename.get());
+        std::error_code entryEc;
+        if (entry.is_regular_file(entryEc) && !entryEc) {
+            std::error_code rmEc;
+            if (!std::filesystem::remove(entry.path(), rmEc) && rmEc)
+                std::fprintf(stderr, "[ZAWRA-NET WARN] clearOldCache remove failed path=%s err=%s\n", entry.path().string().c_str(), rmEc.message().c_str());
+        }
     }
 }
 

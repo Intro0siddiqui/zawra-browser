@@ -8,8 +8,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const zrt = @import("zrt");
 
-const c = std.c;
-
 const MAX_PATH_LEN: usize = 107; // Linux sockaddr_un.sun_path is 108 bytes incl. NUL
 const MAX_CLIENTS: usize = 4;
 const READ_BUF_LEN: usize = 8192;
@@ -17,56 +15,45 @@ const RESP_BUF_LEN: usize = 32768;
 const MAX_READS_PER_POLL: usize = 8;
 const MAX_CMDS_PER_POLL: usize = 16;
 
-extern "c" fn umask(mask: c.mode_t) c.mode_t;
-extern "c" fn chmod(path: [*:0]const u8, mode: c.mode_t) c_int;
+/// Platform handle type exposed to `ui/shell.zig` for event-loop polling.
+/// Matches `std.c.fd_t` on POSIX and uses `-1` sentinel `i32` on Windows.
+pub const RawFd = if (builtin.os.tag == .windows) i32 else std.c.fd_t;
 
-pub const Callbacks = struct {
-    on_pointer: *const fn (event_type: u32, x: f32, y: f32, button: u32, state: u32) void,
-    on_key: *const fn (key: u32, state: u32, modifiers: u32) void,
-    on_scroll: *const fn (x: f32, y: f32, delta_x: f64, delta_y: f64, source: u32, time_ms: u32, is_stop: u32) void,
+const ReadResult = union(enum) {
+    bytes: usize,
+    eof,
+    would_block,
+    interrupted,
+    failed,
 };
 
-const Client = struct {
-    fd: c.fd_t = -1,
-    read_buf: [READ_BUF_LEN]u8 = undefined,
-    read_len: usize = 0,
-    discarding_line: bool = false,
-
-    fn isActive(self: *const Client) bool {
-        return self.fd >= 0;
-    }
-
-    fn close(self: *Client) void {
-        if (self.fd >= 0) {
-            _ = c.close(self.fd);
-            self.fd = -1;
-        }
-        self.read_len = 0;
-        self.discarding_line = false;
-    }
+const AcceptResult = union(enum) {
+    client: Transport.Handle,
+    would_block,
+    interrupted,
+    failed,
 };
 
-pub const ControlSocket = struct {
-    listen_fd: c.fd_t = -1,
-    path_buf: [MAX_PATH_LEN + 1:0]u8 = @splat(0),
-    path_len: usize = 0,
-    clients: [MAX_CLIENTS]Client = @splat(.{}),
-    quit_requested: bool = false,
+const Transport = if (builtin.os.tag == .windows) WindowsTransport else PosixTransport;
 
-    pub fn init(path: []const u8) !ControlSocket {
-        if (path.len == 0 or path.len > MAX_PATH_LEN) {
-            return error.InvalidSocketPath;
-        }
-        if (std.mem.indexOfScalar(u8, path, 0) != null) {
-            return error.InvalidSocketPath;
-        }
+const PosixTransport = struct {
+    const c = std.c;
+    pub const Handle = c.fd_t;
+    pub const invalid_handle: Handle = -1;
 
-        var self = ControlSocket{};
-        @memcpy(self.path_buf[0..path.len], path);
-        self.path_buf[path.len] = 0;
-        self.path_len = path.len;
+    extern "c" fn umask(mask: c.mode_t) c.mode_t;
+    extern "c" fn chmod(path: [*:0]const u8, mode: c.mode_t) c_int;
 
-        // Only unlink an existing path if lstat confirms it is a Unix domain socket.
+    pub fn isValid(handle: Handle) bool {
+        return handle >= 0;
+    }
+
+    pub fn rawFd(handle: Handle) RawFd {
+        return handle;
+    }
+
+    pub fn listen(path: []const u8, path_z: [*:0]const u8) !Handle {
+        // Only unlink an existing path if stat confirms it is a Unix domain socket.
         if (zrt.fs.statPath(path)) |st| {
             if (builtin.os.tag == .linux) {
                 if ((st.mode & std.os.linux.S.IFMT) != std.os.linux.S.IFSOCK) {
@@ -77,7 +64,7 @@ pub const ControlSocket = struct {
                     return error.PathExistsNotSocket;
                 }
             }
-            if (c.unlink(&self.path_buf) != 0) {
+            if (c.unlink(path_z) != 0) {
                 std.debug.print("[ZAWRA-CTRL] unlink failed for existing socket {s}\n", .{path});
             }
         } else |err| switch (err) {
@@ -107,14 +94,202 @@ pub const ControlSocket = struct {
         if (bind_rc != 0) {
             return error.SocketBindFailed;
         }
-        errdefer _ = c.unlink(&self.path_buf);
-        _ = chmod(&self.path_buf, 0o600);
+        errdefer _ = c.unlink(path_z);
+        _ = chmod(path_z, 0o600);
 
         if (c.listen(fd, 4) != 0) {
             return error.SocketListenFailed;
         }
 
-        self.listen_fd = fd;
+        return fd;
+    }
+
+    pub fn close(handle: Handle) void {
+        if (handle >= 0) {
+            _ = c.close(handle);
+        }
+    }
+
+    pub fn unlink(path_z: [*:0]const u8) void {
+        _ = c.unlink(path_z);
+    }
+
+    pub fn accept(listen_handle: Handle) AcceptResult {
+        const client_fd = c.accept(listen_handle, null, null);
+        if (client_fd < 0) {
+            const err = c.errno(client_fd);
+            if (err == .AGAIN) return .would_block;
+            if (err == .INTR) return .interrupted;
+            std.debug.print("[ZAWRA-CTRL] accept failed on fd {d}: {}\n", .{ listen_handle, err });
+            return .failed;
+        }
+
+        setNonBlockAndCloexec(client_fd) catch |err| {
+            std.debug.print("[ZAWRA-CTRL] setNonBlockAndCloexec failed on client fd {d}: {}\n", .{ client_fd, err });
+            _ = c.close(client_fd);
+            return .failed;
+        };
+
+        return .{ .client = client_fd };
+    }
+
+    pub fn read(handle: Handle, dst: []u8) ReadResult {
+        const n = c.read(handle, dst.ptr, dst.len);
+        if (n > 0) return .{ .bytes = @intCast(n) };
+        if (n == 0) return .eof;
+        const err = c.errno(n);
+        if (err == .AGAIN) return .would_block;
+        if (err == .INTR) return .interrupted;
+        std.debug.print("[ZAWRA-CTRL] read failed on fd {d}: {}\n", .{ handle, err });
+        return .failed;
+    }
+
+    pub fn writeAllNonBlocking(handle: Handle, data: []const u8) bool {
+        var written: usize = 0;
+        var retries: usize = 0;
+        while (written < data.len) {
+            const rem = data[written..];
+            if (comptime builtin.os.tag == .linux) {
+                const rc = std.os.linux.sendto(handle, rem.ptr, rem.len, std.os.linux.MSG.NOSIGNAL, null, 0);
+                const err = std.os.linux.errno(rc);
+                if (err == .SUCCESS) {
+                    if (rc == 0) return false;
+                    written += rc;
+                    retries = 0;
+                } else if (err == .INTR) {
+                    continue;
+                } else if (err == .AGAIN and retries < 8) {
+                    retries += 1;
+                    zrt.time.sleepNs(250_000);
+                    continue;
+                } else {
+                    std.debug.print("[ZAWRA-CTRL] writeAllNonBlocking sendto failed on fd {d}: {}\n", .{ handle, err });
+                    return false;
+                }
+            } else {
+                const flags: u32 = if (@hasDecl(c.MSG, "NOSIGNAL")) c.MSG.NOSIGNAL else 0;
+                const rc = c.send(handle, rem.ptr, rem.len, flags);
+                if (rc > 0) {
+                    written += @intCast(rc);
+                    retries = 0;
+                } else if (rc == 0) {
+                    return false;
+                } else {
+                    const err = c.errno(rc);
+                    if (err == .INTR) {
+                        continue;
+                    } else if (err == .AGAIN and retries < 8) {
+                        retries += 1;
+                        zrt.time.sleepNs(250_000);
+                        continue;
+                    } else {
+                        std.debug.print("[ZAWRA-CTRL] writeAllNonBlocking send failed on fd {d}: {}\n", .{ handle, err });
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    fn setNonBlockAndCloexec(fd: Handle) !void {
+        const fl = c.fcntl(fd, c.F.GETFL, @as(c_int, 0));
+        if (fl < 0) return error.FcntlFailed;
+        const o_nonblock: c_int = @bitCast(c.O{ .NONBLOCK = true });
+        if (c.fcntl(fd, c.F.SETFL, fl | o_nonblock) < 0) return error.FcntlFailed;
+
+        const fd_flags = c.fcntl(fd, c.F.GETFD, @as(c_int, 0));
+        if (fd_flags >= 0) {
+            _ = c.fcntl(fd, c.F.SETFD, fd_flags | c.FD_CLOEXEC);
+        }
+    }
+};
+
+const WindowsTransport = struct {
+    pub const Handle = i32;
+    pub const invalid_handle: Handle = -1;
+
+    pub fn isValid(_: Handle) bool {
+        return false;
+    }
+
+    pub fn rawFd(_: Handle) RawFd {
+        return -1;
+    }
+
+    pub fn listen(path: []const u8, _: [*:0]const u8) !Handle {
+        std.debug.print(
+            "[ZAWRA-CTRL] ERROR: local control socket transport is not implemented on Windows (requested path: {s})\n",
+            .{path},
+        );
+        return error.UnsupportedPlatform;
+    }
+
+    pub fn close(_: Handle) void {}
+
+    pub fn unlink(_: [*:0]const u8) void {}
+
+    pub fn accept(_: Handle) AcceptResult {
+        return .would_block;
+    }
+
+    pub fn read(_: Handle, _: []u8) ReadResult {
+        return .eof;
+    }
+
+    pub fn writeAllNonBlocking(_: Handle, _: []const u8) bool {
+        std.debug.print("[ZAWRA-CTRL] ERROR: writeAllNonBlocking called on unsupported Windows transport\n", .{});
+        return false;
+    }
+};
+
+pub const Callbacks = struct {
+    on_pointer: *const fn (event_type: u32, x: f32, y: f32, button: u32, state: u32) void,
+    on_key: *const fn (key: u32, state: u32, modifiers: u32) void,
+    on_scroll: *const fn (x: f32, y: f32, delta_x: f64, delta_y: f64, source: u32, time_ms: u32, is_stop: u32) void,
+};
+
+const Client = struct {
+    handle: Transport.Handle = Transport.invalid_handle,
+    read_buf: [READ_BUF_LEN]u8 = undefined,
+    read_len: usize = 0,
+    discarding_line: bool = false,
+
+    fn isActive(self: *const Client) bool {
+        return Transport.isValid(self.handle);
+    }
+
+    fn close(self: *Client) void {
+        if (Transport.isValid(self.handle)) {
+            Transport.close(self.handle);
+            self.handle = Transport.invalid_handle;
+        }
+        self.read_len = 0;
+        self.discarding_line = false;
+    }
+};
+
+pub const ControlSocket = struct {
+    listen_handle: Transport.Handle = Transport.invalid_handle,
+    path_buf: [MAX_PATH_LEN + 1:0]u8 = @splat(0),
+    path_len: usize = 0,
+    clients: [MAX_CLIENTS]Client = @splat(.{}),
+    quit_requested: bool = false,
+
+    pub fn init(path: []const u8) !ControlSocket {
+        if (path.len == 0 or path.len > MAX_PATH_LEN) {
+            return error.InvalidSocketPath;
+        }
+        if (std.mem.indexOfScalar(u8, path, 0) != null) {
+            return error.InvalidSocketPath;
+        }
+
+        var self = ControlSocket{};
+        @memcpy(self.path_buf[0..path.len], path);
+        self.path_buf[path.len] = 0;
+        self.path_len = path.len;
+
+        self.listen_handle = try Transport.listen(path, &self.path_buf);
         return self;
     }
 
@@ -122,12 +297,12 @@ pub const ControlSocket = struct {
         for (&self.clients) |*client| {
             client.close();
         }
-        if (self.listen_fd >= 0) {
-            _ = c.close(self.listen_fd);
-            self.listen_fd = -1;
+        if (Transport.isValid(self.listen_handle)) {
+            Transport.close(self.listen_handle);
+            self.listen_handle = Transport.invalid_handle;
         }
         if (self.path_len > 0) {
-            _ = c.unlink(&self.path_buf);
+            Transport.unlink(&self.path_buf);
             self.path_len = 0;
         }
     }
@@ -136,16 +311,16 @@ pub const ControlSocket = struct {
         return self.path_buf[0..self.path_len];
     }
 
-    pub fn getListenFd(self: *const ControlSocket) c.fd_t {
-        return self.listen_fd;
+    pub fn getListenFd(self: *const ControlSocket) RawFd {
+        return Transport.rawFd(self.listen_handle);
     }
 
-    pub fn getActiveClientFds(self: *const ControlSocket, out: []c.fd_t) usize {
+    pub fn getActiveClientFds(self: *const ControlSocket, out: []RawFd) usize {
         var count: usize = 0;
         for (&self.clients) |*client| {
             if (client.isActive()) {
                 if (count >= out.len) break;
-                out[count] = client.fd;
+                out[count] = Transport.rawFd(client.handle);
                 count += 1;
             }
         }
@@ -155,7 +330,7 @@ pub const ControlSocket = struct {
     /// Non-blocking poll: accepts new clients and processes all complete
     /// newline-delimited JSON commands currently buffered.
     pub fn poll(self: *ControlSocket, shell: anytype, callbacks: Callbacks) void {
-        if (self.listen_fd < 0) return;
+        if (!Transport.isValid(self.listen_handle)) return;
         self.acceptPending();
 
         for (&self.clients) |*client| {
@@ -166,22 +341,15 @@ pub const ControlSocket = struct {
 
     fn acceptPending(self: *ControlSocket) void {
         while (true) {
-            const client_fd = c.accept(self.listen_fd, null, null);
-            if (client_fd < 0) {
-                const err = c.errno(client_fd);
-                if (err == .AGAIN or err == .INTR) break;
-                break;
-            }
-
-            setNonBlockAndCloexec(client_fd) catch {
-                _ = c.close(client_fd);
-                continue;
+            const client_handle = switch (Transport.accept(self.listen_handle)) {
+                .client => |h| h,
+                .would_block, .interrupted, .failed => break,
             };
 
             var stored = false;
             for (&self.clients) |*slot| {
                 if (!slot.isActive()) {
-                    slot.fd = client_fd;
+                    slot.handle = client_handle;
                     slot.read_len = 0;
                     slot.discarding_line = false;
                     stored = true;
@@ -189,8 +357,8 @@ pub const ControlSocket = struct {
                 }
             }
             if (!stored) {
-                _ = writeAllNonBlocking(client_fd, "{\"id\":null,\"ok\":false,\"error\":\"too_many_clients\"}\n");
-                _ = c.close(client_fd);
+                _ = Transport.writeAllNonBlocking(client_handle, "{\"id\":null,\"ok\":false,\"error\":\"too_many_clients\"}\n");
+                Transport.close(client_handle);
             }
         }
     }
@@ -206,7 +374,7 @@ pub const ControlSocket = struct {
             if (client.read_len >= client.read_buf.len) {
                 if (!client.discarding_line) {
                     // Single command line exceeded bounded buffer: report once and discard until '\n'.
-                    if (!writeAllNonBlocking(client.fd, "{\"id\":null,\"ok\":false,\"error\":\"line_too_long\"}\n")) {
+                    if (!Transport.writeAllNonBlocking(client.handle, "{\"id\":null,\"ok\":false,\"error\":\"line_too_long\"}\n")) {
                         client.close();
                         return;
                     }
@@ -215,21 +383,19 @@ pub const ControlSocket = struct {
                 client.read_len = 0;
             }
             const dst = client.read_buf[client.read_len..];
-            const n = c.read(client.fd, dst.ptr, dst.len);
-            if (n > 0) {
-                reads += 1;
-                client.read_len += @intCast(n);
-                self.drainLines(client, shell, callbacks, &cmds);
-                if (!client.isActive()) return;
-            } else if (n == 0) {
-                client.close();
-                return;
-            } else {
-                const err = c.errno(n);
-                if (err == .AGAIN) break;
-                if (err == .INTR) continue;
-                client.close();
-                return;
+            switch (Transport.read(client.handle, dst)) {
+                .bytes => |n| {
+                    reads += 1;
+                    client.read_len += n;
+                    self.drainLines(client, shell, callbacks, &cmds);
+                    if (!client.isActive()) return;
+                },
+                .eof, .failed => {
+                    client.close();
+                    return;
+                },
+                .would_block => break,
+                .interrupted => continue,
             }
         }
     }
@@ -259,7 +425,7 @@ pub const ControlSocket = struct {
                 cmds.* += 1;
                 var resp_buf: [RESP_BUF_LEN]u8 = undefined;
                 const resp = self.handleCommandLine(raw_line, &resp_buf, shell, callbacks);
-                if (!writeAllNonBlocking(client.fd, resp)) {
+                if (!Transport.writeAllNonBlocking(client.handle, resp)) {
                     client.close();
                     return;
                 }
@@ -440,66 +606,6 @@ pub fn resolveControlSocketPath(
         return p;
     }
     return null;
-}
-
-fn setNonBlockAndCloexec(fd: c.fd_t) !void {
-    const fl = c.fcntl(fd, c.F.GETFL, @as(c_int, 0));
-    if (fl < 0) return error.FcntlFailed;
-    const o_nonblock: c_int = @bitCast(c.O{ .NONBLOCK = true });
-    if (c.fcntl(fd, c.F.SETFL, fl | o_nonblock) < 0) return error.FcntlFailed;
-
-    const fd_flags = c.fcntl(fd, c.F.GETFD, @as(c_int, 0));
-    if (fd_flags >= 0) {
-        _ = c.fcntl(fd, c.F.SETFD, fd_flags | c.FD_CLOEXEC);
-    }
-}
-
-fn writeAllNonBlocking(fd: c.fd_t, data: []const u8) bool {
-    var written: usize = 0;
-    var retries: usize = 0;
-    while (written < data.len) {
-        const rem = data[written..];
-        if (comptime builtin.os.tag == .linux) {
-            const rc = std.os.linux.sendto(fd, rem.ptr, rem.len, std.os.linux.MSG.NOSIGNAL, null, 0);
-            const err = std.os.linux.errno(rc);
-            if (err == .SUCCESS) {
-                if (rc == 0) return false;
-                written += rc;
-                retries = 0;
-            } else if (err == .INTR) {
-                continue;
-            } else if (err == .AGAIN and retries < 8) {
-                retries += 1;
-                zrt.time.sleepNs(250_000);
-                continue;
-            } else {
-                std.debug.print("[ZAWRA-CTRL] writeAllNonBlocking sendto failed on fd {d}: {}\n", .{ fd, err });
-                return false;
-            }
-        } else {
-            const flags: u32 = if (@hasDecl(c.MSG, "NOSIGNAL")) c.MSG.NOSIGNAL else 0;
-            const rc = c.send(fd, rem.ptr, rem.len, flags);
-            if (rc > 0) {
-                written += @intCast(rc);
-                retries = 0;
-            } else if (rc == 0) {
-                return false;
-            } else {
-                const err = c.errno(rc);
-                if (err == .INTR) {
-                    continue;
-                } else if (err == .AGAIN and retries < 8) {
-                    retries += 1;
-                    zrt.time.sleepNs(250_000);
-                    continue;
-                } else {
-                    std.debug.print("[ZAWRA-CTRL] writeAllNonBlocking send failed on fd {d}: {}\n", .{ fd, err });
-                    return false;
-                }
-            }
-        }
-    }
-    return true;
 }
 
 const EvdevKey = struct {
@@ -1003,6 +1109,9 @@ test "control_socket commands and malformed input" {
 }
 
 test "control_socket AF_UNIX non-blocking bind, poll, unlink" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const c = std.c;
+
     var path_buf: [64]u8 = undefined;
     const pid = c.getpid();
     const sock_path = try std.fmt.bufPrint(&path_buf, "/tmp/zawra-ctrl-test-{d}.sock", .{pid});
@@ -1047,6 +1156,9 @@ test "control_socket AF_UNIX non-blocking bind, poll, unlink" {
 }
 
 test "ControlSocket enforces 0600 mode, refuses non-socket unlink, and recovers after line_too_long" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const c = std.c;
+
     const pid = zrt.process.pid();
     var reg_buf: [96]u8 = undefined;
     const reg_path = try std.fmt.bufPrint(&reg_buf, "/tmp/zawra-ctrl-reg-{d}.txt", .{pid});

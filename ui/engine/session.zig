@@ -44,6 +44,11 @@ pub const DEFAULT_FIND_OPTIONS: u32 = page.ZAWRA_FIND_CASE_INSENSITIVE | page.ZA
 pub const DEFAULT_FIND_MAX_MATCHES: u32 = 1000;
 
 /// Default Chrome/134 Linux User-Agent sent on new pages.
+/// Chosen over Safari-on-Linux or custom "Zawra/0.1" tokens because z-net
+/// uses BoringSSL (Chrome-like TLS profile): pairing that TLS stack with an
+/// impossible OS/browser UA or missing Sec-CH-UA hints reliably triggers
+/// Google /sorry/index reCAPTCHA loops. Keep in sync with NetworkDataTaskZNet.cpp
+/// and src/bridge/networking.rs.
 pub const DEFAULT_USER_AGENT: [:0]const u8 = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 /// Explicit errors returned by `Session` methods (AGENTS.md §14).

@@ -710,6 +710,9 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             headerValues.append(header.value.utf8());
         }
 
+        // Inject matching Chrome/134 Client Hints on HTTPS requests when the Chrome UA
+        // is active: z-net uses BoringSSL, and sending a Chrome UA without Sec-CH-UA*
+        // headers causes anti-bot mismatch triggers (e.g. Google /sorry/index CAPTCHA).
         if (url.protocolIs("https"_s) && isChrome134UA) {
             if (!hasSecChUa) {
                 headerNames.append(String("sec-ch-ua"_s).utf8());

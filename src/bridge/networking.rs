@@ -420,6 +420,9 @@ pub fn build_http_request(
         request.push_str("Connection: close\r\n");
     }
     if !has_user_agent {
+        // Match the Chrome/134 Linux UA used by PageConfig and NetworkDataTaskZNet.cpp.
+        // Using an impossible Safari-on-Linux or custom "Zawra/0.1" UA alongside z-net's
+        // BoringSSL TLS stack triggers bot-detection / Google reCAPTCHA loops.
         request.push_str("User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36\r\n");
     }
     if !has_accept {

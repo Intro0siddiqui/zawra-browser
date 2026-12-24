@@ -452,6 +452,10 @@ pub const PageCallbacks = extern struct {
 pub extern "c" fn zawra_engine_create(config: ?*const EngineConfig) ?*ZawraEngineContext;
 pub extern "c" fn zawra_engine_destroy(engine: ?*ZawraEngineContext) void;
 pub extern "c" fn zawra_engine_pump_events(engine: ?*ZawraEngineContext, may_block: bool) i32;
+pub extern "c" fn zawra_engine_pump_events_timeout(engine: ?*ZawraEngineContext, timeout_ms: i32) i32;
+pub extern "c" fn zawra_engine_watch_fd(engine: ?*ZawraEngineContext, fd: i32) i32;
+pub extern "c" fn zawra_engine_unwatch_fd(engine: ?*ZawraEngineContext, fd: i32) i32;
+pub extern "c" fn zawra_engine_wake(engine: ?*ZawraEngineContext) i32;
 pub extern "c" fn zawra_engine_set_dark_mode(engine: ?*ZawraEngineContext, enabled: bool) i32;
 pub extern "c" fn zawra_engine_register_uri_scheme(
     engine: ?*ZawraEngineContext,
@@ -623,6 +627,22 @@ pub const Engine = struct {
 
     pub fn pumpEvents(self: Engine, may_block: bool) PageError!void {
         return checkStatus("zawra_engine_pump_events", zawra_engine_pump_events(self.handle, may_block));
+    }
+
+    pub fn pumpEventsTimeout(self: Engine, timeout_ms: i32) PageError!void {
+        return checkStatus("zawra_engine_pump_events_timeout", zawra_engine_pump_events_timeout(self.handle, timeout_ms));
+    }
+
+    pub fn watchFd(self: Engine, fd: i32) PageError!void {
+        return checkStatus("zawra_engine_watch_fd", zawra_engine_watch_fd(self.handle, fd));
+    }
+
+    pub fn unwatchFd(self: Engine, fd: i32) PageError!void {
+        return checkStatus("zawra_engine_unwatch_fd", zawra_engine_unwatch_fd(self.handle, fd));
+    }
+
+    pub fn wake(self: Engine) PageError!void {
+        return checkStatus("zawra_engine_wake", zawra_engine_wake(self.handle));
     }
 
     pub fn setDarkMode(self: Engine, enabled: bool) PageError!void {

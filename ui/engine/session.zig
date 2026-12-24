@@ -181,6 +181,10 @@ pub const PageOps = struct {
     engineCreate: *const fn (ctx: ?*anyopaque, config: *const page.EngineConfig) page.PageError!*page.ZawraEngineContext,
     engineDestroy: *const fn (ctx: ?*anyopaque, engine: *page.ZawraEngineContext) void,
     enginePumpEvents: *const fn (ctx: ?*anyopaque, engine: *page.ZawraEngineContext, may_block: bool) page.PageError!void,
+    enginePumpEventsTimeout: *const fn (ctx: ?*anyopaque, engine: *page.ZawraEngineContext, timeout_ms: i32) page.PageError!void,
+    engineWatchFd: *const fn (ctx: ?*anyopaque, engine: *page.ZawraEngineContext, fd: i32) page.PageError!void,
+    engineUnwatchFd: *const fn (ctx: ?*anyopaque, engine: *page.ZawraEngineContext, fd: i32) page.PageError!void,
+    engineWake: *const fn (ctx: ?*anyopaque, engine: *page.ZawraEngineContext) page.PageError!void,
     engineSetDarkMode: *const fn (ctx: ?*anyopaque, engine: *page.ZawraEngineContext, enabled: bool) page.PageError!void,
     engineAllowTlsCert: *const fn (ctx: ?*anyopaque, engine: *page.ZawraEngineContext, host: [:0]const u8, cert_handle: ?*anyopaque) page.PageError!void,
 
@@ -226,6 +230,18 @@ const RealOpsImpl = struct {
     }
     fn enginePumpEvents(_: ?*anyopaque, engine: *page.ZawraEngineContext, may_block: bool) page.PageError!void {
         return (page.Engine{ .handle = engine }).pumpEvents(may_block);
+    }
+    fn enginePumpEventsTimeout(_: ?*anyopaque, engine: *page.ZawraEngineContext, timeout_ms: i32) page.PageError!void {
+        return (page.Engine{ .handle = engine }).pumpEventsTimeout(timeout_ms);
+    }
+    fn engineWatchFd(_: ?*anyopaque, engine: *page.ZawraEngineContext, fd: i32) page.PageError!void {
+        return (page.Engine{ .handle = engine }).watchFd(fd);
+    }
+    fn engineUnwatchFd(_: ?*anyopaque, engine: *page.ZawraEngineContext, fd: i32) page.PageError!void {
+        return (page.Engine{ .handle = engine }).unwatchFd(fd);
+    }
+    fn engineWake(_: ?*anyopaque, engine: *page.ZawraEngineContext) page.PageError!void {
+        return (page.Engine{ .handle = engine }).wake();
     }
     fn engineSetDarkMode(_: ?*anyopaque, engine: *page.ZawraEngineContext, enabled: bool) page.PageError!void {
         return (page.Engine{ .handle = engine }).setDarkMode(enabled);
@@ -338,6 +354,10 @@ pub fn realPageOps() PageOps {
         .engineCreate = RealOpsImpl.engineCreate,
         .engineDestroy = RealOpsImpl.engineDestroy,
         .enginePumpEvents = RealOpsImpl.enginePumpEvents,
+        .enginePumpEventsTimeout = RealOpsImpl.enginePumpEventsTimeout,
+        .engineWatchFd = RealOpsImpl.engineWatchFd,
+        .engineUnwatchFd = RealOpsImpl.engineUnwatchFd,
+        .engineWake = RealOpsImpl.engineWake,
         .engineSetDarkMode = RealOpsImpl.engineSetDarkMode,
         .engineAllowTlsCert = RealOpsImpl.engineAllowTlsCert,
         .pageCreate = RealOpsImpl.pageCreate,
@@ -444,6 +464,38 @@ pub const Session = struct {
         const eng = try self.requireEngine();
         self.ops.enginePumpEvents(self.ops.ctx, eng, false) catch |err| {
             logErr("[ZAWRA-SESSION] pumpEventsSingle failed: {}", .{err});
+            return SessionError.EngineFailure;
+        };
+    }
+
+    pub fn pumpEventsTimeout(self: *Session, timeout_ms: i32) SessionError!void {
+        const eng = try self.requireEngine();
+        self.ops.enginePumpEventsTimeout(self.ops.ctx, eng, timeout_ms) catch |err| {
+            logErr("[ZAWRA-SESSION] pumpEventsTimeout({d}) failed: {}", .{ timeout_ms, err });
+            return SessionError.EngineFailure;
+        };
+    }
+
+    pub fn watchFd(self: *Session, fd: i32) SessionError!void {
+        const eng = try self.requireEngine();
+        self.ops.engineWatchFd(self.ops.ctx, eng, fd) catch |err| {
+            logErr("[ZAWRA-SESSION] watchFd({d}) failed: {}", .{ fd, err });
+            return SessionError.EngineFailure;
+        };
+    }
+
+    pub fn unwatchFd(self: *Session, fd: i32) SessionError!void {
+        const eng = try self.requireEngine();
+        self.ops.engineUnwatchFd(self.ops.ctx, eng, fd) catch |err| {
+            logErr("[ZAWRA-SESSION] unwatchFd({d}) failed: {}", .{ fd, err });
+            return SessionError.EngineFailure;
+        };
+    }
+
+    pub fn wake(self: *Session) SessionError!void {
+        const eng = try self.requireEngine();
+        self.ops.engineWake(self.ops.ctx, eng) catch |err| {
+            logErr("[ZAWRA-SESSION] wake failed: {}", .{err});
             return SessionError.EngineFailure;
         };
     }
@@ -1357,6 +1409,10 @@ const MockPageOps = struct {
             .engineCreate = engineCreate,
             .engineDestroy = engineDestroy,
             .enginePumpEvents = enginePumpEvents,
+            .enginePumpEventsTimeout = enginePumpEventsTimeout,
+            .engineWatchFd = engineWatchFd,
+            .engineUnwatchFd = engineUnwatchFd,
+            .engineWake = engineWake,
             .engineSetDarkMode = engineSetDarkMode,
             .engineAllowTlsCert = engineAllowTlsCert,
             .pageCreate = pageCreate,
@@ -1410,6 +1466,12 @@ const MockPageOps = struct {
     fn enginePumpEvents(ctx: ?*anyopaque, _: *page.ZawraEngineContext, _: bool) page.PageError!void {
         asSelf(ctx).pump_calls += 1;
     }
+    fn enginePumpEventsTimeout(ctx: ?*anyopaque, _: *page.ZawraEngineContext, _: i32) page.PageError!void {
+        asSelf(ctx).pump_calls += 1;
+    }
+    fn engineWatchFd(_: ?*anyopaque, _: *page.ZawraEngineContext, _: i32) page.PageError!void {}
+    fn engineUnwatchFd(_: ?*anyopaque, _: *page.ZawraEngineContext, _: i32) page.PageError!void {}
+    fn engineWake(_: ?*anyopaque, _: *page.ZawraEngineContext) page.PageError!void {}
     fn engineSetDarkMode(ctx: ?*anyopaque, _: *page.ZawraEngineContext, enabled: bool) page.PageError!void {
         const self = asSelf(ctx);
         self.last_dark_mode = enabled;

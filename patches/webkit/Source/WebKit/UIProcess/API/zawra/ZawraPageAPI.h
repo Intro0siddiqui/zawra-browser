@@ -404,6 +404,10 @@ typedef struct ZawraPageCallbacks {
 ZAWRA_API ZawraEngineContext* zawra_engine_create(const ZawraEngineConfig* config);
 ZAWRA_API void zawra_engine_destroy(ZawraEngineContext* engine);
 ZAWRA_API int32_t zawra_engine_pump_events(ZawraEngineContext* engine, bool may_block);
+ZAWRA_API int32_t zawra_engine_pump_events_timeout(ZawraEngineContext* engine, int32_t timeout_ms);
+ZAWRA_API int32_t zawra_engine_watch_fd(ZawraEngineContext* engine, int32_t fd);
+ZAWRA_API int32_t zawra_engine_unwatch_fd(ZawraEngineContext* engine, int32_t fd);
+ZAWRA_API int32_t zawra_engine_wake(ZawraEngineContext* engine);
 ZAWRA_API int32_t zawra_engine_set_dark_mode(ZawraEngineContext* engine, bool enabled);
 ZAWRA_API int32_t zawra_engine_register_uri_scheme(
     ZawraEngineContext* engine,

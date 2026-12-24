@@ -136,6 +136,22 @@ pub const ControlSocket = struct {
         return self.path_buf[0..self.path_len];
     }
 
+    pub fn getListenFd(self: *const ControlSocket) c.fd_t {
+        return self.listen_fd;
+    }
+
+    pub fn getActiveClientFds(self: *const ControlSocket, out: []c.fd_t) usize {
+        var count: usize = 0;
+        for (&self.clients) |*client| {
+            if (client.isActive()) {
+                if (count >= out.len) break;
+                out[count] = client.fd;
+                count += 1;
+            }
+        }
+        return count;
+    }
+
     /// Non-blocking poll: accepts new clients and processes all complete
     /// newline-delimited JSON commands currently buffered.
     pub fn poll(self: *ControlSocket, shell: anytype, callbacks: Callbacks) void {

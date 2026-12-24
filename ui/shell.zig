@@ -6,6 +6,7 @@ const renderer_mod = @import("renderer.zig");
 const wpe = @import("engine.zig");
 const control_socket_mod = @import("control_socket.zig");
 
+
 pub fn installFatalSignalHandler() void {
     const alloc = std.heap.c_allocator;
     const base_dir = zrt.dirs.profileDir(alloc, "zawra") catch null;
@@ -498,6 +499,27 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         .on_scroll = &injectScrollEvent,
     };
 
+    const win_poll_fd: i32 = if (!effective_headless) blk: {
+        if (window) |win| {
+            const fd = zgraphics.ZG_GetWindowPollFd(win);
+            if (fd >= 0) wpe.watchFd(fd);
+            break :blk fd;
+        }
+        break :blk -1;
+    } else -1;
+    defer if (win_poll_fd >= 0) wpe.unwatchFd(win_poll_fd);
+
+    const ctrl_listen_fd: i32 = if (ctrl_sock) |*cs| @intCast(cs.getListenFd()) else -1;
+    if (ctrl_listen_fd >= 0) wpe.watchFd(ctrl_listen_fd);
+    defer if (ctrl_listen_fd >= 0) wpe.unwatchFd(ctrl_listen_fd);
+
+    var watched_ctrl_clients: [8]i32 = @splat(-1);
+    defer {
+        for (watched_ctrl_clients) |cfd| {
+            if (cfd >= 0) wpe.unwatchFd(cfd);
+        }
+    }
+
     std.debug.print("[ZAWRA-SHELL] UI Shell initialized successfully! Entering frame loop...\n", .{});
 
     var frame_count: usize = 0;
@@ -525,6 +547,45 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             if (cs.quit_requested) {
                 std.debug.print("[ZAWRA-SHELL] Quit requested via control socket; exiting cleanly.\n", .{});
                 break;
+            }
+            var active_raw: [8]std.c.fd_t = @splat(-1);
+            const active_count = cs.getActiveClientFds(&active_raw);
+            var active_fds: [8]i32 = @splat(-1);
+            for (0..active_count) |i| {
+                active_fds[i] = @intCast(active_raw[i]);
+            }
+            for (&watched_ctrl_clients) |*old_fd| {
+                if (old_fd.* < 0) continue;
+                var still_active = false;
+                for (active_fds[0..active_count]) |new_fd| {
+                    if (new_fd == old_fd.*) {
+                        still_active = true;
+                        break;
+                    }
+                }
+                if (!still_active) {
+                    wpe.unwatchFd(old_fd.*);
+                    old_fd.* = -1;
+                }
+            }
+            for (active_fds[0..active_count]) |new_fd| {
+                if (new_fd < 0) continue;
+                var already_watched = false;
+                for (watched_ctrl_clients) |old_fd| {
+                    if (old_fd == new_fd) {
+                        already_watched = true;
+                        break;
+                    }
+                }
+                if (!already_watched) {
+                    wpe.watchFd(new_fd);
+                    for (&watched_ctrl_clients) |*slot| {
+                        if (slot.* < 0) {
+                            slot.* = new_fd;
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -616,18 +677,33 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
 
         if (is_limited and frame_count >= limit) break;
 
-        // Pace the loop to ~16ms (~60fps): interactive mode always, and
-        // headless limited runs too — without vsync the headless loop would
-        // otherwise busy-spin (100k+ fps) and exit before the WebProcess
-        // finishes startup/page load, making --frames meaningless.
-        if (!is_limited or effective_headless) {
-            const frame_budget_ns: i64 = 16 * 1000 * 1000;
-            while (true) {
-                const elapsed = getMonotonicNs() - frame_start_ns;
-                if (elapsed >= frame_budget_ns) break;
-                if (wpe.pumpEventsSingle() == 0) {
-                    zrt.time.sleepNs(1 * 1000 * 1000);
+        // Event-driven kernel sleep when UI is idle (zero busy-spin):
+        // - Interactive mode: flush Wayland and sleep until any watched fd, WebKit
+        //   timer/IPC, or active key-repeat timeout fires (`-1` = infinite sleep).
+        // - Headless limited (`--frames`) runs: sleep for the remaining ms of the
+        //   16 ms frame budget (at least 1 ms) so smoke runs still pace and exit cleanly.
+        if (!shell_state.ui_dirty) {
+            if (!is_limited) {
+                if (!effective_headless) {
+                    if (window) |win| {
+                        zgraphics.ZG_Flush(win);
+                        const next_timeout_ms: i32 = zgraphics.ZG_GetNextRepeatTimeoutMs(win);
+                        wpe.pumpEventsTimeout(next_timeout_ms);
+                    } else {
+                        wpe.pumpEventsTimeout(-1);
+                    }
+                } else {
+                    wpe.pumpEventsTimeout(-1);
                 }
+            } else if (effective_headless) {
+                const frame_budget_ns: i64 = 16 * 1000 * 1000;
+                const elapsed_ns = getMonotonicNs() - frame_start_ns;
+                const remaining_ns = frame_budget_ns - elapsed_ns;
+                const remaining_ms: i32 = if (remaining_ns > 0)
+                    @max(@as(i32, 1), @as(i32, @intCast(@divTrunc(remaining_ns + 999_999, 1_000_000))))
+                else
+                    1;
+                wpe.pumpEventsTimeout(remaining_ms);
             }
         }
     }
@@ -637,9 +713,11 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     // a crash landing right at loop exit is not masked by a clean exit code.
     if (effective_headless and is_limited) {
         const grace_deadline_ns = getMonotonicNs() + 1_000_000_000;
-        while (getMonotonicNs() < grace_deadline_ns and !wpe.hasWebProcessCrashed()) {
-            wpe.pumpEvents();
-            zrt.time.sleepNs(10 * 1000 * 1000);
+        while (!wpe.hasWebProcessCrashed()) {
+            const remaining_ns = grace_deadline_ns - getMonotonicNs();
+            if (remaining_ns <= 0) break;
+            const remaining_ms: i32 = @max(@as(i32, 1), @as(i32, @intCast(@divTrunc(remaining_ns + 999_999, 1_000_000))));
+            wpe.pumpEventsTimeout(remaining_ms);
         }
     }
 

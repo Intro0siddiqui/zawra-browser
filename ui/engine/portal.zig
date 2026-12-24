@@ -134,20 +134,33 @@ const SpinLock = struct {
         self.locked.store(false, .release);
     }
 };
+pub const WakeCallback = *const fn () void;
+
+var wake_cb: std.atomic.Value(?WakeCallback) = std.atomic.Value(?WakeCallback).init(null);
+
+pub fn setWakeCallback(cb: ?WakeCallback) void {
+    wake_cb.store(cb, .release);
+}
+
 var completed_mutex: SpinLock = .{};
 var completed_head: ?*FileChooserContext = null;
 var completed_tail: ?*FileChooserContext = null;
 
 fn enqueueCompleted(ctx: *FileChooserContext) void {
     ctx.next = null;
-    completed_mutex.lock();
-    defer completed_mutex.unlock();
-    if (completed_tail) |tail| {
-        tail.next = ctx;
-        completed_tail = ctx;
-    } else {
-        completed_head = ctx;
-        completed_tail = ctx;
+    {
+        completed_mutex.lock();
+        defer completed_mutex.unlock();
+        if (completed_tail) |tail| {
+            tail.next = ctx;
+            completed_tail = ctx;
+        } else {
+            completed_head = ctx;
+            completed_tail = ctx;
+        }
+    }
+    if (wake_cb.load(.acquire)) |cb| {
+        cb();
     }
 }
 

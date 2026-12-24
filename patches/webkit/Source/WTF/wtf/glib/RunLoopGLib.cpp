@@ -43,11 +43,13 @@
 #include <wtf/SystemTracing.h>
 #endif
 
-#if defined(ZAWRA_USE_ZRUNTIME_LOOP)
 #include <algorithm>
+#include <cstdint>
+#include <limits>
+
+#if defined(ZAWRA_USE_ZRUNTIME_LOOP)
 #include <cstdio>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <wtf/HashMap.h>
 #include <wtf/NeverDestroyed.h>
@@ -56,6 +58,24 @@
 #endif
 
 namespace WTF {
+
+namespace {
+constexpr int32_t kNoCycleTimeoutOverride = std::numeric_limits<int32_t>::min();
+thread_local int32_t g_cycleTimeoutOverride = kNoCycleTimeoutOverride;
+
+struct ScopedCycleTimeout {
+    int32_t prev;
+    explicit ScopedCycleTimeout(int32_t timeoutMs)
+        : prev(g_cycleTimeoutOverride)
+    {
+        g_cycleTimeoutOverride = (timeoutMs < 0) ? -1 : timeoutMs;
+    }
+    ~ScopedCycleTimeout()
+    {
+        g_cycleTimeoutOverride = prev;
+    }
+};
+} // anonymous namespace
 
 #if defined(ZAWRA_USE_ZRUNTIME_LOOP)
 namespace {
@@ -397,6 +417,8 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
 
     if (mayBlock == MayBlock::No)
         timeoutInMilliseconds = 0;
+    else if (g_cycleTimeoutOverride > 0)
+        timeoutInMilliseconds = (timeoutInMilliseconds < 0) ? g_cycleTimeoutOverride : std::min<gint>(timeoutInMilliseconds, g_cycleTimeoutOverride);
 
     notifyActivity(Activity::BeforeWaiting);
 
@@ -493,8 +515,17 @@ void RunLoop::wakeUp()
 RunLoop::CycleResult RunLoop::cycle(RunLoopMode)
 {
     Ref runLoop = RunLoop::currentSingleton();
-    runLoop->runGLibMainLoopIteration(MayBlock::No);
+    MayBlock mayBlock = (g_cycleTimeoutOverride == kNoCycleTimeoutOverride || g_cycleTimeoutOverride == 0)
+        ? MayBlock::No
+        : MayBlock::Yes;
+    runLoop->runGLibMainLoopIteration(mayBlock);
     return CycleResult::Continue;
+}
+
+extern "C" __attribute__((visibility("default"))) void zawra_wtf_run_loop_cycle_timeout(int32_t maxTimeoutMs)
+{
+    ScopedCycleTimeout scope(maxTimeoutMs);
+    RunLoop::currentSingleton().cycle();
 }
 
 void RunLoop::observeEvent(const RunLoop::EventObserver& observer)

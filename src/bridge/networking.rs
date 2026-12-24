@@ -7,7 +7,7 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 
 use lean_net::{
@@ -39,24 +39,85 @@ unsafe impl Sync for SendSyncEngineHandle {}
 static GLOBAL_NET_ENGINE: OnceLock<SendSyncEngineHandle> = OnceLock::new();
 static NET_ENGINE_STARTED: AtomicBool = AtomicBool::new(false);
 static NET_POLL_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
-static NET_POLL_THREAD_RUNNING: AtomicBool = AtomicBool::new(true);
+static NET_POLL_STATE: (Mutex<(usize, bool)>, Condvar) = (Mutex::new((0, true)), Condvar::new());
 static NET_POLL_THREAD_HANDLE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
+
+fn on_net_channel_connected() {
+    let (lock, cvar) = &NET_POLL_STATE;
+    if let Ok(mut state) = lock.lock() {
+        state.0 = state.0.saturating_add(1);
+        state.1 = true;
+        cvar.notify_one();
+    }
+    ensure_net_poll_thread();
+}
+
+fn on_net_channel_closed() {
+    let (lock, cvar) = &NET_POLL_STATE;
+    if let Ok(mut state) = lock.lock() {
+        state.0 = state.0.saturating_sub(1);
+        cvar.notify_one();
+    }
+}
 
 fn ensure_net_poll_thread() {
     if NET_POLL_THREAD_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    NET_POLL_THREAD_RUNNING.store(true, Ordering::SeqCst);
-    // Background thread: continuously poll the engine for I/O events.
+    {
+        let (lock, _) = &NET_POLL_STATE;
+        if let Ok(mut state) = lock.lock() {
+            state.1 = true;
+        }
+    }
+    // Background thread: poll the engine only while at least one connection is active.
     let spawn_res = thread::Builder::new()
         .name("zawra-net-poll".into())
         .spawn(move || {
-            while NET_POLL_THREAD_RUNNING.load(Ordering::Relaxed) {
+            let (lock, cvar) = &NET_POLL_STATE;
+            loop {
+                let active_conns = {
+                    let mut state = match lock.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => {
+                            eprintln!("[ZAWRA-NET] poll state mutex poisoned; exiting zawra-net-poll");
+                            poisoned.into_inner();
+                            break;
+                        }
+                    };
+                    while state.1 && state.0 == 0 {
+                        state = match cvar.wait(state) {
+                            Ok(g) => g,
+                            Err(_) => {
+                                eprintln!("[ZAWRA-NET] poll state condvar wait failed; exiting zawra-net-poll");
+                                return;
+                            }
+                        };
+                    }
+                    if !state.1 {
+                        break;
+                    }
+                    state.0
+                };
+                if active_conns == 0 {
+                    continue;
+                }
                 if let Some(wrapper) = GLOBAL_NET_ENGINE.get() {
-                    // Block up to 10 ms per cycle → CPU-friendly event loop
-                    net_poll(wrapper.0, 10);
+                    let rc = net_poll(wrapper.0, 10);
+                    if rc == 0 || rc == -2 {
+                        continue;
+                    }
+                    if rc < 0 {
+                        eprintln!("[ZAWRA-NET] fatal net_poll error rc={}; stopping zawra-net-poll loop", rc);
+                        if let Ok(mut state) = lock.lock() {
+                            state.1 = false;
+                            cvar.notify_all();
+                        }
+                        break;
+                    }
                 } else {
-                    thread::sleep(std::time::Duration::from_millis(10));
+                    eprintln!("[ZAWRA-NET] global engine unavailable while active_conns={}; exiting poll loop", active_conns);
+                    break;
                 }
             }
         });
@@ -67,7 +128,7 @@ fn ensure_net_poll_thread() {
             }
         }
         Err(e) => {
-            eprintln!("[zawra-net] failed to spawn zawra-net-poll thread: {}", e);
+            eprintln!("[ZAWRA-NET] failed to spawn zawra-net-poll thread: {}", e);
             NET_POLL_THREAD_STARTED.store(false, Ordering::SeqCst);
         }
     }
@@ -75,8 +136,7 @@ fn ensure_net_poll_thread() {
 
 /// Initialise the global z-net engine.
 /// Called once from `Zawra_Init_Subsystems`.
-/// The poll thread is spawned lazily on first use to avoid pthread_create
-/// failures in forked child processes.
+/// The poll thread is spawned lazily when a `ZNetChannel` opens a connection.
 ///
 /// # Safety
 /// Must be called before any networking operation.
@@ -99,11 +159,17 @@ pub unsafe fn init_net_engine() -> bool {
 
 /// Shut down the global z-net engine and background polling thread.
 pub fn shutdown_net_engine() {
-    NET_POLL_THREAD_RUNNING.store(false, Ordering::SeqCst);
+    {
+        let (lock, cvar) = &NET_POLL_STATE;
+        if let Ok(mut state) = lock.lock() {
+            state.1 = false;
+            cvar.notify_all();
+        }
+    }
     if let Ok(mut lock) = NET_POLL_THREAD_HANDLE.lock() {
         if let Some(handle) = lock.take() {
             if let Err(e) = handle.join() {
-                eprintln!("[zawra-net] warning: net-poll thread failed to join cleanly: {:?}", e);
+                eprintln!("[ZAWRA-NET] warning: net-poll thread failed to join cleanly: {:?}", e);
             }
         }
     }
@@ -112,9 +178,8 @@ pub fn shutdown_net_engine() {
 }
 
 /// Return the global engine handle. Returns null if `init_net_engine` was not called.
-/// Lazily spawns the poll thread on first use.
+/// Does NOT spawn the poll thread (spawned lazily on `ZNetChannel` connect).
 pub fn global_engine() -> NetEngineHandle {
-    ensure_net_poll_thread();
     match GLOBAL_NET_ENGINE.get() {
         Some(handle) => handle.0,
         None => std::ptr::null_mut(),
@@ -428,6 +493,7 @@ impl ZNetChannel {
             let ring_guard = ring.lock().ok()?;
             net_conn_bind_body_ring(engine, conn, ring_guard.id);
         }
+        on_net_channel_connected();
 
         let default_content_type = match CString::new("application/octet-stream") {
             Ok(cs) => cs,
@@ -649,6 +715,7 @@ unsafe extern "C" fn chan_release(this: *mut c_void) -> u32 {
     let engine = global_engine();
     if !engine.is_null() {
         net_close(engine, c.conn_handle);
+        on_net_channel_closed();
     }
     // SAFETY: reclaim ownership of Box
     unsafe {

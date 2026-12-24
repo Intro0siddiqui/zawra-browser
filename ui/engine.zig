@@ -435,10 +435,12 @@ pub fn init(surface: ?*anyopaque, width: u32, height: u32, headless: bool) !void
     sess.setCallbacks(buildSessionCallbacks());
     g_session = sess;
     g_initialized = true;
+    portal.setWakeCallback(&wake);
 }
 
 /// Tears down the engine session and active frame sink cleanly.
 pub fn deinit() void {
+    portal.setWakeCallback(null);
     if (g_session) |*sess| {
         sess.deinit();
         g_session = null;
@@ -489,6 +491,41 @@ pub fn pumpEventsSingle() c_int {
         return 1;
     }
     return 0;
+}
+
+pub fn pumpEventsTimeout(timeout_ms: i32) void {
+    portal.drainCompleted();
+    if (g_session) |*sess| {
+        sess.pumpEventsTimeout(timeout_ms) catch |err| {
+            logEngineErr("pumpEventsTimeout({d}) failed: {}", .{ timeout_ms, err });
+        };
+    }
+}
+
+pub fn watchFd(fd: i32) void {
+    if (fd < 0) return;
+    if (g_session) |*sess| {
+        sess.watchFd(fd) catch |err| {
+            logEngineErr("watchFd({d}) failed: {}", .{ fd, err });
+        };
+    }
+}
+
+pub fn unwatchFd(fd: i32) void {
+    if (fd < 0) return;
+    if (g_session) |*sess| {
+        sess.unwatchFd(fd) catch |err| {
+            logEngineErr("unwatchFd({d}) failed: {}", .{ fd, err });
+        };
+    }
+}
+
+pub fn wake() void {
+    if (g_session) |*sess| {
+        sess.wake() catch |err| {
+            logEngineErr("wake failed: {}", .{err});
+        };
+    }
 }
 
 pub fn setDarkMode(enabled: bool) void {

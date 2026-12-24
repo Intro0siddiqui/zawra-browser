@@ -183,7 +183,7 @@ pub unsafe extern "C" fn Z_Init_Subsystems(profile_path: *const c_char) -> i32 {
         eprintln!("[zawra] z-net engine init failed");
         return NS_ERROR_FAILURE;
     }
-    eprintln!("[zawra] z-net engine started (poll thread spawned)");
+    eprintln!("[zawra] z-net engine initialized (poll thread spawns lazily on connect)");
 
     // ── 4. Init z-graphics engine ───────────────────────────────────────────
     unsafe extern "C" {

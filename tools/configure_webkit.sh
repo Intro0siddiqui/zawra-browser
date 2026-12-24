@@ -7,6 +7,7 @@ BUILD_DIR="$ROOT_DIR/webkit/build"
 
 # Sync updated WebSQL-free ScriptExecutionContext headers/sources into webkit/source if changed
 for rel in \
+    Source/WTF/wtf/glib/RunLoopGLib.cpp \
     Source/WebCore/dom/ScriptExecutionContext.h \
     Source/WebCore/dom/ScriptExecutionContext.cpp \
     Source/WebKit/Shared/NativeWebKeyboardEvent.h \
@@ -20,6 +21,7 @@ for rel in \
     Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.h \
     Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp \
     Source/WebKit/UIProcess/API/zawra/ZawraPageClient.h \
+    Source/WebKit/UIProcess/API/zawra/ZawraPageAPI.h \
     Source/WebKit/UIProcess/API/zawra/ZawraPageAPI.cpp \
     Source/WebCore/platform/network/NetworkStorageSession.h \
     Source/WebCore/platform/network/soup/NetworkStorageSessionSoup.cpp \
@@ -87,6 +89,14 @@ USE_VULKAN="${USE_VULKAN:-OFF}"
 # (they name a pool that build.ninja never defines). Respect caller overrides.
 export WEBKIT_NINJA_COMPILE_MAX="${WEBKIT_NINJA_COMPILE_MAX:-8}"
 export WEBKIT_NINJA_LINK_MAX="${WEBKIT_NINJA_LINK_MAX:-1}"
+# Surgically strip -Wno-sfinae-incomplete if present (idempotent; preserves
+# -Wunknown-warning-option so real flag typos still fail loudly).
+COMPILER_FLAGS_CMAKE="$SRC_DIR/Source/cmake/WebKitCompilerFlags.cmake"
+if [ -f "$COMPILER_FLAGS_CMAKE" ] && grep -q -- '-Wno-sfinae-incomplete' "$COMPILER_FLAGS_CMAKE"; then
+    echo "[configure_webkit] Stripping -Wno-sfinae-incomplete from Source/cmake/WebKitCompilerFlags.cmake"
+    sed -i 's/-Wno-sfinae-incomplete//g' "$COMPILER_FLAGS_CMAKE"
+fi
+
 cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja \
     -DPORT=WPE \
     -DCMAKE_BUILD_TYPE=Release \

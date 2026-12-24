@@ -1593,14 +1593,20 @@ ZAWRA_API int32_t zawra_page_run_javascript(
         ? WTF::String::fromUTF8(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(script), static_cast<size_t>(script_len)))
         : fromCStr(script);
 
+    auto transferSource = IPC::TransferString::create(source);
+    if (!transferSource) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_run_javascript: IPC::TransferString::create failed\n");
+        return ZAWRA_ERROR_FAILURE;
+    }
+
     WebKit::RunJavaScriptParameters params {
-        std::move(source),
+        std::move(*transferSource),
         JSC::SourceTaintedOrigin::Untainted,
         URL(),
-        WebCore::RunAsAsyncFunction::No,
+        static_cast<WebCore::RunAsAsyncFunction>(false),
         std::nullopt,
-        WebCore::ForceUserGesture::No,
-        WebCore::RemoveTransientActivation::No
+        static_cast<WebCore::ForceUserGesture>(false),
+        static_cast<WebCore::RemoveTransientActivation>(false)
     };
 
     auto& world = API::ContentWorld::pageContentWorldSingleton();
@@ -1922,8 +1928,8 @@ ZAWRA_API int32_t zawra_page_add_userscript(
             std::move(excludeList),
             injectionTime,
             frames,
-            WebCore::WaitForNotificationBeforeInjecting::No);
-        page->userContentController->addUserScript(API::UserScript::create(std::move(userScript), world));
+            WebCore::UserContentMatchParentFrame::Never);
+        page->userContentController->addUserScript(API::UserScript::create(std::move(userScript), world), static_cast<WebKit::InjectUserScriptImmediately>(false));
     } else if (spec->kind == ZAWRA_USER_SCRIPT_CSS) {
         auto userStyleSheet = WebCore::UserStyleSheet(
             std::move(source),
@@ -1931,7 +1937,8 @@ ZAWRA_API int32_t zawra_page_add_userscript(
             std::move(allowList),
             std::move(excludeList),
             frames,
-            WebCore::UserStyleUserLevel);
+            WebCore::UserContentMatchParentFrame::Never,
+            WebCore::UserStyleLevel::User);
         page->userContentController->addUserStyleSheet(API::UserStyleSheet::create(std::move(userStyleSheet), world));
     } else {
         std::fprintf(stderr, "[ZAWRA-PAGE-API] Unknown ZawraUserScriptKind %d\n", static_cast<int>(spec->kind));

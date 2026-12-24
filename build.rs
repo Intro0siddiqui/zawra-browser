@@ -223,6 +223,62 @@ fn main() {
         }
     }
 
+    // ── Link WPEWebKit-2.0 when available or requested ───────────────────────
+    println!("cargo:rerun-if-env-changed=ZAWRA_WEBKIT_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=WPE_PATH");
+    println!("cargo:rerun-if-env-changed=ZAWRA_LINK_WEBKIT");
+
+    let mut webkit_candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(dir) = env::var("ZAWRA_WEBKIT_LIB_DIR") {
+        if !dir.is_empty() {
+            webkit_candidates.push(PathBuf::from(dir));
+        }
+    }
+    if let Ok(wpe_path) = env::var("WPE_PATH") {
+        if !wpe_path.is_empty() {
+            let p = PathBuf::from(wpe_path);
+            webkit_candidates.push(p.join("lib"));
+            webkit_candidates.push(p);
+        }
+    }
+    webkit_candidates.push(manifest_dir.join("webkit/build/lib"));
+
+    let found_webkit_dir = webkit_candidates
+        .iter()
+        .find(|dir| dir.join("libWPEWebKit-2.0.so").exists())
+        .cloned();
+    let explicit_webkit_dir = env::var("ZAWRA_WEBKIT_LIB_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var("WPE_PATH")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let p = PathBuf::from(s);
+                    let lib = p.join("lib");
+                    if lib.is_dir() { lib } else { p }
+                })
+        });
+    let force_link_webkit = env::var("ZAWRA_LINK_WEBKIT")
+        .ok()
+        .is_some_and(|v| !v.is_empty() && v != "0");
+
+    if let Some(ref lib_dir) = found_webkit_dir.clone().or(explicit_webkit_dir) {
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
+        if target_os == "linux" {
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
+        }
+    }
+    if force_link_webkit || found_webkit_dir.is_some() {
+        println!("cargo:rustc-link-lib=dylib=WPEWebKit-2.0");
+    } else {
+        println!(
+            "cargo:warning=libWPEWebKit-2.0.so not found; set ZAWRA_WEBKIT_LIB_DIR/WPE_PATH or ZAWRA_LINK_WEBKIT=1 to link WPEWebKit-2.0."
+        );
+    }
+
     // ── System libs ──────────────────────────────────────────────────────────
     // dl is required for dlopen() on desktop Linux/glibc, but is part of libc/libSystem on modern Android and macOS, and not used on Windows
     if target_os != "android" && target_os != "macos" && target_os != "windows" {

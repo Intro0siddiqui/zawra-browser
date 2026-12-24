@@ -55,10 +55,22 @@ fn import_marker_path() -> PathBuf {
 
 fn mark_import_done() {
     let marker = import_marker_path();
-    if let Some(parent) = marker.parent() {
-        let _ = fs::create_dir_all(parent);
+    if let Some(parent) = marker.parent()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        eprintln!(
+            "[zawra-import] Failed to create marker directory {}: {}",
+            parent.display(),
+            e
+        );
     }
-    let _ = fs::write(&marker, b"1\n");
+    if let Err(e) = fs::write(&marker, b"1\n") {
+        eprintln!(
+            "[zawra-import] Failed to write marker file {}: {}",
+            marker.display(),
+            e
+        );
+    }
 }
 
 pub fn find_brave_cookies_db() -> Option<PathBuf> {
@@ -358,15 +370,18 @@ impl SqliteStmt<'_, '_> {
     }
 
     fn column_blob(&self, col: c_int) -> Vec<u8> {
-        // SAFETY: `self.raw` is a live statement positioned on a row.
-        let len = unsafe { (self.db.api.column_bytes)(self.raw, col) };
-        if len <= 0 {
-            return Vec::new();
-        }
-        // SAFETY: `self.raw` is a live statement positioned on a row; querying
-        // `column_blob` after `column_bytes` matches SQLite's documented contract.
+        // SAFETY: `self.raw` is a live statement positioned on a row; SQLite's
+        // documented contract requires calling `column_blob` before `column_bytes`
+        // so any type conversion occurs before the byte length is queried.
         let ptr = unsafe { (self.db.api.column_blob)(self.raw, col) };
         if ptr.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: `self.raw` is a live statement positioned on a row, and calling
+        // `column_bytes` after `column_blob` returns the length of the converted
+        // blob buffer without invalidating `ptr`.
+        let len = unsafe { (self.db.api.column_bytes)(self.raw, col) };
+        if len <= 0 {
             return Vec::new();
         }
         // SAFETY: `ptr` is non-null, `len > 0` (`c_int` fits in `isize`), `u8` has

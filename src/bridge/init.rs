@@ -120,7 +120,13 @@ pub unsafe extern "C" fn Z_Init_Subsystems(profile_path: *const c_char) -> i32 {
         // the duration of this call.
         match unsafe { CStr::from_ptr(profile_path).to_str() } {
             Ok(s) if !s.is_empty() => {
-                std::fs::create_dir_all(s).ok();
+                if let Err(e) = std::fs::create_dir_all(s) {
+                    eprintln!(
+                        "[zawra-init] Failed to create profile directory '{}': {}",
+                        s, e
+                    );
+                    return NS_ERROR_FAILURE;
+                }
                 s.to_string()
             }
             Ok(_) => resolve_default_profile_dir(),

@@ -203,7 +203,34 @@ pub const UIRenderer = struct {
 
     fn submitFrame(self: *UIRenderer, state: *const state_mod.ShellState) void {
         const active_tex = self.wpe_texture orelse zgraphics.ZG_GetWpeTexture();
-        const wpe_vertex_count: u32 = 0;
+        const active_tab = state.getActiveTabConst();
+        const active_url = if (active_tab) |tab| tab.getUrl() else "";
+        const is_internal = state_mod.isInternalPage(active_url);
+        const show_wpe_quad = (active_tex != null and !is_internal and !state.history_open);
+        var wpe_vertex_count: u32 = 0;
+
+        if (show_wpe_quad and self.draw_list.vertices.items.len >= 6) {
+            const vp = state.layout.viewport_rect;
+            const half_w = vp.w * 0.5;
+            const half_h = vp.h * 0.5;
+            const x0 = vp.x;
+            const y0 = vp.y;
+            const x1 = vp.x + vp.w;
+            const y1 = vp.y + vp.h;
+            const params = [4]f32{ 0.0, 0.0, 2.0, 0.0 }; // mode = 2 (textured quad)
+            const tint = [4]f32{ 1.0, 1.0, 1.0, 1.0 };
+            const bcol = [4]f32{ 0.0, 0.0, 0.0, 0.0 };
+            const wpe_verts = [_]font.UIVertex{
+                .{ .position = .{ x0, y0 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ -half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+                .{ .position = .{ x1, y0 }, .tex_coord = .{ 1.0, 0.0 }, .local_pos = .{ half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+                .{ .position = .{ x1, y1 }, .tex_coord = .{ 1.0, 1.0 }, .local_pos = .{ half_w, half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+                .{ .position = .{ x0, y0 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ -half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+                .{ .position = .{ x1, y1 }, .tex_coord = .{ 1.0, 1.0 }, .local_pos = .{ half_w, half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+                .{ .position = .{ x0, y1 }, .tex_coord = .{ 0.0, 1.0 }, .local_pos = .{ -half_w, half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
+            };
+            @memcpy(self.draw_list.vertices.items[0..6], &wpe_verts);
+            wpe_vertex_count = 6;
+        }
 
         const max_verts = draw_list_mod.MAX_VERTICES;
         const ui_vertex_count_usize: usize = @min(self.draw_list.vertices.items.len, max_verts);

@@ -1686,11 +1686,10 @@ def main():
                 if len(parts) >= 3
             }
             required = (
-                "webkit_web_view_get_find_controller",
-                "webkit_find_controller_search",
-                "webkit_find_controller_search_next",
-                "webkit_find_controller_search_previous",
-                "webkit_find_controller_search_finish",
+                "zawra_page_find_in_page",
+                "zawra_page_find_next",
+                "zawra_page_find_prev",
+                "zawra_page_find_finish",
             )
             missing = [sym for sym in required if sym not in exported]
             assert not missing, f"Missing Find-in-Page ABI symbols in {wk_lib}: {missing}"

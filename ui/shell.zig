@@ -586,6 +586,12 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             shell_state.ui_dirty = true;
         }
 
+        // 3b. Push newly ingested web page frame texture into renderer and force redraw
+        if (wpe.consumeFrameDirty()) {
+            ui_renderer.setWpeTexture(wpe.getFrameTexture());
+            shell_state.ui_dirty = true;
+        }
+
         // 4. Render Zawra UI Shell frame only when UI is dirty
         if (shell_state.ui_dirty) {
             shell_state.ui_dirty = false;

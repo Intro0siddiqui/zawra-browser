@@ -90,13 +90,17 @@ pub struct Z_IDBIndexKeyParts {
 // ---------------------------------------------------------------------------
 
 fn write_owned_buffer(bytes: Vec<u8>, out_ptr: *mut *mut u8, out_len: *mut usize) -> i32 {
-    if out_ptr.is_null() || out_len.is_null() {
+    if out_ptr.is_null() || !out_ptr.is_aligned() || out_len.is_null() || !out_len.is_aligned() {
         return -1;
     }
     let len = bytes.len();
-    let boxed: Box<[u8]> = bytes.into_boxed_slice();
-    let raw: *mut [u8] = Box::into_raw(boxed);
-    let ptr = raw as *mut u8;
+    let ptr = if len == 0 {
+        ptr::null_mut()
+    } else {
+        let boxed: Box<[u8]> = bytes.into_boxed_slice();
+        let raw: *mut [u8] = Box::into_raw(boxed);
+        raw as *mut u8
+    };
     // SAFETY: Caller passed non-null, properly aligned out_ptr and out_len pointers.
     unsafe {
         *out_ptr = ptr;
@@ -107,10 +111,11 @@ fn write_owned_buffer(bytes: Vec<u8>, out_ptr: *mut *mut u8, out_len: *mut usize
 
 #[inline]
 unsafe fn input_slice<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
-    if ptr.is_null() || len == 0 {
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
         return &[];
     }
-    // SAFETY: Caller guarantees `ptr` is valid for reads of `len` bytes for lifetime `'a`.
+    // SAFETY: Caller guarantees `ptr` is valid for reads of `len` bytes for lifetime `'a`,
+    // and we verified `ptr` is non-null and `0 < len <= isize::MAX`.
     unsafe { slice::from_raw_parts(ptr, len) }
 }
 
@@ -277,36 +282,41 @@ pub fn encode_object_store_meta(
 }
 
 /// Decodes `0x02` object store metadata as zero-copy slices into `buf`.
-/// Matches `Z_IDBStore::getOrEstablishDatabaseInfo` tolerant tail parsing.
-pub fn decode_object_store_meta(buf: &[u8]) -> (u64, &[u8], &[u8], bool) {
+/// Returns `None` if `buf` is truncated or any declared length exceeds `buf.len()`.
+pub fn decode_object_store_meta(buf: &[u8]) -> Option<(u64, &[u8], &[u8], bool)> {
     let mut cur = 0usize;
+    let os_id_end = cur.checked_add(8)?;
+    if os_id_end > buf.len() {
+        return None;
+    }
     let os_id = read_u64_le(buf, &mut cur);
+    let name_len_end = cur.checked_add(4)?;
+    if name_len_end > buf.len() {
+        return None;
+    }
     let name_len = read_u32_le(buf, &mut cur) as usize;
-    let name = if name_len > 0 && cur.checked_add(name_len).is_some_and(|end| end <= buf.len()) {
-        let s = &buf[cur..cur + name_len];
-        cur += name_len;
-        s
-    } else {
-        &[]
-    };
-    let key_path = if cur.checked_add(4).is_some_and(|end| end <= buf.len()) {
-        let kp_len = read_u32_le(buf, &mut cur) as usize;
-        if kp_len > 0 && cur.checked_add(kp_len).is_some_and(|end| end <= buf.len()) {
-            let s = &buf[cur..cur + kp_len];
-            cur += kp_len;
-            s
-        } else {
-            &[]
-        }
-    } else {
-        &[]
-    };
-    let auto_inc = if cur < buf.len() {
-        buf[cur] != 0
-    } else {
-        false
-    };
-    (os_id, name, key_path, auto_inc)
+    let name_end = cur.checked_add(name_len)?;
+    if name_end > buf.len() {
+        return None;
+    }
+    let name = &buf[cur..name_end];
+    cur = name_end;
+    let kp_len_end = cur.checked_add(4)?;
+    if kp_len_end > buf.len() {
+        return None;
+    }
+    let kp_len = read_u32_le(buf, &mut cur) as usize;
+    let kp_end = cur.checked_add(kp_len)?;
+    if kp_end > buf.len() {
+        return None;
+    }
+    let key_path = &buf[cur..kp_end];
+    cur = kp_end;
+    if cur >= buf.len() {
+        return None;
+    }
+    let auto_inc = buf[cur] != 0;
+    Some((os_id, name, key_path, auto_inc))
 }
 
 /// Encodes `0x04` index metadata:
@@ -334,43 +344,47 @@ pub fn encode_index_meta(
 }
 
 /// Decodes `0x04` index metadata as zero-copy slices into `buf`.
-pub fn decode_index_meta(buf: &[u8]) -> (u64, u64, &[u8], &[u8], bool, bool) {
+/// Returns `None` if `buf` is truncated or any declared length exceeds `buf.len()`.
+pub fn decode_index_meta(buf: &[u8]) -> Option<(u64, u64, &[u8], &[u8], bool, bool)> {
     let mut cur = 0usize;
+    let index_id_end = cur.checked_add(8)?;
+    if index_id_end > buf.len() {
+        return None;
+    }
     let index_id = read_u64_le(buf, &mut cur);
+    let os_id_end = cur.checked_add(8)?;
+    if os_id_end > buf.len() {
+        return None;
+    }
     let os_id = read_u64_le(buf, &mut cur);
+    let name_len_end = cur.checked_add(4)?;
+    if name_len_end > buf.len() {
+        return None;
+    }
     let name_len = read_u32_le(buf, &mut cur) as usize;
-    let name = if name_len > 0 && cur.checked_add(name_len).is_some_and(|end| end <= buf.len()) {
-        let s = &buf[cur..cur + name_len];
-        cur += name_len;
-        s
-    } else {
-        &[]
-    };
-    let key_path = if cur.checked_add(4).is_some_and(|end| end <= buf.len()) {
-        let kp_len = read_u32_le(buf, &mut cur) as usize;
-        if kp_len > 0 && cur.checked_add(kp_len).is_some_and(|end| end <= buf.len()) {
-            let s = &buf[cur..cur + kp_len];
-            cur += kp_len;
-            s
-        } else {
-            &[]
-        }
-    } else {
-        &[]
-    };
-    let unique = if cur < buf.len() {
-        let v = buf[cur] != 0;
-        cur += 1;
-        v
-    } else {
-        false
-    };
-    let multi_entry = if cur < buf.len() {
-        buf[cur] != 0
-    } else {
-        false
-    };
-    (index_id, os_id, name, key_path, unique, multi_entry)
+    let name_end = cur.checked_add(name_len)?;
+    if name_end > buf.len() {
+        return None;
+    }
+    let name = &buf[cur..name_end];
+    cur = name_end;
+    let kp_len_end = cur.checked_add(4)?;
+    if kp_len_end > buf.len() {
+        return None;
+    }
+    let kp_len = read_u32_le(buf, &mut cur) as usize;
+    let kp_end = cur.checked_add(kp_len)?;
+    if kp_end > buf.len() {
+        return None;
+    }
+    let key_path = &buf[cur..kp_end];
+    cur = kp_end;
+    if cur.checked_add(2)? > buf.len() {
+        return None;
+    }
+    let unique = buf[cur] != 0;
+    let multi_entry = buf[cur + 1] != 0;
+    Some((index_id, os_id, name, key_path, unique, multi_entry))
 }
 
 /// Encodes a length-prefixed payload frame `[len u32le][payload]`.
@@ -490,7 +504,7 @@ pub fn maybe_update_generator_value(current: u64, candidate: f64) -> Option<u64>
 /// Frees a buffer previously allocated by a `Z_IDBCodec_*` function.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_IDBCodec_FreeBuffer(ptr: *mut u8, len: usize) {
-    if ptr.is_null() {
+    if ptr.is_null() || len == 0 {
         return;
     }
     // SAFETY: `ptr` and `len` must come from `write_owned_buffer` (a boxed slice of exact length `len`).
@@ -673,12 +687,12 @@ pub unsafe extern "C" fn Z_IDBCodec_ReadU64LE(
     buf_len: usize,
     cursor: *mut usize,
 ) -> u64 {
-    if cursor.is_null() {
+    if cursor.is_null() || !cursor.is_aligned() {
         return 0;
     }
     // SAFETY: Caller provides valid buffer for buf/buf_len.
     let bytes = unsafe { input_slice(buf, buf_len) };
-    // SAFETY: Caller provides non-null writable cursor pointer.
+    // SAFETY: Caller provides non-null aligned writable cursor pointer.
     unsafe { read_u64_le(bytes, &mut *cursor) }
 }
 
@@ -689,12 +703,12 @@ pub unsafe extern "C" fn Z_IDBCodec_ReadU32LE(
     buf_len: usize,
     cursor: *mut usize,
 ) -> u32 {
-    if cursor.is_null() {
+    if cursor.is_null() || !cursor.is_aligned() {
         return 0;
     }
     // SAFETY: Caller provides valid buffer for buf/buf_len.
     let bytes = unsafe { input_slice(buf, buf_len) };
-    // SAFETY: Caller provides non-null writable cursor pointer.
+    // SAFETY: Caller provides non-null aligned writable cursor pointer.
     unsafe { read_u32_le(bytes, &mut *cursor) }
 }
 
@@ -727,13 +741,19 @@ pub unsafe extern "C" fn Z_IDBCodec_DecodeDatabaseMeta(
     out_max_index_id: *mut u64,
     out_max_os_id: *mut u64,
 ) -> i32 {
-    if out_version.is_null() || out_max_index_id.is_null() || out_max_os_id.is_null() {
+    if out_version.is_null()
+        || !out_version.is_aligned()
+        || out_max_index_id.is_null()
+        || !out_max_index_id.is_aligned()
+        || out_max_os_id.is_null()
+        || !out_max_os_id.is_aligned()
+    {
         return -1;
     }
     // SAFETY: Caller provides valid buffer for buf/buf_len.
     let bytes = unsafe { input_slice(buf, buf_len) };
     let (version, max_index_id, max_os_id) = decode_db_meta(bytes);
-    // SAFETY: All three output pointers were verified non-null above.
+    // SAFETY: All three output pointers were verified non-null and aligned above.
     unsafe {
         *out_version = version;
         *out_max_index_id = max_index_id;
@@ -765,19 +785,22 @@ pub unsafe extern "C" fn Z_IDBCodec_EncodeObjectStoreMeta(
 }
 
 /// Decodes `0x02` object store metadata as zero-copy slices into `buf`.
+/// Returns `0` on success, `-1` on invalid arguments or truncated input.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_IDBCodec_DecodeObjectStoreMeta(
     buf: *const u8,
     buf_len: usize,
     out_meta: *mut Z_IDBObjectStoreMeta,
 ) -> i32 {
-    if out_meta.is_null() {
+    if out_meta.is_null() || !out_meta.is_aligned() {
         return -1;
     }
     // SAFETY: Caller provides valid buffer for buf/buf_len.
     let bytes = unsafe { input_slice(buf, buf_len) };
-    let (os_id, name, kp, auto_inc) = decode_object_store_meta(bytes);
-    // SAFETY: `out_meta` was verified non-null above.
+    let Some((os_id, name, kp, auto_inc)) = decode_object_store_meta(bytes) else {
+        return -1;
+    };
+    // SAFETY: `out_meta` was verified non-null and aligned above.
     unsafe {
         *out_meta = Z_IDBObjectStoreMeta {
             os_id,
@@ -816,19 +839,22 @@ pub unsafe extern "C" fn Z_IDBCodec_EncodeIndexMeta(
 }
 
 /// Decodes `0x04` index metadata as zero-copy slices into `buf`.
+/// Returns `0` on success, `-1` on invalid arguments or truncated input.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_IDBCodec_DecodeIndexMeta(
     buf: *const u8,
     buf_len: usize,
     out_meta: *mut Z_IDBIndexMeta,
 ) -> i32 {
-    if out_meta.is_null() {
+    if out_meta.is_null() || !out_meta.is_aligned() {
         return -1;
     }
     // SAFETY: Caller provides valid buffer for buf/buf_len.
     let bytes = unsafe { input_slice(buf, buf_len) };
-    let (index_id, os_id, name, kp, unique, multi_entry) = decode_index_meta(bytes);
-    // SAFETY: `out_meta` was verified non-null above.
+    let Some((index_id, os_id, name, kp, unique, multi_entry)) = decode_index_meta(bytes) else {
+        return -1;
+    };
+    // SAFETY: `out_meta` was verified non-null and aligned above.
     unsafe {
         *out_meta = Z_IDBIndexMeta {
             index_id,
@@ -869,14 +895,18 @@ pub unsafe extern "C" fn Z_IDBCodec_DecodeLenPrefixed(
     out_data_ptr: *mut *const u8,
     out_data_len: *mut usize,
 ) -> i32 {
-    if out_data_ptr.is_null() || out_data_len.is_null() {
+    if out_data_ptr.is_null()
+        || !out_data_ptr.is_aligned()
+        || out_data_len.is_null()
+        || !out_data_len.is_aligned()
+    {
         return 0;
     }
     // SAFETY: Caller provides valid buffer for buf/buf_len.
     let bytes = unsafe { input_slice(buf, buf_len) };
     match decode_len_prefixed(bytes) {
         Some(payload) => {
-            // SAFETY: Output pointers were verified non-null above.
+            // SAFETY: Output pointers were verified non-null and aligned above.
             unsafe {
                 *out_data_ptr = payload.as_ptr();
                 *out_data_len = payload.len();
@@ -884,7 +914,7 @@ pub unsafe extern "C" fn Z_IDBCodec_DecodeLenPrefixed(
             1
         }
         None => {
-            // SAFETY: Output pointers were verified non-null above.
+            // SAFETY: Output pointers were verified non-null and aligned above.
             unsafe {
                 *out_data_ptr = ptr::null();
                 *out_data_len = 0;
@@ -904,16 +934,16 @@ pub unsafe extern "C" fn Z_IDBCodec_NextScanEntry(
     require_nonzero_val: u8,
     out_entry: *mut Z_IDBScanEntry,
 ) -> i32 {
-    if cursor.is_null() || out_entry.is_null() {
+    if cursor.is_null() || !cursor.is_aligned() || out_entry.is_null() || !out_entry.is_aligned() {
         return 0;
     }
     // SAFETY: Caller provides valid buffer for buf/buf_len.
     let bytes = unsafe { input_slice(buf, buf_len) };
-    // SAFETY: `cursor` and `out_entry` were verified non-null above.
+    // SAFETY: `cursor` and `out_entry` were verified non-null and aligned above.
     let result = unsafe { next_scan_entry(bytes, &mut *cursor, require_nonzero_val != 0) };
     match result {
         Some((k, v)) => {
-            // SAFETY: `out_entry` was verified non-null above.
+            // SAFETY: `out_entry` was verified non-null and aligned above.
             unsafe {
                 *out_entry = Z_IDBScanEntry {
                     key_ptr: k.as_ptr(),
@@ -938,14 +968,14 @@ pub unsafe extern "C" fn Z_IDBCodec_ParseIndexKeySuffix(
     has_index_id: u8,
     out_parts: *mut Z_IDBIndexKeyParts,
 ) -> i32 {
-    if out_parts.is_null() {
+    if out_parts.is_null() || !out_parts.is_aligned() {
         return 0;
     }
     // SAFETY: Caller provides valid buffer for key/key_len.
     let bytes = unsafe { input_slice(key, key_len) };
     match parse_index_key_suffix(bytes, prefix_len, has_index_id != 0) {
         Some((index_id, ik, pk)) => {
-            // SAFETY: `out_parts` was verified non-null above.
+            // SAFETY: `out_parts` was verified non-null and aligned above.
             unsafe {
                 *out_parts = Z_IDBIndexKeyParts {
                     index_id,
@@ -964,12 +994,12 @@ pub unsafe extern "C" fn Z_IDBCodec_ParseIndexKeySuffix(
 /// Computes the next auto-increment generator value. Returns `0` on success, `-1` on `> 2^53`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_IDBCodec_NextGeneratorValue(current: u64, out_next: *mut u64) -> i32 {
-    if out_next.is_null() {
+    if out_next.is_null() || !out_next.is_aligned() {
         return -1;
     }
     match next_generator_value(current) {
         Some(next) => {
-            // SAFETY: `out_next` was verified non-null above.
+            // SAFETY: `out_next` was verified non-null and aligned above.
             unsafe {
                 *out_next = next;
             }
@@ -986,12 +1016,12 @@ pub unsafe extern "C" fn Z_IDBCodec_MaybeUpdateGeneratorValue(
     candidate: f64,
     out_new: *mut u64,
 ) -> i32 {
-    if out_new.is_null() {
+    if out_new.is_null() || !out_new.is_aligned() {
         return 0;
     }
     match maybe_update_generator_value(current, candidate) {
         Some(new_val) => {
-            // SAFETY: `out_new` was verified non-null above.
+            // SAFETY: `out_new` was verified non-null and aligned above.
             unsafe {
                 *out_new = new_val;
             }
@@ -1106,13 +1136,13 @@ mod tests {
         let enc = encode_object_store_meta(9, b"users", b"kp_bytes", true).unwrap();
         assert_eq!(
             decode_object_store_meta(&enc),
-            (9, b"users".as_slice(), b"kp_bytes".as_slice(), true)
+            Some((9, b"users".as_slice(), b"kp_bytes".as_slice(), true))
         );
 
         let enc_no_kp = encode_object_store_meta(10, b"logs", b"", false).unwrap();
         assert_eq!(
             decode_object_store_meta(&enc_no_kp),
-            (10, b"logs".as_slice(), b"".as_slice(), false)
+            Some((10, b"logs".as_slice(), b"".as_slice(), false))
         );
     }
 
@@ -1121,14 +1151,61 @@ mod tests {
         let enc = encode_index_meta(4, 2, b"by_email", b"kp_email", true, false).unwrap();
         assert_eq!(
             decode_index_meta(&enc),
-            (4, 2, b"by_email".as_slice(), b"kp_email".as_slice(), true, false)
+            Some((4, 2, b"by_email".as_slice(), b"kp_email".as_slice(), true, false))
         );
 
         let enc2 = encode_index_meta(5, 2, b"tags", b"", false, true).unwrap();
         assert_eq!(
             decode_index_meta(&enc2),
-            (5, 2, b"tags".as_slice(), b"".as_slice(), false, true)
+            Some((5, 2, b"tags".as_slice(), b"".as_slice(), false, true))
         );
+    }
+
+    #[test]
+    fn test_truncated_metadata_and_empty_buffer_free() {
+        let os_enc = encode_object_store_meta(9, b"users", b"kp_bytes", true).unwrap();
+        for len in 0..os_enc.len() {
+            assert_eq!(decode_object_store_meta(&os_enc[..len]), None);
+        }
+        let mut os_meta = Z_IDBObjectStoreMeta {
+            os_id: 0,
+            name_ptr: ptr::null(),
+            name_len: 0,
+            key_path_ptr: ptr::null(),
+            key_path_len: 0,
+            auto_increment: 0,
+        };
+        // SAFETY: Valid stack buffers and output struct pointer.
+        assert_eq!(unsafe { Z_IDBCodec_DecodeObjectStoreMeta(os_enc.as_ptr(), 4, &mut os_meta) }, -1);
+
+        let idx_enc = encode_index_meta(4, 2, b"by_email", b"kp_email", true, false).unwrap();
+        for len in 0..idx_enc.len() {
+            assert_eq!(decode_index_meta(&idx_enc[..len]), None);
+        }
+        let mut idx_meta = Z_IDBIndexMeta {
+            index_id: 0,
+            os_id: 0,
+            name_ptr: ptr::null(),
+            name_len: 0,
+            key_path_ptr: ptr::null(),
+            key_path_len: 0,
+            unique: 0,
+            multi_entry: 0,
+        };
+        // SAFETY: Valid stack buffers and output struct pointer.
+        assert_eq!(unsafe { Z_IDBCodec_DecodeIndexMeta(idx_enc.as_ptr(), 12, &mut idx_meta) }, -1);
+
+        // Empty Vec produces (null, 0) and FreeBuffer(null, 0) / FreeBuffer(non_null, 0) are safe no-ops.
+        let mut out_ptr: *mut u8 = std::ptr::dangling_mut::<u8>();
+        let mut out_len: usize = 99;
+        assert_eq!(write_owned_buffer(Vec::new(), &mut out_ptr, &mut out_len), 0);
+        assert!(out_ptr.is_null());
+        assert_eq!(out_len, 0);
+        // SAFETY: Explicitly guarded no-ops.
+        unsafe {
+            Z_IDBCodec_FreeBuffer(ptr::null_mut(), 0);
+            Z_IDBCodec_FreeBuffer(std::ptr::dangling_mut::<u8>(), 0);
+        }
     }
 
     #[test]

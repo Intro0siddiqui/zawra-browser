@@ -6,7 +6,7 @@
 /*
  * Zawra Browser — C/C++ FFI Bridge Header (initial bootstrap header)
  *
- * Mirrors the existing Rust C-ABI entrypoints in src/wpe_glue/ and
+ * Mirrors the existing Rust C-ABI entrypoints in src/bridge/ and
  * src/engine/, and forward-declares the flat GObject-free ZawraPageAPI types
  * so C++ and Zig `@cImport` can include this header immediately prior to
  * running cbindgen.
@@ -344,8 +344,10 @@ bool Z_PageReg_ContainsDownload(uint64_t download_id);
 size_t Z_PageReg_RemoveDownloadsForPage(uint64_t page_key);
 int32_t Z_PageReg_RegisterPermission(uint64_t handle_key, uint64_t page_key);
 bool Z_PageReg_TakePermission(uint64_t handle_key);
+size_t Z_PageReg_RemovePermissionsForPage(uintptr_t page_key);
 int32_t Z_PageReg_RegisterAuth(uint64_t handle_key, uint64_t page_key);
 bool Z_PageReg_TakeAuth(uint64_t handle_key);
+size_t Z_PageReg_RemoveAuthsForPage(uintptr_t page_key);
 double Z_PageReg_NormalizeScaleFactor(double scale);
 double Z_PageReg_NormalizeZoomLevel(double zoom);
 bool Z_PageReg_ShouldUpdateScale(double new_scale, double current_scale);

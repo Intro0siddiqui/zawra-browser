@@ -207,15 +207,35 @@ fn mapDownloadKind(kind: page.DownloadEventKind) DownloadEventKind {
     };
 }
 
-fn onSessionMetadata(tab_id: u32, uri: ?[]const u8, title: ?[]const u8) void {
+fn logEngineErr(comptime fmt: []const u8, args: anytype) void {
+    if (!builtin.is_test) {
+        std.debug.print("[ZAWRA-ENGINE] " ++ fmt ++ "\n", args);
+    }
+}
+
+fn onSessionMetadata(tab_id: u32, uri: ?[]const u8, title: ?[]const u8, _: ?*anyopaque) void {
     if (g_metadata_cb) |cb| cb(tab_id, uri, title);
 }
 
-fn onSessionFavicon(tab_id: u32, page_uri: []const u8, rgba_32x32: *const [32 * 32 * 4]u8) void {
-    if (g_favicon_cb) |cb| cb(tab_id, page_uri, rgba_32x32);
+fn onSessionFavicon(
+    tab_id: u32,
+    page_uri: []const u8,
+    rgba_pixels: [*]const u8,
+    width: u32,
+    height: u32,
+    _: ?*anyopaque,
+) void {
+    if (width != 32 or height != 32) {
+        logEngineErr("ignoring favicon with unexpected dimensions {d}x{d} (expected 32x32)", .{ width, height });
+        return;
+    }
+    if (g_favicon_cb) |cb| {
+        const rgba_ptr: *const [32 * 32 * 4]u8 = @ptrCast(rgba_pixels);
+        cb(tab_id, page_uri, rgba_ptr);
+    }
 }
 
-fn onSessionDownload(_: u32, ev: *const page.DownloadEvent) void {
+fn onSessionDownload(_: u32, ev: *const page.DownloadEvent, _: ?*anyopaque) void {
     if (g_download_cb) |cb| {
         cb(.{
             .id = ev.id,
@@ -229,29 +249,41 @@ fn onSessionDownload(_: u32, ev: *const page.DownloadEvent) void {
     }
 }
 
-fn onSessionNewTab(_: u32, uri: []const u8, is_private: bool) void {
+fn onSessionNewTab(_: u32, uri: []const u8, is_private: bool, _: ?*anyopaque) void {
     if (g_new_tab_cb) |cb| cb(uri, is_private);
 }
 
-fn onSessionHover(_: u32, uri: ?[]const u8) void {
+fn onSessionHover(_: u32, uri: ?[]const u8, _: ?*anyopaque) void {
     if (g_hover_cb) |cb| cb(uri);
 }
 
-fn onSessionContextMenu(_: u32, info: *const page.ContextMenuInfo) void {
+fn onSessionContextMenu(_: u32, info: *const page.ContextMenuInfo, _: ?*anyopaque) bool {
     if (g_context_menu_cb) |cb| {
         cb(
             cStrToSlice(info.link_uri),
             cStrToSlice(info.image_uri),
             info.has_selection,
         );
+        return true;
     }
+    return false;
 }
 
-fn onSessionPermission(tab_id: u32, kind: page.PermissionKind, origin: []const u8, request_handle: ?*anyopaque) void {
-    if (g_permission_cb) |cb| cb(tab_id, mapPermissionKind(kind), origin, request_handle);
+fn onSessionPermission(
+    tab_id: u32,
+    kind: page.PermissionKind,
+    origin: []const u8,
+    request_handle: ?*anyopaque,
+    _: ?*anyopaque,
+) page.PermissionDecision {
+    if (g_permission_cb) |cb| {
+        cb(tab_id, mapPermissionKind(kind), origin, request_handle);
+        return .defer_to_ui;
+    }
+    return .deny;
 }
 
-fn onSessionAuthPrompt(tab_id: u32, challenge: *const page.AuthChallenge, request_handle: ?*anyopaque) void {
+fn onSessionAuthPrompt(tab_id: u32, challenge: *const page.AuthChallenge, _: ?*anyopaque) bool {
     if (g_auth_prompt_cb) |cb| {
         cb(
             tab_id,
@@ -259,45 +291,69 @@ fn onSessionAuthPrompt(tab_id: u32, challenge: *const page.AuthChallenge, reques
             cStrToSlice(challenge.realm),
             challenge.port,
             challenge.is_proxy,
-            request_handle,
+            null,
         );
+        return true;
     }
+    return false;
 }
 
-fn onSessionTlsError(tab_id: u32, info: *const page.TlsInfo, cert_handle: ?*anyopaque) void {
+fn onSessionTlsError(tab_id: u32, info: *const page.TlsInfo, _: bool, _: ?*anyopaque) bool {
     if (g_tls_error_cb) |cb| {
         cb(
             tab_id,
             cStrToSlice(info.host),
             cStrToSlice(info.uri),
             info.tls_errors,
-            cert_handle,
+            null,
         );
+        return true;
     }
+    return false;
 }
 
-fn onSessionFullscreen(_: u32, entering: bool) void {
+fn onSessionFullscreen(_: u32, entering: bool, _: ?*anyopaque) void {
     if (g_fullscreen_cb) |cb| cb(entering);
 }
 
-fn onSessionFrameReady(_: u32, frame: *const page.FrameReadyInfo) void {
+fn onSessionFrameReady(_: u32, frame: *const page.FrameReadyInfo, _: ?*anyopaque) void {
     if (g_frame_sink) |*sink| {
         sink.ingestFrame(frame) catch |err| {
-            std.debug.print("[ZAWRA-ENGINE] FrameSink ingest failed: {}\n", .{err});
+            logEngineErr("FrameSink ingest failed: {}", .{err});
         };
     }
 }
 
-fn onSessionLoadChanged(tab_id: u32, event: page.LoadEvent) void {
+fn onSessionLoadChanged(
+    tab_id: u32,
+    event: page.LoadEvent,
+    _: ?[]const u8,
+    _: i32,
+    _: ?[]const u8,
+    _: ?*anyopaque,
+) void {
     if (findTabMeta(tab_id)) |m| {
         if (event == .finished) m.loaded = true;
     }
 }
 
-fn onSessionProcessTerminated(_: u32, reason: page.ProcessTerminationReason) void {
+fn onSessionProcessTerminated(
+    _: u32,
+    reason: page.ProcessTerminationReason,
+    _: i32,
+    _: ?*anyopaque,
+) void {
     g_crashed = true;
     g_crash_count +%= 1;
     g_last_term_reason = @backingInt(reason);
+}
+
+fn onSessionFindResult(_: u32, match_count: u32, failed: bool, _: ?*anyopaque) void {
+    if (!failed and match_count > 0) {
+        std.debug.print("[ZAWRA-FIND] found (count={d})\n", .{match_count});
+    } else {
+        std.debug.print("[ZAWRA-FIND] failed\n", .{});
+    }
 }
 
 fn buildSessionCallbacks() session.SessionCallbacks {
@@ -315,6 +371,7 @@ fn buildSessionCallbacks() session.SessionCallbacks {
         .on_frame_ready = &onSessionFrameReady,
         .on_load_changed = &onSessionLoadChanged,
         .on_process_terminated = &onSessionProcessTerminated,
+        .on_find_result = &onSessionFindResult,
     };
 }
 
@@ -391,17 +448,27 @@ pub fn getFrameTexture() ?*anyopaque {
     return null;
 }
 
+pub fn consumeFrameDirty() bool {
+    if (g_frame_sink) |*sink| return sink.consumeFrameDirty();
+    return false;
+}
+
 pub fn pumpEvents() void {
     portal.drainCompleted();
     if (g_session) |*sess| {
-        sess.pumpEvents() catch {};
+        sess.pumpEvents() catch |err| {
+            logEngineErr("pumpEvents failed: {}", .{err});
+        };
     }
 }
 
 pub fn pumpEventsSingle() c_int {
     portal.drainCompleted();
     if (g_session) |*sess| {
-        sess.pumpEventsSingle() catch return 0;
+        sess.pumpEventsSingle() catch |err| {
+            logEngineErr("pumpEventsSingle failed: {}", .{err});
+            return 0;
+        };
         return 1;
     }
     return 0;
@@ -411,7 +478,9 @@ pub fn setDarkMode(enabled: bool) void {
     web_dark_mode = enabled;
     test_dark_mode_calls +%= 1;
     if (g_session) |*sess| {
-        sess.setDarkMode(enabled) catch {};
+        sess.setDarkMode(enabled) catch |err| {
+            logEngineErr("setDarkMode({}) failed: {}", .{ enabled, err });
+        };
     }
 }
 
@@ -481,7 +550,9 @@ pub fn createTabViewEx(tab_id: u32, is_private: bool, _: i32, _: i32, width: u32
 
 pub fn destroyTabView(tab_id: u32) void {
     if (g_session) |*sess| {
-        sess.destroyTab(tab_id) catch {};
+        sess.destroyTab(tab_id) catch |err| {
+            logEngineErr("destroyTab({d}) failed: {}", .{ tab_id, err });
+        };
     }
     removeTabMeta(tab_id);
 }
@@ -493,7 +564,9 @@ pub fn setActiveTab(tab_id: u32, visible: bool, _: i32, _: i32, width: u32, heig
     g_viewport_w = safe_w;
     g_viewport_h = safe_h;
     if (g_session) |*sess| {
-        sess.setActiveTab(tab_id, visible, safe_w, safe_h) catch {};
+        sess.setActiveTab(tab_id, visible, safe_w, safe_h) catch |err| {
+            logEngineErr("setActiveTab({d}) failed: {}", .{ tab_id, err });
+        };
     }
     if (findTabMeta(tab_id)) |m| {
         g_active_zoom = m.zoom;
@@ -557,54 +630,79 @@ pub fn loadUrl(url: []const u8) void {
     const url_z = copyToSentinelBuf(&buf, url) orelse return;
     if (g_session) |*sess| {
         const tab_id = sess.activeTabId();
-        sess.navigate(tab_id, url_z) catch {};
+        sess.navigate(tab_id, url_z) catch |err| {
+            logEngineErr("navigate(tab={d}) failed: {}", .{ tab_id, err });
+        };
     }
 }
 
 pub fn reload() void {
     test_reload_count +%= 1;
     if (g_session) |*sess| {
-        sess.reload(sess.activeTabId()) catch {};
+        const tab_id = sess.activeTabId();
+        sess.reload(tab_id) catch |err| {
+            logEngineErr("reload(tab={d}) failed: {}", .{ tab_id, err });
+        };
     }
 }
 
 pub fn reloadBypassCache() void {
     test_reload_bypass_count +%= 1;
     if (g_session) |*sess| {
-        sess.reloadBypassCache(sess.activeTabId()) catch {};
+        const tab_id = sess.activeTabId();
+        sess.reloadBypassCache(tab_id) catch |err| {
+            logEngineErr("reloadBypassCache(tab={d}) failed: {}", .{ tab_id, err });
+        };
     }
 }
 
 pub fn stopLoading() void {
     if (g_session) |*sess| {
-        sess.stop(sess.activeTabId()) catch {};
+        const tab_id = sess.activeTabId();
+        sess.stop(tab_id) catch |err| {
+            logEngineErr("stop(tab={d}) failed: {}", .{ tab_id, err });
+        };
     }
 }
 
 pub fn goBack() void {
     test_back_count +%= 1;
     if (g_session) |*sess| {
-        sess.goBack(sess.activeTabId()) catch {};
+        const tab_id = sess.activeTabId();
+        sess.goBack(tab_id) catch |err| {
+            logEngineErr("goBack(tab={d}) failed: {}", .{ tab_id, err });
+        };
     }
 }
 
 pub fn goForward() void {
     test_forward_count +%= 1;
     if (g_session) |*sess| {
-        sess.goForward(sess.activeTabId()) catch {};
+        const tab_id = sess.activeTabId();
+        sess.goForward(tab_id) catch |err| {
+            logEngineErr("goForward(tab={d}) failed: {}", .{ tab_id, err });
+        };
     }
 }
 
 pub fn canGoBack() bool {
     if (g_session) |*sess| {
-        if (findTabMeta(sess.activeTabId())) |m| return m.can_go_back;
+        const tab_id = sess.activeTabId();
+        if (!builtin.is_test) {
+            return sess.canGoBack(tab_id);
+        }
+        if (findTabMeta(tab_id)) |m| return m.can_go_back;
     }
     return false;
 }
 
 pub fn canGoForward() bool {
     if (g_session) |*sess| {
-        if (findTabMeta(sess.activeTabId())) |m| return m.can_go_forward;
+        const tab_id = sess.activeTabId();
+        if (!builtin.is_test) {
+            return sess.canGoForward(tab_id);
+        }
+        if (findTabMeta(tab_id)) |m| return m.can_go_forward;
     }
     return false;
 }
@@ -615,7 +713,9 @@ pub fn setZoomLevel(level: f64) void {
     if (g_session) |*sess| {
         const tab_id = sess.activeTabId();
         if (findTabMeta(tab_id)) |m| m.zoom = clamped;
-        sess.setZoom(tab_id, clamped) catch {};
+        sess.setZoom(tab_id, clamped) catch |err| {
+            logEngineErr("setZoom(tab={d}, level={d}) failed: {}", .{ tab_id, clamped, err });
+        };
     }
 }
 
@@ -643,28 +743,36 @@ pub fn findText(query: []const u8) void {
     var buf: [512]u8 = undefined;
     const q_z = copyToSentinelBuf(&buf, query) orelse return;
     if (g_session) |*sess| {
-        sess.findText(q_z) catch {};
+        sess.findText(q_z) catch |err| {
+            logEngineErr("findText failed: {}", .{err});
+        };
     }
 }
 
 pub fn findNext() void {
     test_find_next_count +%= 1;
     if (g_session) |*sess| {
-        sess.findNext() catch {};
+        sess.findNext() catch |err| {
+            logEngineErr("findNext failed: {}", .{err});
+        };
     }
 }
 
 pub fn findPrev() void {
     test_find_prev_count +%= 1;
     if (g_session) |*sess| {
-        sess.findPrev() catch {};
+        sess.findPrev() catch |err| {
+            logEngineErr("findPrev failed: {}", .{err});
+        };
     }
 }
 
 pub fn findFinish() void {
     test_find_finish_count +%= 1;
     if (g_session) |*sess| {
-        sess.clearFind() catch {};
+        sess.clearFind() catch |err| {
+            logEngineErr("clearFind failed: {}", .{err});
+        };
     }
 }
 
@@ -676,38 +784,68 @@ pub fn resize(width: u32, height: u32) void {
     g_viewport_w = if (width > 0) width else 1;
     g_viewport_h = if (height > 0) height else 1;
     if (g_session) |*sess| {
-        sess.resize(g_viewport_w, g_viewport_h) catch {};
+        sess.resize(g_viewport_w, g_viewport_h) catch |err| {
+            logEngineErr("resize({d}x{d}) failed: {}", .{ g_viewport_w, g_viewport_h, err });
+        };
     }
 }
 
 pub fn setVisible(visible: bool) void {
     g_visible = visible;
     if (g_session) |*sess| {
-        sess.setVisible(visible) catch {};
+        sess.setVisible(visible) catch |err| {
+            logEngineErr("setVisible({}) failed: {}", .{ visible, err });
+        };
     }
 }
 
 pub fn setFocus(focused: bool) void {
     if (g_session) |*sess| {
-        sess.setFocus(focused) catch {};
+        sess.setFocus(focused) catch |err| {
+            logEngineErr("setFocus({}) failed: {}", .{ focused, err });
+        };
     }
 }
 
 pub fn sendPointer(event_type: u32, x: f64, y: f64, button: u32, state: u32) void {
+    const kind: page.PointerEventKind = switch (event_type) {
+        0 => .move,
+        1 => .button_down,
+        2 => .button_up,
+        3 => .scroll,
+        else => {
+            logEngineErr("sendPointer received invalid event_type={d}", .{event_type});
+            return;
+        },
+    };
     if (g_session) |*sess| {
-        sess.sendPointer(event_type, x, y, button, state, 0) catch {};
+        sess.sendPointer(kind, x, y, button, state, 0) catch |err| {
+            logEngineErr("sendPointer failed: {}", .{err});
+        };
     }
 }
 
-pub fn sendScroll(x: f64, y: f64, dx: f64, dy: f64, source: u32, time_ms: u32, is_stop: u32) void {
+pub fn sendScroll(x: f64, y: f64, dx: f64, dy: f64, source: u32, time_ms: u32, is_stop: bool) void {
     if (g_session) |*sess| {
-        sess.sendScroll(x, y, dx, dy, source, time_ms, is_stop) catch {};
+        sess.sendScroll(x, y, dx, dy, source, time_ms, is_stop) catch |err| {
+            logEngineErr("sendScroll failed: {}", .{err});
+        };
     }
 }
 
 pub fn sendKeyboard(key: u32, state: u32, modifiers: u32) void {
+    const key_state: page.KeyEventState = switch (state) {
+        0 => .released,
+        1 => .pressed,
+        else => {
+            logEngineErr("sendKeyboard received invalid state={d}", .{state});
+            return;
+        },
+    };
     if (g_session) |*sess| {
-        sess.sendKeyboard(key, state, modifiers) catch {};
+        sess.sendKeyboard(key, key_state, modifiers, 0) catch |err| {
+            logEngineErr("sendKeyboard failed: {}", .{err});
+        };
     }
 }
 
@@ -718,6 +856,13 @@ pub fn sendKeyboard(key: u32, state: u32, modifiers: u32) void {
 pub fn setTabMuted(tab_id: u32, muted: bool) void {
     test_mute_toggle_count +%= 1;
     if (findTabMeta(tab_id)) |m| m.muted = muted;
+    if (!builtin.is_test) {
+        if (g_session) |*sess| {
+            sess.setMuted(tab_id, muted) catch |err| {
+                logEngineErr("setMuted(tab={d}, muted={}) failed: {}", .{ tab_id, muted, err });
+            };
+        }
+    }
 }
 
 pub fn copyTextToClipboard(text: []const u8) void {
@@ -729,6 +874,13 @@ pub fn copyTextToClipboard(text: []const u8) void {
 
 pub fn copySelection() void {
     test_copy_selection_count +%= 1;
+    if (!builtin.is_test) {
+        if (g_session) |*sess| {
+            sess.copySelection() catch |err| {
+                logEngineErr("copySelection failed: {}", .{err});
+            };
+        }
+    }
 }
 
 pub fn downloadUri(uri: []const u8) void {
@@ -736,19 +888,47 @@ pub fn downloadUri(uri: []const u8) void {
     const n = @min(uri.len, g_test_download_uri_buf.len);
     @memcpy(g_test_download_uri_buf[0..n], uri[0..n]);
     g_test_download_uri_len = n;
+    if (!builtin.is_test) {
+        var buf: [MAX_URL_LEN + 1]u8 = undefined;
+        const uri_z = copyToSentinelBuf(&buf, uri) orelse {
+            logEngineErr("downloadUri rejected URI exceeding max length ({d})", .{uri.len});
+            return;
+        };
+        if (g_session) |*sess| {
+            sess.downloadUri(uri_z) catch |err| {
+                logEngineErr("downloadUri failed: {}", .{err});
+            };
+        }
+    }
 }
 
 pub fn openInspector() void {
     test_inspector_open_count +%= 1;
+    if (!builtin.is_test) {
+        if (g_session) |*sess| {
+            sess.openInspector() catch |err| {
+                logEngineErr("openInspector failed: {}", .{err});
+            };
+        }
+    }
 }
 
 pub fn printActivePage() void {
     test_print_count +%= 1;
+    if (!builtin.is_test) {
+        if (g_session) |*sess| {
+            sess.printToPdf("/tmp/zawra-print.pdf") catch |err| {
+                logEngineErr("printActivePage failed: {}", .{err});
+            };
+        }
+    }
 }
 
 pub fn cancelDownload(download_id: u64) void {
     if (g_session) |*sess| {
-        sess.cancelDownload(download_id) catch {};
+        sess.cancelDownload(download_id) catch |err| {
+            logEngineErr("cancelDownload(id={d}) failed: {}", .{ download_id, err });
+        };
     }
 }
 
@@ -758,7 +938,9 @@ pub fn showDownloadInFolder(_: []const u8) void {}
 
 pub fn resolvePermissionRequest(request_ptr: ?*anyopaque, allow: bool) callconv(.c) void {
     if (g_session) |*sess| {
-        sess.resolvePermission(request_ptr, allow) catch {};
+        sess.resolvePermission(request_ptr, allow) catch |err| {
+            logEngineErr("resolvePermission(allow={}) failed: {}", .{ allow, err });
+        };
     }
 }
 
@@ -766,26 +948,43 @@ pub fn authenticateRequest(request_ptr: ?*anyopaque, user: []const u8, pass: []c
     test_auth_submit_count +%= 1;
     var user_buf: [256]u8 = undefined;
     var pass_buf: [256]u8 = undefined;
-    const user_z = copyToSentinelBuf(&user_buf, user) orelse return false;
-    const pass_z = copyToSentinelBuf(&pass_buf, pass) orelse return false;
+    const user_z = copyToSentinelBuf(&user_buf, user) orelse {
+        logEngineErr("authenticateRequest rejected username exceeding max length", .{});
+        return false;
+    };
+    const pass_z = copyToSentinelBuf(&pass_buf, pass) orelse {
+        logEngineErr("authenticateRequest rejected password exceeding max length", .{});
+        return false;
+    };
     if (g_session) |*sess| {
-        sess.authenticate(request_ptr, user_z, pass_z) catch return false;
+        sess.authenticate(request_ptr, user_z, pass_z) catch |err| {
+            logEngineErr("authenticateRequest failed: {}", .{err});
+            return false;
+        };
     }
     return true;
 }
 
 pub fn cancelAuthRequest(request_ptr: ?*anyopaque) callconv(.c) void {
     if (g_session) |*sess| {
-        sess.cancelAuth(request_ptr) catch {};
+        sess.cancelAuth(request_ptr) catch |err| {
+            logEngineErr("cancelAuthRequest failed: {}", .{err});
+        };
     }
 }
 
 pub fn allowTlsCertificateForHost(host: []const u8, cert_ptr: ?*anyopaque) bool {
     test_tls_allow_count +%= 1;
     var host_buf: [256]u8 = undefined;
-    const host_z = copyToSentinelBuf(&host_buf, host) orelse return false;
+    const host_z = copyToSentinelBuf(&host_buf, host) orelse {
+        logEngineErr("allowTlsCertificateForHost rejected host exceeding max length", .{});
+        return false;
+    };
     if (g_session) |*sess| {
-        sess.allowTlsHost(host_z, cert_ptr) catch return false;
+        sess.allowTlsHost(host_z, cert_ptr) catch |err| {
+            logEngineErr("allowTlsCertificateForHost failed: {}", .{err});
+            return false;
+        };
     }
     return true;
 }

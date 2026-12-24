@@ -159,11 +159,19 @@ pub const FrameSink = struct {
     height: u32 = 0,
     format: u32 = 0,
     is_dmabuf: bool = false,
+    dirty: bool = false,
     frame_count: u64 = 0,
     dropped_frames: u64 = 0,
 
     pub fn init(backend: Backend) FrameSink {
         return .{ .backend = backend };
+    }
+
+    /// Returns true once per newly ingested frame and resets the dirty flag.
+    pub fn consumeFrameDirty(self: *FrameSink) bool {
+        if (!self.dirty) return false;
+        self.dirty = false;
+        return true;
     }
 
     /// Destroys the active texture (if any) and resets all frame state. Safe to call repeatedly.
@@ -176,6 +184,7 @@ pub const FrameSink = struct {
         self.height = 0;
         self.format = 0;
         self.is_dmabuf = false;
+        self.dirty = false;
     }
 
     /// Validates and ingests a `FrameReadyInfo` from `ZawraPageAPI` into a texture.
@@ -244,6 +253,7 @@ pub const FrameSink = struct {
             self.height = info.height;
             self.format = info.format;
             self.is_dmabuf = true;
+            self.dirty = true;
             self.frame_count += 1;
             return;
         }
@@ -290,6 +300,7 @@ pub const FrameSink = struct {
                 );
                 return FrameError.UploadFailed;
             }
+            self.dirty = true;
             self.frame_count += 1;
             return;
         }
@@ -327,6 +338,7 @@ pub const FrameSink = struct {
         self.height = info.height;
         self.format = info.format;
         self.is_dmabuf = false;
+        self.dirty = true;
         self.frame_count += 1;
     }
 

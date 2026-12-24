@@ -130,8 +130,12 @@ String ZSB::getCookies(const URL& url)
     // Z_Cookie_GetForDomain has no *_Dynamic variant; allocate on the heap
     // rather than placing 128 KiB on the stack.
     std::vector<char> buf(kFixedStorageBufSize);
-    return Z_Cookie_GetForDomain(hi, lo, url.path().utf8().data(), buf.data(), buf.size()) == 0
-        ? String::fromUTF8(buf.data()) : String();
+    int32_t rc = Z_Cookie_GetForDomain(hi, lo, url.path().utf8().data(), buf.data(), buf.size());
+    if (rc != 0) {
+        checkZsbResult("Z_Cookie_GetForDomain", rc);
+        return String();
+    }
+    return String::fromUTF8(buf.data());
 }
 
 void ZSB::recordHistory(const URL& url, const String& title)
@@ -163,8 +167,12 @@ String ZSB::getBookmarks()
     // Z_Bookmark_GetAll has no *_Dynamic variant matching its pipe-delimited
     // format (url|title|folder\n); heap-allocate to avoid a 128 KiB stack buffer.
     std::vector<char> buf(kFixedStorageBufSize);
-    return Z_Bookmark_GetAll(buf.data(), buf.size()) == 0
-        ? String::fromUTF8(buf.data()) : String();
+    int32_t rc = Z_Bookmark_GetAll(buf.data(), buf.size());
+    if (rc != 0) {
+        checkZsbResult("Z_Bookmark_GetAll", rc);
+        return String();
+    }
+    return String::fromUTF8(buf.data());
 }
 
 void ZSB::deleteCookiesForDomain(const String& domain)

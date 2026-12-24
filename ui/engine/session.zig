@@ -196,6 +196,13 @@ pub const PageOps = struct {
     pageStop: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle) page.PageError!void,
     pageGoBack: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle) page.PageError!void,
     pageGoForward: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle) page.PageError!void,
+    pageCanGoBack: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle) bool,
+    pageCanGoForward: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle) bool,
+    pageSetMuted: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle, muted: bool) page.PageError!void,
+    pageExecuteEditingCommand: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle, command: [:0]const u8) page.PageError!void,
+    pageDownloadUri: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle, uri: [:0]const u8) page.PageError!void,
+    pageOpenInspector: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle) page.PageError!void,
+    pagePrintToPdf: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle, out_path: [:0]const u8) page.PageError!void,
     pageFindInPage: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle, query: [:0]const u8, options: u32, max_match_count: u32) page.PageError!void,
     pageFindNext: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle) page.PageError!void,
     pageFindPrev: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle) page.PageError!void,
@@ -262,6 +269,33 @@ const RealOpsImpl = struct {
     fn pageGoForward(_: ?*anyopaque, handle: *page.ZawraPageHandle) page.PageError!void {
         return (page.Page{ .handle = handle }).goForward();
     }
+    fn pageCanGoBack(_: ?*anyopaque, handle: *page.ZawraPageHandle) bool {
+        return (page.Page{ .handle = handle }).canGoBack();
+    }
+    fn pageCanGoForward(_: ?*anyopaque, handle: *page.ZawraPageHandle) bool {
+        return (page.Page{ .handle = handle }).canGoForward();
+    }
+    fn pageSetMuted(_: ?*anyopaque, handle: *page.ZawraPageHandle, muted: bool) page.PageError!void {
+        return (page.Page{ .handle = handle }).setMuted(muted);
+    }
+    fn pageExecuteEditingCommand(_: ?*anyopaque, handle: *page.ZawraPageHandle, command: [:0]const u8) page.PageError!void {
+        return (page.Page{ .handle = handle }).executeEditingCommand(command);
+    }
+    fn pageDownloadUri(_: ?*anyopaque, handle: *page.ZawraPageHandle, uri: [:0]const u8) page.PageError!void {
+        return (page.Page{ .handle = handle }).downloadUri(uri);
+    }
+    fn pageOpenInspector(_: ?*anyopaque, handle: *page.ZawraPageHandle) page.PageError!void {
+        return (page.Page{ .handle = handle }).openInspector();
+    }
+    fn noopPrintCb(_: ?*page.ZawraPageHandle, success: bool, err_msg: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+        if (!success) {
+            const msg = if (err_msg) |m| std.mem.span(m) else "unknown";
+            logErr("[ZAWRA-SESSION] printToPdf failed: {s}", .{msg});
+        }
+    }
+    fn pagePrintToPdf(_: ?*anyopaque, handle: *page.ZawraPageHandle, out_path: [:0]const u8) page.PageError!void {
+        return (page.Page{ .handle = handle }).printToPdf(out_path, &noopPrintCb, null);
+    }
     fn pageFindInPage(_: ?*anyopaque, handle: *page.ZawraPageHandle, query: [:0]const u8, options: u32, max_match_count: u32) page.PageError!void {
         return (page.Page{ .handle = handle }).findInPage(query, options, max_match_count);
     }
@@ -318,6 +352,13 @@ pub fn realPageOps() PageOps {
         .pageStop = RealOpsImpl.pageStop,
         .pageGoBack = RealOpsImpl.pageGoBack,
         .pageGoForward = RealOpsImpl.pageGoForward,
+        .pageCanGoBack = RealOpsImpl.pageCanGoBack,
+        .pageCanGoForward = RealOpsImpl.pageCanGoForward,
+        .pageSetMuted = RealOpsImpl.pageSetMuted,
+        .pageExecuteEditingCommand = RealOpsImpl.pageExecuteEditingCommand,
+        .pageDownloadUri = RealOpsImpl.pageDownloadUri,
+        .pageOpenInspector = RealOpsImpl.pageOpenInspector,
+        .pagePrintToPdf = RealOpsImpl.pagePrintToPdf,
         .pageFindInPage = RealOpsImpl.pageFindInPage,
         .pageFindNext = RealOpsImpl.pageFindNext,
         .pageFindPrev = RealOpsImpl.pageFindPrev,
@@ -672,6 +713,63 @@ pub const Session = struct {
         const handle = try requireHandle(slot);
         self.ops.pageGoForward(self.ops.ctx, handle) catch |err| {
             logErr("[ZAWRA-SESSION] goForward failed for tab_id={d}: {}", .{ tab_id, err });
+            return SessionError.PageFailure;
+        };
+    }
+
+    pub fn canGoBack(self: *Session, tab_id: u32) bool {
+        const slot = self.requireTab(tab_id) catch return false;
+        const handle = requireHandle(slot) catch return false;
+        return self.ops.pageCanGoBack(self.ops.ctx, handle);
+    }
+
+    pub fn canGoForward(self: *Session, tab_id: u32) bool {
+        const slot = self.requireTab(tab_id) catch return false;
+        const handle = requireHandle(slot) catch return false;
+        return self.ops.pageCanGoForward(self.ops.ctx, handle);
+    }
+
+    pub fn setMuted(self: *Session, tab_id: u32, muted: bool) SessionError!void {
+        const slot = try self.requireTab(tab_id);
+        const handle = try requireHandle(slot);
+        self.ops.pageSetMuted(self.ops.ctx, handle, muted) catch |err| {
+            logErr("[ZAWRA-SESSION] setMuted({}) failed for tab_id={d}: {}", .{ muted, tab_id, err });
+            return SessionError.PageFailure;
+        };
+    }
+
+    pub fn copySelection(self: *Session) SessionError!void {
+        const slot = try self.requireActiveTab();
+        const handle = try requireHandle(slot);
+        self.ops.pageExecuteEditingCommand(self.ops.ctx, handle, "Copy") catch |err| {
+            logErr("[ZAWRA-SESSION] copySelection failed for tab_id={d}: {}", .{ slot.tab_id, err });
+            return SessionError.PageFailure;
+        };
+    }
+
+    pub fn downloadUri(self: *Session, uri: [:0]const u8) SessionError!void {
+        const slot = try self.requireActiveTab();
+        const handle = try requireHandle(slot);
+        self.ops.pageDownloadUri(self.ops.ctx, handle, uri) catch |err| {
+            logErr("[ZAWRA-SESSION] downloadUri failed for tab_id={d}: {}", .{ slot.tab_id, err });
+            return SessionError.PageFailure;
+        };
+    }
+
+    pub fn openInspector(self: *Session) SessionError!void {
+        const slot = try self.requireActiveTab();
+        const handle = try requireHandle(slot);
+        self.ops.pageOpenInspector(self.ops.ctx, handle) catch |err| {
+            logErr("[ZAWRA-SESSION] openInspector failed for tab_id={d}: {}", .{ slot.tab_id, err });
+            return SessionError.PageFailure;
+        };
+    }
+
+    pub fn printToPdf(self: *Session, out_path: [:0]const u8) SessionError!void {
+        const slot = try self.requireActiveTab();
+        const handle = try requireHandle(slot);
+        self.ops.pagePrintToPdf(self.ops.ctx, handle, out_path) catch |err| {
+            logErr("[ZAWRA-SESSION] printToPdf failed for tab_id={d}: {}", .{ slot.tab_id, err });
             return SessionError.PageFailure;
         };
     }
@@ -1261,6 +1359,13 @@ const MockPageOps = struct {
             .pageStop = pageStop,
             .pageGoBack = pageGoBack,
             .pageGoForward = pageGoForward,
+            .pageCanGoBack = pageCanGoBack,
+            .pageCanGoForward = pageCanGoForward,
+            .pageSetMuted = pageSetMuted,
+            .pageExecuteEditingCommand = pageExecuteEditingCommand,
+            .pageDownloadUri = pageDownloadUri,
+            .pageOpenInspector = pageOpenInspector,
+            .pagePrintToPdf = pagePrintToPdf,
             .pageFindInPage = pageFindInPage,
             .pageFindNext = pageFindNext,
             .pageFindPrev = pageFindPrev,
@@ -1371,6 +1476,17 @@ const MockPageOps = struct {
     fn pageGoForward(ctx: ?*anyopaque, _: *page.ZawraPageHandle) page.PageError!void {
         asSelf(ctx).forward_calls += 1;
     }
+    fn pageCanGoBack(_: ?*anyopaque, _: *page.ZawraPageHandle) bool {
+        return false;
+    }
+    fn pageCanGoForward(_: ?*anyopaque, _: *page.ZawraPageHandle) bool {
+        return false;
+    }
+    fn pageSetMuted(_: ?*anyopaque, _: *page.ZawraPageHandle, _: bool) page.PageError!void {}
+    fn pageExecuteEditingCommand(_: ?*anyopaque, _: *page.ZawraPageHandle, _: [:0]const u8) page.PageError!void {}
+    fn pageDownloadUri(_: ?*anyopaque, _: *page.ZawraPageHandle, _: [:0]const u8) page.PageError!void {}
+    fn pageOpenInspector(_: ?*anyopaque, _: *page.ZawraPageHandle) page.PageError!void {}
+    fn pagePrintToPdf(_: ?*anyopaque, _: *page.ZawraPageHandle, _: [:0]const u8) page.PageError!void {}
     fn pageFindInPage(ctx: ?*anyopaque, _: *page.ZawraPageHandle, _: [:0]const u8, _: u32, _: u32) page.PageError!void {
         asSelf(ctx).find_calls += 1;
     }

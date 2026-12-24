@@ -278,12 +278,18 @@ void applyZNetSessionProxySettings(uint64_t sessionId, const WebCore::ZawraNetwo
 
     using Mode = WebCore::ZawraNetworkProxySettings::Mode;
     switch (settings.mode) {
-    case Mode::Default:
-        net_session_clear_proxy(engine, sessionId);
+    case Mode::Default: {
+        int32_t rc = net_session_clear_proxy(engine, sessionId);
+        if (rc != 0)
+            WTFLogAlways("NetworkDataTaskZNet: net_session_clear_proxy failed (sessionId=%llu, rc=%d)", static_cast<unsigned long long>(sessionId), rc);
         return;
-    case Mode::NoProxy:
-        net_session_set_proxy(engine, sessionId, 1, nullptr, nullptr, nullptr, nullptr);
+    }
+    case Mode::NoProxy: {
+        int32_t rc = net_session_set_proxy(engine, sessionId, 1, nullptr, nullptr, nullptr, nullptr);
+        if (rc != 0)
+            WTFLogAlways("NetworkDataTaskZNet: net_session_set_proxy(NoProxy) failed (sessionId=%llu, rc=%d)", static_cast<unsigned long long>(sessionId), rc);
         return;
+    }
     case Mode::Custom:
     case Mode::Auto: {
         CString httpProxy = settings.proxyMap.get("http"_s);
@@ -301,7 +307,7 @@ void applyZNetSessionProxySettings(uint64_t sessionId, const WebCore::ZawraNetwo
         }
         CString noProxy = ignoreBuilder.toString().utf8();
         int32_t modeInt = (settings.mode == Mode::Auto) ? 3 : 2;
-        net_session_set_proxy(
+        int32_t rc = net_session_set_proxy(
             engine,
             sessionId,
             modeInt,
@@ -310,6 +316,8 @@ void applyZNetSessionProxySettings(uint64_t sessionId, const WebCore::ZawraNetwo
             noProxy.isEmpty() ? nullptr : noProxy.data(),
             nullptr
         );
+        if (rc != 0)
+            WTFLogAlways("NetworkDataTaskZNet: net_session_set_proxy(mode=%d) failed (sessionId=%llu, rc=%d)", modeInt, static_cast<unsigned long long>(sessionId), rc);
         return;
     }
     }

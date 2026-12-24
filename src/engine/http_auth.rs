@@ -102,16 +102,10 @@ pub fn md5_digest(input: &[u8]) -> [u8; 16] {
     let mut d0: u32 = 0x1032_5476;
 
     let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(input.len() + 72);
-    padded.extend_from_slice(input);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_le_bytes());
-
+    let mut chunks = input.chunks_exact(64);
     let mut m = [0u32; 16];
-    for chunk in padded.chunks_exact(64) {
+
+    let mut compress_block = |chunk: &[u8]| {
         for (i, word) in m.iter_mut().enumerate() {
             let off = i * 4;
             *word = u32::from_le_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
@@ -141,6 +135,20 @@ pub fn md5_digest(input: &[u8]) -> [u8; 16] {
         b0 = b0.wrapping_add(b);
         c0 = c0.wrapping_add(c);
         d0 = d0.wrapping_add(d);
+    };
+
+    for chunk in &mut chunks {
+        compress_block(chunk);
+    }
+
+    let rem = chunks.remainder();
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let tail_len = if rem.len() < 56 { 64 } else { 128 };
+    tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_le_bytes());
+    for chunk in tail[..tail_len].chunks_exact(64) {
+        compress_block(chunk);
     }
 
     let mut out = [0u8; 16];
@@ -386,26 +394,27 @@ pub fn digest_parameters_supported(parameters: &HashMap<String, String>) -> bool
     true
 }
 
-/// Selects the preferred challenge from `header_value`: `Basic` first, then
-/// the first supported `Digest` challenge. Unsupported schemes (`NTLM`,
-/// `Negotiate`, `Bearer`, etc.) are ignored and yield `None`.
+/// Selects the preferred challenge from `header_value`: supported `Digest`
+/// first, falling back to `Basic` only when no supported `Digest` challenge is
+/// present. Unsupported schemes (`NTLM`, `Negotiate`, `Bearer`, etc.) are
+/// ignored and yield `None`.
 pub fn select_auth_challenge(header_value: &str) -> Option<ParsedAuthChallenge> {
     let challenges = parse_auth_challenges(header_value);
-    if let Some(basic) = challenges
-        .iter()
-        .find(|c| c.scheme.eq_ignore_ascii_case("basic"))
-    {
-        return Some(basic.clone());
+    if let Some(digest) = challenges.iter().find(|c| {
+        c.scheme.eq_ignore_ascii_case("digest") && digest_parameters_supported(&c.parameters)
+    }) {
+        return Some(digest.clone());
     }
     challenges
         .into_iter()
-        .find(|c| c.scheme.eq_ignore_ascii_case("digest") && digest_parameters_supported(&c.parameters))
+        .find(|c| c.scheme.eq_ignore_ascii_case("basic"))
 }
 
 /// Builds an RFC 2617 / RFC 7616 `Digest` `Authorization` header value.
 ///
 /// Supports `MD5` (default) and `MD5-sess`, with optional `qop=auth` (`nc=00000001`).
-/// Returns `None` if `nonce` is empty or `algorithm` is unsupported.
+/// Returns `None` if `nonce` is empty, `algorithm` is unsupported, or `cnonce`
+/// is empty when `MD5-sess` or `qop=auth` is used.
 #[allow(clippy::too_many_arguments)]
 pub fn build_digest_authorization(
     user: &str,
@@ -430,6 +439,9 @@ pub fn build_digest_authorization(
     let is_md5 = alg.eq_ignore_ascii_case("md5");
     let is_md5_sess = alg.eq_ignore_ascii_case("md5-sess");
     if !is_md5 && !is_md5_sess {
+        return None;
+    }
+    if (is_md5_sess || has_qop) && cnonce.is_empty() {
         return None;
     }
 
@@ -565,9 +577,9 @@ pub fn infer_sieve_request_type(sec_fetch_dest: &str, accept: &str, path: &str) 
 ///
 /// # Safety
 /// - When `len > 0`, `ptr` must be non-null and valid for reads of `len` bytes.
-unsafe fn raw_bytes_to_str<'a>(ptr: *const c_char, len: usize) -> Option<std::borrow::Cow<'a, str>> {
+unsafe fn raw_bytes_to_str<'a>(ptr: *const c_char, len: usize) -> Option<&'a str> {
     if len == 0 {
-        return Some(std::borrow::Cow::Borrowed(""));
+        return Some("");
     }
     if ptr.is_null() || len > isize::MAX as usize {
         return None;
@@ -575,7 +587,7 @@ unsafe fn raw_bytes_to_str<'a>(ptr: *const c_char, len: usize) -> Option<std::bo
     // SAFETY: Caller guarantees `ptr` is valid for reads of `len` bytes and we
     // verified `ptr` is non-null and `0 < len <= isize::MAX`.
     let bytes = unsafe { slice::from_raw_parts(ptr.cast::<u8>(), len) };
-    Some(String::from_utf8_lossy(bytes))
+    str::from_utf8(bytes).ok()
 }
 
 /// Hands a Rust-allocated byte vector to C across the FFI boundary.
@@ -1048,9 +1060,11 @@ mod tests {
         assert!(!legacy.contains("nc="));
         assert!(!legacy.contains("cnonce="));
 
-        // Invalid: empty nonce or unsupported algorithm.
+        // Invalid: empty nonce, unsupported algorithm, or empty cnonce with qop/MD5-sess.
         assert!(build_digest_authorization("u", "p", "GET", "/", "r", "", "", "MD5", "c", true).is_none());
         assert!(build_digest_authorization("u", "p", "GET", "/", "r", "n", "", "SHA-256", "c", true).is_none());
+        assert!(build_digest_authorization("u", "p", "GET", "/", "r", "n", "", "MD5", "", true).is_none());
+        assert!(build_digest_authorization("u", "p", "GET", "/", "r", "n", "", "MD5-sess", "", false).is_none());
     }
 
     #[test]
@@ -1082,11 +1096,17 @@ mod tests {
         );
         assert!(digest_parameters_supported(&selected.parameters));
 
-        // Multiple challenges: Basic preferred over Digest.
-        let multi = r#"NTLM, Digest realm="r", nonce="n", Basic realm="b""#;
-        let chosen = select_auth_challenge(multi).expect("should prefer Basic");
-        assert_eq!(chosen.scheme, "Basic");
-        assert_eq!(chosen.parameters.get("realm").map(String::as_str), Some("b"));
+        // Multiple challenges: supported Digest preferred over Basic.
+        let multi = r#"NTLM, Basic realm="b", Digest realm="r", nonce="n""#;
+        let chosen = select_auth_challenge(multi).expect("should prefer Digest");
+        assert_eq!(chosen.scheme, "Digest");
+        assert_eq!(chosen.parameters.get("realm").map(String::as_str), Some("r"));
+
+        // Falls back to Basic when Digest is unsupported.
+        let fallback = r#"Digest realm="r", nonce="n", algorithm=SHA-256, Basic realm="b""#;
+        let fb = select_auth_challenge(fallback).expect("should fall back to Basic");
+        assert_eq!(fb.scheme, "Basic");
+        assert_eq!(fb.parameters.get("realm").map(String::as_str), Some("b"));
 
         // Unsupported Digest variants rejected.
         assert!(select_auth_challenge(r#"Digest realm="r""#).is_none());

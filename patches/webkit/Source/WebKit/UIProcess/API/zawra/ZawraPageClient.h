@@ -32,32 +32,66 @@
 #include "WebPageProxy.h"
 #include "WebPopupMenuProxy.h"
 #include "WebProcessProxy.h"
+#include <WebCore/Color.h>
 #include <WebCore/Cursor.h>
 #include <WebCore/DOMPasteAccess.h>
 #include <WebCore/FloatPoint.h>
 #include <WebCore/FloatRect.h>
+#include <WebCore/FloatSize.h>
 #include <WebCore/IntPoint.h>
 #include <WebCore/IntRect.h>
 #include <WebCore/IntSize.h>
 #include <WebCore/Region.h>
 #include <WebCore/UserInterfaceLayoutDirection.h>
 #include <wtf/CompletionHandler.h>
+#include <wtf/OptionSet.h>
 #include <wtf/Ref.h>
 #include <wtf/RefPtr.h>
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/Vector.h>
 #include <wtf/text/WTFString.h>
+#if USE(WPE_RENDERER)
+#include <wtf/unix/UnixFileDescriptor.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
+#include <utility>
+
+#if USE(LIBWPE)
+struct wpe_view_backend;
+#endif
+#if ENABLE(WPE_PLATFORM)
+typedef struct _WPEView WPEView;
+#endif
+#if USE(ATK)
+typedef struct _AtkObject AtkObject;
+#endif
+typedef struct _WebKitWebResourceLoadManager WebKitWebResourceLoadManager;
+
+namespace WebCore {
+class SelectionData;
+class ShareableBitmap;
+enum class DragOperation : uint8_t;
+} // namespace WebCore
 
 namespace WebKit {
-class DownloadProxy;
+class ContextMenuContextData;
+class UserData;
 class ViewSnapshot;
 class WebBackForwardListItem;
+class WebFullScreenManagerProxyClient;
+class WebTouchEvent;
+enum class ColorControlSupportsAlpha : uint8_t;
+enum class SameDocumentNavigationType : uint8_t;
+enum class UndoOrRedo : bool;
+struct FrameInfoData;
 struct InputMethodState;
 struct UserMessage;
 } // namespace WebKit
@@ -66,7 +100,64 @@ namespace API {
 class Navigation;
 } // namespace API
 
-class ZawraPageClient final : public WebKit::PageClient {
+#if ENABLE(CONTEXT_MENUS)
+class ZawraContextMenuProxy final : public WebKit::WebContextMenuProxy {
+    WTF_MAKE_TZONE_ALLOCATED_INLINE(ZawraContextMenuProxy);
+public:
+    static Ref<ZawraContextMenuProxy> create(
+        WebKit::WebPageProxy& page,
+        WebKit::FrameInfoData&& frameInfo,
+        WebKit::ContextMenuContextData&& context,
+        const WebKit::UserData& userData,
+        ZawraPageHandle* handle,
+        const ZawraPageCallbacks* callbacks)
+    {
+        return adoptRef(*new ZawraContextMenuProxy(page, WTF::move(frameInfo), WTF::move(context), userData, handle, callbacks));
+    }
+
+    ~ZawraContextMenuProxy() override = default;
+
+    void show() override
+    {
+        if (m_handle && m_callbacks && m_callbacks->on_context_menu) {
+            ZawraContextMenuInfo info { };
+            m_callbacks->on_context_menu(m_handle, &info, m_callbacks->user_data);
+            return;
+        }
+        std::fprintf(stderr,
+            "[ZAWRA-PAGE-CLIENT] ZawraContextMenuProxy::show: no on_context_menu callback registered (handle=%p)\n",
+            static_cast<void*>(m_handle));
+    }
+
+private:
+    ZawraContextMenuProxy(
+        WebKit::WebPageProxy& page,
+        WebKit::FrameInfoData&& frameInfo,
+        WebKit::ContextMenuContextData&& context,
+        const WebKit::UserData& userData,
+        ZawraPageHandle* handle,
+        const ZawraPageCallbacks* callbacks)
+        : WebKit::WebContextMenuProxy(page, WTF::move(frameInfo), WTF::move(context), userData)
+        , m_handle(handle)
+        , m_callbacks(callbacks)
+    {
+    }
+
+    ZawraPageHandle* m_handle { nullptr };
+    const ZawraPageCallbacks* m_callbacks { nullptr };
+};
+#endif
+
+#if ENABLE(FULLSCREEN_API)
+#include "WebFullScreenManagerProxy.h"
+#endif
+
+class ZawraPageClient final
+    : public WebKit::PageClient
+#if ENABLE(FULLSCREEN_API)
+    , public WebKit::WebFullScreenManagerProxyClient
+#endif
+{
     WTF_MAKE_TZONE_ALLOCATED_INLINE(ZawraPageClient);
 public:
     explicit ZawraPageClient(ZawraPageHandle* handle, const ZawraPageCallbacks* callbacks = nullptr)
@@ -77,7 +168,17 @@ public:
 
     ~ZawraPageClient() override = default;
 
-    void attachPage(WebKit::WebPageProxy* page) { m_page = page; }
+    void attachPage(WebKit::WebPageProxy* page)
+    {
+        m_page = page;
+        if (m_page && m_pendingWebProcessProxy) {
+            std::fprintf(stderr,
+                "[ZAWRA-PAGE-CLIENT] attachPage: resolving deferred WebProcessProxy=%p for page=%p\n",
+                static_cast<void*>(m_pendingWebProcessProxy.get()),
+                static_cast<void*>(m_page));
+            m_pendingWebProcessProxy = nullptr;
+        }
+    }
     void setCallbacks(const ZawraPageCallbacks* callbacks) { m_callbacks = callbacks; }
 
     /* ========================================================================
@@ -162,6 +263,10 @@ public:
         m_callbacks->on_frame_ready(m_handle, &frame, m_callbacks->user_data);
     }
 
+    // TODO(frame-producer): Wire software/SHM frame production from WebKit's
+    // AcceleratedBackingStore / DrawingAreaProxyCoordinatedGraphics commit hook
+    // (on didUpdate/frameComplete in AcceleratedBackingStoreSHM or coordinated
+    // graphics scene commit) into deliverShmFrame().
     void deliverShmFrame(
         uint32_t width,
         uint32_t height,
@@ -197,6 +302,11 @@ public:
         deliverFrame(info);
     }
 
+    // TODO(frame-producer): Wire DMA-BUF frame production from WebKit's
+    // AcceleratedBackingStore / DrawingAreaProxyCoordinatedGraphics buffer
+    // export hook (AcceleratedBackingStoreDMABuf::didUpdate /
+    // LayerTreeHost::flushLayers -> compositor DMA-BUF export) into
+    // deliverDmaBufFrame().
     void deliverDmaBufFrame(
         uint32_t width,
         uint32_t height,
@@ -228,20 +338,41 @@ public:
      * Core WebKit::PageClient Overrides
      * ======================================================================== */
 
+#if ENABLE(DRAG_SUPPORT)
+    void startDrag(WebCore::SelectionData&&, OptionSet<WebCore::DragOperation>, RefPtr<WebCore::ShareableBitmap>&&, WebCore::IntPoint&&) override { }
+#endif
+
+#if USE(LIBWPE)
+    struct wpe_view_backend* viewBackend() override { return nullptr; }
+#endif
+
+#if ENABLE(WPE_PLATFORM)
+    WPEView* wpeView() const override { return nullptr; }
+#endif
+
+#if USE(WPE_RENDERER)
+    UnixFileDescriptor hostFileDescriptor() override { return { }; }
+#endif
+
     Ref<WebKit::DrawingAreaProxy> createDrawingAreaProxy(WebKit::WebProcessProxy& webProcessProxy) override
     {
 #if USE(COORDINATED_GRAPHICS)
         if (!m_page) {
+            m_pendingWebProcessProxy = &webProcessProxy;
             std::fprintf(stderr,
-                "[ZAWRA-PAGE-CLIENT] createDrawingAreaProxy: m_page is null before DrawingAreaProxyCoordinatedGraphics::create\n");
-            RELEASE_ASSERT_NOT_REACHED();
+                "[ZAWRA-PAGE-CLIENT] createDrawingAreaProxy: m_page is not yet attached; deferring WebProcessProxy=%p until attachPage() (handle=%p)\n",
+                static_cast<void*>(&webProcessProxy),
+                static_cast<void*>(m_handle));
+            std::abort();
         }
+        m_pendingWebProcessProxy = nullptr;
         return WebKit::DrawingAreaProxyCoordinatedGraphics::create(*m_page, webProcessProxy);
 #else
         UNUSED_PARAM(webProcessProxy);
         std::fprintf(stderr,
-            "[ZAWRA-PAGE-CLIENT] createDrawingAreaProxy: USE(COORDINATED_GRAPHICS) is disabled\n");
-        RELEASE_ASSERT_NOT_REACHED();
+            "[ZAWRA-PAGE-CLIENT] createDrawingAreaProxy: USE(COORDINATED_GRAPHICS) is disabled (handle=%p)\n",
+            static_cast<void*>(m_handle));
+        std::abort();
 #endif
     }
 
@@ -253,7 +384,6 @@ public:
 
     bool isViewWindowActive() override { return m_visible && m_focused; }
     bool isViewFocused() override { return m_focused; }
-    bool isViewVisible() { return m_visible; }
     bool isActiveViewVisible() override { return m_visible; }
     bool isViewInWindow() override { return m_visible; }
 
@@ -296,16 +426,17 @@ public:
     WebCore::IntRect rootViewToAccessibilityScreen(const WebCore::IntRect& rect) override { return rootViewToScreen(rect); }
 
     void doneWithKeyEvent(const WebKit::NativeWebKeyboardEvent&, bool) override { }
+#if ENABLE(TOUCH_EVENTS)
+    void doneWithTouchEvent(const WebKit::WebTouchEvent&, bool) override { }
+#endif
     void wheelEventWasNotHandledByWebCore(const WebKit::NativeWebWheelEvent&) override { }
-
-    void handleDownloadRequest(WebKit::DownloadProxy&) { }
 
     RefPtr<WebKit::WebPopupMenuProxy> createPopupMenuProxy(WebKit::WebPageProxy&) override { return nullptr; }
 #if ENABLE(CONTEXT_MENUS)
-    Ref<WebKit::WebContextMenuProxy> createContextMenuProxy(WebKit::WebPageProxy&, WebKit::FrameInfoData&&, WebKit::ContextMenuContextData&&, const WebKit::UserData&) override
+    Ref<WebKit::WebContextMenuProxy> createContextMenuProxy(WebKit::WebPageProxy& page, WebKit::FrameInfoData&& frameInfo, WebKit::ContextMenuContextData&& context, const WebKit::UserData& userData) override
     {
-        std::fprintf(stderr, "[ZAWRA-PAGE-CLIENT] createContextMenuProxy: context menus handled via C-ABI callbacks\n");
-        RELEASE_ASSERT_NOT_REACHED();
+        std::fprintf(stderr, "[ZAWRA-PAGE-CLIENT] createContextMenuProxy: using ZawraContextMenuProxy (handle=%p)\n", static_cast<void*>(m_handle));
+        return ZawraContextMenuProxy::create(page, WTF::move(frameInfo), WTF::move(context), userData, m_handle, m_callbacks);
     }
 #endif
     RefPtr<WebKit::WebColorPicker> createColorPicker(WebKit::WebPageProxy&, const WebCore::Color&, const WebCore::IntRect&, WebKit::ColorControlSupportsAlpha, Vector<WebCore::Color>&&, std::optional<WebCore::FrameIdentifier>) override { return nullptr; }
@@ -353,6 +484,53 @@ public:
         return WebCore::UserInterfaceLayoutDirection::LTR;
     }
 
+#if ENABLE(FULLSCREEN_API)
+    WebKit::WebFullScreenManagerProxyClient& fullScreenManagerProxyClient() override
+    {
+        if (m_fullscreenClientForTesting)
+            return *m_fullscreenClientForTesting;
+        return *this;
+    }
+
+    void setFullScreenClientForTesting(std::unique_ptr<WebKit::WebFullScreenManagerProxyClient>&& client) override
+    {
+        m_fullscreenClientForTesting = WTF::move(client);
+    }
+
+    void closeFullScreenManager() override { m_isFullScreen = false; }
+    bool isFullScreen() override { return m_isFullScreen; }
+
+    void enterFullScreen(WebCore::FloatSize, WTF::CompletionHandler<void(bool)>&& completionHandler) override
+    {
+        m_isFullScreen = true;
+        if (m_handle && m_callbacks && m_callbacks->on_fullscreen_changed)
+            m_callbacks->on_fullscreen_changed(m_handle, true, m_callbacks->user_data);
+        if (completionHandler)
+            completionHandler(true);
+    }
+
+    void exitFullScreen(WTF::CompletionHandler<void()>&& completionHandler) override
+    {
+        m_isFullScreen = false;
+        if (m_handle && m_callbacks && m_callbacks->on_fullscreen_changed)
+            m_callbacks->on_fullscreen_changed(m_handle, false, m_callbacks->user_data);
+        if (completionHandler)
+            completionHandler();
+    }
+
+    void beganEnterFullScreen(const WebCore::IntRect&, const WebCore::IntRect&, WTF::CompletionHandler<void(bool)>&& completionHandler) override
+    {
+        if (completionHandler)
+            completionHandler(true);
+    }
+
+    void beganExitFullScreen(const WebCore::IntRect&, const WebCore::IntRect&, WTF::CompletionHandler<void()>&& completionHandler) override
+    {
+        if (completionHandler)
+            completionHandler();
+    }
+#endif
+
     void requestDOMPasteAccess(
         WebCore::DOMPasteAccessCategory,
         WebCore::DOMPasteRequiresInteraction,
@@ -364,11 +542,16 @@ public:
         completionHandler(WebCore::DOMPasteAccessResponse::DeniedForGesture);
     }
 
+#if USE(ATK)
+    AtkObject* accessible() override { return nullptr; }
+#endif
+
     bool effectiveAppearanceIsDark() const override { return false; }
     void didChangeWebPageID() const override { }
     void sendMessageToWebView(WebKit::UserMessage&&, WTF::CompletionHandler<void(WebKit::UserMessage&&)>&&) override { }
     void setInputMethodState(std::optional<WebKit::InputMethodState>&&) override { }
     void selectionDidChange() override { }
+    WebKitWebResourceLoadManager* webResourceLoadManager() override { return nullptr; }
     void callAfterNextPresentationUpdate(WTF::CompletionHandler<void()>&& callback) override
     {
         if (callback)
@@ -389,6 +572,11 @@ private:
     ZawraPageHandle* m_handle { nullptr };
     const ZawraPageCallbacks* m_callbacks { nullptr };
     WebKit::WebPageProxy* m_page { nullptr };
+    RefPtr<WebKit::WebProcessProxy> m_pendingWebProcessProxy;
+#if ENABLE(FULLSCREEN_API)
+    std::unique_ptr<WebKit::WebFullScreenManagerProxyClient> m_fullscreenClientForTesting;
+    bool m_isFullScreen { false };
+#endif
     WebCore::IntSize m_size;
     bool m_visible { true };
     bool m_focused { false };

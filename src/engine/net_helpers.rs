@@ -328,7 +328,13 @@ pub unsafe extern "C" fn Z_NetHelper_FindUserinfo8(
     out_auth_start: *mut usize,
     out_at: *mut usize,
 ) -> bool {
-    if out_auth_start.is_null() || out_at.is_null() || len == 0 || ptr.is_null() {
+    if out_auth_start.is_null()
+        || !out_auth_start.is_aligned()
+        || out_at.is_null()
+        || !out_at.is_aligned()
+        || len == 0
+        || ptr.is_null()
+    {
         return false;
     }
     if len > isize::MAX as usize {
@@ -340,8 +346,8 @@ pub unsafe extern "C" fn Z_NetHelper_FindUserinfo8(
     let Some((auth_start, at)) = find_userinfo_8(bytes) else {
         return false;
     };
-    // SAFETY: `out_auth_start` and `out_at` were verified non-null above, and
-    // the caller guarantees valid, aligned writable `usize` storage.
+    // SAFETY: `out_auth_start` and `out_at` were verified non-null and aligned above,
+    // and the caller guarantees valid writable `usize` storage.
     unsafe {
         out_auth_start.write(auth_start);
         out_at.write(at);
@@ -362,7 +368,13 @@ pub unsafe extern "C" fn Z_NetHelper_FindUserinfo16(
     out_auth_start: *mut usize,
     out_at: *mut usize,
 ) -> bool {
-    if out_auth_start.is_null() || out_at.is_null() || len == 0 || ptr.is_null() {
+    if out_auth_start.is_null()
+        || !out_auth_start.is_aligned()
+        || out_at.is_null()
+        || !out_at.is_aligned()
+        || len == 0
+        || ptr.is_null()
+    {
         return false;
     }
     if !ptr.is_aligned() {
@@ -380,8 +392,8 @@ pub unsafe extern "C" fn Z_NetHelper_FindUserinfo16(
     let Some((auth_start, at)) = find_userinfo_16(units) else {
         return false;
     };
-    // SAFETY: `out_auth_start` and `out_at` were verified non-null above, and
-    // the caller guarantees valid, aligned writable `usize` storage.
+    // SAFETY: `out_auth_start` and `out_at` were verified non-null and aligned above,
+    // and the caller guarantees valid writable `usize` storage.
     unsafe {
         out_auth_start.write(auth_start);
         out_at.write(at);
@@ -423,7 +435,9 @@ pub unsafe extern "C" fn Z_NetHelper_ParseSingleRange(
         || header_len == 0
         || header_len > isize::MAX as usize
         || out_start.is_null()
+        || !out_start.is_aligned()
         || out_end.is_null()
+        || !out_end.is_aligned()
     {
         return false;
     }
@@ -465,7 +479,7 @@ pub unsafe extern "C" fn Z_NetHelper_BuildDirListingHtml(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
-    if out_ptr.is_null() || out_len.is_null() {
+    if out_ptr.is_null() || !out_ptr.is_aligned() || out_len.is_null() || !out_len.is_aligned() {
         return -1;
     }
     if path_len > isize::MAX as usize || (path_ptr.is_null() && path_len > 0) {
@@ -493,7 +507,10 @@ pub unsafe extern "C" fn Z_NetHelper_BuildDirListingHtml(
         String::from_utf8_lossy(path_bytes)
     };
 
-    let mut owned_names: Vec<(String, bool, bool)> = Vec::with_capacity(entries_len);
+    let mut owned_names: Vec<(String, bool, bool)> = Vec::new();
+    if owned_names.try_reserve(entries_len).is_err() {
+        return -1;
+    }
     if entries_len > 0 {
         // SAFETY: `entries_ptr` is non-null, aligned for `ZDirEntry`, and its
         // byte length fits in `isize::MAX`; caller guarantees readable entries.

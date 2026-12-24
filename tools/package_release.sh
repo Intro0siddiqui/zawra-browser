@@ -351,7 +351,7 @@ do
 done
 shopt -u nullglob
 
-# Ensure canonical unversioned libWPEWebKit-2.0.so symlink exists for dlopen / launcher.rs
+# Ensure canonical unversioned libWPEWebKit-2.0.so symlink exists for direct ZawraPageAPI linking
 if [[ ! -e "${LIB_DIR}/libWPEWebKit-2.0.so" ]]; then
     first_wpe="$(find "${LIB_DIR}" -maxdepth 1 -name 'libWPEWebKit-2.0.so.*' | sort | head -n 1 || true)"
     if [[ -n "${first_wpe}" ]]; then

@@ -436,7 +436,7 @@ IDBError Z_IDBStore::getOrEstablishDatabaseInfo(IDBDatabaseInfo& info)
         uint64_t version = 0;
         uint64_t maxIndexID = 0;
         uint64_t maxObjectStoreID = 0;
-        Z_IDBCodec_DecodeDatabaseMeta(outBuf.ptr, outBuf.len, &version, &maxIndexID, &maxObjectStoreID);
+        checkIdbResult("Z_IDBCodec_DecodeDatabaseMeta", Z_IDBCodec_DecodeDatabaseMeta(outBuf.ptr, outBuf.len, &version, &maxIndexID, &maxObjectStoreID));
         m_maxIndexID = maxIndexID;
         m_maxObjectStoreID = maxObjectStoreID;
         m_databaseInfo = makeUnique<IDBDatabaseInfo>(m_identifier.databaseName(), version, maxIndexID);
@@ -449,12 +449,19 @@ IDBError Z_IDBStore::getOrEstablishDatabaseInfo(IDBDatabaseInfo& info)
 
     auto osPrefix = makeKey(0x02);
     ZIdbStoreBuffer osScanBuf;
-    if (Z_IDBStore_ScanPrefix_Dynamic(osPrefix.span().data(), osPrefix.size(), &osScanBuf.ptr, &osScanBuf.len) == 0 && osScanBuf.ptr) {
+    int32_t osScanRc = Z_IDBStore_ScanPrefix_Dynamic(osPrefix.span().data(), osPrefix.size(), &osScanBuf.ptr, &osScanBuf.len);
+    if (osScanRc != 0) {
+        checkIdbResult("Z_IDBStore_ScanPrefix_Dynamic(objectStores)", osScanRc);
+    } else if (osScanBuf.ptr) {
         size_t cursor = 0;
         Z_IDBScanEntry entry { };
         while (Z_IDBCodec_NextScanEntry(osScanBuf.ptr, osScanBuf.len, &cursor, 1, &entry)) {
             Z_IDBObjectStoreMeta meta { };
-            Z_IDBCodec_DecodeObjectStoreMeta(entry.val_ptr, entry.val_len, &meta);
+            int32_t decodeRc = Z_IDBCodec_DecodeObjectStoreMeta(entry.val_ptr, entry.val_len, &meta);
+            if (decodeRc != 0) {
+                checkIdbResult("Z_IDBCodec_DecodeObjectStoreMeta", decodeRc);
+                continue;
+            }
             String osName;
             if (meta.name_ptr && meta.name_len)
                 osName = String::fromUTF8(std::span { reinterpret_cast<const char*>(meta.name_ptr), meta.name_len });
@@ -473,12 +480,19 @@ IDBError Z_IDBStore::getOrEstablishDatabaseInfo(IDBDatabaseInfo& info)
     // indexes vanish on reopen while their records remain.
     auto idxPrefix = makeKey(0x04);
     ZIdbStoreBuffer idxScanBuf;
-    if (Z_IDBStore_ScanPrefix_Dynamic(idxPrefix.span().data(), idxPrefix.size(), &idxScanBuf.ptr, &idxScanBuf.len) == 0 && idxScanBuf.ptr) {
+    int32_t idxScanRc = Z_IDBStore_ScanPrefix_Dynamic(idxPrefix.span().data(), idxPrefix.size(), &idxScanBuf.ptr, &idxScanBuf.len);
+    if (idxScanRc != 0) {
+        checkIdbResult("Z_IDBStore_ScanPrefix_Dynamic(indexes)", idxScanRc);
+    } else if (idxScanBuf.ptr) {
         size_t cursor = 0;
         Z_IDBScanEntry entry { };
         while (Z_IDBCodec_NextScanEntry(idxScanBuf.ptr, idxScanBuf.len, &cursor, 1, &entry)) {
             Z_IDBIndexMeta meta { };
-            Z_IDBCodec_DecodeIndexMeta(entry.val_ptr, entry.val_len, &meta);
+            int32_t decodeRc = Z_IDBCodec_DecodeIndexMeta(entry.val_ptr, entry.val_len, &meta);
+            if (decodeRc != 0) {
+                checkIdbResult("Z_IDBCodec_DecodeIndexMeta", decodeRc);
+                continue;
+            }
             String idxName;
             if (meta.name_ptr && meta.name_len)
                 idxName = String::fromUTF8(std::span { reinterpret_cast<const char*>(meta.name_ptr), meta.name_len });
@@ -558,7 +572,8 @@ IDBError Z_IDBStore::abortTransaction(const IDBResourceIdentifier& transactionId
             m_maxObjectStoreID = 0;
             m_maxIndexID = 0;
             IDBDatabaseInfo reloadedInfo;
-            (void)getOrEstablishDatabaseInfo(reloadedInfo);
+            if (auto reloadErr = getOrEstablishDatabaseInfo(reloadedInfo); !reloadErr.isNull())
+                fprintf(stderr, "[ZAWRA-IDB] abortTransaction: getOrEstablishDatabaseInfo reload failed: %s\n", reloadErr.message().utf8().data());
         }
     }
     return IDBError { };
@@ -701,7 +716,8 @@ IDBError Z_IDBStore::addIndex(const IDBResourceIdentifier& transactionIdentifier
 void Z_IDBStore::revertAddIndex(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, IDBIndexIdentifier indexIdentifier)
 {
     LOG(IndexedDB, "Z_IDBStore::revertAddIndex");
-    deleteIndex(transactionIdentifier, objectStoreIdentifier, indexIdentifier);
+    if (auto err = deleteIndex(transactionIdentifier, objectStoreIdentifier, indexIdentifier); !err.isNull())
+        fprintf(stderr, "[ZAWRA-IDB] revertAddIndex: deleteIndex failed: %s\n", err.message().utf8().data());
 }
 
 IDBError Z_IDBStore::deleteIndex(const IDBResourceIdentifier& transactionIdentifier, IDBObjectStoreIdentifier objectStoreIdentifier, IDBIndexIdentifier indexIdentifier)
@@ -973,7 +989,8 @@ IDBError Z_IDBStore::getAllRecordsForIndex(const IDBGetAllRecordsData& data, IDB
             outValue.addKey(IDBKeyData(primaryKey));
         } else {
             ThreadSafeDataBuffer valueBuffer;
-            getObjectStoreValue(data.objectStoreIdentifier.toRawValue(), primaryKey, valueBuffer);
+            if (auto valErr = getObjectStoreValue(data.objectStoreIdentifier.toRawValue(), primaryKey, valueBuffer); !valErr.isNull())
+                fprintf(stderr, "[ZAWRA-IDB] getAllRecordsForIndex: getObjectStoreValue failed: %s\n", valErr.message().utf8().data());
             if (data.getAllType == IndexedDB::GetAllType::Records) {
                 outValue.addKey(IDBKeyData(indexKey));
                 outValue.addPrimaryKey(IDBKeyData(primaryKey));
@@ -1015,7 +1032,8 @@ IDBError Z_IDBStore::getIndexRecord(const IDBResourceIdentifier&, IDBObjectStore
     }
 
     ThreadSafeDataBuffer valueBuffer;
-    getObjectStoreValue(objectStoreIdentifier.toRawValue(), primaryKey, valueBuffer);
+    if (auto valErr = getObjectStoreValue(objectStoreIdentifier.toRawValue(), primaryKey, valueBuffer); !valErr.isNull())
+        fprintf(stderr, "[ZAWRA-IDB] getIndexRecord: getObjectStoreValue failed: %s\n", valErr.message().utf8().data());
     // Stock semantics (MemoryIndex::getResultForKeyRange): keyData is
     // the PRIMARY key; the client injects it into the store keyPath.
     outValue = IDBGetResult(primaryKey, IDBValue(valueBuffer), objectStoreInfo ? objectStoreInfo->keyPath() : std::nullopt);
@@ -1142,8 +1160,11 @@ IDBError Z_IDBStore::scanObjectStoreRecords(uint64_t objectStoreIdentifier, cons
 {
     ZIdbStoreBuffer scanBuf;
     auto recPrefix = makeKeyWithOS(0x03, objectStoreIdentifier);
-    if (Z_IDBStore_ScanPrefix_Dynamic(recPrefix.span().data(), recPrefix.size(), &scanBuf.ptr, &scanBuf.len) != 0)
-        return IDBError { };
+    int32_t rc = Z_IDBStore_ScanPrefix_Dynamic(recPrefix.span().data(), recPrefix.size(), &scanBuf.ptr, &scanBuf.len);
+    if (rc != 0) {
+        checkIdbResult("Z_IDBStore_ScanPrefix_Dynamic(objectStoreRecords)", rc);
+        return IDBError { UnknownError, "Failed to scan object store records"_s };
+    }
     if (!scanBuf.ptr || !scanBuf.len)
         return IDBError { };
 
@@ -1268,7 +1289,8 @@ IDBError Z_IDBStore::openCursor(const IDBResourceIdentifier&, const IDBCursorInf
             outResult = IDBGetResult(cursorState->keys[cursorState->currentIndex], cursorState->primaryKeys[cursorState->currentIndex], IDBValue(cursorState->values[cursorState->currentIndex]), objectStoreInfo ? objectStoreInfo->keyPath() : std::nullopt);
         } else if (info.cursorSource() == IndexedDB::CursorSource::Index) {
             ThreadSafeDataBuffer valueBuffer;
-            getObjectStoreValue(info.objectStoreIdentifier().toRawValue(), cursorState->primaryKeys[cursorState->currentIndex], valueBuffer);
+            if (auto valErr = getObjectStoreValue(info.objectStoreIdentifier().toRawValue(), cursorState->primaryKeys[cursorState->currentIndex], valueBuffer); !valErr.isNull())
+                fprintf(stderr, "[ZAWRA-IDB] openCursor: getObjectStoreValue failed: %s\n", valErr.message().utf8().data());
             cursorState->values[cursorState->currentIndex] = valueBuffer;
             outResult = IDBGetResult(cursorState->keys[cursorState->currentIndex], cursorState->primaryKeys[cursorState->currentIndex], IDBValue(valueBuffer), objectStoreInfo ? objectStoreInfo->keyPath() : std::nullopt);
         } else {
@@ -1405,7 +1427,8 @@ IDBError Z_IDBStore::iterateCursor(const IDBResourceIdentifier&, const IDBResour
             outResult = IDBGetResult(cursor.keys[cursor.currentIndex], cursor.primaryKeys[cursor.currentIndex], IDBValue(valBuffer), objectStoreInfo ? objectStoreInfo->keyPath() : std::nullopt);
         } else if (cursor.info.cursorSource() == IndexedDB::CursorSource::Index) {
             ThreadSafeDataBuffer valueBuffer;
-            getObjectStoreValue(cursor.info.objectStoreIdentifier().toRawValue(), cursor.primaryKeys[cursor.currentIndex], valueBuffer);
+            if (auto valErr = getObjectStoreValue(cursor.info.objectStoreIdentifier().toRawValue(), cursor.primaryKeys[cursor.currentIndex], valueBuffer); !valErr.isNull())
+                fprintf(stderr, "[ZAWRA-IDB] iterateCursor: getObjectStoreValue failed: %s\n", valErr.message().utf8().data());
             cursor.values[cursor.currentIndex] = valueBuffer;
             outResult = IDBGetResult(cursor.keys[cursor.currentIndex], cursor.primaryKeys[cursor.currentIndex], IDBValue(valueBuffer), objectStoreInfo ? objectStoreInfo->keyPath() : std::nullopt);
         } else {

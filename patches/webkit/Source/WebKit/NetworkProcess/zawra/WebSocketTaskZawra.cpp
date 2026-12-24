@@ -82,9 +82,9 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(WebSocketTask);
 
 static String takeRustString(uint8_t* ptr, size_t len)
 {
-    if (!ptr || !len)
+    if (!ptr)
         return String();
-    String s = String::fromUTF8(std::span<const uint8_t>(ptr, len));
+    String s = len ? String::fromUTF8(std::span<const uint8_t>(ptr, len)) : String();
     Z_PageReg_FreeBuffer(ptr, len);
     return s;
 }
@@ -256,8 +256,13 @@ void WebSocketTask::sendHandshakeRequest()
     CString protoUtf8 = m_protocolParameter.utf8();
     uint8_t* normProtoPtr = nullptr;
     size_t normProtoLen = 0;
-    if (Z_WS_NormalizeSubprotocols(reinterpret_cast<const uint8_t*>(protoUtf8.data()), protoUtf8.length(), &normProtoPtr, &normProtoLen) == 0 && normProtoLen > 0)
+    int32_t protoRc = Z_WS_NormalizeSubprotocols(reinterpret_cast<const uint8_t*>(protoUtf8.data()), protoUtf8.length(), &normProtoPtr, &normProtoLen);
+    if (protoRc != 0)
+        fprintf(stderr, "[ZAWRA-WS] Z_WS_NormalizeSubprotocols failed: rc=%d\n", protoRc);
+    else if (normProtoLen > 0)
         extraHeaders.append("Sec-WebSocket-Protocol: "_s, takeRustString(normProtoPtr, normProtoLen), "\r\n"_s);
+    else if (normProtoPtr)
+        Z_PageReg_FreeBuffer(normProtoPtr, normProtoLen);
 
     for (auto& field : m_request.httpHeaderFields()) {
         CString kUtf8 = field.key.utf8();
@@ -266,11 +271,16 @@ void WebSocketTask::sendHandshakeRequest()
         CString vUtf8 = field.value.utf8();
         uint8_t* hdrPtr = nullptr;
         size_t hdrLen = 0;
-        if (Z_WS_FormatExtraHeader(
-                reinterpret_cast<const uint8_t*>(kUtf8.data()), kUtf8.length(),
-                reinterpret_cast<const uint8_t*>(vUtf8.data()), vUtf8.length(),
-                &hdrPtr, &hdrLen) == 0 && hdrLen > 0)
+        int32_t hdrRc = Z_WS_FormatExtraHeader(
+            reinterpret_cast<const uint8_t*>(kUtf8.data()), kUtf8.length(),
+            reinterpret_cast<const uint8_t*>(vUtf8.data()), vUtf8.length(),
+            &hdrPtr, &hdrLen);
+        if (hdrRc != 0)
+            fprintf(stderr, "[ZAWRA-WS] Z_WS_FormatExtraHeader failed for %s: rc=%d\n", kUtf8.data(), hdrRc);
+        else if (hdrLen > 0)
             extraHeaders.append(takeRustString(hdrPtr, hdrLen));
+        else if (hdrPtr)
+            Z_PageReg_FreeBuffer(hdrPtr, hdrLen);
     }
 
     if (!extraHeaders.isEmpty() && requestBytes.size() >= 2) {
@@ -375,11 +385,14 @@ void WebSocketTask::processHandshakeBytes()
     size_t reasonLen = 0;
     String httpVersion = "HTTP/1.1"_s;
     String reasonPhrase;
-    if (Z_WS_ParseStatusLine(
-            reinterpret_cast<const uint8_t*>(statusLineUtf8.data()), statusLineUtf8.length(),
-            &statusCode, &verPtr, &verLen, &reasonPtr, &reasonLen) == 0) {
+    int32_t statusRc = Z_WS_ParseStatusLine(
+        reinterpret_cast<const uint8_t*>(statusLineUtf8.data()), statusLineUtf8.length(),
+        &statusCode, &verPtr, &verLen, &reasonPtr, &reasonLen);
+    if (statusRc == 0) {
         httpVersion = takeRustString(verPtr, verLen);
         reasonPhrase = takeRustString(reasonPtr, reasonLen);
+    } else {
+        fprintf(stderr, "[ZAWRA-WS] Z_WS_ParseStatusLine failed: line=%s rc=%d\n", statusLineUtf8.data(), statusRc);
     }
 
     Vector<std::pair<String, String>> headers;

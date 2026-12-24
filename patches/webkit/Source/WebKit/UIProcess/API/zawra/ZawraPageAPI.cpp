@@ -102,8 +102,10 @@ bool Z_PageReg_UnregisterDownload(uint64_t download_id);
 size_t Z_PageReg_RemoveDownloadsForPage(uint64_t page_key);
 int32_t Z_PageReg_RegisterPermission(uint64_t handle_key, uint64_t page_key);
 bool Z_PageReg_TakePermission(uint64_t handle_key);
+size_t Z_PageReg_RemovePermissionsForPage(uintptr_t page_key);
 int32_t Z_PageReg_RegisterAuth(uint64_t handle_key, uint64_t page_key);
 bool Z_PageReg_TakeAuth(uint64_t handle_key);
+size_t Z_PageReg_RemoveAuthsForPage(uintptr_t page_key);
 double Z_PageReg_NormalizeScaleFactor(double scale);
 double Z_PageReg_NormalizeZoomLevel(double zoom);
 bool Z_PageReg_ShouldUpdateScale(double new_scale, double current_scale);
@@ -135,17 +137,25 @@ struct DownloadEntry {
 };
 
 struct PendingPermission {
+    ZawraPageHandle* page { nullptr };
     WTF::CompletionHandler<void(bool)> resolve;
 };
 
 struct PendingAuth {
+    ZawraPageHandle* page { nullptr };
     RefPtr<WebKit::AuthenticationChallengeProxy> challenge;
+};
+
+struct PendingCertificate {
+    ZawraPageHandle* page { nullptr };
+    std::unique_ptr<WebCore::CertificateInfo> info;
 };
 
 std::mutex g_registryMutex;
 std::unordered_map<uint64_t, DownloadEntry> g_downloads;
 std::unordered_map<void*, std::unique_ptr<PendingPermission>> g_pendingPermissions;
 std::unordered_map<void*, std::unique_ptr<PendingAuth>> g_pendingAuths;
+std::unordered_map<void*, PendingCertificate> g_pendingCertificates;
 
 static std::string toStdString(const WTF::String& value)
 {
@@ -222,13 +232,25 @@ static OptionSet<WebCore::ActivityState> computeActivityState(bool visible, bool
     return activityStateFromMask(Z_PageReg_ComputeActivityStateMask(visible, focused));
 }
 
+static void* registerCertificate(ZawraPageHandle* page, const WebCore::CertificateInfo& certInfo)
+{
+    auto copy = std::make_unique<WebCore::CertificateInfo>(certInfo);
+    void* handle = copy.get();
+    std::lock_guard<std::mutex> lock(g_registryMutex);
+    g_pendingCertificates.emplace(handle, PendingCertificate { page, std::move(copy) });
+    return handle;
+}
+
 static void* registerPermission(ZawraPageHandle* page, WTF::CompletionHandler<void(bool)>&& resolver)
 {
     auto entry = std::make_unique<PendingPermission>();
+    entry->page = page;
     entry->resolve = std::move(resolver);
     void* handle = entry.get();
-    Z_PageReg_RegisterPermission(reinterpret_cast<uint64_t>(handle), reinterpret_cast<uint64_t>(page));
     std::lock_guard<std::mutex> lock(g_registryMutex);
+    int32_t rc = Z_PageReg_RegisterPermission(reinterpret_cast<uint64_t>(handle), reinterpret_cast<uint64_t>(page));
+    if (rc != 0)
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] Z_PageReg_RegisterPermission failed (handle=%p, page=%p, rc=%d)\n", handle, static_cast<void*>(page), rc);
     g_pendingPermissions.emplace(handle, std::move(entry));
     return handle;
 }
@@ -236,10 +258,13 @@ static void* registerPermission(ZawraPageHandle* page, WTF::CompletionHandler<vo
 static void* registerAuth(ZawraPageHandle* page, WebKit::AuthenticationChallengeProxy& challenge)
 {
     auto entry = std::make_unique<PendingAuth>();
+    entry->page = page;
     entry->challenge = &challenge;
     void* handle = entry.get();
-    Z_PageReg_RegisterAuth(reinterpret_cast<uint64_t>(handle), reinterpret_cast<uint64_t>(page));
     std::lock_guard<std::mutex> lock(g_registryMutex);
+    int32_t rc = Z_PageReg_RegisterAuth(reinterpret_cast<uint64_t>(handle), reinterpret_cast<uint64_t>(page));
+    if (rc != 0)
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] Z_PageReg_RegisterAuth failed (handle=%p, page=%p, rc=%d)\n", handle, static_cast<void*>(page), rc);
     g_pendingAuths.emplace(handle, std::move(entry));
     return handle;
 }
@@ -247,8 +272,10 @@ static void* registerAuth(ZawraPageHandle* page, WebKit::AuthenticationChallenge
 static uint64_t registerDownload(WebKit::DownloadProxy& proxy, ZawraPageHandle* page, const std::string& url)
 {
     uint64_t id = Z_PageReg_AllocDownloadId();
-    Z_PageReg_RegisterDownload(id, reinterpret_cast<uint64_t>(page));
     std::lock_guard<std::mutex> lock(g_registryMutex);
+    int32_t rc = Z_PageReg_RegisterDownload(id, reinterpret_cast<uint64_t>(page));
+    if (rc != 0)
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] Z_PageReg_RegisterDownload failed (id=%llu, page=%p, rc=%d)\n", static_cast<unsigned long long>(id), static_cast<void*>(page), rc);
     DownloadEntry entry;
     entry.proxy = &proxy;
     entry.page = page;
@@ -355,6 +382,7 @@ class ZawraFindClient;
 
 struct ZawraPageHandle {
     ZawraEngineContext* engine { nullptr };
+    std::shared_ptr<std::atomic<bool>> alive { std::make_shared<std::atomic<bool>>(true) };
     std::unique_ptr<ZawraPageClient> pageClient;
     RefPtr<WebKit::WebPageProxy> page;
     RefPtr<WebKit::WebUserContentControllerProxy> userContentController;
@@ -518,7 +546,7 @@ private:
             tlsInfo.tls_errors = static_cast<uint32_t>(resourceError.tlsErrors());
             tlsInfo.certificate_der = nullptr;
             tlsInfo.certificate_der_len = 0;
-            tlsInfo.certificate_handle = const_cast<WebCore::CertificateInfo*>(&resourceError.certificate());
+            tlsInfo.certificate_handle = registerCertificate(m_handle, resourceError.certificate());
             m_handle->callbacks.on_tls_info(m_handle, &tlsInfo, true, m_handle->callbacks.user_data);
         }
 
@@ -1041,8 +1069,17 @@ ZAWRA_API int32_t zawra_engine_allow_tls_certificate_for_host(
         return ZAWRA_ERROR_INVALID_ARG;
     }
 
-    auto* certInfo = static_cast<WebCore::CertificateInfo*>(certificate_handle);
-    engine->dataStore->allowSpecificHTTPSCertificateForHost(*certInfo, fromCStr(host));
+    WebCore::CertificateInfo certCopy;
+    {
+        std::lock_guard<std::mutex> lock(g_registryMutex);
+        auto it = g_pendingCertificates.find(certificate_handle);
+        if (it == g_pendingCertificates.end() || !it->second.info) {
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_engine_allow_tls_certificate_for_host unknown certificate_handle=%p\n", certificate_handle);
+            return ZAWRA_ERROR_INVALID_ARG;
+        }
+        certCopy = *it->second.info;
+    }
+    engine->dataStore->allowSpecificHTTPSCertificateForHost(certCopy, fromCStr(host));
     return ZAWRA_OK;
 }
 
@@ -1141,6 +1178,9 @@ ZAWRA_API void zawra_page_destroy(ZawraPageHandle* page)
     if (!page)
         return;
 
+    if (page->alive)
+        page->alive->store(false);
+
     if (page->loadObserver) {
         if (page->page)
             page->page->pageLoadState().removeObserver(*page->loadObserver);
@@ -1148,15 +1188,51 @@ ZAWRA_API void zawra_page_destroy(ZawraPageHandle* page)
         page->loadObserver = nullptr;
     }
 
-    Z_PageReg_RemoveDownloadsForPage(reinterpret_cast<uint64_t>(page));
+    std::vector<std::unique_ptr<PendingPermission>> permissionsToDeny;
+    std::vector<std::unique_ptr<PendingAuth>> authsToCancel;
     {
         std::lock_guard<std::mutex> lock(g_registryMutex);
+        Z_PageReg_RemoveDownloadsForPage(reinterpret_cast<uint64_t>(page));
+        Z_PageReg_RemovePermissionsForPage(reinterpret_cast<uintptr_t>(page));
+        Z_PageReg_RemoveAuthsForPage(reinterpret_cast<uintptr_t>(page));
+
         for (auto it = g_downloads.begin(); it != g_downloads.end();) {
             if (it->second.page == page)
                 it = g_downloads.erase(it);
             else
                 ++it;
         }
+        for (auto it = g_pendingPermissions.begin(); it != g_pendingPermissions.end();) {
+            if (it->second && it->second->page == page) {
+                permissionsToDeny.push_back(std::move(it->second));
+                it = g_pendingPermissions.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = g_pendingAuths.begin(); it != g_pendingAuths.end();) {
+            if (it->second && it->second->page == page) {
+                authsToCancel.push_back(std::move(it->second));
+                it = g_pendingAuths.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = g_pendingCertificates.begin(); it != g_pendingCertificates.end();) {
+            if (it->second.page == page)
+                it = g_pendingCertificates.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    for (auto& pending : permissionsToDeny) {
+        if (pending && pending->resolve)
+            pending->resolve(false);
+    }
+    for (auto& pending : authsToCancel) {
+        if (pending && pending->challenge)
+            pending->challenge->listener().cancel();
     }
 
     if (page->engine) {
@@ -1519,13 +1595,14 @@ ZAWRA_API int32_t zawra_page_run_javascript(
 
     auto world = API::ContentWorld::pageContentWorldSingleton();
     bool wantsResult = callback != nullptr;
+    auto alive = page->alive;
     page->page->runJavaScriptInFrameInScriptWorld(
         std::move(params),
         std::nullopt,
         world.get(),
         wantsResult,
-        [page, callback, user_data](auto&& result) {
-            if (!callback)
+        [alive, page, callback, user_data](auto&& result) {
+            if (!alive || !alive->load() || !callback)
                 return;
             if (result) {
                 auto text = result.value() ? toStdString(result.value()->toString()) : std::string();

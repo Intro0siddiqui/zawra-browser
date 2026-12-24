@@ -72,10 +72,10 @@ unsafe fn bytes_from_raw<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
     if len == 0 {
         return Some(&[]);
     }
-    if ptr.is_null() {
+    if ptr.is_null() || len > isize::MAX as usize {
         return None;
     }
-    // SAFETY: Verified non-null; caller guarantees validity for `len` bytes.
+    // SAFETY: Verified non-null and `len <= isize::MAX`; caller guarantees validity for `len` bytes.
     Some(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
@@ -120,6 +120,8 @@ fn normalize_ws_host_header(host: &str, port: u16, is_secure: bool) -> String {
     };
     if port == 0 || port == default_port {
         host.to_string()
+    } else if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     }
@@ -592,12 +594,22 @@ pub unsafe extern "C" fn Z_PageReg_AllocHandleId() -> u64 {
     next_handle_id()
 }
 
+fn lock_registry() -> Option<std::sync::MutexGuard<'static, RegistryState>> {
+    match registry().lock() {
+        Ok(guard) => Some(guard),
+        Err(e) => {
+            eprintln!("[zawra-pagereg] Registry mutex poisoned: {}", e);
+            None
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_PageReg_RegisterDownload(download_id: u64, page_key: u64) -> i32 {
     if download_id == 0 {
         return Z_ERR_INVALID_ARG;
     }
-    let Ok(mut reg) = registry().lock() else {
+    let Some(mut reg) = lock_registry() else {
         return Z_ERR_INVALID_ARG;
     };
     reg.downloads.insert(download_id, page_key);
@@ -606,7 +618,7 @@ pub unsafe extern "C" fn Z_PageReg_RegisterDownload(download_id: u64, page_key: 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_PageReg_UnregisterDownload(download_id: u64) -> bool {
-    let Ok(mut reg) = registry().lock() else {
+    let Some(mut reg) = lock_registry() else {
         return false;
     };
     reg.downloads.remove(&download_id).is_some()
@@ -614,7 +626,7 @@ pub unsafe extern "C" fn Z_PageReg_UnregisterDownload(download_id: u64) -> bool 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_PageReg_ContainsDownload(download_id: u64) -> bool {
-    let Ok(reg) = registry().lock() else {
+    let Some(reg) = lock_registry() else {
         return false;
     };
     reg.downloads.contains_key(&download_id)
@@ -622,7 +634,7 @@ pub unsafe extern "C" fn Z_PageReg_ContainsDownload(download_id: u64) -> bool {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_PageReg_RemoveDownloadsForPage(page_key: u64) -> usize {
-    let Ok(mut reg) = registry().lock() else {
+    let Some(mut reg) = lock_registry() else {
         return 0;
     };
     let before = reg.downloads.len();
@@ -635,7 +647,7 @@ pub unsafe extern "C" fn Z_PageReg_RegisterPermission(handle_key: u64, page_key:
     if handle_key == 0 {
         return Z_ERR_INVALID_ARG;
     }
-    let Ok(mut reg) = registry().lock() else {
+    let Some(mut reg) = lock_registry() else {
         return Z_ERR_INVALID_ARG;
     };
     reg.permissions.insert(handle_key, page_key);
@@ -644,10 +656,21 @@ pub unsafe extern "C" fn Z_PageReg_RegisterPermission(handle_key: u64, page_key:
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_PageReg_TakePermission(handle_key: u64) -> bool {
-    let Ok(mut reg) = registry().lock() else {
+    let Some(mut reg) = lock_registry() else {
         return false;
     };
     reg.permissions.remove(&handle_key).is_some()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Z_PageReg_RemovePermissionsForPage(page_key: usize) -> usize {
+    let Some(mut reg) = lock_registry() else {
+        return 0;
+    };
+    let key = page_key as u64;
+    let before = reg.permissions.len();
+    reg.permissions.retain(|_, v| *v != key);
+    before.saturating_sub(reg.permissions.len())
 }
 
 #[unsafe(no_mangle)]
@@ -655,7 +678,7 @@ pub unsafe extern "C" fn Z_PageReg_RegisterAuth(handle_key: u64, page_key: u64) 
     if handle_key == 0 {
         return Z_ERR_INVALID_ARG;
     }
-    let Ok(mut reg) = registry().lock() else {
+    let Some(mut reg) = lock_registry() else {
         return Z_ERR_INVALID_ARG;
     };
     reg.auths.insert(handle_key, page_key);
@@ -664,10 +687,21 @@ pub unsafe extern "C" fn Z_PageReg_RegisterAuth(handle_key: u64, page_key: u64) 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_PageReg_TakeAuth(handle_key: u64) -> bool {
-    let Ok(mut reg) = registry().lock() else {
+    let Some(mut reg) = lock_registry() else {
         return false;
     };
     reg.auths.remove(&handle_key).is_some()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Z_PageReg_RemoveAuthsForPage(page_key: usize) -> usize {
+    let Some(mut reg) = lock_registry() else {
+        return 0;
+    };
+    let key = page_key as u64;
+    let before = reg.auths.len();
+    reg.auths.retain(|_, v| *v != key);
+    before.saturating_sub(reg.auths.len())
 }
 
 #[unsafe(no_mangle)]
@@ -774,6 +808,9 @@ mod tests {
         assert_eq!(normalize_ws_host_header("example.com", 443, true), "example.com");
         assert_eq!(normalize_ws_host_header("example.com", 8443, true), "example.com:8443");
         assert_eq!(normalize_ws_host_header("example.com", 0, true), "example.com");
+        assert_eq!(normalize_ws_host_header("::1", 8080, false), "[::1]:8080");
+        assert_eq!(normalize_ws_host_header("[::1]", 8080, false), "[::1]:8080");
+        assert_eq!(normalize_ws_host_header("::1", 80, false), "::1");
     }
 
     #[test]
@@ -943,10 +980,26 @@ mod tests {
             assert!(Z_PageReg_TakePermission(p));
             assert!(!Z_PageReg_TakePermission(p));
 
+            let p2 = next_handle_id();
+            let p3 = next_handle_id();
+            assert_eq!(Z_PageReg_RegisterPermission(p2, page_a), Z_OK);
+            assert_eq!(Z_PageReg_RegisterPermission(p3, page_b), Z_OK);
+            assert_eq!(Z_PageReg_RemovePermissionsForPage(page_a as usize), 1);
+            assert!(!Z_PageReg_TakePermission(p2));
+            assert!(Z_PageReg_TakePermission(p3));
+
             let a = next_handle_id();
             assert_eq!(Z_PageReg_RegisterAuth(a, page_b), Z_OK);
             assert!(Z_PageReg_TakeAuth(a));
             assert!(!Z_PageReg_TakeAuth(a));
+
+            let a2 = next_handle_id();
+            let a3 = next_handle_id();
+            assert_eq!(Z_PageReg_RegisterAuth(a2, page_b), Z_OK);
+            assert_eq!(Z_PageReg_RegisterAuth(a3, page_a), Z_OK);
+            assert_eq!(Z_PageReg_RemoveAuthsForPage(page_b as usize), 1);
+            assert!(!Z_PageReg_TakeAuth(a2));
+            assert!(Z_PageReg_TakeAuth(a3));
         }
     }
 

@@ -335,6 +335,7 @@ static void applyStoredCookiesToRequest(NetworkSession* session, ResourceRequest
         request.firstPartyForCookies(),
         SameSiteInfo::create(request),
         request.url(),
+        // NetworkDataTaskZNet does not yet store m_frameID/m_pageID (see NetworkDataTaskSoup.h:149-150).
         std::nullopt,
         std::nullopt,
         request.url().protocolIs("https"_s) ? IncludeSecureCookies::Yes : IncludeSecureCookies::No,
@@ -439,9 +440,13 @@ void NetworkDataTaskZNet::resume()
 
     if (auto* zawraSession = static_cast<NetworkSessionZawra*>(session)) {
         // Accept-Language (formerly applied by SoupSession).
-        const CString& languages = zawraSession->zNetworkSession().acceptLanguages();
-        if (!languages.isNull() && !languages.isEmpty() && m_firstRequest.httpHeaderField(HTTPHeaderName::AcceptLanguage).isEmpty())
-            m_firstRequest.setHTTPHeaderField(HTTPHeaderName::AcceptLanguage, String::fromUTF8(languages.data()));
+        if (m_firstRequest.httpHeaderField(HTTPHeaderName::AcceptLanguage).isEmpty()) {
+            const CString& languages = zawraSession->zNetworkSession().acceptLanguages();
+            if (!languages.isNull() && !languages.isEmpty())
+                m_firstRequest.setHTTPHeaderField(HTTPHeaderName::AcceptLanguage, String::fromUTF8(languages.data()));
+            else
+                m_firstRequest.setHTTPHeaderField(HTTPHeaderName::AcceptLanguage, "en-US,en;q=0.9"_s);
+        }
 
         // HSTS: upgrade http:// to https:// for cached HSTS hosts (default port only).
         auto url = m_firstRequest.url();
@@ -695,11 +700,15 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
         bool hasSecChUa = false;
         bool hasSecChUaMobile = false;
         bool hasSecChUaPlatform = false;
+        std::optional<size_t> userAgentIndex;
 
         for (auto& header : m_firstRequest.httpHeaderFields()) {
-            if (equalLettersIgnoringASCIICase(header.key, "user-agent"_s) && header.value.contains("Chrome/134."_s))
-                isChrome134UA = true;
-            else if (equalLettersIgnoringASCIICase(header.key, "sec-ch-ua"_s))
+            if (equalLettersIgnoringASCIICase(header.key, "user-agent"_s)) {
+                if (!userAgentIndex)
+                    userAgentIndex = headerNames.size();
+                if (header.value.contains("Chrome/134."_s))
+                    isChrome134UA = true;
+            } else if (equalLettersIgnoringASCIICase(header.key, "sec-ch-ua"_s))
                 hasSecChUa = true;
             else if (equalLettersIgnoringASCIICase(header.key, "sec-ch-ua-mobile"_s))
                 hasSecChUaMobile = true;
@@ -713,18 +722,34 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
         // Inject matching Chrome/134 Client Hints on HTTPS requests when the Chrome UA
         // is active: z-net uses BoringSSL, and sending a Chrome UA without Sec-CH-UA*
         // headers causes anti-bot mismatch triggers (e.g. Google /sorry/index CAPTCHA).
+        // Prepend them before User-Agent to match Chromium's header ordering.
         if (url.protocolIs("https"_s) && isChrome134UA) {
+            Vector<CString> chNames;
+            Vector<CString> chValues;
             if (!hasSecChUa) {
-                headerNames.append(String("sec-ch-ua"_s).utf8());
-                headerValues.append(String("\"Chromium\";v=\"134\", \"Not:A-Brand\";v=\"24\", \"Google Chrome\";v=\"134\""_s).utf8());
+                chNames.append(String("sec-ch-ua"_s).utf8());
+                chValues.append(String("\"Chromium\";v=\"134\", \"Not:A-Brand\";v=\"24\", \"Google Chrome\";v=\"134\""_s).utf8());
             }
             if (!hasSecChUaMobile) {
-                headerNames.append(String("sec-ch-ua-mobile"_s).utf8());
-                headerValues.append(String("?0"_s).utf8());
+                chNames.append(String("sec-ch-ua-mobile"_s).utf8());
+                chValues.append(String("?0"_s).utf8());
             }
             if (!hasSecChUaPlatform) {
-                headerNames.append(String("sec-ch-ua-platform"_s).utf8());
-                headerValues.append(String("\"Linux\""_s).utf8());
+                chNames.append(String("sec-ch-ua-platform"_s).utf8());
+#if OS(DARWIN)
+                chValues.append(String("\"macOS\""_s).utf8());
+#elif OS(WINDOWS)
+                chValues.append(String("\"Windows\""_s).utf8());
+#else
+                chValues.append(String("\"Linux\""_s).utf8());
+#endif
+            }
+            if (!chNames.isEmpty()) {
+                size_t insertPos = userAgentIndex.value_or(0);
+                for (size_t i = 0; i < chNames.size(); ++i) {
+                    headerNames.insert(insertPos + i, WTF::move(chNames[i]));
+                    headerValues.insert(insertPos + i, WTF::move(chValues[i]));
+                }
             }
         }
 
@@ -819,6 +844,8 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             response->setHTTPStatusCode(status);
             if (reason)
                 response->setHTTPStatusText(String::fromLatin1(reason));
+            // ZNetHttpStreamCallbacks::on_headers (z-net/engine/src/lib.rs:1012) does not
+            // expose the negotiated HTTP version (h2/h3/1.1) in the C ABI.
             response->setHTTPVersion("HTTP/1.1"_s);
 
             long long expectedLength = -1;
@@ -985,6 +1012,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                                                     newRequest.firstPartyForCookies(),
                                                     SameSiteInfo::create(newRequest),
                                                     newRequest.url(),
+                                                    // NetworkDataTaskZNet does not yet store m_frameID/m_pageID (see NetworkDataTaskSoup.h:149-150).
                                                     std::nullopt,
                                                     std::nullopt,
                                                     newRequest.url().protocolIs("https"_s) ? IncludeSecureCookies::Yes : IncludeSecureCookies::No,

@@ -24,6 +24,8 @@ pub struct ImportedCookie {
     pub max_age: i64,
     pub is_secure: bool,
     pub is_http_only: bool,
+    /// SameSite flag bits matching `cookies.rs` (`0x00` None, `0x04` Strict, `0x08` Lax).
+    pub same_site: u8,
 }
 
 /// Callback registered by `ui/engine.zig` to insert a cookie into
@@ -128,6 +130,31 @@ pub extern "C" fn Zawra_Mark_Cookie_Import_Skipped() {
     mark_import_done();
 }
 
+fn map_same_site_flag(raw: i64) -> u8 {
+    match raw {
+        1 => crate::bridge::storage::cookies::COOKIE_FLAG_SAME_SITE_LAX,
+        2 => crate::bridge::storage::cookies::COOKIE_FLAG_SAME_SITE_STRICT,
+        _ => 0,
+    }
+}
+
+fn build_cookie_flags(cookie: &ImportedCookie) -> u8 {
+    let mut flags: u8 = cookie.same_site
+        & (crate::bridge::storage::cookies::COOKIE_FLAG_SAME_SITE_STRICT
+            | crate::bridge::storage::cookies::COOKIE_FLAG_SAME_SITE_LAX);
+    if cookie.is_secure {
+        flags |= crate::bridge::storage::cookies::COOKIE_FLAG_SECURE;
+    }
+    if cookie.is_http_only {
+        flags |= crate::bridge::storage::cookies::COOKIE_FLAG_HTTP_ONLY;
+    }
+    flags
+}
+
+fn normalize_domain_for_hash(domain: &str) -> &str {
+    domain.trim().trim_start_matches('.')
+}
+
 fn insert_imported_cookies_into_db(
     source_label: &str,
     cookies: &[ImportedCookie],
@@ -152,19 +179,14 @@ fn insert_imported_cookies_into_db(
             now_unix.saturating_add(cookie.max_age as u64)
         };
 
-        let mut flags: u8 = 0;
-        if cookie.is_secure {
-            flags |= crate::bridge::storage::cookies::COOKIE_FLAG_SECURE;
-        }
-        if cookie.is_http_only {
-            flags |= crate::bridge::storage::cookies::COOKIE_FLAG_HTTP_ONLY;
-        }
+        let flags = build_cookie_flags(cookie);
 
         let domain = cookie.domain.trim();
         if domain.is_empty() || cookie.name.is_empty() {
             skipped += 1;
             continue;
         }
+        let hash_domain = normalize_domain_for_hash(domain);
         let path = if cookie.path.is_empty() {
             "/".to_string()
         } else {
@@ -172,7 +194,7 @@ fn insert_imported_cookies_into_db(
         };
 
         let entry = browserdb::CookieEntry {
-            domain_hash: crate::bridge::storage::fnv1a_128(domain.as_bytes()),
+            domain_hash: crate::bridge::storage::fnv1a_128(hash_domain.as_bytes()),
             name: cookie.name.clone(),
             value: cookie.value.clone(),
             path,
@@ -538,6 +560,12 @@ struct TempDbCopy {
 }
 
 impl TempDbCopy {
+    fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
+        let mut os = base.as_os_str().to_os_string();
+        os.push(suffix);
+        PathBuf::from(os)
+    }
+
     fn create(src: &Path) -> Result<Self, String> {
         let pid = crate::zrt::pid();
         let nanos = SystemTime::now()
@@ -547,6 +575,20 @@ impl TempDbCopy {
         let temp_dir = crate::zrt::dirs_temp().unwrap_or_else(std::env::temp_dir);
         let dst = temp_dir.join(format!("zawra_cookie_import_{}_{}.sqlite", pid, nanos));
         fs::copy(src, &dst).map_err(|e| format!("Failed to copy {:?}: {}", src, e))?;
+        for suffix in ["-wal", "-shm"] {
+            let src_sidecar = Self::sidecar_path(src, suffix);
+            let dst_sidecar = Self::sidecar_path(&dst, suffix);
+            match fs::copy(&src_sidecar, &dst_sidecar) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!(
+                        "[ZAWRA-IMPORT] Failed to copy SQLite sidecar {:?} -> {:?}: {}",
+                        src_sidecar, dst_sidecar, e
+                    );
+                }
+            }
+        }
         Ok(Self { path: dst })
     }
 }
@@ -554,6 +596,9 @@ impl TempDbCopy {
 impl Drop for TempDbCopy {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        for suffix in ["-wal", "-shm"] {
+            let _ = fs::remove_file(Self::sidecar_path(&self.path, suffix));
+        }
     }
 }
 
@@ -578,8 +623,8 @@ fn lookup_brave_v11_password() -> Vec<u8> {
         ["lookup", "application", "brave"].as_slice(),
         ["lookup", "xdg:schema", "chrome_libsecret_os_crypt_password_v2", "application", "brave"].as_slice(),
     ] {
-        if let Ok(out) = std::process::Command::new("secret-tool").args(args).output() {
-            if out.status.success() && !out.stdout.is_empty() {
+        match std::process::Command::new("secret-tool").args(args).output() {
+            Ok(out) if out.status.success() && !out.stdout.is_empty() => {
                 let mut pw = out.stdout;
                 while matches!(pw.last(), Some(b'\n' | b'\r')) {
                     pw.pop();
@@ -588,8 +633,25 @@ fn lookup_brave_v11_password() -> Vec<u8> {
                     return pw;
                 }
             }
+            Ok(out) => {
+                eprintln!(
+                    "[ZAWRA-IMPORT] secret-tool {:?} returned status {} (stdout={} bytes)",
+                    args,
+                    out.status,
+                    out.stdout.len()
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "[ZAWRA-IMPORT] secret-tool {:?} failed to execute: {}",
+                    args, e
+                );
+            }
         }
     }
+    eprintln!(
+        "[ZAWRA-IMPORT] Brave v11 keyring password lookup failed; falling back to 'peanuts' (v11-encrypted cookies may fail to decrypt)"
+    );
     b"peanuts".to_vec()
 }
 
@@ -647,8 +709,9 @@ fn read_brave_cookies() -> Result<Vec<ImportedCookie>, String> {
         .unwrap_or(0);
 
     let mut cookies = Vec::new();
+    let mut decrypt_failures: usize = 0;
     let mut stmt = db.prepare(
-        "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly FROM cookies",
+        "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite FROM cookies",
         "sqlite3_prepare_v2 failed for Brave cookies table",
     )?;
 
@@ -661,6 +724,7 @@ fn read_brave_cookies() -> Result<Vec<ImportedCookie>, String> {
         let expires_utc = stmt.column_int64(5);
         let is_secure = stmt.column_int64(6) != 0;
         let is_http_only = stmt.column_int64(7) != 0;
+        let same_site = map_same_site_flag(stmt.column_int64(8));
 
         let value = if !plain_val.is_empty() {
             plain_val
@@ -669,6 +733,7 @@ fn read_brave_cookies() -> Result<Vec<ImportedCookie>, String> {
         {
             dec
         } else {
+            decrypt_failures += 1;
             continue;
         };
 
@@ -684,7 +749,16 @@ fn read_brave_cookies() -> Result<Vec<ImportedCookie>, String> {
             max_age,
             is_secure,
             is_http_only,
+            same_site,
         });
+    }
+
+    if decrypt_failures > 0 {
+        eprintln!(
+            "[ZAWRA-IMPORT] Brave cookie import: {} cookie(s) failed decryption ({} succeeded)",
+            decrypt_failures,
+            cookies.len()
+        );
     }
 
     Ok(cookies)
@@ -708,7 +782,7 @@ fn read_firefox_cookies() -> Result<Vec<ImportedCookie>, String> {
 
     let mut cookies = Vec::new();
     let mut stmt = db.prepare(
-        "SELECT host, name, value, path, expiry, isSecure, isHttpOnly FROM moz_cookies",
+        "SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite FROM moz_cookies",
         "sqlite3_prepare_v2 failed for moz_cookies",
     )?;
 
@@ -720,6 +794,7 @@ fn read_firefox_cookies() -> Result<Vec<ImportedCookie>, String> {
         let expiry = stmt.column_int64(4);
         let is_secure = stmt.column_int64(5) != 0;
         let is_http_only = stmt.column_int64(6) != 0;
+        let same_site = map_same_site_flag(stmt.column_int64(7));
 
         let max_age = if expiry <= 0 {
             -1
@@ -739,6 +814,7 @@ fn read_firefox_cookies() -> Result<Vec<ImportedCookie>, String> {
             max_age,
             is_secure,
             is_http_only,
+            same_site,
         });
     }
 
@@ -972,5 +1048,84 @@ mod tests {
         assert_eq!(chromium_expires_to_max_age(future_utc, 1_700_000_000), 3600);
         let past_utc = (1_700_000_000 + 11_644_473_600 - 10) * 1_000_000;
         assert_eq!(chromium_expires_to_max_age(past_utc, 1_700_000_000), 0);
+    }
+
+    #[test]
+    fn test_temp_db_copy_sidecars() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "zawra_test_src_cookies_{}_{}.sqlite",
+            crate::zrt::pid(),
+            nanos
+        ));
+        let wal = TempDbCopy::sidecar_path(&base, "-wal");
+        let shm = TempDbCopy::sidecar_path(&base, "-shm");
+
+        fs::write(&base, b"main-db").unwrap();
+        fs::write(&wal, b"wal-data").unwrap();
+        fs::write(&shm, b"shm-data").unwrap();
+
+        let (dst, dst_wal, dst_shm) = {
+            let copy = TempDbCopy::create(&base).unwrap();
+            let dw = TempDbCopy::sidecar_path(&copy.path, "-wal");
+            let ds = TempDbCopy::sidecar_path(&copy.path, "-shm");
+            assert_eq!(fs::read(&copy.path).unwrap(), b"main-db");
+            assert_eq!(fs::read(&dw).unwrap(), b"wal-data");
+            assert_eq!(fs::read(&ds).unwrap(), b"shm-data");
+            (copy.path.clone(), dw, ds)
+        };
+
+        assert!(!dst.exists());
+        assert!(!dst_wal.exists());
+        assert!(!dst_shm.exists());
+
+        let _ = fs::remove_file(&base);
+        let _ = fs::remove_file(&wal);
+        let _ = fs::remove_file(&shm);
+    }
+
+    #[test]
+    fn test_same_site_flags_and_domain_hash_normalization() {
+        use crate::bridge::storage::cookies::{
+            COOKIE_FLAG_HTTP_ONLY, COOKIE_FLAG_SAME_SITE_LAX, COOKIE_FLAG_SAME_SITE_STRICT,
+            COOKIE_FLAG_SECURE,
+        };
+        use crate::bridge::storage::fnv1a_128;
+
+        assert_eq!(map_same_site_flag(0), 0);
+        assert_eq!(map_same_site_flag(1), COOKIE_FLAG_SAME_SITE_LAX);
+        assert_eq!(map_same_site_flag(2), COOKIE_FLAG_SAME_SITE_STRICT);
+        assert_eq!(map_same_site_flag(-1), 0);
+
+        let lax_cookie = ImportedCookie {
+            name: "sid".into(),
+            value: "v".into(),
+            domain: " .example.com ".into(),
+            path: "/".into(),
+            max_age: 60,
+            is_secure: true,
+            is_http_only: true,
+            same_site: map_same_site_flag(1),
+        };
+        assert_eq!(
+            build_cookie_flags(&lax_cookie),
+            COOKIE_FLAG_SECURE | COOKIE_FLAG_HTTP_ONLY | COOKIE_FLAG_SAME_SITE_LAX
+        );
+
+        let strict_cookie = ImportedCookie {
+            same_site: map_same_site_flag(2),
+            is_secure: false,
+            is_http_only: false,
+            ..lax_cookie.clone()
+        };
+        assert_eq!(build_cookie_flags(&strict_cookie), COOKIE_FLAG_SAME_SITE_STRICT);
+
+        let norm = normalize_domain_for_hash(&lax_cookie.domain);
+        assert_eq!(norm, "example.com");
+        assert_eq!(fnv1a_128(norm.as_bytes()), fnv1a_128(b"example.com"));
+        assert_eq!(lax_cookie.domain.trim(), ".example.com");
     }
 }

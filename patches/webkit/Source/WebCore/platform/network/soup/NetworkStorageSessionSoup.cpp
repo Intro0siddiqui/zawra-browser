@@ -86,15 +86,21 @@ static bool cookieIsExpired(const Cookie& cookie, double now)
 
 static bool cookieDomainMatchesHost(const Cookie& cookie, StringView host)
 {
-    String domain = normalizedCookieDomain(cookie.domain);
-    if (domain.isEmpty())
+    String loweredDomain = cookie.domain.convertToASCIILowercase();
+    if (loweredDomain.isEmpty())
         return false;
     String loweredHost = host.toString().convertToASCIILowercase();
-    if (loweredHost == domain)
-        return true;
-    return loweredHost.length() > domain.length() + 1
-        && loweredHost[loweredHost.length() - domain.length() - 1] == '.'
-        && loweredHost.right(domain.length()) == domain;
+    if (loweredDomain.startsWith('.')) {
+        String bareDomain = normalizedCookieDomain(loweredDomain);
+        if (bareDomain.isEmpty())
+            return false;
+        if (loweredHost == bareDomain)
+            return true;
+        return loweredHost.length() > bareDomain.length() + 1
+            && loweredHost[loweredHost.length() - bareDomain.length() - 1] == '.'
+            && loweredHost.right(bareDomain.length()) == bareDomain;
+    }
+    return loweredHost == loweredDomain;
 }
 
 static bool cookiePathMatches(const Cookie& cookie, StringView requestPath)
@@ -113,7 +119,7 @@ static bool cookieKeyMatches(const Cookie& a, const Cookie& b)
 NetworkStorageSession::NetworkStorageSession(PAL::SessionID sessionID, IsInMemoryCookieStore isInMemoryCookieStore)
     : m_sessionID(sessionID)
     , m_isInMemoryCookieStore(isInMemoryCookieStore == IsInMemoryCookieStore::Yes)
-    , m_cookieAcceptPolicy(HTTPCookieAcceptPolicy::ExclusivelyFromMainDocumentDomain)
+    , m_cookieAcceptPolicy(HTTPCookieAcceptPolicy::AlwaysAccept)
 {
     if (!m_isInMemoryCookieStore && !m_sessionID.isEphemeral())
         hydrateCookiesFromBrowserDB();
@@ -227,10 +233,15 @@ void NetworkStorageSession::loadCookiesFromPersistentStorage()
         auto fields = line.splitAllowingEmptyEntries('\t');
         if (fields.size() < 7)
             continue;
-        String domainField = httpOnly ? fields[0].substring(10) : fields[0];
+        String domainField = (httpOnly ? fields[0].substring(10) : fields[0]).convertToASCIILowercase();
+        bool includeSubdomains = equalLettersIgnoringASCIICase(fields[1], "true"_s);
+        if (includeSubdomains && !domainField.isEmpty() && !domainField.startsWith('.'))
+            domainField = makeString('.', domainField);
+        else if (!includeSubdomains && domainField.startsWith('.'))
+            domainField = normalizedCookieDomain(domainField);
         auto expiresSeconds = parseInteger<int64_t>(fields[4]);
         Cookie cookie;
-        cookie.domain = normalizedCookieDomain(domainField);
+        cookie.domain = domainField;
         cookie.path = fields[2].isEmpty() ? "/"_s : fields[2];
         cookie.secure = equalLettersIgnoringASCIICase(fields[3], "true"_s);
         cookie.name = fields[5];
@@ -283,14 +294,19 @@ void NetworkStorageSession::hydrateCookiesFromBrowserDB()
 
     double now = nowMilliseconds();
     size_t hydrated = 0;
-    size_t replaced = 0;
+    size_t skippedExisting = 0;
+    size_t skippedSession = 0;
     size_t skippedExpired = 0;
     for (auto& cookie : dbCookies) {
-        if (!cookie.session && cookieIsExpired(cookie, now)) {
+        if (cookie.session) {
+            ++skippedSession;
+            continue;
+        }
+        if (cookieIsExpired(cookie, now)) {
             ++skippedExpired;
             continue;
         }
-        cookie.domain = normalizedCookieDomain(cookie.domain);
+        cookie.domain = cookie.domain.convertToASCIILowercase();
         if (cookie.path.isEmpty())
             cookie.path = "/"_s;
         if (cookie.name.isEmpty() || cookie.domain.isEmpty())
@@ -302,15 +318,16 @@ void NetworkStorageSession::hydrateCookiesFromBrowserDB()
             return cookieKeyMatches(existing, cookie);
         });
         if (existingIt != m_cookies.end()) {
-            *existingIt = WTF::move(cookie);
-            ++replaced;
-        } else {
-            m_cookies.append(WTF::move(cookie));
-            ++hydrated;
+            // Do not overwrite cookies already loaded from the TSV jar; it may
+            // hold fresher rotated auth tokens than an older BrowserDB import.
+            ++skippedExisting;
+            continue;
         }
+        m_cookies.append(WTF::move(cookie));
+        ++hydrated;
     }
-    fprintf(stderr, "[ZAWRA-STORAGE] Hydrated %zu cookies from BrowserDB (%zu updated, %zu skipped expired)\n",
-        hydrated, replaced, skippedExpired);
+    fprintf(stderr, "[ZAWRA-STORAGE] Hydrated %zu cookies from BrowserDB (%zu kept existing, %zu skipped session, %zu skipped expired)\n",
+        hydrated, skippedExisting, skippedSession, skippedExpired);
 }
 
 void NetworkStorageSession::saveCookiesToPersistentStorage() const
@@ -326,9 +343,10 @@ void NetworkStorageSession::saveCookiesToPersistentStorage() const
             continue;
         if (cookie.httpOnly)
             builder.append("#HttpOnly_"_s);
-        builder.append(normalizedCookieDomain(cookie.domain));
+        bool includeSubdomains = cookie.domain.startsWith('.');
+        builder.append(cookie.domain.convertToASCIILowercase());
         builder.append('\t');
-        builder.append("TRUE"_s);
+        builder.append(includeSubdomains ? "TRUE"_s : "FALSE"_s);
         builder.append('\t');
         builder.append(cookie.path.isEmpty() ? "/"_s : cookie.path);
         builder.append('\t');
@@ -529,8 +547,8 @@ void NetworkStorageSession::saveCredentialToPersistentStorage(const ProtectionSp
 HTTPCookieAcceptPolicy NetworkStorageSession::effectiveCookieAcceptPolicy() const
 {
     if (m_isTrackingPreventionEnabled && m_thirdPartyCookieBlockingMode == ThirdPartyCookieBlockingMode::All
-        && m_cookieAcceptPolicy == HTTPCookieAcceptPolicy::ExclusivelyFromMainDocumentDomain)
-        return HTTPCookieAcceptPolicy::AlwaysAccept;
+        && m_cookieAcceptPolicy == HTTPCookieAcceptPolicy::AlwaysAccept)
+        return HTTPCookieAcceptPolicy::ExclusivelyFromMainDocumentDomain;
     return m_cookieAcceptPolicy;
 }
 
@@ -687,17 +705,23 @@ bool NetworkStorageSession::setCookieFromDOM(const URL& firstParty, const SameSi
 void NetworkStorageSession::setCookies(const Vector<Cookie>& cookies, const URL& url, const URL& firstParty)
 {
     purgeExpiredCookies();
-    for (auto& cookie : cookies)
-        insertCookie(cookie, url, firstParty);
+    double now = nowMilliseconds();
+    for (auto& cookie : cookies) {
+        bool inserted = insertCookie(cookie, url, firstParty);
+        if (!m_isInMemoryCookieStore && !m_sessionID.isEphemeral()
+            && (inserted || cookieIsExpired(cookie, now)))
+            ZSB::storeCookie(cookie);
+    }
 }
 
 void NetworkStorageSession::setCookie(const Cookie& cookie)
 {
     purgeExpiredCookies();
-    URL origin(URL(), makeString("https://"_s, cookie.domain, cookie.path));
-    insertCookie(cookie, origin, origin);
-    if (!m_isInMemoryCookieStore)
-        ZSB::storeCookie(URL({ }, makeString("https://"_s, cookie.domain, cookie.path)), makeString(cookie.name, "="_s, cookie.value));
+    URL origin(URL(), makeString("https://"_s, normalizedCookieDomain(cookie.domain), cookie.path));
+    bool inserted = insertCookie(cookie, origin, origin);
+    if (!m_isInMemoryCookieStore && !m_sessionID.isEphemeral()
+        && (inserted || cookieIsExpired(cookie, nowMilliseconds())))
+        ZSB::storeCookie(cookie);
 }
 
 void NetworkStorageSession::setCookie(const Cookie& cookie, const URL&, const URL&)
@@ -741,7 +765,7 @@ void NetworkStorageSession::deleteCookie(const Cookie& cookie, CompletionHandler
         cookiesDidChange(&oldCookie, nullptr);
         saveCookiesToPersistentStorage();
     }
-    ZSB::deleteCookie(URL({ }, makeString("https://"_s, cookie.domain, cookie.path)), cookie.name);
+    ZSB::deleteCookie(URL({ }, makeString("https://"_s, normalizedCookieDomain(cookie.domain), cookie.path)), cookie.name);
     completionHandler();
 }
 

@@ -28,6 +28,7 @@
 #include "Cookie.h"
 
 #include "HTTPParsers.h"
+#include <wtf/text/MakeString.h>
 #include "PublicSuffixStore.h"
 #include <wtf/WallTime.h>
 #include <wtf/text/StringToIntegerConversion.h>
@@ -105,7 +106,7 @@ std::optional<Cookie> parseSetCookie(const String& cookieString, const URL& orig
                 return std::nullopt;
             if (PublicSuffixStore::singleton().isPublicSuffix(attrDomain) && attrDomain != origin.host().toString().convertToASCIILowercase())
                 return std::nullopt;
-            domain = attrDomain;
+            domain = makeString('.', attrDomain);
             hasDomainAttribute = true;
         } else if (equalLettersIgnoringASCIICase(attrName, "path"_s)) {
             if (attrValue.startsWith('/')) {

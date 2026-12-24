@@ -1779,6 +1779,127 @@ ZAWRA_API int32_t zawra_page_open_inspector(ZawraPageHandle* page)
  * Input Forwarding
  * ============================================================================ */
 
+struct MappedWebKey {
+    WTF::String text;
+    WTF::String unmodifiedText;
+    WTF::String key;
+    WTF::String code;
+    WTF::String keyIdentifier;
+    int windowsVirtualKeyCode { 0 };
+};
+
+static MappedWebKey mapXkbKeysymToWebKey(uint32_t keysym, bool isKeyDown)
+{
+    auto makeSpecial = [](const char* textOnDown, const char* key, const char* code, const char* keyId, int vk, bool down) -> MappedWebKey {
+        WTF::String text = down && textOnDown && textOnDown[0] ? WTF::String::fromLatin1(textOnDown) : WTF::String();
+        return {
+            text,
+            text,
+            WTF::String::fromLatin1(key),
+            WTF::String::fromLatin1(code),
+            WTF::String::fromLatin1(keyId),
+            vk
+        };
+    };
+
+    switch (keysym) {
+    case 0xff08: return makeSpecial("", "Backspace", "Backspace", "U+0008", 0x08, isKeyDown);
+    case 0xff0d:
+    case 0xff0a: return makeSpecial("\r", "Enter", "Enter", "Enter", 0x0D, isKeyDown);
+    case 0xff8d: return makeSpecial("\r", "Enter", "NumpadEnter", "Enter", 0x0D, isKeyDown);
+    case 0xff09:
+    case 0xfe20: return makeSpecial("", "Tab", "Tab", "U+0009", 0x09, isKeyDown);
+    case 0xff1b: return makeSpecial("", "Escape", "Escape", "U+001B", 0x1B, isKeyDown);
+    case 0xffff: return makeSpecial("", "Delete", "Delete", "U+007F", 0x2E, isKeyDown);
+    case 0xff63: return makeSpecial("", "Insert", "Insert", "Insert", 0x2D, isKeyDown);
+    case 0xff51: return makeSpecial("", "ArrowLeft", "ArrowLeft", "Left", 0x25, isKeyDown);
+    case 0xff52: return makeSpecial("", "ArrowUp", "ArrowUp", "Up", 0x26, isKeyDown);
+    case 0xff53: return makeSpecial("", "ArrowRight", "ArrowRight", "Right", 0x27, isKeyDown);
+    case 0xff54: return makeSpecial("", "ArrowDown", "ArrowDown", "Down", 0x28, isKeyDown);
+    case 0xff50: return makeSpecial("", "Home", "Home", "Home", 0x24, isKeyDown);
+    case 0xff57: return makeSpecial("", "End", "End", "End", 0x23, isKeyDown);
+    case 0xff55: return makeSpecial("", "PageUp", "PageUp", "PageUp", 0x21, isKeyDown);
+    case 0xff56: return makeSpecial("", "PageDown", "PageDown", "PageDown", 0x22, isKeyDown);
+    case 0xffe1: return makeSpecial("", "Shift", "ShiftLeft", "Shift", 0x10, isKeyDown);
+    case 0xffe2: return makeSpecial("", "Shift", "ShiftRight", "Shift", 0x10, isKeyDown);
+    case 0xffe3: return makeSpecial("", "Control", "ControlLeft", "Control", 0x11, isKeyDown);
+    case 0xffe4: return makeSpecial("", "Control", "ControlRight", "Control", 0x11, isKeyDown);
+    case 0xffe9: return makeSpecial("", "Alt", "AltLeft", "Alt", 0x12, isKeyDown);
+    case 0xffea: return makeSpecial("", "Alt", "AltRight", "Alt", 0x12, isKeyDown);
+    case 0xffeb: return makeSpecial("", "Meta", "MetaLeft", "Meta", 0x5B, isKeyDown);
+    case 0xffec: return makeSpecial("", "Meta", "MetaRight", "Meta", 0x5C, isKeyDown);
+    default:
+        break;
+    }
+
+    if (keysym >= 0xffbe && keysym <= 0xffc9) {
+        char fBuf[4];
+        std::snprintf(fBuf, sizeof(fBuf), "F%u", keysym - 0xffbe + 1);
+        WTF::String fStr = WTF::String::fromLatin1(fBuf);
+        return { WTF::String(), WTF::String(), fStr, fStr, fStr, static_cast<int>(0x70 + (keysym - 0xffbe)) };
+    }
+
+    if (keysym >= 0x20 && keysym <= 0x7E) {
+        char ch = static_cast<char>(keysym);
+        char asciiBuf[2] = { ch, '\0' };
+        WTF::String key = WTF::String::fromLatin1(asciiBuf);
+        WTF::String text = isKeyDown ? key : WTF::String();
+
+        char idBuf[8];
+        std::snprintf(idBuf, sizeof(idBuf), "U+%04X", keysym);
+        WTF::String keyId = WTF::String::fromLatin1(idBuf);
+
+        WTF::String code;
+        int vk = 0;
+        if (ch == ' ') {
+            code = WTF::String::fromLatin1("Space");
+            vk = 0x20;
+        } else if (ch >= 'a' && ch <= 'z') {
+            char upper = static_cast<char>(ch - 'a' + 'A');
+            char codeBuf[5] = { 'K', 'e', 'y', upper, '\0' };
+            code = WTF::String::fromLatin1(codeBuf);
+            vk = static_cast<int>(upper);
+        } else if (ch >= 'A' && ch <= 'Z') {
+            char codeBuf[5] = { 'K', 'e', 'y', ch, '\0' };
+            code = WTF::String::fromLatin1(codeBuf);
+            vk = static_cast<int>(ch);
+        } else if (ch >= '0' && ch <= '9') {
+            char codeBuf[7] = { 'D', 'i', 'g', 'i', 't', ch, '\0' };
+            code = WTF::String::fromLatin1(codeBuf);
+            vk = static_cast<int>(ch);
+        } else {
+            switch (ch) {
+            case '!': code = WTF::String::fromLatin1("Digit1"); vk = '1'; break;
+            case '@': code = WTF::String::fromLatin1("Digit2"); vk = '2'; break;
+            case '#': code = WTF::String::fromLatin1("Digit3"); vk = '3'; break;
+            case '$': code = WTF::String::fromLatin1("Digit4"); vk = '4'; break;
+            case '%': code = WTF::String::fromLatin1("Digit5"); vk = '5'; break;
+            case '^': code = WTF::String::fromLatin1("Digit6"); vk = '6'; break;
+            case '&': code = WTF::String::fromLatin1("Digit7"); vk = '7'; break;
+            case '*': code = WTF::String::fromLatin1("Digit8"); vk = '8'; break;
+            case '(': code = WTF::String::fromLatin1("Digit9"); vk = '9'; break;
+            case ')': code = WTF::String::fromLatin1("Digit0"); vk = '0'; break;
+            case '-': case '_': code = WTF::String::fromLatin1("Minus"); vk = 0xBD; break;
+            case '=': case '+': code = WTF::String::fromLatin1("Equal"); vk = 0xBB; break;
+            case '[': case '{': code = WTF::String::fromLatin1("BracketLeft"); vk = 0xDB; break;
+            case ']': case '}': code = WTF::String::fromLatin1("BracketRight"); vk = 0xDD; break;
+            case '\\': case '|': code = WTF::String::fromLatin1("Backslash"); vk = 0xDC; break;
+            case ';': case ':': code = WTF::String::fromLatin1("Semicolon"); vk = 0xBA; break;
+            case '\'': case '"': code = WTF::String::fromLatin1("Quote"); vk = 0xDE; break;
+            case '`': case '~': code = WTF::String::fromLatin1("Backquote"); vk = 0xC0; break;
+            case ',': case '<': code = WTF::String::fromLatin1("Comma"); vk = 0xBC; break;
+            case '.': case '>': code = WTF::String::fromLatin1("Period"); vk = 0xBE; break;
+            case '/': case '?': code = WTF::String::fromLatin1("Slash"); vk = 0xBF; break;
+            default: code = keyId; vk = static_cast<int>(keysym); break;
+            }
+        }
+        return { text, text, key, code, keyId, vk };
+    }
+
+    WTF::String fallback = WTF::String::number(keysym);
+    return { WTF::String(), WTF::String(), fallback, fallback, fallback, static_cast<int>(keysym) };
+}
+
 ZAWRA_API int32_t zawra_page_send_key_event(
     ZawraPageHandle* page,
     uint32_t keycode,
@@ -1796,26 +1917,22 @@ ZAWRA_API int32_t zawra_page_send_key_event(
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_send_key_event invalid state=%d\n", static_cast<int>(state));
         return ZAWRA_ERROR_INVALID_ARG;
     }
-    WebKit::WebEventType eventType = mappedState == 1
+    bool isKeyDown = (mappedState == 1);
+    WebKit::WebEventType eventType = isKeyDown
         ? WebKit::WebEventType::KeyDown
         : WebKit::WebEventType::KeyUp;
 
-    WTF::String text;
-    if (Z_PageReg_IsPrintableAsciiKey(static_cast<uint32_t>(state), keycode)) {
-        char asciiBuf[2] = { static_cast<char>(keycode), '\0' };
-        text = WTF::String::fromLatin1(asciiBuf);
-    }
-    WTF::String keyIdentifier = WTF::String::number(keycode);
+    MappedWebKey mapped = mapXkbKeysymToWebKey(keycode, isKeyDown);
     auto timestamp = MonotonicTime::fromRawSeconds(static_cast<double>(time_ms) / 1000.0);
 
 #if USE(LIBWPE) || ENABLE(WPE_PLATFORM)
     WebKit::WebKeyboardEvent webEvent(
         WebKit::WebEvent(eventType, toWebEventModifiers(modifiers), timestamp),
-        text,
-        keyIdentifier,
-        keyIdentifier,
-        keyIdentifier,
-        static_cast<int>(keycode),
+        mapped.text,
+        mapped.key,
+        mapped.code,
+        mapped.keyIdentifier,
+        mapped.windowsVirtualKeyCode,
         static_cast<int>(keycode),
         false /* handledByInputMethod */,
         std::nullopt /* preeditUnderlines */,
@@ -1825,12 +1942,12 @@ ZAWRA_API int32_t zawra_page_send_key_event(
 #else
     WebKit::WebKeyboardEvent webEvent(
         WebKit::WebEvent(eventType, toWebEventModifiers(modifiers), timestamp),
-        text,
-        text,
-        keyIdentifier,
-        keyIdentifier,
-        keyIdentifier,
-        static_cast<int>(keycode),
+        mapped.text,
+        mapped.unmodifiedText,
+        mapped.key,
+        mapped.code,
+        mapped.keyIdentifier,
+        mapped.windowsVirtualKeyCode,
         static_cast<int>(keycode),
         static_cast<int>(keycode),
         false /* isAutoRepeat */,

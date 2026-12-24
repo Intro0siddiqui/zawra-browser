@@ -14,6 +14,7 @@ class ZSB {
 public:
     static void hashString(const String& input, uint64_t& hi, uint64_t& lo);
     static void storeCookie(const URL& url, const String& cookieStr);
+    static void storeCookie(const Cookie& cookie);
     static String getCookies(const URL& url);
     static Vector<Cookie> loadAllCookies();
     static void recordHistory(const URL& url, const String& title);

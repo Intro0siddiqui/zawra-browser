@@ -169,6 +169,15 @@ pub unsafe extern "C" fn Z_Cookie_Get(
     }
 }
 
+pub(crate) fn path_matches_rfc6265(cookie_path: &str, request_path: &str) -> bool {
+    cookie_path.is_empty()
+        || cookie_path == "/"
+        || request_path == cookie_path
+        || (request_path.starts_with(cookie_path)
+            && (cookie_path.ends_with('/')
+                || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_Cookie_GetForDomain(
     domain_hash_hi: u64,
@@ -183,6 +192,10 @@ pub unsafe extern "C" fn Z_Cookie_GetForDomain(
         // SAFETY: `path` is non-null and caller guarantees a valid NUL-terminated C string.
         unsafe { CStr::from_ptr(path).to_string_lossy().into_owned() }
     };
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     match db!().cookies().get_by_domain(domain_hash) {
         Err(e) => {
             eprintln!(
@@ -192,20 +205,34 @@ pub unsafe extern "C" fn Z_Cookie_GetForDomain(
             NS_ERROR_FAILURE
         }
         Ok(entries) => {
-            let filtered: Vec<&CookieEntry> = if path_str.is_empty() {
-                entries.iter().collect()
-            } else {
-                entries.iter().filter(|e| {
-                    e.path.is_empty() || e.path == "/" || path_str.starts_with(&e.path)
-                }).collect()
-            };
+            let filtered: Vec<&CookieEntry> = entries
+                .iter()
+                .filter(|e| {
+                    if e.expiry > 0 && e.expiry <= now_secs {
+                        return false;
+                    }
+                    path_str.is_empty() || path_matches_rfc6265(&e.path, &path_str)
+                })
+                .collect();
             if filtered.is_empty() { return NS_ERROR_NOT_FOUND; }
             let combined: String = filtered.iter()
                 .map(|e| format!("{}={}", e.name, e.value))
                 .collect::<Vec<_>>()
                 .join("; ");
             let bytes = combined.as_bytes();
-            let copy_len = bytes.len().min(out_buf_len - 1);
+            let max_len = out_buf_len - 1;
+            let copy_len = if bytes.len() > max_len {
+                eprintln!(
+                    "[ZAWRA-RUST] Z_Cookie_GetForDomain output buffer truncated (domain_hash={:#x}, path='{}', required={} bytes, capacity={} bytes)",
+                    domain_hash,
+                    path_str,
+                    bytes.len() + 1,
+                    out_buf_len
+                );
+                max_len
+            } else {
+                bytes.len()
+            };
             // SAFETY: `out_buf` is non-null, `copy_len < out_buf_len`, and caller
             // guarantees `out_buf_len` writable bytes non-overlapping with `combined`.
             if unsafe {
@@ -439,6 +466,19 @@ mod tests {
             assert_eq!(dec.expiry, orig.expiry);
             assert_eq!(dec.flags, orig.flags);
         }
+    }
+
+    #[test]
+    fn test_rfc6265_path_boundary_matching() {
+        assert!(path_matches_rfc6265("/api", "/api"));
+        assert!(path_matches_rfc6265("/api", "/api/v1"));
+        assert!(path_matches_rfc6265("/api", "/api/"));
+        assert!(!path_matches_rfc6265("/api", "/api2"));
+        assert!(!path_matches_rfc6265("/api", "/apiv1"));
+        assert!(path_matches_rfc6265("/api/", "/api/v1"));
+        assert!(!path_matches_rfc6265("/api/", "/api"));
+        assert!(path_matches_rfc6265("/", "/anything"));
+        assert!(path_matches_rfc6265("", "/anything"));
     }
 }
 

@@ -1,6 +1,7 @@
 #include "config.h"
 #include "ZawraStorageBridge.h"
 #include "ZawraUrlSanitizer.h"
+#include "HTTPParsers.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <wtf/ASCIICType.h>
 #include <wtf/WallTime.h>
 #include <wtf/text/CString.h>
+#include <wtf/text/StringToIntegerConversion.h>
 
 static void checkZsbResult(const char* op, int32_t rc)
 {
@@ -76,6 +78,14 @@ void ZSB::hashString(const String& input, uint64_t& hi, uint64_t& lo)
     Z_Hash_String(input.utf8().data(), &hi, &lo);
 }
 
+static String normalizeDomainForHash(const String& domain)
+{
+    String normalized = domain.convertToASCIILowercase();
+    while (!normalized.isEmpty() && normalized[0] == '.')
+        normalized = normalized.substring(1);
+    return normalized;
+}
+
 void ZSB::storeCookie(const URL& url, const String& cookieStr)
 {
     auto parts = cookieStr.split(';');
@@ -87,12 +97,15 @@ void ZSB::storeCookie(const URL& url, const String& cookieStr)
     if (eq == WTF::notFound)
         return;
 
-    uint64_t hi, lo;
-    hashString(url.host().toString(), hi, lo);
-
     String name = pair.left(eq).trim(isASCIIWhitespace);
     String value = pair.substring(eq + 1).trim(isASCIIWhitespace);
-    uint64_t expiry = 0;
+    if (name.isEmpty())
+        return;
+
+    int64_t nowSecs = static_cast<int64_t>(WallTime::now().secondsSinceEpoch().value());
+    int64_t expirySecs = 0;
+    bool hasMaxAge = false;
+    bool shouldDelete = false;
     uint8_t flags = 0;
     String cookiePath;
     String cookieDomain;
@@ -103,25 +116,38 @@ void ZSB::storeCookie(const URL& url, const String& cookieStr)
             continue;
         auto lower = attr.convertToASCIILowercase();
         if (lower.startsWith("expires="_s)) {
-            bool ok = false;
-            double ts = attr.substring(8).toDouble(&ok);
-            if (ok && ts > 0)
-                expiry = static_cast<uint64_t>(ts);
+            if (!hasMaxAge) {
+                if (auto parsedDate = parseHTTPDate(attr.substring(8).trim(isASCIIWhitespace))) {
+                    int64_t ts = static_cast<int64_t>(parsedDate->secondsSinceEpoch().value());
+                    if (ts <= nowSecs) {
+                        shouldDelete = true;
+                        expirySecs = 0;
+                    } else {
+                        expirySecs = ts;
+                    }
+                }
+            }
         } else if (lower.startsWith("max-age="_s)) {
-            bool ok = false;
-            double maxAge = attr.substring(8).toDouble(&ok);
-            if (ok && maxAge > 0)
-                expiry = static_cast<uint64_t>(WallTime::now().secondsSinceEpoch().value()) + static_cast<uint64_t>(maxAge);
+            if (auto maxAge = parseInteger<int64_t>(attr.substring(8).trim(isASCIIWhitespace))) {
+                hasMaxAge = true;
+                if (*maxAge <= 0) {
+                    shouldDelete = true;
+                    expirySecs = 0;
+                } else {
+                    shouldDelete = false;
+                    expirySecs = nowSecs + *maxAge;
+                }
+            }
         } else if (lower.startsWith("path="_s)) {
-            cookiePath = attr.substring(5);
+            cookiePath = attr.substring(5).trim(isASCIIWhitespace);
         } else if (lower.startsWith("domain="_s)) {
-            cookieDomain = attr.substring(7);
+            cookieDomain = attr.substring(7).trim(isASCIIWhitespace);
         } else if (lower == "secure"_s) {
             flags |= 0x01;
         } else if (lower == "httponly"_s) {
             flags |= 0x02;
         } else if (lower.startsWith("samesite="_s)) {
-            auto val = attr.substring(9).convertToASCIILowercase();
+            auto val = attr.substring(9).trim(isASCIIWhitespace).convertToASCIILowercase();
             if (val == "strict"_s)
                 flags |= 0x04;
             else if (val == "lax"_s)
@@ -134,10 +160,56 @@ void ZSB::storeCookie(const URL& url, const String& cookieStr)
     if (cookiePath.isEmpty())
         cookiePath = "/"_s;
 
+    uint64_t hi, lo;
+    hashString(normalizeDomainForHash(cookieDomain), hi, lo);
+
+    if (shouldDelete) {
+        checkZsbResult("Z_Cookie_Delete", Z_Cookie_Delete(hi, lo, name.utf8().data()));
+        return;
+    }
+
     checkZsbResult("Z_Cookie_Put", Z_Cookie_Put(hi, lo,
         name.utf8().data(), value.utf8().data(),
         cookiePath.utf8().data(), cookieDomain.utf8().data(),
-        expiry, flags));
+        static_cast<uint64_t>(expirySecs), flags));
+}
+
+void ZSB::storeCookie(const Cookie& cookie)
+{
+    if (cookie.session || cookie.name.isEmpty() || cookie.domain.isEmpty())
+        return;
+
+    uint64_t hi, lo;
+    hashString(normalizeDomainForHash(cookie.domain), hi, lo);
+
+    int64_t expirySecs = cookie.expires ? static_cast<int64_t>(*cookie.expires / 1000.0) : 0;
+    int64_t nowSecs = static_cast<int64_t>(WallTime::now().secondsSinceEpoch().value());
+    if (cookie.expires && expirySecs <= nowSecs) {
+        checkZsbResult("Z_Cookie_Delete", Z_Cookie_Delete(hi, lo, cookie.name.utf8().data()));
+        return;
+    }
+
+    uint8_t flags = 0;
+    if (cookie.secure)
+        flags |= 0x01;
+    if (cookie.httpOnly)
+        flags |= 0x02;
+    switch (cookie.sameSite) {
+    case Cookie::SameSitePolicy::Strict:
+        flags |= 0x04;
+        break;
+    case Cookie::SameSitePolicy::Lax:
+        flags |= 0x08;
+        break;
+    case Cookie::SameSitePolicy::None:
+        break;
+    }
+
+    String cookiePath = cookie.path.isEmpty() ? "/"_s : cookie.path;
+    checkZsbResult("Z_Cookie_Put", Z_Cookie_Put(hi, lo,
+        cookie.name.utf8().data(), cookie.value.utf8().data(),
+        cookiePath.utf8().data(), cookie.domain.utf8().data(),
+        static_cast<uint64_t>(expirySecs), flags));
 }
 
 String ZSB::getCookies(const URL& url)
@@ -301,14 +373,14 @@ String ZSB::getBookmarks()
 void ZSB::deleteCookiesForDomain(const String& domain)
 {
     uint64_t hi, lo;
-    hashString(domain, hi, lo);
+    hashString(normalizeDomainForHash(domain), hi, lo);
     checkZsbResult("Z_Cookie_DeleteForDomain", Z_Cookie_DeleteForDomain(hi, lo));
 }
 
 void ZSB::deleteCookie(const URL& url, const String& name)
 {
     uint64_t hi, lo;
-    hashString(url.host().toString(), hi, lo);
+    hashString(normalizeDomainForHash(url.host().toString()), hi, lo);
     checkZsbResult("Z_Cookie_Delete", Z_Cookie_Delete(hi, lo, name.utf8().data()));
 }
 

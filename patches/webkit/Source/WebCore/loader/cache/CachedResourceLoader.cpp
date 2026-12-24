@@ -714,9 +714,13 @@ static void updateRequestFetchMetadataHeaders(ResourceRequest& request, const Re
     else
         destinationString = convertEnumerationToString(options.destination);
 
+    const bool isDocumentNavigation = options.mode == FetchOptions::Mode::Navigate && destinationString == "document"_s;
+
     request.setHTTPHeaderField(HTTPHeaderName::SecFetchDest, WTF::move(destinationString));
     request.setHTTPHeaderField(HTTPHeaderName::SecFetchMode, convertEnumerationToString(options.mode));
     request.setHTTPHeaderField(HTTPHeaderName::SecFetchSite, convertEnumerationToString(site));
+    if (isDocumentNavigation)
+        request.setHTTPHeaderField("Sec-Fetch-User"_s, "?1"_s);
 }
 
 static FetchMetadataSite computeFetchMetadataSiteInternal(const ResourceRequest& request, CachedResource::Type type, FetchOptions::Mode mode, const SecurityOrigin* originalOrigin, const LocalFrame* frame, FetchMetadataSite originalSite, bool isDirectlyUserInitiatedRequest)

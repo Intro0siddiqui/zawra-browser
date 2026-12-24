@@ -101,7 +101,7 @@ private:
 
     void notifyBufferConfigurationIfNeeded();
     bool hasZawraFrameSink() const;
-    void deliverZawraFrame(RendererBufferIdentifier);
+    bool deliverZawraFrame(RendererBufferIdentifier);
     void releaseZawraBuffer(RendererBufferIdentifier);
 
     struct ZawraBuffer {

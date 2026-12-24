@@ -626,7 +626,10 @@ fn copyToSentinelBuf(buf: []u8, src: []const u8) ?[:0]const u8 {
 
 pub fn loadUrl(url: []const u8) void {
     var buf: [MAX_URL_LEN + 1]u8 = undefined;
-    const url_z = copyToSentinelBuf(&buf, url) orelse return;
+    const url_z = copyToSentinelBuf(&buf, url) orelse {
+        logEngineErr("loadUrl rejected oversized URL ({d} bytes > max {d})", .{ url.len, MAX_URL_LEN });
+        return;
+    };
     if (g_session) |*sess| {
         const tab_id = sess.activeTabId();
         sess.navigate(tab_id, url_z) catch |err| {
@@ -740,7 +743,10 @@ pub fn zoomReset() void {
 pub fn findText(query: []const u8) void {
     test_find_search_count +%= 1;
     var buf: [512]u8 = undefined;
-    const q_z = copyToSentinelBuf(&buf, query) orelse return;
+    const q_z = copyToSentinelBuf(&buf, query) orelse {
+        logEngineErr("findText rejected oversized query ({d} bytes >= 512)", .{query.len});
+        return;
+    };
     if (g_session) |*sess| {
         sess.findText(q_z) catch |err| {
             logEngineErr("findText failed: {}", .{err});

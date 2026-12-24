@@ -225,13 +225,13 @@ public:
      * Frame Delivery (on_frame_ready C-ABI bridge)
      * ======================================================================== */
 
-    void deliverFrame(const ZawraFrameReadyInfo& frame)
+    bool deliverFrame(const ZawraFrameReadyInfo& frame)
     {
         if (frame.width == 0 || frame.height == 0 || frame.stride == 0) {
             std::fprintf(stderr,
                 "[ZAWRA-PAGE-CLIENT] deliverFrame: invalid dimensions width=%u height=%u stride=%u\n",
                 frame.width, frame.height, frame.stride);
-            return;
+            return false;
         }
 
         const bool hasDmaBuf = frame.dmabuf_fd >= 0;
@@ -245,7 +245,7 @@ public:
                 frame.width,
                 frame.height,
                 frame.stride);
-            return;
+            return false;
         }
 
         if (!hasDmaBuf && hasShm) {
@@ -258,21 +258,30 @@ public:
                     frame.width,
                     frame.height,
                     frame.stride);
-                return;
+                return false;
             }
         }
 
-        if (!m_handle || !m_callbacks || !m_callbacks->on_frame_ready)
-            return;
+        if (!m_handle || !m_callbacks || !m_callbacks->on_frame_ready) {
+            std::fprintf(stderr,
+                "[ZAWRA-PAGE-CLIENT] deliverFrame: dropping %ux%u frame (handle=%p callbacks=%p on_frame_ready=%d)\n",
+                frame.width,
+                frame.height,
+                static_cast<const void*>(m_handle),
+                static_cast<const void*>(m_callbacks),
+                (m_callbacks && m_callbacks->on_frame_ready) ? 1 : 0);
+            return false;
+        }
 
         m_callbacks->on_frame_ready(m_handle, &frame, m_callbacks->user_data);
+        return true;
     }
 
     // TODO(frame-producer): Wire software/SHM frame production from WebKit's
     // AcceleratedBackingStore / DrawingAreaProxyCoordinatedGraphics commit hook
     // (on didUpdate/frameComplete in AcceleratedBackingStoreSHM or coordinated
     // graphics scene commit) into deliverShmFrame().
-    void deliverShmFrame(
+    bool deliverShmFrame(
         uint32_t width,
         uint32_t height,
         uint32_t stride,
@@ -284,7 +293,7 @@ public:
             std::fprintf(stderr,
                 "[ZAWRA-PAGE-CLIENT] deliverShmFrame: invalid arguments width=%u height=%u stride=%u pixels=%p len=%zu\n",
                 width, height, stride, static_cast<const void*>(pixels), len);
-            return;
+            return false;
         }
 
         const size_t minRequired = checkedRowTotal(stride, height);
@@ -292,7 +301,7 @@ public:
             std::fprintf(stderr,
                 "[ZAWRA-PAGE-CLIENT] deliverShmFrame: buffer too small (len=%zu required>=%zu for %ux%u stride=%u)\n",
                 len, minRequired, width, height, stride);
-            return;
+            return false;
         }
 
         ZawraFrameReadyInfo info { };
@@ -304,7 +313,7 @@ public:
         info.modifier = 0;
         info.shm_pixels = pixels;
         info.shm_len = len;
-        deliverFrame(info);
+        return deliverFrame(info);
     }
 
     // TODO(frame-producer): Wire DMA-BUF frame production from WebKit's
@@ -312,7 +321,7 @@ public:
     // export hook (AcceleratedBackingStoreDMABuf::didUpdate /
     // LayerTreeHost::flushLayers -> compositor DMA-BUF export) into
     // deliverDmaBufFrame().
-    void deliverDmaBufFrame(
+    bool deliverDmaBufFrame(
         uint32_t width,
         uint32_t height,
         uint32_t stride,
@@ -324,7 +333,7 @@ public:
             std::fprintf(stderr,
                 "[ZAWRA-PAGE-CLIENT] deliverDmaBufFrame: invalid arguments width=%u height=%u stride=%u dmabuf_fd=%d\n",
                 width, height, stride, dmabufFd);
-            return;
+            return false;
         }
 
         ZawraFrameReadyInfo info { };
@@ -336,12 +345,12 @@ public:
         info.modifier = modifier;
         info.shm_pixels = nullptr;
         info.shm_len = 0;
-        deliverFrame(info);
+        return deliverFrame(info);
     }
 
     bool hasZawraFrameSink() const override { return true; }
 
-    void deliverZawraDmaBufFrame(
+    bool deliverZawraDmaBufFrame(
         uint32_t width,
         uint32_t height,
         uint32_t stride,
@@ -349,10 +358,10 @@ public:
         int32_t dmabufFd,
         uint64_t modifier) override
     {
-        deliverDmaBufFrame(width, height, stride, format, dmabufFd, modifier);
+        return deliverDmaBufFrame(width, height, stride, format, dmabufFd, modifier);
     }
 
-    void deliverZawraShmFrame(
+    bool deliverZawraShmFrame(
         uint32_t width,
         uint32_t height,
         uint32_t stride,
@@ -360,7 +369,7 @@ public:
         const uint8_t* pixels,
         size_t len) override
     {
-        deliverShmFrame(width, height, stride, format, pixels, len);
+        return deliverShmFrame(width, height, stride, format, pixels, len);
     }
 
     /* ========================================================================

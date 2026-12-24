@@ -362,6 +362,9 @@ pub unsafe extern "C" fn Z_Hajr_MemProtect(
     // whose protection bits may safely be updated.
     match unsafe { crate::zrt::mem_protect(ptr, size, read, write, false) } {
         Ok(()) => 0,
-        Err(_) => -1,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_Hajr_MemProtect({ptr:p}, {size}, r={read}, w={write}) failed: {e:?}");
+            -1
+        }
     }
 }

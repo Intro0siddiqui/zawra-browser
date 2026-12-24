@@ -801,9 +801,10 @@ public:
     virtual UnixFileDescriptor hostFileDescriptor() = 0;
 #endif
 
+    virtual bool isPageClientImpl() const { return false; }
     virtual bool hasZawraFrameSink() const { return false; }
-    virtual void deliverZawraDmaBufFrame(uint32_t, uint32_t, uint32_t, uint32_t, int32_t, uint64_t) { }
-    virtual void deliverZawraShmFrame(uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t*, size_t) { }
+    virtual bool deliverZawraDmaBufFrame(uint32_t, uint32_t, uint32_t, uint32_t, int32_t, uint64_t) { return false; }
+    virtual bool deliverZawraShmFrame(uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t*, size_t) { return false; }
 
     virtual void didChangeWebPageID() const { }
 

@@ -343,7 +343,10 @@ pub unsafe extern "C" fn Z_Storage_PutBlob(
     let entry = LocalStoreEntry { origin_hash, key: key_str, value: encoded };
     match db!().localstore().insert(&entry) {
         Ok(_) => NS_OK,
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_Storage_PutBlob failed for key={key_str}: {e:?}");
+            NS_ERROR_FAILURE
+        }
     }
 }
 
@@ -370,12 +373,18 @@ pub unsafe extern "C" fn Z_Storage_GetBlob(
     let key_str = unsafe { CStr::from_ptr(key).to_string_lossy().into_owned() };
 
     match db!().localstore().get(origin_hash, &key_str) {
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_Storage_GetBlob failed for key={key_str}: {e:?}");
+            NS_ERROR_FAILURE
+        }
         Ok(None) => NS_ERROR_NOT_FOUND,
         Ok(Some(entry)) => {
             let decoded = match decode_base64(entry.value.as_bytes()) {
                 Some(d) => d,
-                None => return NS_ERROR_FAILURE,
+                None => {
+                    eprintln!("[ZAWRA-RUST] Z_Storage_GetBlob base64 decode failed for key={key_str}");
+                    return NS_ERROR_FAILURE;
+                }
             };
             // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
             match unsafe { ffi::export_boxed_slice(decoded, out_ptr, out_len) } {
@@ -402,7 +411,10 @@ pub unsafe extern "C" fn Z_Storage_DeleteBlob(
     let key_str = unsafe { CStr::from_ptr(key).to_string_lossy().into_owned() };
     match db!().localstore().remove(origin_hash, &key_str) {
         Ok(_) => NS_OK,
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_Storage_DeleteBlob failed for key={key_str}: {e:?}");
+            NS_ERROR_FAILURE
+        }
     }
 }
 
@@ -419,7 +431,10 @@ pub unsafe extern "C" fn Z_Storage_DeleteBlob(
 pub unsafe extern "C" fn Z_Storage_Stats(stats: *mut ZawraStorageStats) -> i32 {
     if stats.is_null() { return NS_ERROR_INVALID_ARG; }
     match db!().stats() {
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_Storage_Stats failed: {e:?}");
+            NS_ERROR_FAILURE
+        }
         Ok(s) => {
             // SAFETY: `stats` is verified non-null and caller guarantees aligned writable memory.
             unsafe {
@@ -444,7 +459,10 @@ pub unsafe extern "C" fn Z_Storage_Stats(stats: *mut ZawraStorageStats) -> i32 {
 pub unsafe extern "C" fn Z_Storage_Wipe() -> i32 {
     match db!().wipe() {
         Ok(_) => NS_OK,
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_Storage_Wipe failed: {e:?}");
+            NS_ERROR_FAILURE
+        }
     }
 }
 

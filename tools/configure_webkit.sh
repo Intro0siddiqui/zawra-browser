@@ -9,7 +9,12 @@ BUILD_DIR="$ROOT_DIR/webkit/build"
 for rel in \
     Source/WebCore/dom/ScriptExecutionContext.h \
     Source/WebCore/dom/ScriptExecutionContext.cpp \
+    Source/WebKit/Shared/NativeWebKeyboardEvent.h \
+    Source/WebKit/Shared/NativeWebMouseEvent.h \
+    Source/WebKit/Shared/NativeWebWheelEvent.h \
     Source/WebKit/UIProcess/PageClient.h \
+    Source/WebKit/UIProcess/API/wpe/PageClientImpl.h \
+    Source/WebKit/UIProcess/wpe/WebPageProxyWPE.cpp \
     Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.h \
     Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp \
     Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.h \

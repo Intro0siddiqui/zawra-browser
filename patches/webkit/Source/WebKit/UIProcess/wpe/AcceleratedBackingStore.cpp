@@ -36,6 +36,7 @@
 #include <WebCore/ShareableBitmap.h>
 #include <wpe/wpe-platform.h>
 #include <wtf/TZoneMallocInlines.h>
+#include <cstdio>
 #include <wtf/glib/GUniquePtr.h>
 
 #if OS(ANDROID)
@@ -132,7 +133,13 @@ void AcceleratedBackingStore::updateSurfaceID(uint64_t surfaceID)
     m_surfaceID = surfaceID;
     if (m_surfaceID && m_webPage) {
         m_legacyMainFrameProcess = m_webPage->legacyMainFrameProcess();
-        protect(*m_legacyMainFrameProcess)->addMessageReceiver(Messages::AcceleratedBackingStore::messageReceiverName(), m_surfaceID, *this);
+        if (RefPtr legacyMainFrameProcess = m_legacyMainFrameProcess.get()) {
+            legacyMainFrameProcess->addMessageReceiver(Messages::AcceleratedBackingStore::messageReceiverName(), m_surfaceID, *this);
+        } else {
+            std::fprintf(stderr,
+                "[ZAWRA-BACKING-STORE] updateSurfaceID(%llu): legacyMainFrameProcess is null; cannot register message receiver\n",
+                static_cast<unsigned long long>(m_surfaceID));
+        }
     }
 }
 
@@ -165,8 +172,20 @@ void AcceleratedBackingStore::notifyBufferConfigurationIfNeeded()
 void AcceleratedBackingStore::didCreateDMABufBuffer(RendererBufferIdentifier id, WebCore::DMABufBufferAttributes&& dmaBufAttributes, RendererBufferFormat::Usage usage)
 {
     if (!m_wpeView) {
-        if (!hasZawraFrameSink())
+        if (!hasZawraFrameSink()) {
+            std::fprintf(stderr, "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: no Zawra frame sink attached; dropping buffer\n");
             return;
+        }
+        if (dmaBufAttributes.fds.size() > 1) {
+            std::fprintf(stderr,
+                "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: multi-planar DMA-BUF (%zu planes) not supported; only plane 0 will be used\n",
+                dmaBufAttributes.fds.size());
+        }
+        if (!dmaBufAttributes.offsets.isEmpty() && dmaBufAttributes.offsets[0] != 0) {
+            std::fprintf(stderr,
+                "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: non-zero plane 0 offset (%u) is not propagated through ZawraFrameReadyInfo\n",
+                dmaBufAttributes.offsets[0]);
+        }
 
         ZawraBuffer zawraBuffer;
         zawraBuffer.type = ZawraBuffer::Type::DMABuf;
@@ -178,8 +197,13 @@ void AcceleratedBackingStore::didCreateDMABufBuffer(RendererBufferIdentifier id,
         if (!dmaBufAttributes.fds.isEmpty())
             zawraBuffer.dmabufFD = WTF::move(dmaBufAttributes.fds[0]);
 
-        if (zawraBuffer.width > 0 && zawraBuffer.height > 0 && zawraBuffer.stride > 0 && zawraBuffer.dmabufFD)
+        if (zawraBuffer.width > 0 && zawraBuffer.height > 0 && zawraBuffer.stride > 0 && zawraBuffer.dmabufFD) {
             m_zawraBuffers.set(id, WTF::move(zawraBuffer));
+        } else {
+            std::fprintf(stderr,
+                "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: rejecting invalid buffer width=%u height=%u stride=%u has_fd=%d\n",
+                zawraBuffer.width, zawraBuffer.height, zawraBuffer.stride, zawraBuffer.dmabufFD ? 1 : 0);
+        }
         return;
     }
 
@@ -198,12 +222,16 @@ void AcceleratedBackingStore::didCreateDMABufBuffer(RendererBufferIdentifier id,
 void AcceleratedBackingStore::didCreateSHMBuffer(RendererBufferIdentifier id, WebCore::ShareableBitmap::Handle&& handle)
 {
     auto bitmap = WebCore::ShareableBitmap::create(WTF::move(handle), WebCore::SharedMemory::Protection::ReadOnly);
-    if (!bitmap)
+    if (!bitmap) {
+        std::fprintf(stderr, "[ZAWRA-BACKING-STORE] didCreateSHMBuffer: failed to map ShareableBitmap handle\n");
         return;
+    }
 
     if (!m_wpeView) {
-        if (!hasZawraFrameSink())
+        if (!hasZawraFrameSink()) {
+            std::fprintf(stderr, "[ZAWRA-BACKING-STORE] didCreateSHMBuffer: no Zawra frame sink attached; dropping buffer\n");
             return;
+        }
 
         auto size = bitmap->size();
         ZawraBuffer zawraBuffer;
@@ -215,8 +243,13 @@ void AcceleratedBackingStore::didCreateSHMBuffer(RendererBufferIdentifier id, We
         zawraBuffer.modifier = 0;
         zawraBuffer.shmBitmap = WTF::move(bitmap);
 
-        if (zawraBuffer.width > 0 && zawraBuffer.height > 0 && zawraBuffer.stride > 0)
+        if (zawraBuffer.width > 0 && zawraBuffer.height > 0 && zawraBuffer.stride > 0) {
             m_zawraBuffers.set(id, WTF::move(zawraBuffer));
+        } else {
+            std::fprintf(stderr,
+                "[ZAWRA-BACKING-STORE] didCreateSHMBuffer: rejecting invalid SHM buffer width=%u height=%u stride=%u\n",
+                zawraBuffer.width, zawraBuffer.height, zawraBuffer.stride);
+        }
         return;
     }
 
@@ -268,6 +301,9 @@ void AcceleratedBackingStore::frame(RendererBufferIdentifier bufferID, Rects&& d
 {
     if (!m_wpeView) {
         if (!hasZawraFrameSink() || !m_zawraBuffers.contains(bufferID)) {
+            std::fprintf(stderr,
+                "[ZAWRA-BACKING-STORE] frame: dropping frame (has_sink=%d, buffer_known=%d)\n",
+                hasZawraFrameSink() ? 1 : 0, m_zawraBuffers.contains(bufferID) ? 1 : 0);
             frameDone();
             return;
         }
@@ -374,8 +410,11 @@ void AcceleratedBackingStore::renderPendingBuffer()
         m_pendingZawraBufferID.reset();
         m_pendingDamageRects = { };
 
-        deliverZawraFrame(bufferID);
-        m_committedZawraBufferID = bufferID;
+        if (!deliverZawraFrame(bufferID)) {
+            std::fprintf(stderr, "[ZAWRA-BACKING-STORE] renderPendingBuffer: frame delivery failed; releasing buffer to avoid compositor stall\n");
+        } else {
+            m_committedZawraBufferID = bufferID;
+        }
 
         frameDone();
         releaseZawraBuffer(bufferID);
@@ -402,34 +441,45 @@ void AcceleratedBackingStore::renderPendingBuffer()
     m_pendingDamageRects = { };
 }
 
-void AcceleratedBackingStore::deliverZawraFrame(RendererBufferIdentifier bufferID)
+bool AcceleratedBackingStore::deliverZawraFrame(RendererBufferIdentifier bufferID)
 {
-    if (!m_webPage)
-        return;
+    if (!m_webPage) {
+        std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverZawraFrame: m_webPage is null\n");
+        return false;
+    }
     auto* pageClient = m_webPage->pageClient();
-    if (!pageClient || !pageClient->hasZawraFrameSink())
-        return;
+    if (!pageClient || !pageClient->hasZawraFrameSink()) {
+        std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverZawraFrame: pageClient missing or has no Zawra frame sink\n");
+        return false;
+    }
 
     auto it = m_zawraBuffers.find(bufferID);
-    if (it == m_zawraBuffers.end())
-        return;
+    if (it == m_zawraBuffers.end()) {
+        std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverZawraFrame: unknown bufferID\n");
+        return false;
+    }
 
     const auto& buffer = it->value;
     if (buffer.type == ZawraBuffer::Type::DMABuf) {
-        if (!buffer.dmabufFD)
-            return;
-        pageClient->deliverZawraDmaBufFrame(
+        if (!buffer.dmabufFD) {
+            std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverZawraFrame: DMA-BUF buffer has invalid FD\n");
+            return false;
+        }
+        return pageClient->deliverZawraDmaBufFrame(
             buffer.width,
             buffer.height,
             buffer.stride,
             buffer.format,
             buffer.dmabufFD.value(),
             buffer.modifier);
-    } else if (buffer.type == ZawraBuffer::Type::SHM) {
-        if (!buffer.shmBitmap)
-            return;
+    }
+    if (buffer.type == ZawraBuffer::Type::SHM) {
+        if (!buffer.shmBitmap) {
+            std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverZawraFrame: SHM buffer has null bitmap\n");
+            return false;
+        }
         auto data = buffer.shmBitmap->span();
-        pageClient->deliverZawraShmFrame(
+        return pageClient->deliverZawraShmFrame(
             buffer.width,
             buffer.height,
             buffer.stride,
@@ -437,6 +487,8 @@ void AcceleratedBackingStore::deliverZawraFrame(RendererBufferIdentifier bufferI
             reinterpret_cast<const uint8_t*>(data.data()),
             data.size());
     }
+    std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverZawraFrame: unexpected buffer type %u\n", static_cast<unsigned>(buffer.type));
+    return false;
 }
 
 void AcceleratedBackingStore::releaseZawraBuffer(RendererBufferIdentifier bufferID)

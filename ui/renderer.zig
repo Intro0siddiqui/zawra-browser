@@ -238,7 +238,8 @@ pub const UIRenderer = struct {
         const fav_vertex_count_usize: usize = @min(self.draw_list.favicon_vertices.items.len, remaining_verts);
         var appended_fav: usize = fav_vertex_count_usize;
         if (fav_vertex_count_usize > 0) {
-            self.draw_list.vertices.appendSlice(self.allocator, self.draw_list.favicon_vertices.items[0..fav_vertex_count_usize]) catch {
+            self.draw_list.vertices.appendSlice(self.allocator, self.draw_list.favicon_vertices.items[0..fav_vertex_count_usize]) catch |err| {
+                std.debug.print("[ZAWRA-RENDERER] favicon vertex append failed ({d} verts): {}\n", .{ fav_vertex_count_usize, err });
                 appended_fav = 0;
             };
         }
@@ -246,14 +247,20 @@ pub const UIRenderer = struct {
         if (total_vertices == 0) return;
 
         const upload_bytes: usize = total_vertices * @sizeOf(font.UIVertex);
-        _ = zgraphics.ZG_UploadBuffer(
+        if (!zgraphics.ZG_UploadBuffer(
             self.surface,
             self.vertex_buffer,
             self.draw_list.vertices.items.ptr,
             upload_bytes,
-        );
+        )) {
+            std.debug.print("[ZAWRA-RENDERER] ZG_UploadBuffer failed ({d} bytes, {d} verts); skipping frame\n", .{ upload_bytes, total_vertices });
+            return;
+        }
 
-        const cmd = zgraphics.ZG_BeginCommandBuffer(self.surface) orelse return;
+        const cmd = zgraphics.ZG_BeginCommandBuffer(self.surface) orelse {
+            std.debug.print("[ZAWRA-RENDERER] ZG_BeginCommandBuffer returned null; skipping frame\n", .{});
+            return;
+        };
 
         zgraphics.ZG_CmdClearColor(
             cmd,

@@ -84,7 +84,89 @@ unsafe fn init_early_process_env(
     wpe_lib
 }
 
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod crash_handler {
+    use std::ffi::{c_int, c_void};
+
+    const SIGILL: c_int = 4;
+    const SIGABRT: c_int = 6;
+    const SIGBUS: c_int = 7;
+    const SIGFPE: c_int = 8;
+    const SIGSEGV: c_int = 11;
+    const STDERR_FD: c_int = 2;
+    const SIG_DFL: usize = 0;
+
+    unsafe extern "C" {
+        fn signal(sig: c_int, handler: usize) -> usize;
+        fn raise(sig: c_int) -> c_int;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn backtrace(buffer: *mut *mut c_void, size: c_int) -> c_int;
+        fn backtrace_symbols_fd(buffer: *const *mut c_void, size: c_int, fd: c_int);
+    }
+
+    fn write_stderr(msg: &[u8]) {
+        // SAFETY: `msg.as_ptr()` is valid for `msg.len()` bytes and `write(2)` is async-signal-safe.
+        let _ = unsafe { write(STDERR_FD, msg.as_ptr().cast::<c_void>(), msg.len()) };
+    }
+
+    extern "C" fn handle_fatal_signal(sig: c_int) {
+        // Restore default disposition first so re-raising produces the exact exit status / core dump.
+        // SAFETY: `signal` with `SIG_DFL` is async-signal-safe and resets the disposition for `sig`.
+        unsafe {
+            signal(sig, SIG_DFL);
+        }
+
+        let label: &[u8] = match sig {
+            SIGSEGV => b"\n[ZAWRA-CRASH] Fatal signal: SIGSEGV (11)\n[ZAWRA-CRASH] Backtrace:\n",
+            SIGABRT => b"\n[ZAWRA-CRASH] Fatal signal: SIGABRT (6)\n[ZAWRA-CRASH] Backtrace:\n",
+            SIGBUS => b"\n[ZAWRA-CRASH] Fatal signal: SIGBUS (7)\n[ZAWRA-CRASH] Backtrace:\n",
+            SIGFPE => b"\n[ZAWRA-CRASH] Fatal signal: SIGFPE (8)\n[ZAWRA-CRASH] Backtrace:\n",
+            SIGILL => b"\n[ZAWRA-CRASH] Fatal signal: SIGILL (4)\n[ZAWRA-CRASH] Backtrace:\n",
+            _ => b"\n[ZAWRA-CRASH] Fatal signal received\n[ZAWRA-CRASH] Backtrace:\n",
+        };
+        write_stderr(label);
+
+        let mut frames: [*mut c_void; 64] = [std::ptr::null_mut(); 64];
+        // SAFETY: `frames` is a valid stack buffer of 64 pointers; `backtrace_symbols_fd` writes
+        // directly to `STDERR_FD` without heap allocation.
+        unsafe {
+            let count = backtrace(frames.as_mut_ptr(), frames.len() as c_int);
+            if count > 0 {
+                backtrace_symbols_fd(frames.as_ptr(), count, STDERR_FD);
+            } else {
+                write_stderr(b"[ZAWRA-CRASH] (backtrace returned 0 frames)\n");
+            }
+        }
+        write_stderr(b"[ZAWRA-CRASH] End of backtrace -- re-raising fatal signal.\n");
+
+        // SAFETY: Default handler was restored above; `raise` re-delivers `sig` to terminate cleanly.
+        unsafe {
+            raise(sig);
+        }
+    }
+
+    /// Install explicit crash-trace handlers for fatal synchronous signals so native
+    /// faults print a stack trace to stderr instead of exiting silently.
+    pub fn install() {
+        let handler_addr = handle_fatal_signal as *const () as usize;
+        for sig in [SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL] {
+            // SAFETY: `handle_fatal_signal` has `extern "C" fn(c_int)` ABI and uses only
+            // async-signal-safe primitives.
+            unsafe {
+                signal(sig, handler_addr);
+            }
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+mod crash_handler {
+    pub fn install() {}
+}
+
 fn main() {
+    crash_handler::install();
     let raw_args: Vec<String> = std::env::args().collect();
     let mut filtered_args: Vec<String> = Vec::with_capacity(raw_args.len());
     let mut import_cookies: Option<String> = None;

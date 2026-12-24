@@ -104,7 +104,10 @@ pub fn zGraphicsBackend(surface: *anyopaque) Backend {
     const zgraphics = @import("lib");
     const Adapter = struct {
         fn importDmaBuf(ctx: ?*anyopaque, info: *const DmaBufInfo) ?*anyopaque {
-            const surf = ctx orelse return null;
+            const surf = ctx orelse {
+                logErr("[ZAWRA-FRAME] zGraphicsBackend.importDmaBuf called with null surface ctx", .{});
+                return null;
+            };
             const zg_info = zgraphics.ZawraGraphicsDMABufInfo{
                 .fd = info.fd,
                 .width = info.width,
@@ -118,7 +121,10 @@ pub fn zGraphicsBackend(surface: *anyopaque) Backend {
         }
 
         fn createTexture(ctx: ?*anyopaque, desc: *const TextureDesc) ?*anyopaque {
-            const surf = ctx orelse return null;
+            const surf = ctx orelse {
+                logErr("[ZAWRA-FRAME] zGraphicsBackend.createTexture called with null surface ctx", .{});
+                return null;
+            };
             const zg_desc = zgraphics.ZawraGraphicsTextureDesc{
                 .format = @fromBackingInt(@backingInt(desc.format)),
                 .width = desc.width,
@@ -129,12 +135,18 @@ pub fn zGraphicsBackend(surface: *anyopaque) Backend {
         }
 
         fn uploadTexture(ctx: ?*anyopaque, texture: *anyopaque, data: [*]const u8, data_len: usize) bool {
-            const surf = ctx orelse return false;
+            const surf = ctx orelse {
+                logErr("[ZAWRA-FRAME] zGraphicsBackend.uploadTexture called with null surface ctx", .{});
+                return false;
+            };
             return zgraphics.ZG_UploadTexture(surf, texture, @ptrCast(data), data_len);
         }
 
         fn destroyTexture(ctx: ?*anyopaque, texture: *anyopaque) void {
-            const surf = ctx orelse return;
+            const surf = ctx orelse {
+                logErr("[ZAWRA-FRAME] zGraphicsBackend.destroyTexture called with null surface ctx", .{});
+                return;
+            };
             zgraphics.ZG_DestroyTexture(surf, texture);
         }
     };

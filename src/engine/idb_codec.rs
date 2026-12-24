@@ -109,6 +109,11 @@ fn write_owned_buffer(bytes: Vec<u8>, out_ptr: *mut *mut u8, out_len: *mut usize
     0
 }
 
+/// Convert a raw FFI byte pointer + length into a borrowed slice, returning `&[]` on null/empty/overflow.
+///
+/// # Safety
+/// If `ptr` is non-null and `0 < len <= isize::MAX`, the caller must guarantee `ptr` is valid
+/// for reads of `len` bytes for the entire lifetime `'a`.
 #[inline]
 unsafe fn input_slice<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     if ptr.is_null() || len == 0 || len > isize::MAX as usize {

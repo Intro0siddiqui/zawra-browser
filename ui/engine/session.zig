@@ -718,14 +718,26 @@ pub const Session = struct {
     }
 
     pub fn canGoBack(self: *Session, tab_id: u32) bool {
-        const slot = self.requireTab(tab_id) catch return false;
-        const handle = requireHandle(slot) catch return false;
+        const slot = self.requireTab(tab_id) catch |err| {
+            logErr("[ZAWRA-SESSION] canGoBack(tab={d}) requireTab failed: {}", .{ tab_id, err });
+            return false;
+        };
+        const handle = requireHandle(slot) catch |err| {
+            logErr("[ZAWRA-SESSION] canGoBack(tab={d}) requireHandle failed: {}", .{ tab_id, err });
+            return false;
+        };
         return self.ops.pageCanGoBack(self.ops.ctx, handle);
     }
 
     pub fn canGoForward(self: *Session, tab_id: u32) bool {
-        const slot = self.requireTab(tab_id) catch return false;
-        const handle = requireHandle(slot) catch return false;
+        const slot = self.requireTab(tab_id) catch |err| {
+            logErr("[ZAWRA-SESSION] canGoForward(tab={d}) requireTab failed: {}", .{ tab_id, err });
+            return false;
+        };
+        const handle = requireHandle(slot) catch |err| {
+            logErr("[ZAWRA-SESSION] canGoForward(tab={d}) requireHandle failed: {}", .{ tab_id, err });
+            return false;
+        };
         return self.ops.pageCanGoForward(self.ops.ctx, handle);
     }
 

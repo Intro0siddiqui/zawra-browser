@@ -512,20 +512,26 @@ class ZawraNavigationClient final : public API::NavigationClient {
 public:
     explicit ZawraNavigationClient(ZawraPageHandle* handle)
         : m_handle(handle)
+        , m_alive(handle ? handle->alive : nullptr)
     {
     }
 
 private:
+    ZawraPageHandle* liveHandle() const
+    {
+        return (m_handle && m_alive && m_alive->load()) ? m_handle : nullptr;
+    }
+
     void notifyLoad(ZawraLoadEvent event, const char* failingUri, int32_t errorCode, const char* errorMessage)
     {
-        if (m_handle && m_handle->callbacks.on_load_changed) {
-            m_handle->callbacks.on_load_changed(
-                m_handle,
+        if (auto* h = liveHandle(); h && h->callbacks.on_load_changed) {
+            h->callbacks.on_load_changed(
+                h,
                 event,
                 failingUri,
                 errorCode,
                 errorMessage,
-                m_handle->callbacks.user_data);
+                h->callbacks.user_data);
         }
     }
 
@@ -541,13 +547,14 @@ private:
 
     void didFailProvisionalNavigationWithError(WebKit::WebPageProxy&, WebKit::FrameInfoData&& frameInfo, API::Navigation*, const URL&, const WebCore::ResourceError& resourceError, API::Object*) override
     {
-        if (!frameInfo.isMainFrame || !m_handle)
+        auto* h = liveHandle();
+        if (!frameInfo.isMainFrame || !h)
             return;
 
         auto failingUri = toStdString(resourceError.failingURL().string());
         auto errorMsg = toStdString(resourceError.localizedDescription());
 
-        if (resourceError.tlsErrors() && m_handle->callbacks.on_tls_info) {
+        if (resourceError.tlsErrors() && h->callbacks.on_tls_info) {
             auto host = toStdString(resourceError.failingURL().host().toString());
             ZawraTlsInfo tlsInfo { };
             tlsInfo.host = host.c_str();
@@ -555,8 +562,8 @@ private:
             tlsInfo.tls_errors = static_cast<uint32_t>(resourceError.tlsErrors());
             tlsInfo.certificate_der = nullptr;
             tlsInfo.certificate_der_len = 0;
-            tlsInfo.certificate_handle = registerCertificate(m_handle, WebCore::CertificateInfo(WebCore::ZawraCertificateInfo(resourceError.certificate()), static_cast<uint32_t>(resourceError.tlsErrors())));
-            m_handle->callbacks.on_tls_info(m_handle, &tlsInfo, true, m_handle->callbacks.user_data);
+            tlsInfo.certificate_handle = registerCertificate(h, WebCore::CertificateInfo(WebCore::ZawraCertificateInfo(resourceError.certificate()), static_cast<uint32_t>(resourceError.tlsErrors())));
+            h->callbacks.on_tls_info(h, &tlsInfo, true, h->callbacks.user_data);
         }
 
         notifyLoad(
@@ -578,7 +585,7 @@ private:
 
     void didFailNavigationWithError(WebKit::WebPageProxy&, const WebKit::FrameInfoData& frameInfo, API::Navigation*, const URL&, const WebCore::ResourceError& resourceError, API::Object*) override
     {
-        if (!frameInfo.isMainFrame || !m_handle)
+        if (!frameInfo.isMainFrame || !liveHandle())
             return;
 
         auto failingUri = toStdString(resourceError.failingURL().string());
@@ -592,7 +599,8 @@ private:
 
     void didReceiveAuthenticationChallenge(WebKit::WebPageProxy&, WebKit::AuthenticationChallengeProxy& authenticationChallenge) override
     {
-        if (!m_handle || !m_handle->callbacks.on_auth_challenge) {
+        auto* h = liveHandle();
+        if (!h || !h->callbacks.on_auth_challenge) {
             authenticationChallenge.listener().completeChallenge(WebKit::AuthenticationChallengeDisposition::Cancel, { });
             return;
         }
@@ -600,7 +608,7 @@ private:
         const auto& space = authenticationChallenge.core().protectionSpace();
         auto host = toStdString(space.host());
         auto realm = toStdString(space.realm());
-        void* handle = registerAuth(m_handle, authenticationChallenge);
+        void* handle = registerAuth(h, authenticationChallenge);
 
         ZawraAuthChallenge info { };
         info.host = host.c_str();
@@ -609,14 +617,15 @@ private:
         info.is_proxy = space.isProxy();
         info.request_handle = handle;
 
-        bool handled = m_handle->callbacks.on_auth_challenge(m_handle, &info, m_handle->callbacks.user_data);
+        bool handled = h->callbacks.on_auth_challenge(h, &info, h->callbacks.user_data);
         if (!handled)
             zawra_auth_cancel(handle);
     }
 
     bool processDidTerminate(WebKit::WebPageProxy&, WebKit::ProcessTerminationReason reason) override
     {
-        if (!m_handle || !m_handle->callbacks.on_process_terminated)
+        auto* h = liveHandle();
+        if (!h || !h->callbacks.on_process_terminated)
             return false;
 
         ZawraProcessTerminationReason mapped = ZAWRA_PROCESS_CRASHED;
@@ -635,7 +644,7 @@ private:
             return false;
         }
 
-        m_handle->callbacks.on_process_terminated(m_handle, mapped, 0, m_handle->callbacks.user_data);
+        h->callbacks.on_process_terminated(h, mapped, 0, h->callbacks.user_data);
         return true;
     }
 
@@ -657,15 +666,16 @@ private:
         Ref<API::NavigationAction>&& navigationAction,
         Ref<WebKit::WebFramePolicyListenerProxy>&& listener) override
     {
-        if (!m_handle || !m_handle->callbacks.on_navigation_policy) {
+        auto* h = liveHandle();
+        if (!h || !h->callbacks.on_navigation_policy) {
             listener->use();
             return;
         }
 
         auto uri = toStdString(navigationAction->request().url().string());
         bool isNewWindow = !navigationAction->targetFrame();
-        ZawraNavigationPolicyDecision decision = m_handle->callbacks.on_navigation_policy(
-            m_handle, uri.c_str(), nullptr, false, isNewWindow, false, m_handle->callbacks.user_data);
+        ZawraNavigationPolicyDecision decision = h->callbacks.on_navigation_policy(
+            h, uri.c_str(), nullptr, false, isNewWindow, false, h->callbacks.user_data);
         applyNavPolicyDecision(listener.get(), decision, "navigation");
     }
 
@@ -674,7 +684,8 @@ private:
         Ref<API::NavigationResponse>&& navigationResponse,
         Ref<WebKit::WebFramePolicyListenerProxy>&& listener) override
     {
-        if (!m_handle || !m_handle->callbacks.on_navigation_policy) {
+        auto* h = liveHandle();
+        if (!h || !h->callbacks.on_navigation_policy) {
             listener->use();
             return;
         }
@@ -682,27 +693,31 @@ private:
         auto uri = toStdString(navigationResponse->response().url().string());
         auto mimeType = toStdString(navigationResponse->response().mimeType());
         bool isAttachment = !navigationResponse->canShowMIMEType();
-        ZawraNavigationPolicyDecision decision = m_handle->callbacks.on_navigation_policy(
-            m_handle, uri.c_str(), mimeType.c_str(), true, false, isAttachment, m_handle->callbacks.user_data);
+        ZawraNavigationPolicyDecision decision = h->callbacks.on_navigation_policy(
+            h, uri.c_str(), mimeType.c_str(), true, false, isAttachment, h->callbacks.user_data);
         applyNavPolicyDecision(listener.get(), decision, "response");
     }
 
     void navigationActionDidBecomeDownload(WebKit::WebPageProxy&, API::NavigationAction&, WebKit::DownloadProxy& downloadProxy) override
     {
-        emitDownloadStarted(m_handle, downloadProxy);
+        if (auto* h = liveHandle())
+            emitDownloadStarted(h, downloadProxy);
     }
 
     void navigationResponseDidBecomeDownload(WebKit::WebPageProxy&, API::NavigationResponse&, WebKit::DownloadProxy& downloadProxy) override
     {
-        emitDownloadStarted(m_handle, downloadProxy);
+        if (auto* h = liveHandle())
+            emitDownloadStarted(h, downloadProxy);
     }
 
     void contextMenuDidCreateDownload(WebKit::WebPageProxy&, WebKit::DownloadProxy& downloadProxy) override
     {
-        emitDownloadStarted(m_handle, downloadProxy);
+        if (auto* h = liveHandle())
+            emitDownloadStarted(h, downloadProxy);
     }
 
     ZawraPageHandle* m_handle { nullptr };
+    std::shared_ptr<std::atomic<bool>> m_alive;
 };
 
 /* ============================================================================
@@ -713,27 +728,34 @@ class ZawraUIClient final : public API::UIClient {
 public:
     explicit ZawraUIClient(ZawraPageHandle* handle)
         : m_handle(handle)
+        , m_alive(handle ? handle->alive : nullptr)
     {
     }
 
 private:
+    ZawraPageHandle* liveHandle() const
+    {
+        return (m_handle && m_alive && m_alive->load()) ? m_handle : nullptr;
+    }
+
     void createNewPage(
         WebKit::WebPageProxy&,
         Ref<API::PageConfiguration>&&,
         Ref<API::NavigationAction>&& navigationAction,
         CompletionHandler<void(RefPtr<WebKit::WebPageProxy>&&)>&& completionHandler) override
     {
-        if (!m_handle || !m_handle->callbacks.on_create_new_page) {
+        auto* h = liveHandle();
+        if (!h || !h->callbacks.on_create_new_page) {
             completionHandler(nullptr);
             return;
         }
 
         auto uri = toStdString(navigationAction->request().url().string());
-        ZawraPageHandle* newHandle = m_handle->callbacks.on_create_new_page(
-            m_handle,
+        ZawraPageHandle* newHandle = h->callbacks.on_create_new_page(
+            h,
             uri.c_str(),
-            m_handle->config.is_private,
-            m_handle->callbacks.user_data);
+            h->config.is_private,
+            h->callbacks.user_data);
         completionHandler(newHandle ? newHandle->page : nullptr);
     }
 
@@ -744,16 +766,16 @@ private:
         WebKit::FrameInfoData&&,
         Function<void()>&& completionHandler) override
     {
-        if (m_handle && m_handle->callbacks.on_js_dialog) {
+        if (auto* h = liveHandle(); h && h->callbacks.on_js_dialog) {
             auto msg = toStdString(message);
-            m_handle->callbacks.on_js_dialog(
-                m_handle,
+            h->callbacks.on_js_dialog(
+                h,
                 ZAWRA_JS_DIALOG_ALERT,
                 msg.c_str(),
                 nullptr,
                 nullptr,
                 0,
-                m_handle->callbacks.user_data);
+                h->callbacks.user_data);
         }
         completionHandler();
     }
@@ -766,16 +788,16 @@ private:
         Function<void(bool)>&& completionHandler)
     {
         bool accepted = false;
-        if (m_handle && m_handle->callbacks.on_js_dialog) {
+        if (auto* h = liveHandle(); h && h->callbacks.on_js_dialog) {
             auto msg = toStdString(message);
-            accepted = m_handle->callbacks.on_js_dialog(
-                m_handle,
+            accepted = h->callbacks.on_js_dialog(
+                h,
                 ZAWRA_JS_DIALOG_CONFIRM,
                 msg.c_str(),
                 nullptr,
                 nullptr,
                 0,
-                m_handle->callbacks.user_data);
+                h->callbacks.user_data);
         }
         completionHandler(accepted);
     }
@@ -788,19 +810,19 @@ private:
         WebKit::FrameInfoData&&,
         Function<void(const WTF::String&)>&& completionHandler) override
     {
-        if (m_handle && m_handle->callbacks.on_js_dialog) {
+        if (auto* h = liveHandle(); h && h->callbacks.on_js_dialog) {
             auto msg = toStdString(message);
             auto def = toStdString(defaultValue);
             char buffer[kMaxJsDialogBufferBytes];
             buffer[0] = '\0';
-            bool accepted = m_handle->callbacks.on_js_dialog(
-                m_handle,
+            bool accepted = h->callbacks.on_js_dialog(
+                h,
                 ZAWRA_JS_DIALOG_PROMPT,
                 msg.c_str(),
                 def.c_str(),
                 buffer,
                 sizeof(buffer),
-                m_handle->callbacks.user_data);
+                h->callbacks.user_data);
             if (accepted) {
                 completionHandler(WTF::String::fromUTF8(buffer));
                 return;
@@ -858,14 +880,15 @@ private:
         OptionSet<WebKit::WebEventModifier>,
         API::Object*)
     {
-        if (!m_handle || !m_handle->callbacks.on_hover_uri_changed)
+        auto* h = liveHandle();
+        if (!h || !h->callbacks.on_hover_uri_changed)
             return;
         if (hitTestResultData.absoluteLinkURL.isEmpty()) {
-            m_handle->callbacks.on_hover_uri_changed(m_handle, nullptr, m_handle->callbacks.user_data);
+            h->callbacks.on_hover_uri_changed(h, nullptr, h->callbacks.user_data);
             return;
         }
         auto uri = toStdString(hitTestResultData.absoluteLinkURL);
-        m_handle->callbacks.on_hover_uri_changed(m_handle, uri.c_str(), m_handle->callbacks.user_data);
+        h->callbacks.on_hover_uri_changed(h, uri.c_str(), h->callbacks.user_data);
     }
 
     void dispatchPermissionRequest(
@@ -873,18 +896,19 @@ private:
         const std::string& origin,
         WTF::CompletionHandler<void(bool)>&& completion)
     {
-        if (!m_handle || !m_handle->callbacks.on_permission_request) {
+        auto* h = liveHandle();
+        if (!h || !h->callbacks.on_permission_request) {
             completion(false);
             return;
         }
 
-        void* requestHandle = registerPermission(m_handle, std::move(completion));
-        ZawraPermissionDecision decision = m_handle->callbacks.on_permission_request(
-            m_handle,
+        void* requestHandle = registerPermission(h, std::move(completion));
+        ZawraPermissionDecision decision = h->callbacks.on_permission_request(
+            h,
             kind,
             origin.c_str(),
             requestHandle,
-            m_handle->callbacks.user_data);
+            h->callbacks.user_data);
 
         int32_t mapped = Z_PageReg_MapPermissionDecision(static_cast<int32_t>(decision));
         if (mapped == 1)
@@ -899,6 +923,7 @@ private:
     }
 
     ZawraPageHandle* m_handle { nullptr };
+    std::shared_ptr<std::atomic<bool>> m_alive;
 };
 
 /* ============================================================================
@@ -909,29 +934,36 @@ class ZawraFindClient final : public API::FindClient {
 public:
     explicit ZawraFindClient(ZawraPageHandle* handle)
         : m_handle(handle)
+        , m_alive(handle ? handle->alive : nullptr)
     {
     }
 
 private:
+    ZawraPageHandle* liveHandle() const
+    {
+        return (m_handle && m_alive && m_alive->load()) ? m_handle : nullptr;
+    }
+
     void didCountStringMatches(WebKit::WebPageProxy*, const WTF::String&, uint32_t matchCount) override
     {
-        if (m_handle && m_handle->callbacks.on_find_result)
-            m_handle->callbacks.on_find_result(m_handle, matchCount, false, m_handle->callbacks.user_data);
+        if (auto* h = liveHandle(); h && h->callbacks.on_find_result)
+            h->callbacks.on_find_result(h, matchCount, false, h->callbacks.user_data);
     }
 
     void didFindString(WebKit::WebPageProxy*, const WTF::String&, const Vector<WebCore::IntRect>&, uint32_t matchCount, int32_t, bool) override
     {
-        if (m_handle && m_handle->callbacks.on_find_result)
-            m_handle->callbacks.on_find_result(m_handle, matchCount, false, m_handle->callbacks.user_data);
+        if (auto* h = liveHandle(); h && h->callbacks.on_find_result)
+            h->callbacks.on_find_result(h, matchCount, false, h->callbacks.user_data);
     }
 
     void didFailToFindString(WebKit::WebPageProxy*, const WTF::String&) override
     {
-        if (m_handle && m_handle->callbacks.on_find_result)
-            m_handle->callbacks.on_find_result(m_handle, 0, true, m_handle->callbacks.user_data);
+        if (auto* h = liveHandle(); h && h->callbacks.on_find_result)
+            h->callbacks.on_find_result(h, 0, true, h->callbacks.user_data);
     }
 
     ZawraPageHandle* m_handle { nullptr };
+    std::shared_ptr<std::atomic<bool>> m_alive;
 };
 
 static void emitDownloadStarted(ZawraPageHandle* page, WebKit::DownloadProxy& proxy)
@@ -1738,8 +1770,8 @@ ZAWRA_API int32_t zawra_page_send_key_event(
         false /* isKeypad */,
         false /* isSystemKey */);
 #endif
-    static_assert(sizeof(WebKit::NativeWebKeyboardEvent) == sizeof(WebKit::WebKeyboardEvent));
-    page->page->handleKeyboardEvent(static_cast<const WebKit::NativeWebKeyboardEvent&>(webEvent));
+    WebKit::NativeWebKeyboardEvent nativeEvent(WTF::move(webEvent));
+    page->page->handleKeyboardEvent(nativeEvent);
     return ZAWRA_OK;
 }
 
@@ -1794,8 +1826,8 @@ ZAWRA_API int32_t zawra_page_send_pointer_event(
         clickCount,
         0.0 /* force */,
         WebKit::WebEventInputSource::UserDriven);
-    static_assert(sizeof(WebKit::NativeWebMouseEvent) == sizeof(WebKit::WebMouseEvent));
-    page->page->handleMouseEvent(static_cast<const WebKit::NativeWebMouseEvent&>(webEvent));
+    WebKit::NativeWebMouseEvent nativeEvent(WTF::move(webEvent));
+    page->page->handleMouseEvent(nativeEvent);
     return ZAWRA_OK;
 }
 
@@ -1842,8 +1874,8 @@ ZAWRA_API int32_t zawra_page_send_scroll_event(
         wheelTicks,
         WebKit::WebWheelEvent::Granularity::ScrollByPixelWheelEvent);
 #endif
-    static_assert(sizeof(WebKit::NativeWebWheelEvent) == sizeof(WebKit::WebWheelEvent));
-    page->page->handleNativeWheelEvent(static_cast<const WebKit::NativeWebWheelEvent&>(webEvent));
+    WebKit::NativeWebWheelEvent nativeEvent(WTF::move(webEvent));
+    page->page->handleNativeWheelEvent(nativeEvent);
     return ZAWRA_OK;
 }
 
@@ -1866,15 +1898,19 @@ ZAWRA_API int32_t zawra_page_set_muted(ZawraPageHandle* page, bool muted)
 
 ZAWRA_API bool zawra_page_get_muted(const ZawraPageHandle* page)
 {
-    if (!page || !page->page)
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_get_muted called with null page\n");
         return false;
+    }
     return page->page->isAudioMuted();
 }
 
 ZAWRA_API bool zawra_page_is_playing_audio(const ZawraPageHandle* page)
 {
-    if (!page || !page->page)
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_is_playing_audio called with null page\n");
         return false;
+    }
     return page->page->isPlayingAudio();
 }
 
@@ -2001,8 +2037,15 @@ ZAWRA_API int32_t zawra_download_cancel(uint64_t download_id)
             g_downloads.erase(it);
         }
     }
-    if (proxy)
-        proxy->cancel([](auto) { });
+    if (!proxy) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_download_cancel: registry/map mismatch for download_id=%llu\n",
+            static_cast<unsigned long long>(download_id));
+        return ZAWRA_ERROR_INTERNAL;
+    }
+    proxy->cancel([download_id](auto&&) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_download_cancel completed for download_id=%llu\n",
+            static_cast<unsigned long long>(download_id));
+    });
     return ZAWRA_OK;
 }
 
@@ -2025,8 +2068,11 @@ ZAWRA_API int32_t zawra_permission_resolve(void* request_handle, bool allow)
             g_pendingPermissions.erase(it);
         }
     }
-    if (pending && pending->resolve)
-        pending->resolve(allow);
+    if (!pending || !pending->resolve) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_permission_resolve: registry/map mismatch for handle %p\n", request_handle);
+        return ZAWRA_ERROR_INTERNAL;
+    }
+    pending->resolve(allow);
     return ZAWRA_OK;
 }
 
@@ -2038,8 +2084,10 @@ static std::unique_ptr<PendingAuth> takePendingAuth(void* request_handle, const 
     }
     std::lock_guard<std::mutex> lock(g_registryMutex);
     auto it = g_pendingAuths.find(request_handle);
-    if (it == g_pendingAuths.end())
+    if (it == g_pendingAuths.end()) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] %s: registry/map mismatch for handle %p\n", caller, request_handle);
         return nullptr;
+    }
     auto pending = std::move(it->second);
     g_pendingAuths.erase(it);
     return pending;

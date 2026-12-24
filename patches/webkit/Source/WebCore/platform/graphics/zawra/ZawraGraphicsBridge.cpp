@@ -247,7 +247,7 @@ void ZawraGraphicsBridge::presentFrame()
             bool rendered = ZG_CompositorRenderLayer(m_compositorState);
             ZLOG("presentFrame: CompositorRenderLayer returned %s", rendered ? "true" : "false");
         }
-        // Direct ZG_SwapBuffers removed: presentation is handed over to UIProcess via IPC / WPEPlatform
+        // Direct ZG_SwapBuffers removed: presentation is handed over to UIProcess via IPC.
     }
 }
 

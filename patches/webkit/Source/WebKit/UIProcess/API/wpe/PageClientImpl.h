@@ -32,7 +32,9 @@
 
 struct wpe_view_backend;
 typedef struct _AtkObject AtkObject;
+#if ENABLE(WPE_PLATFORM)
 typedef struct _WPEView WPEView;
+#endif
 
 namespace WKWPE {
 class View;

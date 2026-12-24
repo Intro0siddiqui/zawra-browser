@@ -8,7 +8,15 @@ BUILD_DIR="$ROOT_DIR/webkit/build"
 # Sync updated WebSQL-free ScriptExecutionContext headers/sources into webkit/source if changed
 for rel in \
     Source/WebCore/dom/ScriptExecutionContext.h \
-    Source/WebCore/dom/ScriptExecutionContext.cpp; do
+    Source/WebCore/dom/ScriptExecutionContext.cpp \
+    Source/WebKit/UIProcess/PageClient.h \
+    Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.h \
+    Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp \
+    Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.h \
+    Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp \
+    Source/WebKit/UIProcess/API/zawra/ZawraPageClient.h \
+    Source/WebKit/UIProcess/API/zawra/ZawraPageAPI.cpp \
+    Source/WebKit/NetworkProcess/NetworkProcess.cpp; do
     if [ -f "$ROOT_DIR/patches/webkit/$rel" ] && [ -d "$SRC_DIR" ]; then
         if ! cmp -s "$ROOT_DIR/patches/webkit/$rel" "$SRC_DIR/$rel" 2>/dev/null; then
             cp "$ROOT_DIR/patches/webkit/$rel" "$SRC_DIR/$rel"

@@ -102,6 +102,7 @@ extern "C" {
 #include <WebCore/UserContentURLPattern.h>
 #include "z_runtime.h"
 #include <algorithm>
+#include <cstdio>
 #include <string>
 #include <wtf/CallbackAggregator.h>
 #include <wtf/CryptographicallyRandomNumber.h>
@@ -398,7 +399,8 @@ void NetworkProcess::initializeNetworkProcess(NetworkProcessCreationParameters&&
     while (profileDir.size() > 1 && profileDir.back() == '/')
         profileDir.pop_back();
     std::string dbPath = (profileDir == "/") ? "/zawra_db" : (profileDir + "/zawra_db");
-    Z_Storage_Init(dbPath.c_str());
+    if (int32_t rc = Z_Storage_Init(dbPath.c_str()); rc != 0)
+        fprintf(stderr, "[ZAWRA] ERROR: Z_Storage_Init(NetworkProcess, '%s') failed (rc=%d)\n", dbPath.c_str(), rc);
 
     WTF::Thread::setCurrentThreadIsUserInitiated();
     WebCore::initializeCommonAtomStrings();

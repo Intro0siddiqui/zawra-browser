@@ -41,11 +41,30 @@ static WRITER_OWNS_LOCK: AtomicBool = AtomicBool::new(false);
 /// Ensures the flush-guard skip is logged only once per process.
 static FLUSH_GUARD_LOGGED: AtomicBool = AtomicBool::new(false);
 
+/// Ensures the uninitialized-DB error is logged only once per process.
+static DB_UNINIT_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Ensures a missing `hajr_trace_get_process_kind` symbol warning is logged only once per process.
+static PROCESS_KIND_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn log_global_db_uninitialized() {
+    if !DB_UNINIT_LOGGED.swap(true, Ordering::SeqCst) {
+        let process_kind = hajr_trace_get_process_kind();
+        eprintln!(
+            "[ZAWRA-RUST] GLOBAL_DB is not initialized (process_kind={}) — returning NS_ERROR_FAILURE",
+            process_kind
+        );
+    }
+}
+
 macro_rules! db {
     () => {
         match GLOBAL_DB.get() {
             Some(db) => db,
-            None => return NS_ERROR_FAILURE,
+            None => {
+                $crate::bridge::storage::log_global_db_uninitialized();
+                return NS_ERROR_FAILURE;
+            }
         }
     };
 }
@@ -82,8 +101,28 @@ fn hajr_trace_get_process_kind() -> u8 {
         let func: extern "C" fn() -> u8 = unsafe { std::mem::transmute(sym) };
         func()
     } else {
+        if !PROCESS_KIND_MISSING_LOGGED.swap(true, Ordering::SeqCst) {
+            eprintln!(
+                "[ZAWRA-RUST] WARNING: dynlib_lookup_global(\"hajr_trace_get_process_kind\") returned None — falling back to process_kind=0 (default writer)"
+            );
+        }
         0
     }
+}
+
+fn ensure_db_dir(path_str: &str, context: &str) -> Result<(), i32> {
+    if path_str.is_empty() {
+        eprintln!("[ZAWRA-RUST] {} failed: empty database path", context);
+        return Err(NS_ERROR_INVALID_ARG);
+    }
+    if let Err(e) = std::fs::create_dir_all(path_str) {
+        eprintln!(
+            "[ZAWRA-RUST] {} failed: could not create database directory '{}': {}",
+            context, path_str, e
+        );
+        return Err(NS_ERROR_FAILURE);
+    }
+    Ok(())
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -101,11 +140,17 @@ fn hajr_trace_get_process_kind() -> u8 {
 /// `profile_path` must be a valid NUL-terminated UTF-8 path string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_Storage_Init(profile_path: *const c_char) -> i32 {
-    if profile_path.is_null() { return NS_ERROR_INVALID_ARG; }
+    if profile_path.is_null() {
+        eprintln!("[ZAWRA-RUST] Storage_Init failed: profile_path is null");
+        return NS_ERROR_INVALID_ARG;
+    }
     // SAFETY: `profile_path` is verified non-null and caller guarantees a valid NUL-terminated C string.
     let path_str = match unsafe { ffi::c_str(profile_path) } {
         Some(s) => s,
-        None => return NS_ERROR_INVALID_ARG,
+        None => {
+            eprintln!("[ZAWRA-RUST] Storage_Init failed: profile_path is not valid UTF-8");
+            return NS_ERROR_INVALID_ARG;
+        }
     };
 
     if GLOBAL_DB.get().is_some() {
@@ -121,13 +166,19 @@ pub unsafe extern "C" fn Z_Storage_Init(profile_path: *const c_char) -> i32 {
         // UIProcess (1): Open in read-only mode without lock contention
         1 => {
             eprintln!("[ZAWRA-RUST] Storage_Init (UIProcess / Reader): {}", path_str);
+            if let Err(rc) = ensure_db_dir(path_str, "Storage_Init (UIProcess)") {
+                return rc;
+            }
             match BrowserDB::open_without_locking(path_str) {
                 Ok(db_instance) => {
                     let _ = GLOBAL_DB.set(db_instance);
                     NS_OK
                 }
                 Err(e) => {
-                    eprintln!("[ZAWRA-RUST] Storage_Init (UIProcess) failed: {}", e);
+                    eprintln!(
+                        "[ZAWRA-RUST] Storage_Init (UIProcess) failed at '{}': {}",
+                        path_str, e
+                    );
                     NS_ERROR_FAILURE
                 }
             }
@@ -136,10 +187,12 @@ pub unsafe extern "C" fn Z_Storage_Init(profile_path: *const c_char) -> i32 {
         // No unlocked fallback: a second writer on the same profile would
         // corrupt WAL/SSTables under concurrent memtable flushes. On lock
         // failure leave GLOBAL_DB unset (all FFI paths then return
-        // NS_ERROR_FAILURE via `db!()`) and report failure; the
-        // NetworkProcess caller ignores the return value.
+        // NS_ERROR_FAILURE via `db!()`) and report failure.
         3 => {
             eprintln!("[ZAWRA-RUST] Storage_Init (NetworkProcess / Writer): {}", path_str);
+            if let Err(rc) = ensure_db_dir(path_str, "Storage_Init (NetworkProcess)") {
+                return rc;
+            }
             match BrowserDB::open(path_str) {
                 Ok(db_instance) => {
                     if GLOBAL_DB.set(db_instance).is_ok() {
@@ -148,7 +201,10 @@ pub unsafe extern "C" fn Z_Storage_Init(profile_path: *const c_char) -> i32 {
                     NS_OK
                 }
                 Err(e) => {
-                    eprintln!("[ZAWRA-RUST] Storage_Init (NetworkProcess) lock failed: {} — another instance owns this profile; storage writes disabled in this process (no unlocked fallback)", e);
+                    eprintln!(
+                        "[ZAWRA-RUST] Storage_Init (NetworkProcess) lock failed at '{}': {} — another instance owns this profile; storage writes disabled in this process (no unlocked fallback)",
+                        path_str, e
+                    );
                     NS_ERROR_FAILURE
                 }
             }
@@ -156,7 +212,13 @@ pub unsafe extern "C" fn Z_Storage_Init(profile_path: *const c_char) -> i32 {
         // Standalone / test harnesses / CLI (0 or unspecified): writer path
         // must own the lock or fail — same no-fallback rule as kind 3.
         _ => {
-            eprintln!("[ZAWRA-RUST] Storage_Init (Default): {}", path_str);
+            eprintln!(
+                "[ZAWRA-RUST] Storage_Init (Default, process_kind={}): {}",
+                process_kind, path_str
+            );
+            if let Err(rc) = ensure_db_dir(path_str, "Storage_Init (Default)") {
+                return rc;
+            }
             match BrowserDB::open(path_str) {
                 Ok(db_instance) => {
                     if GLOBAL_DB.set(db_instance).is_ok() {
@@ -165,7 +227,10 @@ pub unsafe extern "C" fn Z_Storage_Init(profile_path: *const c_char) -> i32 {
                     NS_OK
                 }
                 Err(e) => {
-                    eprintln!("[ZAWRA-RUST] Storage_Init (Default) lock failed: {} — another process owns this profile; storage writes disabled in this process (no unlocked fallback)", e);
+                    eprintln!(
+                        "[ZAWRA-RUST] Storage_Init (Default, process_kind={}) lock failed at '{}': {} — another process owns this profile; storage writes disabled in this process (no unlocked fallback)",
+                        process_kind, path_str, e
+                    );
                     NS_ERROR_FAILURE
                 }
             }
@@ -176,13 +241,22 @@ pub unsafe extern "C" fn Z_Storage_Init(profile_path: *const c_char) -> i32 {
 /// Explicit initialisation for writers (NetworkProcess).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_Storage_Init_Writer(profile_path: *const c_char) -> i32 {
-    if profile_path.is_null() { return NS_ERROR_INVALID_ARG; }
+    if profile_path.is_null() {
+        eprintln!("[ZAWRA-RUST] Storage_Init_Writer failed: profile_path is null");
+        return NS_ERROR_INVALID_ARG;
+    }
     // SAFETY: `profile_path` is verified non-null and caller guarantees a valid NUL-terminated C string.
     let path_str = match unsafe { ffi::c_str(profile_path) } {
         Some(s) => s,
-        None => return NS_ERROR_INVALID_ARG,
+        None => {
+            eprintln!("[ZAWRA-RUST] Storage_Init_Writer failed: profile_path is not valid UTF-8");
+            return NS_ERROR_INVALID_ARG;
+        }
     };
     if GLOBAL_DB.get().is_some() { return NS_OK; }
+    if let Err(rc) = ensure_db_dir(path_str, "Storage_Init_Writer") {
+        return rc;
+    }
     match BrowserDB::open(path_str) {
         Ok(db_instance) => {
             if GLOBAL_DB.set(db_instance).is_ok() {
@@ -191,7 +265,10 @@ pub unsafe extern "C" fn Z_Storage_Init_Writer(profile_path: *const c_char) -> i
             NS_OK
         }
         Err(e) => {
-            eprintln!("[ZAWRA-RUST] Storage_Init_Writer failed: {}", e);
+            eprintln!(
+                "[ZAWRA-RUST] Storage_Init_Writer failed at '{}': {}",
+                path_str, e
+            );
             NS_ERROR_FAILURE
         }
     }
@@ -200,20 +277,32 @@ pub unsafe extern "C" fn Z_Storage_Init_Writer(profile_path: *const c_char) -> i
 /// Explicit initialisation for readers (UIProcess).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_Storage_Init_Reader(profile_path: *const c_char) -> i32 {
-    if profile_path.is_null() { return NS_ERROR_INVALID_ARG; }
+    if profile_path.is_null() {
+        eprintln!("[ZAWRA-RUST] Storage_Init_Reader failed: profile_path is null");
+        return NS_ERROR_INVALID_ARG;
+    }
     // SAFETY: `profile_path` is verified non-null and caller guarantees a valid NUL-terminated C string.
     let path_str = match unsafe { ffi::c_str(profile_path) } {
         Some(s) => s,
-        None => return NS_ERROR_INVALID_ARG,
+        None => {
+            eprintln!("[ZAWRA-RUST] Storage_Init_Reader failed: profile_path is not valid UTF-8");
+            return NS_ERROR_INVALID_ARG;
+        }
     };
     if GLOBAL_DB.get().is_some() { return NS_OK; }
+    if let Err(rc) = ensure_db_dir(path_str, "Storage_Init_Reader") {
+        return rc;
+    }
     match BrowserDB::open_without_locking(path_str) {
         Ok(db_instance) => {
             let _ = GLOBAL_DB.set(db_instance);
             NS_OK
         }
         Err(e) => {
-            eprintln!("[ZAWRA-RUST] Storage_Init_Reader failed: {}", e);
+            eprintln!(
+                "[ZAWRA-RUST] Storage_Init_Reader failed at '{}': {}",
+                path_str, e
+            );
             NS_ERROR_FAILURE
         }
     }

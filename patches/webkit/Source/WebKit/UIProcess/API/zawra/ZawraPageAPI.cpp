@@ -10,6 +10,8 @@
 
 #include "config.h"
 #include "ZawraPageAPI.h"
+#include "NativeWebKeyboardEvent.h"
+#include "NativeWebMouseEvent.h"
 #include "NativeWebWheelEvent.h"
 #include <JavaScriptCore/SourceTaintedOrigin.h>
 #include "ZawraPageClient.h"
@@ -1170,6 +1172,11 @@ ZAWRA_API ZawraPageHandle* zawra_page_create(
     if (handle->scaleFactor > 0.0)
         handle->page->setIntrinsicDeviceScaleFactor(static_cast<float>(handle->scaleFactor));
 
+    if (auto* drawingArea = handle->page->drawingArea(); drawingArea && handle->width > 0 && handle->height > 0)
+        drawingArea->setSize(WebCore::IntSize(static_cast<int>(handle->width), static_cast<int>(handle->height)));
+    handle->page->activityStateDidChange(computeActivityState(handle->visible, handle->focused));
+    handle->page->launchInitialProcessIfNecessary();
+
     for (const auto& [scheme, handler] : engine->schemeHandlers) {
         if (handler)
             handle->page->setURLSchemeHandlerForScheme(*handler, WTF::String::fromUTF8(scheme.c_str()));
@@ -1586,11 +1593,39 @@ ZAWRA_API int32_t zawra_page_run_javascript(
         ? WTF::String::fromUTF8(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(script), static_cast<size_t>(script_len)))
         : fromCStr(script);
 
-    (void)source;
-    (void)callback;
-    (void)user_data;
-    std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_run_javascript: RunJavaScriptParameters adapter not yet wired for WebKit 2.54.4\n");
-    return ZAWRA_ERROR_FAILURE;
+    WebKit::RunJavaScriptParameters params {
+        std::move(source),
+        JSC::SourceTaintedOrigin::Untainted,
+        URL(),
+        WebCore::RunAsAsyncFunction::No,
+        std::nullopt,
+        WebCore::ForceUserGesture::No,
+        WebCore::RemoveTransientActivation::No
+    };
+
+    auto& world = API::ContentWorld::pageContentWorldSingleton();
+    bool wantsResult = callback != nullptr;
+    auto alive = page->alive;
+    page->page->runJavaScriptInFrameInScriptWorld(
+        std::move(params),
+        std::nullopt,
+        world,
+        wantsResult,
+        [alive, page, callback, user_data](Expected<WebKit::JavaScriptEvaluationResult, std::optional<WebCore::ExceptionDetails>>&& result) {
+            if (!alive || !alive->load() || !callback)
+                return;
+            if (result) {
+                auto text = toStdString(result.value().toString());
+                callback(page, text.c_str(), nullptr, user_data);
+            } else {
+                std::string errMsg = result.error()
+                    ? toStdString(result.error()->message)
+                    : std::string("JavaScript evaluation failed");
+                callback(page, nullptr, errMsg.c_str(), user_data);
+            }
+        });
+
+    return ZAWRA_OK;
 }
 
 ZAWRA_API int32_t zawra_page_print_to_pdf(
@@ -1668,13 +1703,38 @@ ZAWRA_API int32_t zawra_page_send_key_event(
     WTF::String keyIdentifier = WTF::String::number(keycode);
     auto timestamp = MonotonicTime::fromRawSeconds(static_cast<double>(time_ms) / 1000.0);
 
-    (void)eventType;
-    (void)text;
-    (void)keycode;
-    (void)modifiers;
-    (void)time_ms;
-    std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_send_keyboard_event: NativeWebKeyboardEvent adapter not yet wired for WebKit 2.54.4 (keycode=%u state=%d)\n", keycode, static_cast<int>(state));
-    return ZAWRA_ERROR_FAILURE;
+#if USE(LIBWPE) || ENABLE(WPE_PLATFORM)
+    WebKit::WebKeyboardEvent webEvent(
+        WebKit::WebEvent(eventType, toWebEventModifiers(modifiers), timestamp),
+        text,
+        keyIdentifier,
+        keyIdentifier,
+        keyIdentifier,
+        static_cast<int>(keycode),
+        static_cast<int>(keycode),
+        false /* handledByInputMethod */,
+        std::nullopt /* preeditUnderlines */,
+        std::nullopt /* preeditSelectionRange */,
+        false /* isAutoRepeat */,
+        false /* isKeypad */);
+#else
+    WebKit::WebKeyboardEvent webEvent(
+        WebKit::WebEvent(eventType, toWebEventModifiers(modifiers), timestamp),
+        text,
+        text,
+        keyIdentifier,
+        keyIdentifier,
+        keyIdentifier,
+        static_cast<int>(keycode),
+        static_cast<int>(keycode),
+        static_cast<int>(keycode),
+        false /* isAutoRepeat */,
+        false /* isKeypad */,
+        false /* isSystemKey */);
+#endif
+    static_assert(sizeof(WebKit::NativeWebKeyboardEvent) == sizeof(WebKit::WebKeyboardEvent));
+    page->page->handleKeyboardEvent(static_cast<const WebKit::NativeWebKeyboardEvent&>(webEvent));
+    return ZAWRA_OK;
 }
 
 ZAWRA_API int32_t zawra_page_send_pointer_event(
@@ -1713,17 +1773,24 @@ ZAWRA_API int32_t zawra_page_send_pointer_event(
         return ZAWRA_ERROR_INVALID_ARG;
     }
 
-    WebCore::IntPoint position(static_cast<int>(x), static_cast<int>(y));
+    WebCore::DoublePoint position(x, y);
     auto timestamp = MonotonicTime::fromRawSeconds(static_cast<double>(time_ms) / 1000.0);
 
-    (void)eventType;
-    (void)clickCount;
-    (void)position;
-    (void)button;
-    (void)modifiers;
-    (void)time_ms;
-    std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_send_pointer_event: NativeWebMouseEvent adapter not yet wired for WebKit 2.54.4 (kind=%d x=%.1f y=%.1f btn=%u)\n", static_cast<int>(kind), x, y, button);
-    return ZAWRA_ERROR_FAILURE;
+    WebKit::WebMouseEvent webEvent(
+        WebKit::WebEvent(eventType, toWebEventModifiers(modifiers), timestamp),
+        toWebMouseEventButton(button),
+        toWebMouseEventButtons(button, kind),
+        position,
+        position,
+        0.0f /* deltaX */,
+        0.0f /* deltaY */,
+        0.0f /* deltaZ */,
+        clickCount,
+        0.0 /* force */,
+        WebKit::WebEventInputSource::UserDriven);
+    static_assert(sizeof(WebKit::NativeWebMouseEvent) == sizeof(WebKit::WebMouseEvent));
+    page->page->handleMouseEvent(static_cast<const WebKit::NativeWebMouseEvent&>(webEvent));
+    return ZAWRA_OK;
 }
 
 ZAWRA_API int32_t zawra_page_send_scroll_event(
@@ -1749,13 +1816,29 @@ ZAWRA_API int32_t zawra_page_send_scroll_event(
         ? WebKit::WebWheelEvent::Phase::Ended
         : WebKit::WebWheelEvent::Phase::Changed;
 
-    (void)position;
-    (void)delta;
-    (void)wheelTicks;
-    (void)timestamp;
-    (void)phase;
-    std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_send_scroll_event: NativeWebWheelEvent adapter not yet wired for WebKit 2.54.4 (x=%.1f y=%.1f dx=%.1f dy=%.1f)\n", x, y, delta_x, delta_y);
-    return ZAWRA_ERROR_FAILURE;
+#if PLATFORM(GTK) || USE(LIBWPE) || ENABLE(WPE_PLATFORM)
+    WebKit::WebWheelEvent webEvent(
+        WebKit::WebEvent(WebKit::WebEventType::Wheel, { }, timestamp),
+        position,
+        position,
+        delta,
+        wheelTicks,
+        WebKit::WebWheelEvent::Granularity::ScrollByPixelWheelEvent,
+        phase,
+        WebKit::WebWheelEvent::Phase::None,
+        true /* hasPreciseScrollingDeltas */);
+#else
+    WebKit::WebWheelEvent webEvent(
+        WebKit::WebEvent(WebKit::WebEventType::Wheel, { }, timestamp),
+        position,
+        position,
+        delta,
+        wheelTicks,
+        WebKit::WebWheelEvent::Granularity::ScrollByPixelWheelEvent);
+#endif
+    static_assert(sizeof(WebKit::NativeWebWheelEvent) == sizeof(WebKit::WebWheelEvent));
+    page->page->handleNativeWheelEvent(static_cast<const WebKit::NativeWebWheelEvent&>(webEvent));
+    return ZAWRA_OK;
 }
 
 /* ============================================================================
@@ -1832,22 +1915,24 @@ ZAWRA_API int32_t zawra_page_add_userscript(
         auto injectionTime = (spec->injection_time == ZAWRA_USER_SCRIPT_DOCUMENT_END)
             ? WebCore::UserScriptInjectionTime::DocumentEnd
             : WebCore::UserScriptInjectionTime::DocumentStart;
-        (void)source;
-        (void)allowList;
-        (void)excludeList;
-        (void)injectionTime;
-        (void)frames;
-        (void)world;
-        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_add_userscript: API::UserScript/UserStyleSheet adapter not yet wired for WebKit 2.54.4\n");
-        return ZAWRA_ERROR_FAILURE;
+        auto userScript = WebCore::UserScript(
+            std::move(source),
+            URL(),
+            std::move(allowList),
+            std::move(excludeList),
+            injectionTime,
+            frames,
+            WebCore::WaitForNotificationBeforeInjecting::No);
+        page->userContentController->addUserScript(API::UserScript::create(std::move(userScript), world));
     } else if (spec->kind == ZAWRA_USER_SCRIPT_CSS) {
-        (void)source;
-        (void)allowList;
-        (void)excludeList;
-        (void)frames;
-        (void)world;
-        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_add_userscript (CSS): API::UserStyleSheet adapter not yet wired for WebKit 2.54.4\n");
-        return ZAWRA_ERROR_FAILURE;
+        auto userStyleSheet = WebCore::UserStyleSheet(
+            std::move(source),
+            URL(),
+            std::move(allowList),
+            std::move(excludeList),
+            frames,
+            WebCore::UserStyleUserLevel);
+        page->userContentController->addUserStyleSheet(API::UserStyleSheet::create(std::move(userStyleSheet), world));
     } else {
         std::fprintf(stderr, "[ZAWRA-PAGE-API] Unknown ZawraUserScriptKind %d\n", static_cast<int>(spec->kind));
         return ZAWRA_ERROR_INVALID_ARG;
@@ -1882,9 +1967,15 @@ ZAWRA_API int32_t zawra_page_download_uri(ZawraPageHandle* page, const char* uri
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_download_uri invalid URL: %s\n", uri);
         return ZAWRA_ERROR_INVALID_ARG;
     }
-    (void)targetUrl;
-    std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_download_uri: WebsiteDataStore::download adapter not yet wired for WebKit 2.54.4 (uri=%s)\n", uri);
-    return ZAWRA_ERROR_FAILURE;
+    auto alive = page->alive;
+    page->page->downloadRequest(
+        WebCore::ResourceRequest(std::move(targetUrl)),
+        [alive, page](WebKit::DownloadProxy* download) {
+            if (!alive || !alive->load() || !download)
+                return;
+            emitDownloadStarted(page, *download);
+        });
+    return ZAWRA_OK;
 }
 
 ZAWRA_API int32_t zawra_download_cancel(uint64_t download_id)

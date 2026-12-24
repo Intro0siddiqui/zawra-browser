@@ -339,6 +339,30 @@ public:
         deliverFrame(info);
     }
 
+    bool hasZawraFrameSink() const override { return true; }
+
+    void deliverZawraDmaBufFrame(
+        uint32_t width,
+        uint32_t height,
+        uint32_t stride,
+        uint32_t format,
+        int32_t dmabufFd,
+        uint64_t modifier) override
+    {
+        deliverDmaBufFrame(width, height, stride, format, dmabufFd, modifier);
+    }
+
+    void deliverZawraShmFrame(
+        uint32_t width,
+        uint32_t height,
+        uint32_t stride,
+        uint32_t format,
+        const uint8_t* pixels,
+        size_t len) override
+    {
+        deliverShmFrame(width, height, stride, format, pixels, len);
+    }
+
     /* ========================================================================
      * Core WebKit::PageClient Overrides
      * ======================================================================== */

@@ -50,7 +50,13 @@ pub unsafe extern "C" fn Z_Cookie_Put(
     };
     match db!().cookies().insert(&entry) {
         Ok(_) => NS_OK,
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!(
+                "[ZAWRA-RUST] Z_Cookie_Put failed (domain='{}', name='{}'): {}",
+                entry.domain, entry.name, e
+            );
+            NS_ERROR_FAILURE
+        }
     }
 }
 
@@ -79,7 +85,13 @@ pub unsafe extern "C" fn Z_Cookie_Get(
     };
 
     match db!().cookies().get(domain_hash, &name_str) {
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!(
+                "[ZAWRA-RUST] Z_Cookie_Get failed (domain_hash={:#x}, name='{}'): {}",
+                domain_hash, name_str, e
+            );
+            NS_ERROR_FAILURE
+        }
         Ok(None) => NS_ERROR_NOT_FOUND,
         Ok(Some(entry)) => {
             let bytes = entry.value.as_bytes();
@@ -122,7 +134,13 @@ pub unsafe extern "C" fn Z_Cookie_GetForDomain(
         unsafe { CStr::from_ptr(path).to_string_lossy().into_owned() }
     };
     match db!().cookies().get_by_domain(domain_hash) {
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!(
+                "[ZAWRA-RUST] Z_Cookie_GetForDomain failed (domain_hash={:#x}, path='{}'): {}",
+                domain_hash, path_str, e
+            );
+            NS_ERROR_FAILURE
+        }
         Ok(entries) => {
             let filtered: Vec<&CookieEntry> = if path_str.is_empty() {
                 entries.iter().collect()
@@ -170,12 +188,25 @@ pub unsafe extern "C" fn Z_Cookie_DeleteForDomain(
 ) -> i32 {
     let domain_hash = ((domain_hash_hi as u128) << 64) | (domain_hash_lo as u128);
     match db!().cookies().get_by_domain(domain_hash) {
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!(
+                "[ZAWRA-RUST] Z_Cookie_DeleteForDomain failed during lookup (domain_hash={:#x}): {}",
+                domain_hash, e
+            );
+            NS_ERROR_FAILURE
+        }
         Ok(entries) => {
+            let mut rc = NS_OK;
             for entry in entries {
-                let _ = db!().cookies().delete(domain_hash, &entry.name);
+                if let Err(e) = db!().cookies().delete(domain_hash, &entry.name) {
+                    eprintln!(
+                        "[ZAWRA-RUST] Z_Cookie_DeleteForDomain failed deleting cookie (domain_hash={:#x}, name='{}'): {}",
+                        domain_hash, entry.name, e
+                    );
+                    rc = NS_ERROR_FAILURE;
+                }
             }
-            NS_OK
+            rc
         }
     }
 }
@@ -197,19 +228,35 @@ pub unsafe extern "C" fn Z_Cookie_Delete(
     };
     match db!().cookies().delete(domain_hash, name_str) {
         Ok(_) => NS_OK,
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!(
+                "[ZAWRA-RUST] Z_Cookie_Delete failed (domain_hash={:#x}, name='{}'): {}",
+                domain_hash, name_str, e
+            );
+            NS_ERROR_FAILURE
+        }
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Z_Cookie_DeleteAll() -> i32 {
     match db!().cookies().get_all() {
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_Cookie_DeleteAll failed during lookup: {}", e);
+            NS_ERROR_FAILURE
+        }
         Ok(entries) => {
+            let mut rc = NS_OK;
             for entry in &entries {
-                let _ = db!().cookies().delete(entry.domain_hash, &entry.name);
+                if let Err(e) = db!().cookies().delete(entry.domain_hash, &entry.name) {
+                    eprintln!(
+                        "[ZAWRA-RUST] Z_Cookie_DeleteAll failed deleting cookie (domain_hash={:#x}, name='{}'): {}",
+                        entry.domain_hash, entry.name, e
+                    );
+                    rc = NS_ERROR_FAILURE;
+                }
             }
-            NS_OK
+            rc
         }
     }
 }

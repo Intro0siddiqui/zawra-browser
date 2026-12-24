@@ -26,9 +26,8 @@ find_package(LibGcrypt 1.7.0 REQUIRED)
 # (formerly soup_tld_*) now use libpsl directly; HTTP transport is z-net.
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(PSL REQUIRED IMPORTED_TARGET libpsl)
-# Optional, only for the unbuilt/unshipped WebDriver executable
-# (Source/WebDriver soup servers); no shipped target links Soup3::Soup3.
-find_package(Soup3 3.0.0)
+# Soup3 is only used by the unbuilt/unshipped WebDriver executable (Source/WebDriver soup servers);
+# guarded below under `if (ENABLE_WEBDRIVER)` after WEBKIT_OPTION_END().
 find_package(Tasn1 REQUIRED)
 find_package(XkbCommon 0.4.0 REQUIRED)
 find_package(LibXml2 2.9.13 REQUIRED)
@@ -313,6 +312,7 @@ if (USE_WOFF2)
 endif ()
 
 if (ENABLE_WEBDRIVER)
+    find_package(Soup3 3.0.0)
     SET_AND_EXPOSE_TO_BUILD(ENABLE_WEBDRIVER_KEYBOARD_INTERACTIONS ON)
     SET_AND_EXPOSE_TO_BUILD(ENABLE_WEBDRIVER_MOUSE_INTERACTIONS ON)
     if (ENABLE_WPE_PLATFORM)

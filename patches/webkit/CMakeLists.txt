@@ -57,9 +57,10 @@ if (ZAWRA_USE_ZRUNTIME_LOOP AND TARGET WTF)
         target_compile_definitions(WTF PRIVATE ZAWRA_USE_ZRUNTIME_LOOP=1)
         message(STATUS "Zawra: enabled ZAWRA_USE_ZRUNTIME_LOOP for WTF (${ZAWRA_ZRUNTIME_LIBRARY})")
     else ()
-        message(WARNING "Zawra: ZAWRA_USE_ZRUNTIME_LOOP is ON, but z-runtime header/library was not found "
-                        "(include=${ZAWRA_ZRUNTIME_INCLUDE_DIR}/z_runtime.h, lib=${ZAWRA_ZRUNTIME_LIBRARY}). "
-                        "Falling back to GLib polling/timers.")
+        message(FATAL_ERROR "Zawra: ZAWRA_USE_ZRUNTIME_LOOP is ON, but z-runtime header/library was not found "
+                            "(include=${ZAWRA_ZRUNTIME_INCLUDE_DIR}/z_runtime.h, lib=${ZAWRA_ZRUNTIME_LIBRARY}). "
+                            "Run 'zig build' in dependencies/z-runtime (or run tools/build.sh) before configuring WebKit, "
+                            "or pass -DZAWRA_ZRUNTIME_INCLUDE_DIR=... and -DZAWRA_ZRUNTIME_LIBRARY=....")
     endif ()
 endif ()
 

@@ -7,7 +7,12 @@ BUILD_DIR="$ROOT_DIR/webkit/build"
 
 # Sync updated WebSQL-free ScriptExecutionContext headers/sources into webkit/source if changed
 for rel in \
+    CMakeLists.txt \
+    Source/cmake/OptionsWPE.cmake \
     Source/WTF/wtf/glib/RunLoopGLib.cpp \
+    Source/WTF/wtf/glib/GSocketMonitor.cpp \
+    Source/WebKit/Platform/IPC/Connection.h \
+    Source/WebKit/Platform/IPC/unix/ConnectionUnix.cpp \
     Source/WebCore/dom/ScriptExecutionContext.h \
     Source/WebCore/dom/ScriptExecutionContext.cpp \
     Source/WebKit/Shared/NativeWebKeyboardEvent.h \
@@ -112,6 +117,12 @@ cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja \
     -DENABLE_UNIFIED_BUILDS="$UNIFIED" \
     -DENABLE_MINIBROWSER=OFF \
     -DENABLE_API_TESTS=OFF \
+    -DENABLE_INTROSPECTION=OFF \
+    -DENABLE_DOCUMENTATION=OFF \
+    -DENABLE_WEBDRIVER=OFF \
+    -DZAWRA_USE_ZRUNTIME_LOOP=ON \
+    -DZAWRA_ZRUNTIME_INCLUDE_DIR="$ROOT_DIR/dependencies/z-runtime/include" \
+    -DZAWRA_ZRUNTIME_LIBRARY="$ROOT_DIR/dependencies/z-runtime/zig-out/lib/libz_runtime.a" \
     -DUSE_GBM=OFF \
     -DUSE_LIBDRM=OFF \
     -DENABLE_GPU_PROCESS=OFF \

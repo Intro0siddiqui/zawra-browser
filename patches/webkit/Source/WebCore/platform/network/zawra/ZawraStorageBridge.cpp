@@ -71,15 +71,16 @@ void ZSB::storeCookie(const URL& url, const String& cookieStr)
     if (parts.isEmpty())
         return;
 
-    auto kv = parts[0].split('=');
-    if (kv.size() < 2)
+    auto pair = parts[0];
+    size_t eq = pair.find('=');
+    if (eq == WTF::notFound)
         return;
 
     uint64_t hi, lo;
     hashString(url.host().toString(), hi, lo);
 
-    String name = kv[0].trim(isASCIIWhitespace);
-    String value = kv[1].trim(isASCIIWhitespace);
+    String name = pair.left(eq).trim(isASCIIWhitespace);
+    String value = pair.substring(eq + 1).trim(isASCIIWhitespace);
     uint64_t expiry = 0;
     uint8_t flags = 0;
     String cookiePath;

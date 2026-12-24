@@ -24,6 +24,7 @@
 #include "NativeWebKeyboardEvent.h"
 #include "NativeWebWheelEvent.h"
 #include "PageClient.h"
+#include "PageLoadState.h"
 #include "WebColorPicker.h"
 #include "WebContextMenuProxy.h"
 #include "WebDataListSuggestionsDropdown.h"
@@ -32,6 +33,11 @@
 #include "WebPageProxy.h"
 #include "WebPopupMenuProxy.h"
 #include "WebProcessProxy.h"
+#include "WebsiteDataStore.h"
+#include "../../../../WebCore/platform/network/zawra/ZawraStorageBridge.h"
+#if USE(WPE_RENDERER) && (OS(LINUX) || OS(MAC_OS_X) || OS(WINDOWS))
+#include "../../../../WebCore/platform/graphics/zawra/ZawraGraphicsBridge.h"
+#endif
 #include <WebCore/Color.h>
 #include <WebCore/Cursor.h>
 #include <WebCore/DOMPasteAccess.h>
@@ -42,6 +48,7 @@
 #include <WebCore/IntRect.h>
 #include <WebCore/IntSize.h>
 #include <WebCore/Region.h>
+#include <WebCore/SystemSettings.h>
 #include <WebCore/UserInterfaceLayoutDirection.h>
 #include <wtf/CompletionHandler.h>
 #include <wtf/OptionSet.h>
@@ -171,7 +178,10 @@ public:
     {
     }
 
-    ~ZawraPageClient() override = default;
+    ~ZawraPageClient() override
+    {
+        flushPresentationUpdateCallbacks();
+    }
 
     void attachPage(WebKit::WebPageProxy* page)
     {
@@ -358,7 +368,10 @@ public:
         int32_t dmabufFd,
         uint64_t modifier) override
     {
-        return deliverDmaBufFrame(width, height, stride, format, dmabufFd, modifier);
+        const bool delivered = deliverDmaBufFrame(width, height, stride, format, dmabufFd, modifier);
+        if (delivered)
+            flushPresentationUpdateCallbacks();
+        return delivered;
     }
 
     bool deliverZawraShmFrame(
@@ -369,7 +382,10 @@ public:
         const uint8_t* pixels,
         size_t len) override
     {
-        return deliverShmFrame(width, height, stride, format, pixels, len);
+        const bool delivered = deliverShmFrame(width, height, stride, format, pixels, len);
+        if (delivered)
+            flushPresentationUpdateCallbacks();
+        return delivered;
     }
 
     /* ========================================================================
@@ -389,7 +405,27 @@ public:
 #endif
 
 #if USE(WPE_RENDERER)
-    UnixFileDescriptor hostFileDescriptor() override { return { }; }
+    UnixFileDescriptor hostFileDescriptor() override
+    {
+#if OS(LINUX) || OS(MAC_OS_X) || OS(WINDOWS)
+        auto size = viewSize();
+        if (!WebCore::ZawraGraphicsBridge::singleton().initialize(nullptr, size.width(), size.height())) {
+            std::fprintf(stderr,
+                "[ZAWRA-PAGE-CLIENT] hostFileDescriptor: ZawraGraphicsBridge::initialize failed (size=%dx%d handle=%p)\n",
+                size.width(), size.height(), static_cast<void*>(m_handle));
+        }
+        int fd = WebCore::ZawraGraphicsBridge::singleton().exportCompositorFD();
+        if (fd < 0) {
+            std::fprintf(stderr,
+                "[ZAWRA-PAGE-CLIENT] hostFileDescriptor: failed to get a valid compositor FD (fd=%d size=%dx%d handle=%p)\n",
+                fd, size.width(), size.height(), static_cast<void*>(m_handle));
+            return { };
+        }
+        return UnixFileDescriptor { fd, UnixFileDescriptor::Adopt };
+#else
+        return { };
+#endif
+    }
 #endif
 
     Ref<WebKit::DrawingAreaProxy> createDrawingAreaProxy(WebKit::WebProcessProxy& webProcessProxy) override
@@ -434,7 +470,18 @@ public:
     void pageClosed() override { m_page = nullptr; }
     void preferencesDidChange() override { }
     void toolTipChanged(const WTF::String&, const WTF::String&) override { }
-    void didCommitLoadForMainFrame(const WTF::String&, bool) override { }
+    void didCommitLoadForMainFrame(const WTF::String&, bool) override
+    {
+        if (!m_page || !m_page->websiteDataStore().isPersistent())
+            return;
+
+        WTF::String urlString = m_page->currentURL();
+        if (!urlString.isEmpty() && !urlString.startsWith("about:"_s)) {
+            URL pageURL({ }, urlString);
+            WTF::String title = m_page->pageLoadState().title();
+            WebCore::ZSB::recordHistory(pageURL, title);
+        }
+    }
     void didChangeContentSize(const WebCore::IntSize&) override { }
     void setCursor(const WebCore::Cursor&) override { }
     void setCursorHiddenUntilMouseMoves(bool) override { }
@@ -584,7 +631,10 @@ public:
     AtkObject* accessible() { return nullptr; }
 #endif
 
-    bool effectiveAppearanceIsDark() const override { return false; }
+    bool effectiveAppearanceIsDark() const override
+    {
+        return WebCore::SystemSettings::singleton().darkMode().value_or(false);
+    }
     void didChangeWebPageID() const override { }
     void sendMessageToWebView(WebKit::UserMessage&&, WTF::CompletionHandler<void(WebKit::UserMessage&&)>&&) { }
     void setInputMethodState(std::optional<WebKit::InputMethodState>&&) { }
@@ -594,12 +644,26 @@ public:
     WebKit::WebKitWebResourceLoadManager* webResourceLoadManager() override { return nullptr; }
     void callAfterNextPresentationUpdate(WTF::CompletionHandler<void()>&& callback)
     {
-        if (callback)
+        if (!callback)
+            return;
+        if (!hasZawraFrameSink() || !m_handle || !m_callbacks || !m_callbacks->on_frame_ready) {
             callback();
+            return;
+        }
+        m_presentationUpdateCallbacks.append(WTF::move(callback));
     }
     RefPtr<WebKit::ViewSnapshot> takeViewSnapshot(std::optional<WebCore::IntRect>&&) override { return nullptr; }
 
 private:
+    void flushPresentationUpdateCallbacks()
+    {
+        auto callbacks = std::exchange(m_presentationUpdateCallbacks, { });
+        for (auto& callback : callbacks) {
+            if (callback)
+                callback();
+        }
+    }
+
     static size_t checkedRowTotal(uint32_t stride, uint32_t height)
     {
         const size_t s = static_cast<size_t>(stride);
@@ -617,6 +681,7 @@ private:
     std::unique_ptr<WebKit::WebFullScreenManagerProxyClient> m_fullscreenClientForTesting;
     bool m_isFullScreen { false };
 #endif
+    Vector<WTF::CompletionHandler<void()>> m_presentationUpdateCallbacks;
     WebCore::IntSize m_size;
     bool m_visible { true };
     bool m_focused { false };

@@ -449,7 +449,6 @@ list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES
     "${WEBKIT_DIR}/UIProcess/gstreamer"
     "${WEBKIT_DIR}/UIProcess/soup"
     "${WEBKIT_DIR}/UIProcess/wpe"
-    "${WEBKIT_DIR}/WPEPlatform/wpe"
     "${WEBKIT_DIR}/WebProcess/InjectedBundle/API/glib"
     "${WEBKIT_DIR}/WebProcess/InjectedBundle/API/wpe"
     "${WEBKIT_DIR}/WebProcess/Network/webrtc/rice"
@@ -543,6 +542,7 @@ if (ENABLE_WPE_PLATFORM)
     list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES
         "${WPEPlatform_DERIVED_SOURCES_DIR}"
         "${WEBKIT_DIR}/WPEPlatform"
+        "${WEBKIT_DIR}/WPEPlatform/wpe"
     )
 
     # Link the WPEPlatform OBJECT libraries by name for their link interface.
@@ -579,7 +579,9 @@ if (ENABLE_WPE_PLATFORM)
             list(APPEND WebKit_PRIVATE_LIBRARIES "$<TARGET_OBJECTS:WPEPlatformWayland>")
         endif ()
     endif ()
+endif ()
 
+if (ENABLE_WPE_PLATFORM OR USE_COORDINATED_GRAPHICS)
     list(APPEND WebKit_MESSAGES_IN_FILES
         UIProcess/glib/AcceleratedBackingStore
 

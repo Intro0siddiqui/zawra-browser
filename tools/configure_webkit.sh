@@ -9,6 +9,7 @@ BUILD_DIR="$ROOT_DIR/webkit/build"
 for rel in \
     CMakeLists.txt \
     Source/cmake/OptionsWPE.cmake \
+    Source/WebKit/PlatformWPE.cmake \
     Source/WTF/wtf/glib/RunLoopGLib.cpp \
     Source/WTF/wtf/glib/GSocketMonitor.cpp \
     Source/WebKit/Platform/IPC/Connection.h \
@@ -102,6 +103,16 @@ if [ -f "$COMPILER_FLAGS_CMAKE" ] && grep -q -- '-Wno-sfinae-incomplete' "$COMPI
     sed -i 's/-Wno-sfinae-incomplete//g' "$COMPILER_FLAGS_CMAKE"
 fi
 
+# Opt-in detachment toggle to configure without WPEPlatform (defaults to 0 / ON).
+ZAWRA_DISABLE_WPE_PLATFORM="${ZAWRA_DISABLE_WPE_PLATFORM:-0}"
+if [ "$ZAWRA_DISABLE_WPE_PLATFORM" = "1" ]; then
+    ENABLE_WPE_PLATFORM_FLAG="OFF"
+    ENABLE_WPE_PLATFORM_HEADLESS_FLAG="OFF"
+else
+    ENABLE_WPE_PLATFORM_FLAG="ON"
+    ENABLE_WPE_PLATFORM_HEADLESS_FLAG="ON"
+fi
+
 cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja \
     -DPORT=WPE \
     -DCMAKE_BUILD_TYPE=Release \
@@ -126,9 +137,9 @@ cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja \
     -DUSE_GBM=OFF \
     -DUSE_LIBDRM=OFF \
     -DENABLE_GPU_PROCESS=OFF \
-    -DENABLE_WPE_PLATFORM=ON \
+    -DENABLE_WPE_PLATFORM="$ENABLE_WPE_PLATFORM_FLAG" \
     -DENABLE_WPE_PLATFORM_DRM=OFF \
-    -DENABLE_WPE_PLATFORM_HEADLESS=ON \
+    -DENABLE_WPE_PLATFORM_HEADLESS="$ENABLE_WPE_PLATFORM_HEADLESS_FLAG" \
     -DENABLE_WPE_PLATFORM_WAYLAND=OFF \
     -DENABLE_WPE_LEGACY_API=OFF \
     -DENABLE_WPE_QT_API=OFF \

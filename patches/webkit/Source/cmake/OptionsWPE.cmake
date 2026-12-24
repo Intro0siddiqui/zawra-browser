@@ -192,7 +192,11 @@ include(GStreamerDependencies)
 WEBKIT_OPTION_END()
 
 if (NOT ENABLE_WPE_PLATFORM AND NOT ENABLE_WPE_LEGACY_API)
-    message(FATAL_ERROR "At least one of ENABLE_WPE_PLATFORM or ENABLE_WPE_LEGACY_API needs to be enabled")
+    if (ZAWRA_USE_ZRUNTIME_LOOP)
+        message(STATUS "Zawra native UI mode: configuring without WPEPlatform or WPE legacy API")
+    else ()
+        message(FATAL_ERROR "At least one of ENABLE_WPE_PLATFORM or ENABLE_WPE_LEGACY_API needs to be enabled")
+    endif ()
 endif ()
 
 find_package(GI)

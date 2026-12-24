@@ -972,7 +972,19 @@ pub const Session = struct {
         const slot = try self.requireActiveTab();
         const handle = try requireHandle(slot);
         const wpe_mods = translateUiToWpeModifiers(ui_modifiers);
-        self.ops.pageSendKey(self.ops.ctx, handle, keycode, state, wpe_mods, time_ms) catch |err| {
+        var resolved_key: u32 = keycode;
+        if (!builtin.is_test) {
+            const input = @import("input.zig");
+            const mod_flags = input.ModifierFlags.fromUiModifiers(ui_modifiers);
+            const normalized = input.normalizeEvdevKey(keycode, mod_flags) catch |err| {
+                logErr("[ZAWRA-SESSION] normalizeEvdevKey failed for keycode={d}: {}", .{ keycode, err });
+                return SessionError.PageFailure;
+            };
+            if (normalized.keysym != 0) {
+                resolved_key = normalized.keysym;
+            }
+        }
+        self.ops.pageSendKey(self.ops.ctx, handle, resolved_key, state, wpe_mods, time_ms) catch |err| {
             logErr("[ZAWRA-SESSION] sendKeyboard failed for tab_id={d}: {}", .{ slot.tab_id, err });
             return SessionError.PageFailure;
         };

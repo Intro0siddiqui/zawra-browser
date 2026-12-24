@@ -9,6 +9,7 @@
 
 extern "C" {
     int32_t Z_CacheStore_Store(const uint8_t* hash_ptr, size_t hash_len, const uint8_t* data_ptr, size_t data_len);
+    int32_t Z_CacheStore_Has(const uint8_t* hash_ptr, size_t hash_len);
     int32_t Z_CacheStore_Retrieve(const uint8_t* hash_ptr, size_t hash_len, uint8_t** out_ptr, size_t* out_len);
     int32_t Z_CacheStore_Delete(const uint8_t* hash_ptr, size_t hash_len);
     int32_t Z_CacheStore_Clear();
@@ -49,6 +50,16 @@ void ZawraCacheBridge::storeRecord(const SHA1::Digest& keyHash, WallTime timesta
     int32_t rc = Z_CacheStore_Store(keyHash.data(), keyHash.size(), buf.span().data(), buf.size());
     if (rc != 0)
         fprintf(stderr, "[ZAWRA-CACHE] Z_CacheStore_Store failed (rc=%d, size=%zu)\n", rc, buf.size());
+}
+
+bool ZawraCacheBridge::hasRecord(const SHA1::Digest& keyHash)
+{
+    int32_t rc = Z_CacheStore_Has(keyHash.data(), keyHash.size());
+    if (rc < 0) {
+        fprintf(stderr, "[ZAWRA-CACHE] Z_CacheStore_Has failed (rc=%d)\n", rc);
+        return false;
+    }
+    return rc > 0;
 }
 
 bool ZawraCacheBridge::retrieveRecord(const SHA1::Digest& keyHash, WallTime& timestamp, Vector<uint8_t>& header, Vector<uint8_t>& body)

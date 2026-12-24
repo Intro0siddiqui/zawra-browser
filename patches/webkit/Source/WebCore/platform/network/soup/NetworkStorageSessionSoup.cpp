@@ -621,7 +621,8 @@ void NetworkStorageSession::setCookiesFromDOM(const URL& firstParty, const SameS
         }
 
         const_cast<NetworkStorageSession*>(this)->insertCookie(*parsedCookie, url, firstParty);
-        ZSB::storeCookie(url, cookieString);
+        if (!m_isInMemoryCookieStore)
+            ZSB::storeCookie(url, cookieString);
     }
 }
 
@@ -651,7 +652,8 @@ void NetworkStorageSession::setCookie(const Cookie& cookie)
     purgeExpiredCookies();
     URL origin(URL(), makeString("https://"_s, cookie.domain, cookie.path));
     insertCookie(cookie, origin, origin);
-    ZSB::storeCookie(URL({ }, makeString("https://"_s, cookie.domain, cookie.path)), makeString(cookie.name, "="_s, cookie.value));
+    if (!m_isInMemoryCookieStore)
+        ZSB::storeCookie(URL({ }, makeString("https://"_s, cookie.domain, cookie.path)), makeString(cookie.name, "="_s, cookie.value));
 }
 
 void NetworkStorageSession::setCookie(const Cookie& cookie, const URL&, const URL&)

@@ -21,7 +21,11 @@ for rel in \
     Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp \
     Source/WebKit/UIProcess/API/zawra/ZawraPageClient.h \
     Source/WebKit/UIProcess/API/zawra/ZawraPageAPI.cpp \
-    Source/WebKit/NetworkProcess/NetworkProcess.cpp; do
+    Source/WebCore/platform/network/soup/NetworkStorageSessionSoup.cpp \
+    Source/WebKit/NetworkProcess/NetworkProcess.cpp \
+    Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp \
+    Source/WebKit/NetworkProcess/cache/ZawraCacheBridge.h \
+    Source/WebKit/NetworkProcess/cache/ZawraCacheBridge.cpp; do
     if [ -f "$ROOT_DIR/patches/webkit/$rel" ] && [ -d "$SRC_DIR" ]; then
         if ! cmp -s "$ROOT_DIR/patches/webkit/$rel" "$SRC_DIR/$rel" 2>/dev/null; then
             cp "$ROOT_DIR/patches/webkit/$rel" "$SRC_DIR/$rel"

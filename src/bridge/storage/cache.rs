@@ -218,7 +218,38 @@ pub unsafe extern "C" fn Z_CacheStore_Store(
     let key = cache_key(hash);
     match db!().binarystore().put(key, data.to_vec()) {
         Ok(_) => NS_OK,
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_CacheStore_Store failed ({data_len} bytes): {e:?}");
+            NS_ERROR_FAILURE
+        }
+    }
+}
+
+/// Check whether a cache record exists by SHA1 hash (`1` = present, `0` = absent, `< 0` = error).
+///
+/// # Safety
+/// `hash_ptr` must point to `hash_len` (20) valid readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Z_CacheStore_Has(
+    hash_ptr: *const u8,
+    hash_len: usize,
+) -> i32 {
+    if hash_ptr.is_null() || hash_len != 20 {
+        return NS_ERROR_INVALID_ARG;
+    }
+    // SAFETY: `hash_ptr` is verified non-null and `hash_len == 20`; caller guarantees readable bytes.
+    let hash = match unsafe { ffi::c_bytes(hash_ptr, hash_len) } {
+        Some(slice) => slice,
+        None => return NS_ERROR_INVALID_ARG,
+    };
+    let key = cache_key(hash);
+    match db!().binarystore().get(&key) {
+        Ok(Some(_)) => 1,
+        Ok(None) => 0,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_CacheStore_Has failed: {e:?}");
+            NS_ERROR_FAILURE
+        }
     }
 }
 
@@ -246,7 +277,10 @@ pub unsafe extern "C" fn Z_CacheStore_Retrieve(
     };
     let key = cache_key(hash);
     match db!().binarystore().get(&key) {
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_CacheStore_Retrieve failed: {e:?}");
+            NS_ERROR_FAILURE
+        }
         Ok(None) => NS_ERROR_NOT_FOUND,
         Ok(Some(value)) => {
             // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees writable.
@@ -278,7 +312,10 @@ pub unsafe extern "C" fn Z_CacheStore_Delete(
     let key = cache_key(hash);
     match db!().binarystore().delete(&key) {
         Ok(_) => NS_OK,
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_CacheStore_Delete failed: {e:?}");
+            NS_ERROR_FAILURE
+        }
     }
 }
 
@@ -287,10 +324,15 @@ pub unsafe extern "C" fn Z_CacheStore_Delete(
 pub unsafe extern "C" fn Z_CacheStore_Clear() -> i32 {
     let prefix = [CACHE_NAMESPACE];
     match db!().binarystore().scan_prefix(&prefix) {
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_CacheStore_Clear scan failed: {e:?}");
+            NS_ERROR_FAILURE
+        }
         Ok(entries) => {
             for (key, _) in &entries {
-                let _ = db!().binarystore().delete(key);
+                if let Err(e) = db!().binarystore().delete(key) {
+                    eprintln!("[ZAWRA-RUST] Z_CacheStore_Clear delete failed: {e:?}");
+                }
             }
             NS_OK
         }

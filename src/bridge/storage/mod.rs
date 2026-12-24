@@ -197,9 +197,6 @@ pub unsafe extern "C" fn Z_Storage_Init(profile_path: *const c_char) -> i32 {
                 Ok(db_instance) => {
                     if GLOBAL_DB.set(db_instance).is_ok() {
                         WRITER_OWNS_LOCK.store(true, Ordering::SeqCst);
-                        if let Some(db) = GLOBAL_DB.get() {
-                            cookies::migrate_cookies_txt_if_present(db, path_str);
-                        }
                     }
                     NS_OK
                 }
@@ -226,9 +223,6 @@ pub unsafe extern "C" fn Z_Storage_Init(profile_path: *const c_char) -> i32 {
                 Ok(db_instance) => {
                     if GLOBAL_DB.set(db_instance).is_ok() {
                         WRITER_OWNS_LOCK.store(true, Ordering::SeqCst);
-                        if let Some(db) = GLOBAL_DB.get() {
-                            cookies::migrate_cookies_txt_if_present(db, path_str);
-                        }
                     }
                     NS_OK
                 }

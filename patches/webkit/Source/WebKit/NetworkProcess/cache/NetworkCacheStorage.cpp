@@ -566,7 +566,9 @@ void Storage::addToRecordFilter(const Key& key)
 bool Storage::mayContain(const Key& key) const
 {
     ASSERT(RunLoop::isMain());
-    return !m_recordFilter || m_recordFilter->mayContain(key.hash());
+    if (!m_recordFilter || m_recordFilter->mayContain(key.hash()))
+        return true;
+    return ZawraCacheBridge::hasRecord(key.hash());
 }
 
 bool Storage::mayContainBlob(const Key& key) const

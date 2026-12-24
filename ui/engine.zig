@@ -401,7 +401,25 @@ pub fn init(surface: ?*anyopaque, width: u32, height: u32, headless: bool) !void
         g_frame_sink = null;
     }
 
+    var cache_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var profile_dir_z: ?[*:0]const u8 = null;
+    var cache_dir_z: ?[*:0]const u8 = null;
+    if (std.posix.getenv("ZAWRA_PROFILE_DIR")) |prof| {
+        if (prof.len > 0) {
+            profile_dir_z = prof.ptr;
+            if (std.fmt.bufPrintZ(&cache_dir_buf, "{s}/cache", .{prof})) |cdir| {
+                cache_dir_z = cdir.ptr;
+            } else |err| {
+                logEngineErr("failed to build cache_dir from ZAWRA_PROFILE_DIR: {}", .{err});
+            }
+        }
+    } else if (!builtin.is_test) {
+        logEngineErr("ZAWRA_PROFILE_DIR is unset; WebsiteDataStore will fall back to default XDG directories", .{});
+    }
+
     const cfg = page.EngineConfig{
+        .profile_dir = profile_dir_z,
+        .cache_dir = cache_dir_z,
         .dark_mode = web_dark_mode,
         .ephemeral = false,
         .enable_developer_extras = false,

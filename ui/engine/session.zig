@@ -287,10 +287,10 @@ const RealOpsImpl = struct {
     fn pageOpenInspector(_: ?*anyopaque, handle: *page.ZawraPageHandle) page.PageError!void {
         return (page.Page{ .handle = handle }).openInspector();
     }
-    fn noopPrintCb(_: ?*page.ZawraPageHandle, success: bool, err_msg: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
-        if (!success) {
+    fn noopPrintCb(_: ?*page.ZawraPageHandle, status: i32, _: ?[*:0]const u8, err_msg: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+        if (status != 0) {
             const msg = if (err_msg) |m| std.mem.span(m) else "unknown";
-            logErr("[ZAWRA-SESSION] printToPdf failed: {s}", .{msg});
+            logErr("[ZAWRA-SESSION] printToPdf failed (status={d}): {s}", .{ status, msg });
         }
     }
     fn pagePrintToPdf(_: ?*anyopaque, handle: *page.ZawraPageHandle, out_path: [:0]const u8) page.PageError!void {

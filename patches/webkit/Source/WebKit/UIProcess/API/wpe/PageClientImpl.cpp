@@ -113,7 +113,7 @@ const char* displayBackendKindName(WebCore::ZawraWindowBackendKind kind)
     return "unknown";
 }
 
-DisplayQueryState queryZawraDisplayState(const WKWPE::View& view)
+DisplayQueryState queryZawraDisplayState(WKWPE::View& view)
 {
     DisplayQueryState state;
     auto& backend = zawraDisplayBackend();
@@ -155,7 +155,7 @@ bool checkDisplayResizeIfOpen(WebCore::IntSize& outSize)
     return true;
 }
 #else
-DisplayQueryState queryZawraDisplayState(const WKWPE::View& view)
+DisplayQueryState queryZawraDisplayState(WKWPE::View& view)
 {
     DisplayQueryState state;
     state.geometry = view.size();
@@ -171,7 +171,7 @@ bool checkDisplayResizeIfOpen(WebCore::IntSize&)
 }
 #endif // OS(LINUX) || OS(MAC_OS_X) || OS(WINDOWS)
 
-bool isHeadlessDisplayActive(const WKWPE::View& view)
+bool isHeadlessDisplayActive(WKWPE::View& view)
 {
     return queryZawraDisplayState(view).isHeadless;
 }

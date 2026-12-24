@@ -187,13 +187,12 @@ fn cStrToSlice(ptr: ?[*:0]const u8) []const u8 {
 fn mapPermissionKind(kind: page.PermissionKind) permissions.PermissionKind {
     return switch (kind) {
         .geolocation => .geolocation,
-        .notification => .notification,
-        .microphone => .media_audio,
-        .camera => .media_video,
-        .screen_share => .media_video,
-        .clipboard_read => .clipboard_read,
-        .midi => .midi,
-        .unknown => .unknown,
+        .notifications => .notifications,
+        .microphone => .microphone,
+        .camera => .camera,
+        .clipboard => .clipboard,
+        .media_key_system => .media_key_system,
+        .device_info => .device_info,
     };
 }
 
@@ -203,7 +202,7 @@ fn mapDownloadKind(kind: page.DownloadEventKind) DownloadEventKind {
         .destination_decided => .destination_decided,
         .progress => .progress,
         .finished => .finished,
-        .failed, .cancelled => .failed,
+        .failed => .failed,
     };
 }
 
@@ -278,7 +277,7 @@ fn onSessionPermission(
 ) page.PermissionDecision {
     if (g_permission_cb) |cb| {
         cb(tab_id, mapPermissionKind(kind), origin, request_handle);
-        return .defer_to_ui;
+        return .prompt;
     }
     return .deny;
 }

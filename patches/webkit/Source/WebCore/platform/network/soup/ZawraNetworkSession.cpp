@@ -233,7 +233,7 @@ void ZawraNetworkSession::clearOldCache(const String& cacheDirectory)
         }
         auto nameStr = entry.path().filename().string();
         std::string_view nameView(nameStr);
-        if (!nameView.starts_with("soup.cache") && !std::all_of(nameView.cbegin(), nameView.cend(), WTF::isASCIIDigit))
+        if (!nameView.starts_with("soup.cache") && !std::all_of(nameView.cbegin(), nameView.cend(), [](unsigned char c) { return isASCIIDigit(c); }))
             continue;
 
         std::error_code entryEc;

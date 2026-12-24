@@ -73,7 +73,7 @@ typedef struct _WPEView WPEView;
 #if USE(ATK)
 typedef struct _AtkObject AtkObject;
 #endif
-typedef struct _WebKitWebResourceLoadManager WebKitWebResourceLoadManager;
+
 
 namespace WebCore {
 class SelectionData;
@@ -88,7 +88,7 @@ class ViewSnapshot;
 class WebBackForwardListItem;
 class WebFullScreenManagerProxyClient;
 class WebTouchEvent;
-enum class ColorControlSupportsAlpha : uint8_t;
+enum class ColorControlSupportsAlpha : bool;
 enum class SameDocumentNavigationType : uint8_t;
 enum class UndoOrRedo : bool;
 struct FrameInfoData;
@@ -127,6 +127,11 @@ public:
         std::fprintf(stderr,
             "[ZAWRA-PAGE-CLIENT] ZawraContextMenuProxy::show: no on_context_menu callback registered (handle=%p)\n",
             static_cast<void*>(m_handle));
+    }
+
+    void showContextMenuWithItems(Vector<Ref<WebKit::WebContextMenuItem>>&&) override
+    {
+        show();
     }
 
 private:
@@ -347,7 +352,7 @@ public:
 #endif
 
 #if ENABLE(WPE_PLATFORM)
-    WPEView* wpeView() const override { return nullptr; }
+    WPEView* wpeView() const { return nullptr; }
 #endif
 
 #if USE(WPE_RENDERER)
@@ -543,16 +548,18 @@ public:
     }
 
 #if USE(ATK)
-    AtkObject* accessible() override { return nullptr; }
+    AtkObject* accessible() { return nullptr; }
 #endif
 
     bool effectiveAppearanceIsDark() const override { return false; }
     void didChangeWebPageID() const override { }
-    void sendMessageToWebView(WebKit::UserMessage&&, WTF::CompletionHandler<void(WebKit::UserMessage&&)>&&) override { }
-    void setInputMethodState(std::optional<WebKit::InputMethodState>&&) override { }
+    void sendMessageToWebView(WebKit::UserMessage&&, WTF::CompletionHandler<void(WebKit::UserMessage&&)>&&) { }
+    void setInputMethodState(std::optional<WebKit::InputMethodState>&&) { }
     void selectionDidChange() override { }
-    WebKitWebResourceLoadManager* webResourceLoadManager() override { return nullptr; }
-    void callAfterNextPresentationUpdate(WTF::CompletionHandler<void()>&& callback) override
+    void isPlayingAudioWillChange() override { }
+    void isPlayingAudioDidChange() override { }
+    WebKit::WebKitWebResourceLoadManager* webResourceLoadManager() override { return nullptr; }
+    void callAfterNextPresentationUpdate(WTF::CompletionHandler<void()>&& callback)
     {
         if (callback)
             callback();

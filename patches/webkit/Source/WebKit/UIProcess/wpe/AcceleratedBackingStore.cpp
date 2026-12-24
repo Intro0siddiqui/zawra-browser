@@ -26,7 +26,7 @@
 #include "config.h"
 #include "AcceleratedBackingStore.h"
 
-#if ENABLE(WPE_PLATFORM)
+#if ENABLE(WPE_PLATFORM) || USE(COORDINATED_GRAPHICS)
 #include "AcceleratedBackingStoreMessages.h"
 #include "AcceleratedSurfaceMessages.h"
 #include "PageClient.h"
@@ -34,10 +34,12 @@
 #include "WebPageProxy.h"
 #include "WebProcessProxy.h"
 #include <WebCore/ShareableBitmap.h>
-#include <wpe/wpe-platform.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <cstdio>
+#if ENABLE(WPE_PLATFORM)
+#include <wpe/wpe-platform.h>
 #include <wtf/glib/GUniquePtr.h>
+#endif
 
 #if OS(ANDROID)
 #include <drm/drm_fourcc.h>
@@ -51,22 +53,49 @@
 #define DRM_FORMAT_ARGB8888 0x34325241
 #endif
 
+#if ENABLE(WPE_PLATFORM)
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/core/SkColorSpace.h>
 #include <skia/core/SkPixmap.h>
 #include <skia/core/SkStream.h>
 #include <skia/encode/SkPngEncoder.h>
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
+#endif
 
 namespace WebKit {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(AcceleratedBackingStore);
 
+Ref<AcceleratedBackingStore> AcceleratedBackingStore::create(WebPageProxy& webPage)
+{
+    return adoptRef(*new AcceleratedBackingStore(webPage));
+}
+
+#if ENABLE(WPE_PLATFORM)
 Ref<AcceleratedBackingStore> AcceleratedBackingStore::create(WebPageProxy& webPage, WPEView* view)
 {
     return adoptRef(*new AcceleratedBackingStore(webPage, view));
 }
+#endif
 
+AcceleratedBackingStore::AcceleratedBackingStore(WebPageProxy& webPage)
+    : m_webPage(webPage)
+    , m_fenceMonitor([this] {
+        if (!m_webPage)
+            return;
+#if ENABLE(WPE_PLATFORM)
+        if (m_pendingBuffer || m_pendingZawraBufferID)
+            renderPendingBuffer();
+#else
+        if (m_pendingZawraBufferID)
+            renderPendingBuffer();
+#endif
+    })
+    , m_legacyMainFrameProcess(webPage.legacyMainFrameProcess())
+{
+}
+
+#if ENABLE(WPE_PLATFORM)
 AcceleratedBackingStore::AcceleratedBackingStore(WebPageProxy& webPage, WPEView* view)
     : m_webPage(webPage)
     , m_wpeView(view)
@@ -91,6 +120,7 @@ AcceleratedBackingStore::AcceleratedBackingStore(WebPageProxy& webPage, WPEView*
         }), this);
     }
 }
+#endif
 
 AcceleratedBackingStore::~AcceleratedBackingStore()
 {
@@ -98,8 +128,10 @@ AcceleratedBackingStore::~AcceleratedBackingStore()
         if (RefPtr legacyMainFrameProcess = m_legacyMainFrameProcess.get())
             legacyMainFrameProcess->removeMessageReceiver(Messages::AcceleratedBackingStore::messageReceiverName(), m_surfaceID);
     }
+#if ENABLE(WPE_PLATFORM)
     if (m_wpeView)
         g_signal_handlers_disconnect_by_data(m_wpeView.get(), this);
+#endif
 }
 
 bool AcceleratedBackingStore::hasZawraFrameSink() const
@@ -116,6 +148,7 @@ void AcceleratedBackingStore::updateSurfaceID(uint64_t surfaceID)
         return;
 
     if (m_surfaceID) {
+#if ENABLE(WPE_PLATFORM)
         if (m_pendingBuffer || m_pendingZawraBufferID) {
             frameDone();
             m_pendingBuffer = nullptr;
@@ -124,6 +157,13 @@ void AcceleratedBackingStore::updateSurfaceID(uint64_t surfaceID)
         }
         m_buffers.clear();
         m_bufferIDs.clear();
+#else
+        if (m_pendingZawraBufferID) {
+            frameDone();
+            m_pendingZawraBufferID.reset();
+            m_pendingDamageRects = { };
+        }
+#endif
         m_zawraBuffers.clear();
         m_committedZawraBufferID.reset();
         if (RefPtr legacyMainFrameProcess = m_legacyMainFrameProcess.get())
@@ -148,6 +188,7 @@ void AcceleratedBackingStore::didChangeBufferConfiguration(uint32_t bufferCount)
     m_targetBufferCount = bufferCount;
 }
 
+#if ENABLE(WPE_PLATFORM)
 void AcceleratedBackingStore::notifyBufferConfigurationIfNeeded()
 {
     if (!m_wpeView) {
@@ -168,55 +209,60 @@ void AcceleratedBackingStore::notifyBufferConfigurationIfNeeded()
     auto buffersSpan = buffers.mutableSpan();
     wpe_view_buffers_changed(m_wpeView.get(), buffersSpan.data(), buffersSpan.size());
 }
+#endif
 
 void AcceleratedBackingStore::didCreateDMABufBuffer(RendererBufferIdentifier id, WebCore::DMABufBufferAttributes&& dmaBufAttributes, RendererBufferFormat::Usage usage)
 {
-    if (!m_wpeView) {
-        if (!hasZawraFrameSink()) {
-            std::fprintf(stderr, "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: no Zawra frame sink attached; dropping buffer\n");
-            return;
-        }
-        if (dmaBufAttributes.fds.size() > 1) {
-            std::fprintf(stderr,
-                "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: multi-planar DMA-BUF (%zu planes) not supported; only plane 0 will be used\n",
-                dmaBufAttributes.fds.size());
-        }
-        if (!dmaBufAttributes.offsets.isEmpty() && dmaBufAttributes.offsets[0] != 0) {
-            std::fprintf(stderr,
-                "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: non-zero plane 0 offset (%u) is not propagated through ZawraFrameReadyInfo\n",
-                dmaBufAttributes.offsets[0]);
-        }
+#if ENABLE(WPE_PLATFORM)
+    if (m_wpeView) {
+        Vector<int> fileDescriptors;
+        fileDescriptors.reserveInitialCapacity(dmaBufAttributes.fds.size());
+        for (auto& fd : dmaBufAttributes.fds)
+            fileDescriptors.append(fd.release());
+        GRefPtr<WPEBuffer> buffer = adoptGRef(WPE_BUFFER(wpe_buffer_dma_buf_new(wpe_view_get_display(m_wpeView.get()), dmaBufAttributes.size.width(), dmaBufAttributes.size.height(), dmaBufAttributes.fourcc.value, dmaBufAttributes.fds.size(), fileDescriptors.mutableSpan().data(), dmaBufAttributes.offsets.mutableSpan().data(), dmaBufAttributes.strides.mutableSpan().data(), dmaBufAttributes.modifier)));
+        g_object_set_data(G_OBJECT(buffer.get()), "wk-buffer-format-usage", GUINT_TO_POINTER(usage));
+        m_bufferIDs.add(buffer.get(), id);
+        m_buffers.add(id, WTF::move(buffer));
 
-        ZawraBuffer zawraBuffer;
-        zawraBuffer.type = ZawraBuffer::Type::DMABuf;
-        zawraBuffer.width = dmaBufAttributes.size.width() > 0 ? static_cast<uint32_t>(dmaBufAttributes.size.width()) : 0;
-        zawraBuffer.height = dmaBufAttributes.size.height() > 0 ? static_cast<uint32_t>(dmaBufAttributes.size.height()) : 0;
-        zawraBuffer.stride = !dmaBufAttributes.strides.isEmpty() ? dmaBufAttributes.strides[0] : 0;
-        zawraBuffer.format = dmaBufAttributes.fourcc.value;
-        zawraBuffer.modifier = dmaBufAttributes.modifier;
-        if (!dmaBufAttributes.fds.isEmpty())
-            zawraBuffer.dmabufFD = WTF::move(dmaBufAttributes.fds[0]);
-
-        if (zawraBuffer.width > 0 && zawraBuffer.height > 0 && zawraBuffer.stride > 0 && zawraBuffer.dmabufFD) {
-            m_zawraBuffers.set(id, WTF::move(zawraBuffer));
-        } else {
-            std::fprintf(stderr,
-                "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: rejecting invalid buffer width=%u height=%u stride=%u has_fd=%d\n",
-                zawraBuffer.width, zawraBuffer.height, zawraBuffer.stride, zawraBuffer.dmabufFD ? 1 : 0);
-        }
+        notifyBufferConfigurationIfNeeded();
         return;
     }
+#else
+    UNUSED_PARAM(usage);
+#endif
 
-    Vector<int> fileDescriptors;
-    fileDescriptors.reserveInitialCapacity(dmaBufAttributes.fds.size());
-    for (auto& fd : dmaBufAttributes.fds)
-        fileDescriptors.append(fd.release());
-    GRefPtr<WPEBuffer> buffer = adoptGRef(WPE_BUFFER(wpe_buffer_dma_buf_new(wpe_view_get_display(m_wpeView.get()), dmaBufAttributes.size.width(), dmaBufAttributes.size.height(), dmaBufAttributes.fourcc.value, dmaBufAttributes.fds.size(), fileDescriptors.mutableSpan().data(), dmaBufAttributes.offsets.mutableSpan().data(), dmaBufAttributes.strides.mutableSpan().data(), dmaBufAttributes.modifier)));
-    g_object_set_data(G_OBJECT(buffer.get()), "wk-buffer-format-usage", GUINT_TO_POINTER(usage));
-    m_bufferIDs.add(buffer.get(), id);
-    m_buffers.add(id, WTF::move(buffer));
+    if (!hasZawraFrameSink()) {
+        std::fprintf(stderr, "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: no Zawra frame sink attached; dropping buffer\n");
+        return;
+    }
+    if (dmaBufAttributes.fds.size() > 1) {
+        std::fprintf(stderr,
+            "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: multi-planar DMA-BUF (%zu planes) not supported; only plane 0 will be used\n",
+            dmaBufAttributes.fds.size());
+    }
+    if (!dmaBufAttributes.offsets.isEmpty() && dmaBufAttributes.offsets[0] != 0) {
+        std::fprintf(stderr,
+            "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: non-zero plane 0 offset (%u) is not propagated through ZawraFrameReadyInfo\n",
+            dmaBufAttributes.offsets[0]);
+    }
 
-    notifyBufferConfigurationIfNeeded();
+    ZawraBuffer zawraBuffer;
+    zawraBuffer.type = ZawraBuffer::Type::DMABuf;
+    zawraBuffer.width = dmaBufAttributes.size.width() > 0 ? static_cast<uint32_t>(dmaBufAttributes.size.width()) : 0;
+    zawraBuffer.height = dmaBufAttributes.size.height() > 0 ? static_cast<uint32_t>(dmaBufAttributes.size.height()) : 0;
+    zawraBuffer.stride = !dmaBufAttributes.strides.isEmpty() ? dmaBufAttributes.strides[0] : 0;
+    zawraBuffer.format = dmaBufAttributes.fourcc.value;
+    zawraBuffer.modifier = dmaBufAttributes.modifier;
+    if (!dmaBufAttributes.fds.isEmpty())
+        zawraBuffer.dmabufFD = WTF::move(dmaBufAttributes.fds[0]);
+
+    if (zawraBuffer.width > 0 && zawraBuffer.height > 0 && zawraBuffer.stride > 0 && zawraBuffer.dmabufFD) {
+        m_zawraBuffers.set(id, WTF::move(zawraBuffer));
+    } else {
+        std::fprintf(stderr,
+            "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: rejecting invalid buffer width=%u height=%u stride=%u has_fd=%d\n",
+            zawraBuffer.width, zawraBuffer.height, zawraBuffer.stride, zawraBuffer.dmabufFD ? 1 : 0);
+    }
 }
 
 void AcceleratedBackingStore::didCreateSHMBuffer(RendererBufferIdentifier id, WebCore::ShareableBitmap::Handle&& handle)
@@ -227,47 +273,49 @@ void AcceleratedBackingStore::didCreateSHMBuffer(RendererBufferIdentifier id, We
         return;
     }
 
-    if (!m_wpeView) {
-        if (!hasZawraFrameSink()) {
-            std::fprintf(stderr, "[ZAWRA-BACKING-STORE] didCreateSHMBuffer: no Zawra frame sink attached; dropping buffer\n");
-            return;
-        }
-
+#if ENABLE(WPE_PLATFORM)
+    if (m_wpeView) {
         auto size = bitmap->size();
-        ZawraBuffer zawraBuffer;
-        zawraBuffer.type = ZawraBuffer::Type::SHM;
-        zawraBuffer.width = size.width() > 0 ? static_cast<uint32_t>(size.width()) : 0;
-        zawraBuffer.height = size.height() > 0 ? static_cast<uint32_t>(size.height()) : 0;
-        zawraBuffer.stride = static_cast<uint32_t>(bitmap->bytesPerRow());
-        zawraBuffer.format = DRM_FORMAT_ARGB8888;
-        zawraBuffer.modifier = 0;
-        zawraBuffer.shmBitmap = WTF::move(bitmap);
+        auto data = bitmap->span();
+        auto stride = bitmap->bytesPerRow();
+        GRefPtr<GBytes> bytes = adoptGRef(g_bytes_new_with_free_func(data.data(), data.size(), [](gpointer userData) {
+            adoptRef(static_cast<WebCore::ShareableBitmap*>(userData));
+        }, bitmap.leakRef()));
 
-        if (zawraBuffer.width > 0 && zawraBuffer.height > 0 && zawraBuffer.stride > 0) {
-            m_zawraBuffers.set(id, WTF::move(zawraBuffer));
-        } else {
-            std::fprintf(stderr,
-                "[ZAWRA-BACKING-STORE] didCreateSHMBuffer: rejecting invalid SHM buffer width=%u height=%u stride=%u\n",
-                zawraBuffer.width, zawraBuffer.height, zawraBuffer.stride);
-        }
+        GRefPtr<WPEBuffer> buffer = adoptGRef(WPE_BUFFER(wpe_buffer_shm_new(wpe_view_get_display(m_wpeView.get()), size.width(), size.height(), WPE_PIXEL_FORMAT_ARGB8888, bytes.get(), stride)));
+        m_bufferIDs.add(buffer.get(), id);
+        m_buffers.add(id, WTF::move(buffer));
+
+        notifyBufferConfigurationIfNeeded();
+        return;
+    }
+#endif
+
+    if (!hasZawraFrameSink()) {
+        std::fprintf(stderr, "[ZAWRA-BACKING-STORE] didCreateSHMBuffer: no Zawra frame sink attached; dropping buffer\n");
         return;
     }
 
     auto size = bitmap->size();
-    auto data = bitmap->span();
-    auto stride = bitmap->bytesPerRow();
-    GRefPtr<GBytes> bytes = adoptGRef(g_bytes_new_with_free_func(data.data(), data.size(), [](gpointer userData) {
-        adoptRef(static_cast<WebCore::ShareableBitmap*>(userData));
-    }, bitmap.leakRef()));
+    ZawraBuffer zawraBuffer;
+    zawraBuffer.type = ZawraBuffer::Type::SHM;
+    zawraBuffer.width = size.width() > 0 ? static_cast<uint32_t>(size.width()) : 0;
+    zawraBuffer.height = size.height() > 0 ? static_cast<uint32_t>(size.height()) : 0;
+    zawraBuffer.stride = static_cast<uint32_t>(bitmap->bytesPerRow());
+    zawraBuffer.format = DRM_FORMAT_ARGB8888;
+    zawraBuffer.modifier = 0;
+    zawraBuffer.shmBitmap = WTF::move(bitmap);
 
-    GRefPtr<WPEBuffer> buffer = adoptGRef(WPE_BUFFER(wpe_buffer_shm_new(wpe_view_get_display(m_wpeView.get()), size.width(), size.height(), WPE_PIXEL_FORMAT_ARGB8888, bytes.get(), stride)));
-    m_bufferIDs.add(buffer.get(), id);
-    m_buffers.add(id, WTF::move(buffer));
-
-    notifyBufferConfigurationIfNeeded();
+    if (zawraBuffer.width > 0 && zawraBuffer.height > 0 && zawraBuffer.stride > 0) {
+        m_zawraBuffers.set(id, WTF::move(zawraBuffer));
+    } else {
+        std::fprintf(stderr,
+            "[ZAWRA-BACKING-STORE] didCreateSHMBuffer: rejecting invalid SHM buffer width=%u height=%u stride=%u\n",
+            zawraBuffer.width, zawraBuffer.height, zawraBuffer.stride);
+    }
 }
 
-#if OS(ANDROID)
+#if ENABLE(WPE_PLATFORM) && OS(ANDROID)
 void AcceleratedBackingStore::didCreateAndroidBuffer(RendererBufferIdentifier id, RefPtr<AHardwareBuffer>&& hardwareBuffer)
 {
     RELEASE_ASSERT(hardwareBuffer);
@@ -278,61 +326,66 @@ void AcceleratedBackingStore::didCreateAndroidBuffer(RendererBufferIdentifier id
 
     notifyBufferConfigurationIfNeeded();
 }
-#endif // OS(ANDROID)
+#endif // ENABLE(WPE_PLATFORM) && OS(ANDROID)
 
 void AcceleratedBackingStore::didDestroyBuffer(RendererBufferIdentifier id)
 {
-    if (!m_wpeView) {
-        if (m_pendingZawraBufferID && *m_pendingZawraBufferID == id)
-            m_pendingZawraBufferID.reset();
-        if (m_committedZawraBufferID && *m_committedZawraBufferID == id)
-            m_committedZawraBufferID.reset();
-        m_zawraBuffers.remove(id);
+#if ENABLE(WPE_PLATFORM)
+    if (m_wpeView) {
+        if (auto buffer = m_buffers.take(id))
+            m_bufferIDs.remove(buffer.get());
+
+        notifyBufferConfigurationIfNeeded();
         return;
     }
+#endif
 
-    if (auto buffer = m_buffers.take(id))
-        m_bufferIDs.remove(buffer.get());
-
-    notifyBufferConfigurationIfNeeded();
+    if (m_pendingZawraBufferID && *m_pendingZawraBufferID == id)
+        m_pendingZawraBufferID.reset();
+    if (m_committedZawraBufferID && *m_committedZawraBufferID == id)
+        m_committedZawraBufferID.reset();
+    m_zawraBuffers.remove(id);
 }
 
 void AcceleratedBackingStore::frame(RendererBufferIdentifier bufferID, Rects&& damageRects, WTF::UnixFileDescriptor&& renderingFenceFD)
 {
-    if (!m_wpeView) {
-        if (!hasZawraFrameSink() || !m_zawraBuffers.contains(bufferID)) {
-            std::fprintf(stderr,
-                "[ZAWRA-BACKING-STORE] frame: dropping frame (has_sink=%d, buffer_known=%d)\n",
-                hasZawraFrameSink() ? 1 : 0, m_zawraBuffers.contains(bufferID) ? 1 : 0);
+#if ENABLE(WPE_PLATFORM)
+    if (m_wpeView) {
+        ASSERT(!m_pendingBuffer);
+        auto* buffer = m_buffers.get(bufferID);
+        if (!buffer) {
             frameDone();
             return;
         }
 
-        m_pendingZawraBufferID = bufferID;
+        m_pendingBuffer = buffer;
         m_pendingDamageRects = WTF::move(damageRects);
-        if (renderingFenceFD)
-            m_fenceMonitor.addFileDescriptor(WTF::move(renderingFenceFD));
-        else
+        if (wpe_display_use_explicit_sync(wpe_view_get_display(m_wpeView.get()))) {
+            wpe_buffer_set_rendering_fence(m_pendingBuffer.get(), renderingFenceFD.release());
             renderPendingBuffer();
+        } else
+            m_fenceMonitor.addFileDescriptor(WTF::move(renderingFenceFD));
         return;
     }
+#endif
 
-    ASSERT(!m_pendingBuffer);
-    auto* buffer = m_buffers.get(bufferID);
-    if (!buffer) {
+    if (!hasZawraFrameSink() || !m_zawraBuffers.contains(bufferID)) {
+        std::fprintf(stderr,
+            "[ZAWRA-BACKING-STORE] frame: dropping frame (has_sink=%d, buffer_known=%d)\n",
+            hasZawraFrameSink() ? 1 : 0, m_zawraBuffers.contains(bufferID) ? 1 : 0);
         frameDone();
         return;
     }
 
-    m_pendingBuffer = buffer;
+    m_pendingZawraBufferID = bufferID;
     m_pendingDamageRects = WTF::move(damageRects);
-    if (wpe_display_use_explicit_sync(wpe_view_get_display(m_wpeView.get()))) {
-        wpe_buffer_set_rendering_fence(m_pendingBuffer.get(), renderingFenceFD.release());
-        renderPendingBuffer();
-    } else
+    if (renderingFenceFD)
         m_fenceMonitor.addFileDescriptor(WTF::move(renderingFenceFD));
+    else
+        renderPendingBuffer();
 }
 
+#if ENABLE(WPE_PLATFORM)
 static Expected<SkImageInfo, String> getImageInfoFromBuffer(const  GRefPtr<WPEBuffer>& buffer)
 {
     auto width = wpe_buffer_get_width(buffer.get());
@@ -391,54 +444,63 @@ static Expected<Ref<ViewSnapshot>, String> saveBufferSnapshot(const GRefPtr<WPEB
 
     return { ViewSnapshot::create(WTF::move(image)) };
 }
+#endif // ENABLE(WPE_PLATFORM)
 
 Expected<Ref<ViewSnapshot>, String> AcceleratedBackingStore::takeSnapshot(std::optional<WebCore::IntRect>&& clipRect)
 {
+#if ENABLE(WPE_PLATFORM)
     if (!m_committedBuffer && !m_pendingBuffer) [[unlikely]]
         return makeUnexpected("No buffer to create snapshot from"_s);
 
     return saveBufferSnapshot(m_committedBuffer ? m_committedBuffer : m_pendingBuffer, WTF::move(clipRect));
+#else
+    UNUSED_PARAM(clipRect);
+    std::fprintf(stderr, "[ZAWRA-BACKING-STORE] takeSnapshot: unavailable without ENABLE(WPE_PLATFORM)\n");
+    return makeUnexpected("No buffer to create snapshot from"_s);
+#endif
 }
 
 void AcceleratedBackingStore::renderPendingBuffer()
 {
-    if (!m_wpeView) {
-        if (!m_pendingZawraBufferID)
+#if ENABLE(WPE_PLATFORM)
+    if (m_wpeView) {
+        if (!wpe_view_get_toplevel(m_wpeView.get()))
             return;
 
-        auto bufferID = *m_pendingZawraBufferID;
-        m_pendingZawraBufferID.reset();
+        // Rely on the layout of IntRect matching that of WPERectangle
+        // to pass directly a pointer below instead of using copies.
+        static_assert(sizeof(WebCore::IntRect) == sizeof(WPERectangle));
+
+        ASSERT(m_pendingDamageRects.size() <= std::numeric_limits<guint>::max());
+        const auto* rects = !m_pendingDamageRects.isEmpty() ? reinterpret_cast<const WPERectangle*>(m_pendingDamageRects.span().data()) : nullptr;
+
+        GUniqueOutPtr<GError> error;
+        if (!wpe_view_render_buffer(m_wpeView.get(), m_pendingBuffer.get(), rects, m_pendingDamageRects.size(), &error.outPtr())) {
+            g_warning("Failed to render frame: %s", error->message);
+            frameDone();
+            m_pendingBuffer = nullptr;
+        } else
+            m_committedBuffer = WTF::move(m_pendingBuffer);
         m_pendingDamageRects = { };
-
-        if (!deliverZawraFrame(bufferID)) {
-            std::fprintf(stderr, "[ZAWRA-BACKING-STORE] renderPendingBuffer: frame delivery failed; releasing buffer to avoid compositor stall\n");
-        } else {
-            m_committedZawraBufferID = bufferID;
-        }
-
-        frameDone();
-        releaseZawraBuffer(bufferID);
         return;
     }
+#endif
 
-    if (!wpe_view_get_toplevel(m_wpeView.get()))
+    if (!m_pendingZawraBufferID)
         return;
 
-    // Rely on the layout of IntRect matching that of WPERectangle
-    // to pass directly a pointer below instead of using copies.
-    static_assert(sizeof(WebCore::IntRect) == sizeof(WPERectangle));
-
-    ASSERT(m_pendingDamageRects.size() <= std::numeric_limits<guint>::max());
-    const auto* rects = !m_pendingDamageRects.isEmpty() ? reinterpret_cast<const WPERectangle*>(m_pendingDamageRects.span().data()) : nullptr;
-
-    GUniqueOutPtr<GError> error;
-    if (!wpe_view_render_buffer(m_wpeView.get(), m_pendingBuffer.get(), rects, m_pendingDamageRects.size(), &error.outPtr())) {
-        g_warning("Failed to render frame: %s", error->message);
-        frameDone();
-        m_pendingBuffer = nullptr;
-    } else
-        m_committedBuffer = WTF::move(m_pendingBuffer);
+    auto bufferID = *m_pendingZawraBufferID;
+    m_pendingZawraBufferID.reset();
     m_pendingDamageRects = { };
+
+    if (!deliverZawraFrame(bufferID)) {
+        std::fprintf(stderr, "[ZAWRA-BACKING-STORE] renderPendingBuffer: frame delivery failed; releasing buffer to avoid compositor stall\n");
+    } else {
+        m_committedZawraBufferID = bufferID;
+    }
+
+    frameDone();
+    releaseZawraBuffer(bufferID);
 }
 
 bool AcceleratedBackingStore::deliverZawraFrame(RendererBufferIdentifier bufferID)
@@ -503,6 +565,7 @@ void AcceleratedBackingStore::frameDone()
         legacyMainFrameProcess->send(Messages::AcceleratedSurface::FrameDone(), m_surfaceID);
 }
 
+#if ENABLE(WPE_PLATFORM)
 void AcceleratedBackingStore::bufferRendered()
 {
     frameDone();
@@ -531,59 +594,62 @@ void AcceleratedBackingStore::toplevelChanged()
 
     renderPendingBuffer();
 }
+#endif // ENABLE(WPE_PLATFORM)
 
 RendererBufferDescription AcceleratedBackingStore::bufferDescription() const
 {
     RendererBufferDescription description;
-    if (!m_wpeView) {
-        auto activeID = m_committedZawraBufferID ? m_committedZawraBufferID : m_pendingZawraBufferID;
-        if (!activeID)
+#if ENABLE(WPE_PLATFORM)
+    if (m_wpeView) {
+        auto* buffer = m_committedBuffer ? m_committedBuffer.get() : m_pendingBuffer.get();
+        if (!buffer)
             return description;
-        auto it = m_zawraBuffers.find(*activeID);
-        if (it == m_zawraBuffers.end())
-            return description;
-        const auto& zawraBuffer = it->value;
-        description.type = zawraBuffer.type == ZawraBuffer::Type::DMABuf
-            ? RendererBufferDescription::Type::DMABuf
-            : RendererBufferDescription::Type::SharedMemory;
-        description.fourcc = zawraBuffer.format;
-        description.modifier = zawraBuffer.modifier;
-        description.usage = RendererBufferFormat::Usage::Rendering;
-        return description;
-    }
 
-    auto* buffer = m_committedBuffer ? m_committedBuffer.get() : m_pendingBuffer.get();
-    if (!buffer)
-        return description;
-
-    if (WPE_IS_BUFFER_DMA_BUF(buffer)) {
-        auto* dmabuf = WPE_BUFFER_DMA_BUF(buffer);
-        description.type = RendererBufferDescription::Type::DMABuf;
-        description.fourcc = wpe_buffer_dma_buf_get_format(dmabuf);
-        description.modifier = wpe_buffer_dma_buf_get_modifier(dmabuf);
-        description.usage = static_cast<RendererBufferFormat::Usage>(GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(buffer), "wk-buffer-format-usage")));
-    } else if (WPE_IS_BUFFER_SHM(buffer)) {
-        description.type = RendererBufferDescription::Type::SharedMemory;
-        switch (wpe_buffer_shm_get_format(WPE_BUFFER_SHM(buffer))) {
-        case WPE_PIXEL_FORMAT_ARGB8888:
+        if (WPE_IS_BUFFER_DMA_BUF(buffer)) {
+            auto* dmabuf = WPE_BUFFER_DMA_BUF(buffer);
+            description.type = RendererBufferDescription::Type::DMABuf;
+            description.fourcc = wpe_buffer_dma_buf_get_format(dmabuf);
+            description.modifier = wpe_buffer_dma_buf_get_modifier(dmabuf);
+            description.usage = static_cast<RendererBufferFormat::Usage>(GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(buffer), "wk-buffer-format-usage")));
+        } else if (WPE_IS_BUFFER_SHM(buffer)) {
+            description.type = RendererBufferDescription::Type::SharedMemory;
+            switch (wpe_buffer_shm_get_format(WPE_BUFFER_SHM(buffer))) {
+            case WPE_PIXEL_FORMAT_ARGB8888:
 #if USE(LIBDRM)
-            description.fourcc = DRM_FORMAT_ARGB8888;
+                description.fourcc = DRM_FORMAT_ARGB8888;
 #endif
-            break;
+                break;
+            }
+            description.usage = RendererBufferFormat::Usage::Rendering;
         }
-        description.usage = RendererBufferFormat::Usage::Rendering;
-    }
 #if OS(ANDROID)
-    else if (WPE_IS_BUFFER_ANDROID(buffer)) {
-        auto* bufferAndroid = WPE_BUFFER_ANDROID(buffer);
-        description.type = RendererBufferDescription::Type::AHardwareBuffer;
-        description.fourcc = wpe_buffer_android_get_format(bufferAndroid);
-    }
+        else if (WPE_IS_BUFFER_ANDROID(buffer)) {
+            auto* bufferAndroid = WPE_BUFFER_ANDROID(buffer);
+            description.type = RendererBufferDescription::Type::AHardwareBuffer;
+            description.fourcc = wpe_buffer_android_get_format(bufferAndroid);
+        }
 #endif // OS(ANDROID)
 
+        return description;
+    }
+#endif // ENABLE(WPE_PLATFORM)
+
+    auto activeID = m_committedZawraBufferID ? m_committedZawraBufferID : m_pendingZawraBufferID;
+    if (!activeID)
+        return description;
+    auto it = m_zawraBuffers.find(*activeID);
+    if (it == m_zawraBuffers.end())
+        return description;
+    const auto& zawraBuffer = it->value;
+    description.type = zawraBuffer.type == ZawraBuffer::Type::DMABuf
+        ? RendererBufferDescription::Type::DMABuf
+        : RendererBufferDescription::Type::SharedMemory;
+    description.fourcc = zawraBuffer.format;
+    description.modifier = zawraBuffer.modifier;
+    description.usage = RendererBufferFormat::Usage::Rendering;
     return description;
 }
 
 } // namespace WebKit
 
-#endif // ENABLE(WPE_PLATFORM)
+#endif // ENABLE(WPE_PLATFORM) || USE(COORDINATED_GRAPHICS)

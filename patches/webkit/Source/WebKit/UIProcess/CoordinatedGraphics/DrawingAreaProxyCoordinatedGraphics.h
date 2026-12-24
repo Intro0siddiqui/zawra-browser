@@ -43,7 +43,7 @@ class Region;
 
 namespace WebKit {
 
-#if PLATFORM(WPE) && ENABLE(WPE_PLATFORM)
+#if PLATFORM(WPE) && (ENABLE(WPE_PLATFORM) || USE(COORDINATED_GRAPHICS))
 class AcceleratedBackingStore;
 #endif
 
@@ -142,7 +142,7 @@ private:
     std::unique_ptr<BackingStore> m_backingStore;
     RunLoop::Timer m_discardBackingStoreTimer;
 #endif
-#if PLATFORM(WPE) && ENABLE(WPE_PLATFORM)
+#if PLATFORM(WPE) && (ENABLE(WPE_PLATFORM) || USE(COORDINATED_GRAPHICS))
     RefPtr<AcceleratedBackingStore> m_zawraBackingStore;
 #endif
     std::unique_ptr<DrawingMonitor> m_drawingMonitor;

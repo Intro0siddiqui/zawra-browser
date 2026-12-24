@@ -25,7 +25,7 @@
 
 #pragma once
 
-#if ENABLE(WPE_PLATFORM)
+#if ENABLE(WPE_PLATFORM) || USE(COORDINATED_GRAPHICS)
 #include "FenceMonitor.h"
 #include "MessageReceiver.h"
 #include "RendererBufferDescription.h"
@@ -37,13 +37,17 @@
 #include <wtf/HashMap.h>
 #include <wtf/RefCounted.h>
 #include <wtf/TZoneMalloc.h>
+#if ENABLE(WPE_PLATFORM)
 #include <wtf/glib/GRefPtr.h>
+#endif
 #include <wtf/unix/UnixFileDescriptor.h>
 
+#if ENABLE(WPE_PLATFORM)
 typedef struct _WPEBuffer WPEBuffer;
 typedef struct _WPEView WPEView;
+#endif
 
-#if OS(ANDROID)
+#if ENABLE(WPE_PLATFORM) && OS(ANDROID)
 typedef struct AHardwareBuffer AHardwareBuffer;
 #endif
 
@@ -67,7 +71,10 @@ class AcceleratedBackingStore final : public IPC::MessageReceiver, public RefCou
 public:
     using Rects = Vector<WebCore::IntRect, 1>;
 
+    static Ref<AcceleratedBackingStore> create(WebPageProxy&);
+#if ENABLE(WPE_PLATFORM)
     static Ref<AcceleratedBackingStore> create(WebPageProxy&, WPEView*);
+#endif
     ~AcceleratedBackingStore();
 
     void ref() const final { RefCounted::ref(); }
@@ -80,14 +87,17 @@ public:
     RendererBufferDescription bufferDescription() const;
 
 private:
+    explicit AcceleratedBackingStore(WebPageProxy&);
+#if ENABLE(WPE_PLATFORM)
     AcceleratedBackingStore(WebPageProxy&, WPEView*);
+#endif
 
     // IPC::MessageReceiver.
     void didReceiveMessage(IPC::Connection&, IPC::Decoder&) override;
 
     void didCreateDMABufBuffer(RendererBufferIdentifier, WebCore::DMABufBufferAttributes&&, RendererBufferFormat::Usage);
     void didCreateSHMBuffer(RendererBufferIdentifier, WebCore::ShareableBitmapHandle&&);
-#if OS(ANDROID)
+#if ENABLE(WPE_PLATFORM) && OS(ANDROID)
     void didCreateAndroidBuffer(RendererBufferIdentifier, RefPtr<AHardwareBuffer>&&);
 #endif
     void didChangeBufferConfiguration(uint32_t bufferCount);
@@ -95,11 +105,13 @@ private:
     void frame(RendererBufferIdentifier, Rects&&, WTF::UnixFileDescriptor&&);
     void frameDone();
     void renderPendingBuffer();
+#if ENABLE(WPE_PLATFORM)
     void bufferRendered();
     void bufferReleased(WPEBuffer*);
     void toplevelChanged();
-
     void notifyBufferConfigurationIfNeeded();
+#endif
+
     bool hasZawraFrameSink() const;
     bool deliverZawraFrame(RendererBufferIdentifier);
     void releaseZawraBuffer(RendererBufferIdentifier);
@@ -120,15 +132,21 @@ private:
     };
 
     WeakPtr<WebPageProxy> m_webPage;
+#if ENABLE(WPE_PLATFORM)
     GRefPtr<WPEView> m_wpeView;
+#endif
     FenceMonitor m_fenceMonitor;
     uint64_t m_surfaceID { 0 };
     WeakPtr<WebProcessProxy> m_legacyMainFrameProcess;
+#if ENABLE(WPE_PLATFORM)
     GRefPtr<WPEBuffer> m_pendingBuffer;
     GRefPtr<WPEBuffer> m_committedBuffer;
+#endif
     Rects m_pendingDamageRects;
+#if ENABLE(WPE_PLATFORM)
     HashMap<RendererBufferIdentifier, GRefPtr<WPEBuffer>> m_buffers;
     HashMap<WPEBuffer*, RendererBufferIdentifier> m_bufferIDs;
+#endif
     std::optional<RendererBufferIdentifier> m_pendingZawraBufferID;
     std::optional<RendererBufferIdentifier> m_committedZawraBufferID;
     HashMap<RendererBufferIdentifier, ZawraBuffer> m_zawraBuffers;
@@ -137,4 +155,4 @@ private:
 
 } // namespace WebKit
 
-#endif // ENABLE(WPE_PLATFORM)
+#endif // ENABLE(WPE_PLATFORM) || USE(COORDINATED_GRAPHICS)

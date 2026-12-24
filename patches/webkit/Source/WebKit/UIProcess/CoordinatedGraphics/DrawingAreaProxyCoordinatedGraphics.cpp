@@ -45,7 +45,7 @@
 #include <wtf/glib/RunLoopSourcePriority.h>
 #endif
 
-#if PLATFORM(WPE) && ENABLE(WPE_PLATFORM)
+#if PLATFORM(WPE) && (ENABLE(WPE_PLATFORM) || USE(COORDINATED_GRAPHICS))
 #include "AcceleratedBackingStore.h"
 #include "PageClient.h"
 #endif
@@ -254,10 +254,10 @@ void DrawingAreaProxyCoordinatedGraphics::enterAcceleratedCompositingMode(const 
 #endif
     m_layerTreeContext = layerTreeContext;
     if (RefPtr page = this->page()) {
-#if PLATFORM(WPE) && ENABLE(WPE_PLATFORM)
+#if PLATFORM(WPE) && (ENABLE(WPE_PLATFORM) || USE(COORDINATED_GRAPHICS))
         if (auto* pageClient = page->pageClient(); pageClient && pageClient->hasZawraFrameSink()) {
             if (!m_zawraBackingStore)
-                m_zawraBackingStore = AcceleratedBackingStore::create(*page, nullptr);
+                m_zawraBackingStore = AcceleratedBackingStore::create(*page);
             m_zawraBackingStore->updateSurfaceID(layerTreeContext.contextID);
         }
 #endif
@@ -270,7 +270,7 @@ void DrawingAreaProxyCoordinatedGraphics::exitAcceleratedCompositingMode()
     ASSERT(isInAcceleratedCompositingMode());
 
     m_layerTreeContext = { };
-#if PLATFORM(WPE) && ENABLE(WPE_PLATFORM)
+#if PLATFORM(WPE) && (ENABLE(WPE_PLATFORM) || USE(COORDINATED_GRAPHICS))
     if (m_zawraBackingStore)
         m_zawraBackingStore->updateSurfaceID(0);
 #endif
@@ -284,10 +284,10 @@ void DrawingAreaProxyCoordinatedGraphics::updateAcceleratedCompositingMode(const
 
     m_layerTreeContext = layerTreeContext;
     if (RefPtr page = this->page()) {
-#if PLATFORM(WPE) && ENABLE(WPE_PLATFORM)
+#if PLATFORM(WPE) && (ENABLE(WPE_PLATFORM) || USE(COORDINATED_GRAPHICS))
         if (auto* pageClient = page->pageClient(); pageClient && pageClient->hasZawraFrameSink()) {
             if (!m_zawraBackingStore)
-                m_zawraBackingStore = AcceleratedBackingStore::create(*page, nullptr);
+                m_zawraBackingStore = AcceleratedBackingStore::create(*page);
             m_zawraBackingStore->updateSurfaceID(layerTreeContext.contextID);
         }
 #endif

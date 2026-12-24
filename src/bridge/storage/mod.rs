@@ -350,7 +350,7 @@ pub unsafe extern "C" fn Z_Storage_PutBlob(
     match db!().localstore().insert(&entry) {
         Ok(_) => NS_OK,
         Err(e) => {
-            eprintln!("[ZAWRA-RUST] Z_Storage_PutBlob failed for key={key_str}: {e:?}");
+            eprintln!("[ZAWRA-RUST] Z_Storage_PutBlob failed for key={}: {e:?}", entry.key);
             NS_ERROR_FAILURE
         }
     }

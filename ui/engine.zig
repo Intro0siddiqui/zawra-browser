@@ -404,10 +404,11 @@ pub fn init(surface: ?*anyopaque, width: u32, height: u32, headless: bool) !void
     var cache_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     var profile_dir_z: ?[*:0]const u8 = null;
     var cache_dir_z: ?[*:0]const u8 = null;
-    if (std.posix.getenv("ZAWRA_PROFILE_DIR")) |prof| {
+    if (std.c.getenv("ZAWRA_PROFILE_DIR")) |prof_ptr| {
+        const prof = std.mem.span(prof_ptr);
         if (prof.len > 0) {
             profile_dir_z = prof.ptr;
-            if (std.fmt.bufPrintZ(&cache_dir_buf, "{s}/cache", .{prof})) |cdir| {
+            if (std.fmt.bufPrintSentinel(&cache_dir_buf, "{s}/cache", .{prof}, 0)) |cdir| {
                 cache_dir_z = cdir.ptr;
             } else |err| {
                 logEngineErr("failed to build cache_dir from ZAWRA_PROFILE_DIR: {}", .{err});

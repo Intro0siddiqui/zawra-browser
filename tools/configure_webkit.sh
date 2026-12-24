@@ -34,6 +34,7 @@ for rel in \
     Source/WebCore/platform/network/zawra/ZawraStorageBridge.h \
     Source/WebCore/platform/network/zawra/ZawraStorageBridge.cpp \
     Source/WebKit/NetworkProcess/NetworkProcess.cpp \
+    Source/WebKit/NetworkProcess/znet/NetworkDataTaskZNet.cpp \
     Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp \
     Source/WebKit/NetworkProcess/cache/ZawraCacheBridge.h \
     Source/WebKit/NetworkProcess/cache/ZawraCacheBridge.cpp; do

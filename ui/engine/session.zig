@@ -43,6 +43,9 @@ pub const MAX_TABS: usize = 32;
 pub const DEFAULT_FIND_OPTIONS: u32 = page.ZAWRA_FIND_CASE_INSENSITIVE | page.ZAWRA_FIND_WRAP_AROUND;
 pub const DEFAULT_FIND_MAX_MATCHES: u32 = 1000;
 
+/// Default Chrome/134 Linux User-Agent sent on new pages.
+pub const DEFAULT_USER_AGENT: [:0]const u8 = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
 /// Explicit errors returned by `Session` methods (AGENTS.md §14).
 pub const SessionError = error{
     NotInitialized,
@@ -603,6 +606,7 @@ pub const Session = struct {
             .width = width,
             .height = height,
             .initial_zoom_level = 1.0,
+            .user_agent = DEFAULT_USER_AGENT.ptr,
             .is_private = is_private,
             .enable_favicons = true,
             .dark_mode = self.dark_mode,

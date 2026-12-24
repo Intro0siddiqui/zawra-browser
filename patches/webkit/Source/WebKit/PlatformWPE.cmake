@@ -492,6 +492,10 @@ list(APPEND WebKit_LIBRARIES
     "${CMAKE_SOURCE_DIR}/../../target/release/${CMAKE_SHARED_LIBRARY_PREFIX}browserdb${CMAKE_SHARED_LIBRARY_SUFFIX}"
 )
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND WebKit_LIBRARIES wayland-client)
+endif ()
+
 if (ENABLE_WPE_LEGACY_API)
     list(APPEND WebKit_LIBRARIES WPE::libwpe)
 endif ()

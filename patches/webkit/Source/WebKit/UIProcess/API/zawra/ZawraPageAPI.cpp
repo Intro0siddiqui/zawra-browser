@@ -99,10 +99,11 @@
 #include <utility>
 #include <vector>
 
-#include <glib.h>
-
 extern "C" {
 void zawra_wtf_run_loop_cycle_timeout(int32_t max_timeout_ms);
+typedef void (*ZawraFdWatchCallback)(int32_t fd, uint32_t revents, void* userdata);
+uint64_t zawra_wtf_run_loop_watch_fd(void* run_loop, int32_t fd, uint32_t events, ZawraFdWatchCallback callback, void* userdata);
+bool zawra_wtf_run_loop_unwatch_fd(void* run_loop, uint64_t watch_id);
 // Rust helpers from src/engine/page_registry.rs (also declared in include/zawra_ffi.h)
 uint64_t Z_PageReg_AllocDownloadId(void);
 int32_t Z_PageReg_RegisterDownload(uint64_t download_id, uint64_t page_key);
@@ -380,7 +381,7 @@ struct ZawraEngineContext {
     std::string defaultUserAgent;
     bool darkMode { false };
     std::unordered_map<std::string, RefPtr<ZawraURISchemeHandler>> schemeHandlers;
-    std::unordered_map<int32_t, GSource*> watchedFds;
+    std::unordered_map<int32_t, uint64_t> watchedFds;
     std::vector<ZawraPageHandle*> pages;
 };
 
@@ -1048,12 +1049,10 @@ ZAWRA_API void zawra_engine_destroy(ZawraEngineContext* engine)
             page->engine = nullptr;
     }
 
-    for (auto& [fd, source] : engine->watchedFds) {
+    for (auto& [fd, watchId] : engine->watchedFds) {
         (void)fd;
-        if (source) {
-            g_source_destroy(source);
-            g_source_unref(source);
-        }
+        if (watchId)
+            zawra_wtf_run_loop_unwatch_fd(nullptr, watchId);
     }
     engine->watchedFds.clear();
     engine->schemeHandlers.clear();
@@ -1061,21 +1060,6 @@ ZAWRA_API void zawra_engine_destroy(ZawraEngineContext* engine)
     engine->processPool = nullptr;
     delete engine;
 }
-
-static GSourceFuncs g_zawraWatchedFdSourceFuncs = {
-    [](GSource*, gint* timeout) -> gboolean {
-        if (timeout)
-            *timeout = -1;
-        return FALSE;
-    },
-    [](GSource*) -> gboolean {
-        return FALSE;
-    },
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-};
 
 ZAWRA_API int32_t zawra_engine_pump_events(ZawraEngineContext* engine, bool may_block)
 {
@@ -1107,15 +1091,13 @@ ZAWRA_API int32_t zawra_engine_watch_fd(ZawraEngineContext* engine, int32_t fd)
     if (engine->watchedFds.find(fd) != engine->watchedFds.end())
         return ZAWRA_OK;
 
-    GSource* source = g_source_new(&g_zawraWatchedFdSourceFuncs, sizeof(GSource));
-    if (!source) {
-        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_engine_watch_fd: g_source_new failed for fd=%d\n", fd);
+    constexpr uint32_t kZrEventReadable = 1u;
+    uint64_t watchId = zawra_wtf_run_loop_watch_fd(nullptr, fd, kZrEventReadable, nullptr, nullptr);
+    if (!watchId) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_engine_watch_fd: zawra_wtf_run_loop_watch_fd failed for fd=%d\n", fd);
         return ZAWRA_ERROR_FAILURE;
     }
-    g_source_set_name(source, "[Zawra] watched fd");
-    g_source_add_unix_fd(source, fd, G_IO_IN);
-    g_source_attach(source, WTF::RunLoop::currentSingleton().mainContext());
-    engine->watchedFds.emplace(fd, source);
+    engine->watchedFds.emplace(fd, watchId);
     return ZAWRA_OK;
 }
 
@@ -1128,10 +1110,8 @@ ZAWRA_API int32_t zawra_engine_unwatch_fd(ZawraEngineContext* engine, int32_t fd
     }
     auto it = engine->watchedFds.find(fd);
     if (it != engine->watchedFds.end()) {
-        if (it->second) {
-            g_source_destroy(it->second);
-            g_source_unref(it->second);
-        }
+        if (it->second)
+            zawra_wtf_run_loop_unwatch_fd(nullptr, it->second);
         engine->watchedFds.erase(it);
     }
     return ZAWRA_OK;

@@ -793,7 +793,8 @@ private:
     GSocketMonitor m_readSocketMonitor;
     GSocketMonitor m_writeSocketMonitor;
 
-    GSource* m_hajrSignalSource { nullptr };
+    static void hajrWatchCallback(int32_t fd, uint32_t revents, void* userdata);
+    uint64_t m_hajrWatchId { 0 };
     ::C_HardenedRingBuffer* m_inboundRing { nullptr };
     ::C_HardenedRingBuffer* m_outboundRing { nullptr };
     bool m_isHajrEnabled { false };

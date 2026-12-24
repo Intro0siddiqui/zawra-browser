@@ -104,6 +104,9 @@ extern "C" {
     int32_t hajr_ipc_send_with_ool(C_HardenedRingBuffer*, int32_t fd_sock, const uint8_t* data, size_t length);
     int32_t hajr_ipc_recv_with_ool(C_HardenedRingBuffer*, int32_t fd_sock, C_OolMessage* out_msg);
     void hajr_ipc_ool_release(C_OolMessage* msg);
+    typedef void (*ZawraFdWatchCallback)(int32_t fd, uint32_t revents, void* userdata);
+    uint64_t zawra_wtf_run_loop_watch_fd(void* run_loop, int32_t fd, uint32_t events, ZawraFdWatchCallback callback, void* userdata);
+    bool zawra_wtf_run_loop_unwatch_fd(void* run_loop, uint64_t watch_id);
 }
 
 WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN // Unix port
@@ -123,55 +126,38 @@ struct IpcPacketFrameHeader {
 static_assert(sizeof(IpcPacketFrameHeader) % alignof(uint64_t) == 0, "IpcPacketFrameHeader must be 8-byte aligned for zero-copy Decoder::create");
 
 #if USE(GLIB)
-struct HajrSource {
-    GSource source;
-    GPollFD pollFd;
-};
+namespace {
+constexpr uint32_t kZrEventReadable = 1u;
+constexpr uint32_t kZrEventError = 4u;
+constexpr uint32_t kZrEventHangup = 8u;
+} // namespace
 
-static gboolean hajrSourcePrepare(GSource*, gint* timeout)
+void Connection::hajrWatchCallback(int32_t fd, uint32_t revents, void* userdata)
 {
-    *timeout = -1;
-    return FALSE;
-}
-
-static gboolean hajrSourceCheck(GSource* source)
-{
-    auto* hajrSource = reinterpret_cast<HajrSource*>(source);
-    return hajrSource->pollFd.revents != 0;
-}
-
-static gboolean hajrSourceDispatch(GSource* source, GSourceFunc callback, gpointer userData)
-{
-    auto* hajrSource = reinterpret_cast<HajrSource*>(source);
-    GIOCondition revents = static_cast<GIOCondition>(hajrSource->pollFd.revents);
-    hajrSource->pollFd.revents = 0;
-    if (revents & G_IO_IN) {
+    auto* connection = static_cast<Connection*>(userdata);
+    if (!connection)
+        return;
+    RefPtr<Connection> protectedThis(connection);
+    if (revents & kZrEventReadable) {
 #if OS(LINUX)
         uint64_t val = 0;
-        ssize_t rc = read(hajrSource->pollFd.fd, &val, sizeof(val));
+        ssize_t rc = read(fd, &val, sizeof(val));
         if (rc == -1 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-            fprintf(stderr, "[ZAWRA] hajrSourceDispatch: read(eventfd=%d) failed: errno=%d (%s)\n", hajrSource->pollFd.fd, errno, safeStrerror(errno).data());
+            fprintf(stderr, "[ZAWRA] hajrWatchCallback: read(eventfd=%d) failed: errno=%d (%s)\n", fd, errno, safeStrerror(errno).data());
 #else
         // On non-Linux POSIX (e.g. macOS self-signaling AF_UNIX DGRAM socket), drain 1-byte signal.
         uint8_t val = 0;
-        ssize_t rc = read(hajrSource->pollFd.fd, &val, sizeof(val));
+        ssize_t rc = read(fd, &val, sizeof(val));
         if (rc == -1 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-            fprintf(stderr, "[ZAWRA] hajrSourceDispatch: read(signal_fd=%d) failed: errno=%d (%s)\n", hajrSource->pollFd.fd, errno, safeStrerror(errno).data());
+            fprintf(stderr, "[ZAWRA] hajrWatchCallback: read(signal_fd=%d) failed: errno=%d (%s)\n", fd, errno, safeStrerror(errno).data());
 #endif
-        if (callback)
-            callback(userData);
+        protectedThis->readyReadHandler();
     }
-    if (revents & (G_IO_HUP | G_IO_ERR))
-        return G_SOURCE_REMOVE;
-    return G_SOURCE_CONTINUE;
+    if ((revents & (kZrEventHangup | kZrEventError)) && protectedThis->m_hajrWatchId) {
+        zawra_wtf_run_loop_unwatch_fd(&protectedThis->m_connectionQueue->runLoop(), protectedThis->m_hajrWatchId);
+        protectedThis->m_hajrWatchId = 0;
+    }
 }
-
-static GSourceFuncs s_hajrSourceFuncs = {
-    hajrSourcePrepare,
-    hajrSourceCheck,
-    hajrSourceDispatch,
-    nullptr, nullptr, nullptr,
-};
 #endif
 
 static const size_t messageMaxSize = 4096;
@@ -318,10 +304,9 @@ void Connection::platformInvalidate()
         return;
 
 #if USE(GLIB)
-    if (m_hajrSignalSource) {
-        g_source_destroy(m_hajrSignalSource);
-        g_source_unref(m_hajrSignalSource);
-        m_hajrSignalSource = nullptr;
+    if (m_hajrWatchId) {
+        zawra_wtf_run_loop_unwatch_fd(&m_connectionQueue->runLoop(), m_hajrWatchId);
+        m_hajrWatchId = 0;
     }
     m_readSocketMonitor.stop();
     m_writeSocketMonitor.stop();
@@ -858,25 +843,14 @@ void Connection::platformOpen()
                     fprintf(stderr, "[ZAWRA] Connection::platformOpen: fcntl(hajrFd=%d, F_GETFL) failed: errno=%d (%s)\n", hajrFd, errno, safeStrerror(errno).data());
                 else if (fcntl(hajrFd, F_SETFL, flags | O_NONBLOCK) == -1)
                     fprintf(stderr, "[ZAWRA] Connection::platformOpen: fcntl(hajrFd=%d, F_SETFL, O_NONBLOCK) failed: errno=%d (%s)\n", hajrFd, errno, safeStrerror(errno).data());
-                m_hajrSignalSource = g_source_new(&s_hajrSourceFuncs, sizeof(HajrSource));
-                auto* hajrSource = reinterpret_cast<HajrSource*>(m_hajrSignalSource);
-                hajrSource->pollFd.fd = hajrFd;
-                hajrSource->pollFd.events = static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR);
-                hajrSource->pollFd.revents = 0;
-                g_source_add_poll(m_hajrSignalSource, &hajrSource->pollFd);
-                this->ref();
-                g_source_set_callback(m_hajrSignalSource, [](gpointer data) -> gboolean {
-                    auto* connection = static_cast<Connection*>(data);
-                    connection->readyReadHandler();
-                    return G_SOURCE_CONTINUE;
-                }, this, [](gpointer data) {
-                    static_cast<Connection*>(data)->deref();
-                });
-#if USE(GLIB_EVENT_LOOP)
-                g_source_attach(m_hajrSignalSource, m_connectionQueue->runLoop().mainContext());
-#else
-                g_source_attach(m_hajrSignalSource, nullptr);
-#endif
+                m_hajrWatchId = zawra_wtf_run_loop_watch_fd(
+                    &m_connectionQueue->runLoop(),
+                    hajrFd,
+                    kZrEventReadable | kZrEventHangup | kZrEventError,
+                    Connection::hajrWatchCallback,
+                    this);
+                if (!m_hajrWatchId)
+                    fprintf(stderr, "[ZAWRA-ERROR] Connection::platformOpen: zawra_wtf_run_loop_watch_fd failed for hajrFd=%d\n", hajrFd);
             }
         }
 #endif

@@ -6,7 +6,6 @@ const renderer_mod = @import("renderer.zig");
 const wpe = @import("engine.zig");
 const control_socket_mod = @import("control_socket.zig");
 
-
 pub fn installFatalSignalHandler() void {
     const alloc = std.heap.c_allocator;
     const base_dir = zrt.dirs.profileDir(alloc, "zawra") catch null;

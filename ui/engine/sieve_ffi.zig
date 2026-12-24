@@ -1,28 +1,10 @@
 //! Zawra Browser — Sieve Content Blocker & Cookie Import FFI Bridge
 //!
 //! Declares C-ABI externs (with headless test mocks) for Zawra Sieve and cookie
-//! import, injects per-page scriptlets and cosmetic CSS into WebKitUserContentManager,
-//! and exposes sieve statistics and per-domain toggle wrappers.
+//! import, and exposes sieve statistics and per-domain toggle wrappers.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const zrt = @import("zrt");
-pub const SieveSymbols = struct {
-    webkit_web_view_get_user_content_manager: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque = null,
-    webkit_user_content_manager_remove_all_scripts: ?*const fn (?*anyopaque) callconv(.c) void = null,
-    webkit_user_content_manager_remove_all_style_sheets: ?*const fn (?*anyopaque) callconv(.c) void = null,
-    webkit_user_script_new: ?*const fn ([*:0]const u8, c_int, c_int, ?*const anyopaque, ?*const anyopaque) callconv(.c) ?*anyopaque = null,
-    webkit_user_content_manager_add_script: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void = null,
-    webkit_user_script_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
-    webkit_user_style_sheet_new: ?*const fn ([*:0]const u8, c_int, c_int, ?*const anyopaque, ?*const anyopaque) callconv(.c) ?*anyopaque = null,
-    webkit_user_content_manager_add_style_sheet: ?*const fn (?*anyopaque, ?*anyopaque) callconv(.c) void = null,
-    webkit_user_style_sheet_unref: ?*const fn (?*anyopaque) callconv(.c) void = null,
-};
-
-const WpeSymbols = SieveSymbols;
-
-// Keep in sync with MAX_URL_LEN in state.zig / engine.zig.
-const MAX_URL_LEN: usize = 16384;
 
 pub const WebKitCookieInserterFn = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, [*:0]const u8, i64, c_int, c_int) callconv(.c) void;
 extern "c" fn Zawra_Register_WebKit_Cookie_Inserter(cb: ?WebKitCookieInserterFn) callconv(.c) void;
@@ -101,76 +83,6 @@ const sieve_get_blocked_count_fn = if (builtin.is_test) mock_Zawra_Sieve_GetBloc
 const sieve_get_total_requests_fn = if (builtin.is_test) mock_Zawra_Sieve_GetTotalRequests else Zawra_Sieve_GetTotalRequests;
 const sieve_is_domain_enabled_fn = if (builtin.is_test) mock_Zawra_Sieve_IsDomainEnabled else Zawra_Sieve_IsDomainEnabled;
 const sieve_set_domain_enabled_fn = if (builtin.is_test) mock_Zawra_Sieve_SetDomainEnabled else Zawra_Sieve_SetDomainEnabled;
-
-const WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES: c_int = 0;
-const WEBKIT_USER_CONTENT_INJECT_TOP_FRAME: c_int = 1;
-const WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START: c_int = 0;
-const WEBKIT_USER_STYLE_LEVEL_USER: c_int = 0;
-
-fn isEnvVarTruthy(name: []const u8) bool {
-    return zrt.env.isTruthy(name);
-}
-
-pub fn applySieveForUrlOnView(syms: *const WpeSymbols, view: *anyopaque, url: []const u8) void {
-    if (isEnvVarTruthy("ZAWRA_DISABLE_SIEVE")) {
-        return;
-    }
-    if (url.len == 0 or std.mem.startsWith(u8, url, "zawra://") or std.mem.startsWith(u8, url, "about:")) {
-        return;
-    }
-    const get_ucm = syms.webkit_web_view_get_user_content_manager orelse return;
-    const ucm = get_ucm(view) orelse return;
-
-    var url_buf: [MAX_URL_LEN + 1:0]u8 = undefined;
-    if (url.len >= url_buf.len) {
-        return;
-    }
-    @memcpy(url_buf[0..url.len], url);
-    url_buf[url.len] = 0;
-
-    if (syms.webkit_user_content_manager_remove_all_scripts) |remove_scripts| {
-        remove_scripts(ucm);
-    }
-    if (syms.webkit_user_content_manager_remove_all_style_sheets) |remove_sheets| {
-        remove_sheets(ucm);
-    }
-
-    if (sieve_get_injected_script_fn(&url_buf)) |script_ptr| {
-        defer sieve_free_string_fn(script_ptr);
-        if (syms.webkit_user_script_new) |script_new| {
-            if (syms.webkit_user_content_manager_add_script) |add_script| {
-                if (script_new(
-                    script_ptr,
-                    WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-                    WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
-                    null,
-                    null,
-                )) |user_script| {
-                    defer if (syms.webkit_user_script_unref) |unref_script| unref_script(user_script);
-                    add_script(ucm, user_script);
-                }
-            }
-        }
-    }
-
-    if (sieve_get_cosmetic_css_fn(&url_buf)) |css_ptr| {
-        defer sieve_free_string_fn(css_ptr);
-        if (syms.webkit_user_style_sheet_new) |sheet_new| {
-            if (syms.webkit_user_content_manager_add_style_sheet) |add_sheet| {
-                if (sheet_new(
-                    css_ptr,
-                    WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-                    WEBKIT_USER_STYLE_LEVEL_USER,
-                    null,
-                    null,
-                )) |user_sheet| {
-                    defer if (syms.webkit_user_style_sheet_unref) |unref_sheet| unref_sheet(user_sheet);
-                    add_sheet(ucm, user_sheet);
-                }
-            }
-        }
-    }
-}
 
 pub fn sieveGetBlockedCount() u64 {
     return sieve_get_blocked_count_fn();

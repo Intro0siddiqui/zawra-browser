@@ -2040,7 +2040,7 @@ ZAWRA_API int32_t zawra_download_cancel(uint64_t download_id)
     if (!proxy) {
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_download_cancel: registry/map mismatch for download_id=%llu\n",
             static_cast<unsigned long long>(download_id));
-        return ZAWRA_ERROR_INTERNAL;
+        return ZAWRA_ERROR_FAILURE;
     }
     proxy->cancel([download_id](auto&&) {
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_download_cancel completed for download_id=%llu\n",
@@ -2070,7 +2070,7 @@ ZAWRA_API int32_t zawra_permission_resolve(void* request_handle, bool allow)
     }
     if (!pending || !pending->resolve) {
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_permission_resolve: registry/map mismatch for handle %p\n", request_handle);
-        return ZAWRA_ERROR_INTERNAL;
+        return ZAWRA_ERROR_FAILURE;
     }
     pending->resolve(allow);
     return ZAWRA_OK;

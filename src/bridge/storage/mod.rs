@@ -197,6 +197,27 @@ pub unsafe extern "C" fn Z_Storage_Init(profile_path: *const c_char) -> i32 {
                 Ok(db_instance) => {
                     if GLOBAL_DB.set(db_instance).is_ok() {
                         WRITER_OWNS_LOCK.store(true, Ordering::SeqCst);
+                        if let Ok(source) = std::env::var("ZAWRA_IMPORT_COOKIES") {
+                            let source = source.trim();
+                            if !source.is_empty() {
+                                if let Some(db) = GLOBAL_DB.get() {
+                                    match crate::cookie_importer::import_cookies_into_db(source, db) {
+                                        Ok((imported, skipped)) => {
+                                            eprintln!(
+                                                "[ZAWRA-IMPORT] NetworkProcess imported {} cookie(s) from '{}' into BrowserDB ({} skipped/failed)",
+                                                imported, source, skipped
+                                            );
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[ZAWRA-IMPORT] NetworkProcess import from '{}' failed: {}",
+                                                source, e
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     NS_OK
                 }
@@ -496,6 +517,27 @@ pub extern "C" fn Z_Storage_Flush() -> i32 {
 
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// Crate-internal DB / hashing helpers
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+pub(crate) fn global_db() -> Option<&'static BrowserDB> {
+    GLOBAL_DB.get()
+}
+
+pub(crate) fn writer_owns_lock() -> bool {
+    WRITER_OWNS_LOCK.load(Ordering::Acquire)
+}
+
+pub(crate) fn fnv1a_128(bytes: &[u8]) -> u128 {
+    let mut hash: u128 = 0x6c62272e07bb014262b821756295c58d;
+    for &b in bytes {
+        hash ^= b as u128;
+        hash = hash.wrapping_mul(0x1000000000000000000013b);
+    }
+    hash
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // Hashing utility
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -508,11 +550,7 @@ pub unsafe extern "C" fn Z_Hash_String(
     if input.is_null() || out_hi.is_null() || out_lo.is_null() { return; }
     // SAFETY: `input` is verified non-null and caller guarantees a valid NUL-terminated C string.
     let s = unsafe { CStr::from_ptr(input).to_bytes() };
-    let mut hash: u128 = 0x6c62272e07bb014262b821756295c58d;
-    for &b in s {
-        hash ^= b as u128;
-        hash = hash.wrapping_mul(0x1000000000000000000013b);
-    }
+    let hash = fnv1a_128(s);
     // SAFETY: `out_hi` and `out_lo` are verified non-null and caller guarantees writable `u64`s.
     unsafe {
         *out_hi = (hash >> 64) as u64;

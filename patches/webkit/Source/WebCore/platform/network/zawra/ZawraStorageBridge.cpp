@@ -32,6 +32,7 @@ extern "C" {
     void Z_Hash_String(const char* input, uint64_t* out_hi, uint64_t* out_lo);
     int32_t Z_Cookie_Put(uint64_t hi, uint64_t lo, const char* name, const char* value, const char* path, const char* domain, uint64_t expiry, uint8_t flags);
     int32_t Z_Cookie_GetForDomain(uint64_t hi, uint64_t lo, const char* path, char* out_buf, size_t out_buf_len);
+    int32_t Z_Cookie_GetAll(uint8_t** out_ptr, size_t* out_len);
     int32_t Z_History_Put(uint64_t hi, uint64_t lo, const char* url, const char* title, uint64_t timestamp);
     int32_t Z_History_Increment(uint64_t hi, uint64_t lo, int64_t delta);
     int32_t Z_Bookmark_Put(uint64_t hi, uint64_t lo, const char* url, const char* title, const char* folder);
@@ -53,6 +54,16 @@ struct RustBuffer {
     {
         if (ptr)
             Z_Free_Buffer(reinterpret_cast<uint8_t*>(ptr), len);
+    }
+};
+
+struct OwnedRustBytes {
+    uint8_t* ptr = nullptr;
+    size_t len = 0;
+    ~OwnedRustBytes()
+    {
+        if (ptr)
+            Z_Free_Buffer(ptr, len);
     }
 };
 
@@ -118,6 +129,11 @@ void ZSB::storeCookie(const URL& url, const String& cookieStr)
         }
     }
 
+    if (cookieDomain.isEmpty())
+        cookieDomain = url.host().toString();
+    if (cookiePath.isEmpty())
+        cookiePath = "/"_s;
+
     checkZsbResult("Z_Cookie_Put", Z_Cookie_Put(hi, lo,
         name.utf8().data(), value.utf8().data(),
         cookiePath.utf8().data(), cookieDomain.utf8().data(),
@@ -137,6 +153,112 @@ String ZSB::getCookies(const URL& url)
         return String();
     }
     return String::fromUTF8(buf.data());
+}
+
+Vector<Cookie> ZSB::loadAllCookies()
+{
+    Vector<Cookie> cookies;
+    OwnedRustBytes buf;
+    int32_t rc = Z_Cookie_GetAll(&buf.ptr, &buf.len);
+    if (rc != 0) {
+        fprintf(stderr, "[ZAWRA-STORAGE] Z_Cookie_GetAll failed with rc=%d\n", rc);
+        return cookies;
+    }
+    if (!buf.ptr) {
+        if (buf.len > 0)
+            fprintf(stderr, "[ZAWRA-STORAGE] Z_Cookie_GetAll returned null buffer with non-zero len=%zu\n", buf.len);
+        return cookies;
+    }
+    if (buf.len == 0)
+        return cookies;
+
+    size_t offset = 0;
+    auto readU32LE = [&](uint32_t& out) -> bool {
+        if (buf.len - offset < sizeof(uint32_t))
+            return false;
+        out = static_cast<uint32_t>(buf.ptr[offset])
+            | (static_cast<uint32_t>(buf.ptr[offset + 1]) << 8)
+            | (static_cast<uint32_t>(buf.ptr[offset + 2]) << 16)
+            | (static_cast<uint32_t>(buf.ptr[offset + 3]) << 24);
+        offset += sizeof(uint32_t);
+        return true;
+    };
+    auto readI64LE = [&](int64_t& out) -> bool {
+        if (buf.len - offset < sizeof(int64_t))
+            return false;
+        uint64_t raw = static_cast<uint64_t>(buf.ptr[offset])
+            | (static_cast<uint64_t>(buf.ptr[offset + 1]) << 8)
+            | (static_cast<uint64_t>(buf.ptr[offset + 2]) << 16)
+            | (static_cast<uint64_t>(buf.ptr[offset + 3]) << 24)
+            | (static_cast<uint64_t>(buf.ptr[offset + 4]) << 32)
+            | (static_cast<uint64_t>(buf.ptr[offset + 5]) << 40)
+            | (static_cast<uint64_t>(buf.ptr[offset + 6]) << 48)
+            | (static_cast<uint64_t>(buf.ptr[offset + 7]) << 56);
+        out = static_cast<int64_t>(raw);
+        offset += sizeof(int64_t);
+        return true;
+    };
+    auto readU8 = [&](uint8_t& out) -> bool {
+        if (buf.len - offset < sizeof(uint8_t))
+            return false;
+        out = buf.ptr[offset++];
+        return true;
+    };
+    auto readUTF8Field = [&](String& out) -> bool {
+        uint32_t fieldLen = 0;
+        if (!readU32LE(fieldLen))
+            return false;
+        if (buf.len - offset < fieldLen)
+            return false;
+        out = fieldLen == 0
+            ? emptyString()
+            : String::fromUTF8(std::span { buf.ptr + offset, static_cast<size_t>(fieldLen) });
+        offset += fieldLen;
+        return true;
+    };
+
+    double nowMs = WallTime::now().secondsSinceEpoch().milliseconds();
+    while (offset < buf.len) {
+        size_t recordStart = offset;
+        int64_t expirySecs = 0;
+        uint8_t flags = 0;
+        String domain;
+        String path;
+        String name;
+        String value;
+        if (!readI64LE(expirySecs) || !readU8(flags)
+            || !readUTF8Field(domain) || !readUTF8Field(path)
+            || !readUTF8Field(name) || !readUTF8Field(value)) {
+            fprintf(stderr, "[ZAWRA-STORAGE] Z_Cookie_GetAll truncated/corrupt record at offset=%zu (len=%zu, parsed=%zu)\n",
+                recordStart, buf.len, cookies.size());
+            break;
+        }
+
+        Cookie cookie;
+        cookie.name = WTF::move(name);
+        cookie.value = WTF::move(value);
+        cookie.domain = WTF::move(domain);
+        cookie.path = path.isEmpty() ? "/"_s : WTF::move(path);
+        cookie.created = nowMs;
+        if (expirySecs > 0) {
+            cookie.expires = static_cast<double>(expirySecs) * 1000.0;
+            cookie.session = false;
+        } else {
+            cookie.expires = std::nullopt;
+            cookie.session = true;
+        }
+        cookie.secure = (flags & 0x01) != 0;
+        cookie.httpOnly = (flags & 0x02) != 0;
+        if (flags & 0x04)
+            cookie.sameSite = Cookie::SameSitePolicy::Strict;
+        else if (flags & 0x08)
+            cookie.sameSite = Cookie::SameSitePolicy::Lax;
+        else
+            cookie.sameSite = Cookie::SameSitePolicy::None;
+
+        cookies.append(WTF::move(cookie));
+    }
+    return cookies;
 }
 
 void ZSB::recordHistory(const URL& url, const String& title)

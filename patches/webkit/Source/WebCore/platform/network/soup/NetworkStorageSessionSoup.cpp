@@ -115,6 +115,8 @@ NetworkStorageSession::NetworkStorageSession(PAL::SessionID sessionID, IsInMemor
     , m_isInMemoryCookieStore(isInMemoryCookieStore == IsInMemoryCookieStore::Yes)
     , m_cookieAcceptPolicy(HTTPCookieAcceptPolicy::ExclusivelyFromMainDocumentDomain)
 {
+    if (!m_isInMemoryCookieStore && !m_sessionID.isEphemeral())
+        hydrateCookiesFromBrowserDB();
 }
 
 NetworkStorageSession::~NetworkStorageSession()
@@ -188,6 +190,7 @@ void NetworkStorageSession::setCookiePersistentStoragePath(const String& path)
     m_cookiePersistentStoragePath = path;
     m_cookies.clear();
     loadCookiesFromPersistentStorage();
+    hydrateCookiesFromBrowserDB();
 
 #if HAVE(COOKIE_CHANGE_LISTENER_API)
     for (auto& [host, observers] : m_cookieChangeObservers) {
@@ -267,6 +270,47 @@ void NetworkStorageSession::loadCookiesFromPersistentStorage()
             continue;
         m_cookies.append(WTF::move(cookie));
     }
+}
+
+void NetworkStorageSession::hydrateCookiesFromBrowserDB()
+{
+    if (m_isInMemoryCookieStore || m_sessionID.isEphemeral() || !processMayUseCookieAPI())
+        return;
+
+    Vector<Cookie> dbCookies = ZSB::loadAllCookies();
+    if (dbCookies.isEmpty())
+        return;
+
+    double now = nowMilliseconds();
+    size_t hydrated = 0;
+    size_t replaced = 0;
+    size_t skippedExpired = 0;
+    for (auto& cookie : dbCookies) {
+        if (!cookie.session && cookieIsExpired(cookie, now)) {
+            ++skippedExpired;
+            continue;
+        }
+        cookie.domain = normalizedCookieDomain(cookie.domain);
+        if (cookie.path.isEmpty())
+            cookie.path = "/"_s;
+        if (cookie.name.isEmpty() || cookie.domain.isEmpty())
+            continue;
+        if (cookie.created <= 0)
+            cookie.created = now;
+
+        auto existingIt = std::find_if(m_cookies.begin(), m_cookies.end(), [&](const Cookie& existing) {
+            return cookieKeyMatches(existing, cookie);
+        });
+        if (existingIt != m_cookies.end()) {
+            *existingIt = WTF::move(cookie);
+            ++replaced;
+        } else {
+            m_cookies.append(WTF::move(cookie));
+            ++hydrated;
+        }
+    }
+    fprintf(stderr, "[ZAWRA-STORAGE] Hydrated %zu cookies from BrowserDB (%zu updated, %zu skipped expired)\n",
+        hydrated, replaced, skippedExpired);
 }
 
 void NetworkStorageSession::saveCookiesToPersistentStorage() const

@@ -21,7 +21,10 @@ for rel in \
     Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp \
     Source/WebKit/UIProcess/API/zawra/ZawraPageClient.h \
     Source/WebKit/UIProcess/API/zawra/ZawraPageAPI.cpp \
+    Source/WebCore/platform/network/NetworkStorageSession.h \
     Source/WebCore/platform/network/soup/NetworkStorageSessionSoup.cpp \
+    Source/WebCore/platform/network/zawra/ZawraStorageBridge.h \
+    Source/WebCore/platform/network/zawra/ZawraStorageBridge.cpp \
     Source/WebKit/NetworkProcess/NetworkProcess.cpp \
     Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp \
     Source/WebKit/NetworkProcess/cache/ZawraCacheBridge.h \

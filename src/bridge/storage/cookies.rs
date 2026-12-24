@@ -10,7 +10,57 @@ use super::{GLOBAL_DB, NS_ERROR_FAILURE, NS_ERROR_INVALID_ARG, NS_ERROR_NOT_FOUN
 // Cookie Store
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-/// Store a single cookie.
+/// Cookie flag bit layout shared across `Z_Cookie_Put`, `Z_Cookie_GetAll`, and C++ `ZawraStorageBridge`:
+/// - Bit 0 (`0x01`): Secure
+/// - Bit 1 (`0x02`): HttpOnly
+/// - Bit 2 (`0x04`): SameSite=Strict
+/// - Bit 3 (`0x08`): SameSite=Lax
+/// - Neither `0x04` nor `0x08`: SameSite=None
+pub const COOKIE_FLAG_SECURE: u8 = 0x01;
+pub const COOKIE_FLAG_HTTP_ONLY: u8 = 0x02;
+pub const COOKIE_FLAG_SAME_SITE_STRICT: u8 = 0x04;
+pub const COOKIE_FLAG_SAME_SITE_LAX: u8 = 0x08;
+
+/// Serialize `CookieEntry` records into the shared little-endian binary wire format:
+/// per record:
+///   - `expiry_secs: i64` (8B LE, Unix epoch seconds; 0 = session)
+///   - `flags: u8`        (1B: bit 0 Secure, bit 1 HttpOnly, bit 2 Strict, bit 3 Lax)
+///   - `domain_len: u32`  (4B LE) + `domain` UTF-8 bytes
+///   - `path_len: u32`    (4B LE) + `path` UTF-8 bytes
+///   - `name_len: u32`    (4B LE) + `name` UTF-8 bytes
+///   - `value_len: u32`   (4B LE) + `value` UTF-8 bytes
+pub(crate) fn serialize_cookies_wire(entries: &[CookieEntry]) -> Result<Vec<u8>, String> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let total_cap: usize = entries
+        .iter()
+        .map(|e| 8 + 1 + 16 + e.domain.len() + e.path.len() + e.name.len() + e.value.len())
+        .sum();
+    let mut out = Vec::with_capacity(total_cap);
+
+    let push_str = |buf: &mut Vec<u8>, field: &str, s: &str| -> Result<(), String> {
+        let len = u32::try_from(s.len())
+            .map_err(|_| format!("cookie {field} length {} exceeds u32::MAX", s.len()))?;
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+        Ok(())
+    };
+
+    for entry in entries {
+        let expiry_secs = i64::try_from(entry.expiry).unwrap_or(i64::MAX);
+        out.extend_from_slice(&expiry_secs.to_le_bytes());
+        out.push(entry.flags);
+        push_str(&mut out, "domain", &entry.domain)?;
+        push_str(&mut out, "path", &entry.path)?;
+        push_str(&mut out, "name", &entry.name)?;
+        push_str(&mut out, "value", &entry.value)?;
+    }
+    Ok(out)
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// Store a cookie.
 ///
 /// # Safety
 /// `name`, `value`, `path`, and `domain` must be valid NUL-terminated strings.
@@ -257,6 +307,137 @@ pub unsafe extern "C" fn Z_Cookie_DeleteAll() -> i32 {
                 }
             }
             rc
+        }
+    }
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+/// Retrieve all cookies from `BrowserDB` serialized in the shared little-endian
+/// binary wire format.
+///
+/// On success writes a heap-allocated buffer to `*out_ptr` / `*out_len`.
+/// If the cookie store is empty, writes `(null, 0)` and returns `NS_OK`.
+/// Non-empty buffers must be freed with `Z_Free_Buffer`.
+///
+/// # Safety
+/// `out_ptr` and `out_len` must be valid, properly aligned, non-null writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Z_Cookie_GetAll(
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if out_ptr.is_null() || out_len.is_null() {
+        eprintln!("[ZAWRA-RUST] Z_Cookie_GetAll failed: out_ptr or out_len is null");
+        return NS_ERROR_INVALID_ARG;
+    }
+    // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees
+    // aligned writable memory for one `*mut u8` and one `usize`.
+    unsafe {
+        *out_ptr = std::ptr::null_mut();
+        *out_len = 0;
+    }
+
+    let entries = match db!().cookies().get_all() {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_Cookie_GetAll failed reading cookie store: {}", e);
+            return NS_ERROR_FAILURE;
+        }
+    };
+
+    if entries.is_empty() {
+        return NS_OK;
+    }
+
+    let payload = match serialize_cookies_wire(&entries) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_Cookie_GetAll serialization failed: {}", e);
+            return NS_ERROR_FAILURE;
+        }
+    };
+
+    // SAFETY: `out_ptr` and `out_len` are verified non-null and caller guarantees
+    // aligned writable memory; `export_boxed_slice` transfers ownership for `Z_Free_Buffer`.
+    match unsafe { ffi::export_boxed_slice(payload, out_ptr, out_len) } {
+        Ok(()) => NS_OK,
+        Err(code) => {
+            eprintln!("[ZAWRA-RUST] Z_Cookie_GetAll export_boxed_slice failed: {}", code);
+            code
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_cookies_wire(mut buf: &[u8]) -> Vec<CookieEntry> {
+        let mut out = Vec::new();
+        while !buf.is_empty() {
+            let expiry_secs = i64::from_le_bytes(buf[..8].try_into().unwrap());
+            buf = &buf[8..];
+            let flags = buf[0];
+            buf = &buf[1..];
+            let mut take_str = || -> String {
+                let len = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+                buf = &buf[4..];
+                let s = std::str::from_utf8(&buf[..len]).unwrap().to_owned();
+                buf = &buf[len..];
+                s
+            };
+            let domain = take_str();
+            let path = take_str();
+            let name = take_str();
+            let value = take_str();
+            out.push(CookieEntry {
+                domain_hash: 0,
+                name,
+                value,
+                path,
+                domain,
+                expiry: expiry_secs.max(0) as u64,
+                flags,
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn test_serialize_cookies_wire_round_trip() {
+        assert!(serialize_cookies_wire(&[]).unwrap().is_empty());
+
+        let sample = vec![
+            CookieEntry {
+                domain_hash: 1,
+                domain: ".example.com".into(),
+                path: "/".into(),
+                name: "sid".into(),
+                value: "abc=123".into(),
+                expiry: 1_750_000_000,
+                flags: COOKIE_FLAG_SECURE | COOKIE_FLAG_HTTP_ONLY | COOKIE_FLAG_SAME_SITE_LAX,
+            },
+            CookieEntry {
+                domain_hash: 2,
+                domain: "localhost".into(),
+                path: "/app".into(),
+                name: "sess".into(),
+                value: "".into(),
+                expiry: 0,
+                flags: COOKIE_FLAG_SAME_SITE_STRICT,
+            },
+        ];
+
+        let wire = serialize_cookies_wire(&sample).unwrap();
+        let decoded = decode_cookies_wire(&wire);
+        assert_eq!(decoded.len(), 2);
+        for (orig, dec) in sample.iter().zip(decoded.iter()) {
+            assert_eq!(dec.domain, orig.domain);
+            assert_eq!(dec.path, orig.path);
+            assert_eq!(dec.name, orig.name);
+            assert_eq!(dec.value, orig.value);
+            assert_eq!(dec.expiry, orig.expiry);
+            assert_eq!(dec.flags, orig.flags);
         }
     }
 }

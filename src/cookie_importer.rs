@@ -128,7 +128,113 @@ pub extern "C" fn Zawra_Mark_Cookie_Import_Skipped() {
     mark_import_done();
 }
 
-/// Import cookies from `"brave"` or `"firefox"` into WebKit's `WebKitCookieManager`.
+fn insert_imported_cookies_into_db(
+    source_label: &str,
+    cookies: &[ImportedCookie],
+    db: &browserdb::BrowserDB,
+    flush_db: bool,
+) -> Result<(usize, usize), String> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut imported: usize = 0;
+    let mut skipped: usize = 0;
+
+    for cookie in cookies {
+        let expiry = if cookie.max_age < 0 {
+            0u64
+        } else if cookie.max_age == 0 {
+            skipped += 1;
+            continue;
+        } else {
+            now_unix.saturating_add(cookie.max_age as u64)
+        };
+
+        let mut flags: u8 = 0;
+        if cookie.is_secure {
+            flags |= crate::bridge::storage::cookies::COOKIE_FLAG_SECURE;
+        }
+        if cookie.is_http_only {
+            flags |= crate::bridge::storage::cookies::COOKIE_FLAG_HTTP_ONLY;
+        }
+
+        let domain = cookie.domain.trim();
+        if domain.is_empty() || cookie.name.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let path = if cookie.path.is_empty() {
+            "/".to_string()
+        } else {
+            cookie.path.clone()
+        };
+
+        let entry = browserdb::CookieEntry {
+            domain_hash: crate::bridge::storage::fnv1a_128(domain.as_bytes()),
+            name: cookie.name.clone(),
+            value: cookie.value.clone(),
+            path,
+            domain: domain.to_string(),
+            expiry,
+            flags,
+        };
+
+        match db.cookies().insert(&entry) {
+            Ok(_) => imported += 1,
+            Err(e) => {
+                skipped += 1;
+                eprintln!(
+                    "[ZAWRA-IMPORT] Failed inserting cookie (domain='{}', name='{}'): {}",
+                    entry.domain, entry.name, e
+                );
+            }
+        }
+    }
+
+    if flush_db {
+        if let Err(e) = db.flush() {
+            eprintln!(
+                "[ZAWRA-IMPORT] BrowserDB flush after import from '{}' failed: {}",
+                source_label, e
+            );
+            return Err(format!("BrowserDB flush failed: {e}"));
+        }
+    }
+
+    mark_import_done();
+    Ok((imported, skipped))
+}
+
+/// Read cookies from `"brave"` or `"firefox"` and insert them directly into
+/// `BrowserDB` without requiring a `WebKitCookieInserterFn` callback.
+///
+/// Returns `(imported_count, skipped_or_failed_count)`.
+pub fn import_cookies_into_db(
+    source: &str,
+    db: &browserdb::BrowserDB,
+) -> Result<(usize, usize), String> {
+    let normalized = source.trim().to_ascii_lowercase();
+    let cookies = match normalized.as_str() {
+        "brave" => read_brave_cookies()?,
+        "firefox" => read_firefox_cookies()?,
+        other => {
+            return Err(format!(
+                "Unknown browser source '{other}' (expected brave or firefox)"
+            ))
+        }
+    };
+    insert_imported_cookies_into_db(
+        &normalized,
+        &cookies,
+        db,
+        crate::bridge::storage::writer_owns_lock(),
+    )
+}
+
+/// Import cookies from `"brave"` or `"firefox"` into WebKit's `WebKitCookieManager`
+/// (or directly into `BrowserDB` when no legacy `WebKitCookieInserterFn` is registered).
 /// Returns the number of cookies inserted, or `-1` on error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Zawra_Import_Cookies(source: *const c_char) -> c_int {
@@ -138,30 +244,51 @@ pub unsafe extern "C" fn Zawra_Import_Cookies(source: *const c_char) -> c_int {
     // SAFETY: `source` was verified non-null above; caller guarantees it points
     // to a valid NUL-terminated C string that stays alive for this call.
     let src_str = unsafe { CStr::from_ptr(source) }.to_string_lossy();
-    let cookies = match src_str.trim().to_ascii_lowercase().as_str() {
+    let normalized = src_str.trim().to_ascii_lowercase();
+    let cookies = match normalized.as_str() {
         "brave" => match read_brave_cookies() {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("[zawra-import] Brave cookie read failed: {}", e);
+                eprintln!("[ZAWRA-IMPORT] Brave cookie read failed: {}", e);
                 return -1;
             }
         },
         "firefox" => match read_firefox_cookies() {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("[zawra-import] Firefox cookie read failed: {}", e);
+                eprintln!("[ZAWRA-IMPORT] Firefox cookie read failed: {}", e);
                 return -1;
             }
         },
         other => {
-            eprintln!("[zawra-import] Unknown browser source '{}'", other);
+            eprintln!("[ZAWRA-IMPORT] Unknown browser source '{}'", other);
             return -1;
         }
     };
 
     let inserter_ptr = WEBKIT_INSERTER.load(Ordering::Acquire);
     if inserter_ptr.is_null() {
-        eprintln!("[zawra-import] WebKitCookieManager inserter is not registered");
+        if let Some(db) = crate::bridge::storage::global_db() {
+            return match insert_imported_cookies_into_db(
+                &normalized,
+                &cookies,
+                db,
+                crate::bridge::storage::writer_owns_lock(),
+            ) {
+                Ok((imported, skipped)) => {
+                    eprintln!(
+                        "[ZAWRA-IMPORT] Imported {} cookie(s) from '{}' directly into BrowserDB ({} skipped/failed)",
+                        imported, normalized, skipped
+                    );
+                    c_int::try_from(imported).unwrap_or(c_int::MAX)
+                }
+                Err(e) => {
+                    eprintln!("[ZAWRA-IMPORT] Direct BrowserDB fallback failed: {}", e);
+                    -1
+                }
+            };
+        }
+        eprintln!("[ZAWRA-IMPORT] Neither WebKitCookieInserterFn nor GLOBAL_DB is initialized");
         return -1;
     }
     // SAFETY: `WEBKIT_INSERTER` only ever stores null or a valid

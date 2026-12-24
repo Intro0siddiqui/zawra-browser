@@ -345,6 +345,7 @@ private:
     void cookiesDidChange(const Cookie* oldCookie, const Cookie* newCookie);
     void saveCookiesToPersistentStorage() const;
     void loadCookiesFromPersistentStorage();
+    void hydrateCookiesFromBrowserDB();
     HTTPCookieAcceptPolicy effectiveCookieAcceptPolicy() const;
     bool insertCookie(const Cookie&, const URL& origin, const URL& firstParty);
     void purgeExpiredCookies();

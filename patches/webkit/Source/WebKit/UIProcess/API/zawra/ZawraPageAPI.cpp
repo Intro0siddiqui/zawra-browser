@@ -1141,6 +1141,10 @@ ZAWRA_API int32_t zawra_engine_set_dark_mode(ZawraEngineContext* engine, bool en
         pageHandle->config.dark_mode = enabled;
         if (pageHandle->pageClient)
             pageHandle->pageClient->setDarkMode(enabled);
+        if (pageHandle->page) {
+            pageHandle->page->setUseColorAppearance(enabled, false);
+            pageHandle->page->effectiveAppearanceDidChange();
+        }
     }
     return ZAWRA_OK;
 }
@@ -1249,8 +1253,6 @@ ZAWRA_API ZawraPageHandle* zawra_page_create(
     handle->pageClient->setScaleFactor(handle->scaleFactor);
     handle->pageClient->setVisible(handle->visible);
     handle->pageClient->setFocused(handle->focused);
-    if (handle->config.dark_mode)
-        handle->pageClient->setDarkMode(true);
 
     handle->page = engine->processPool->createWebPage(*handle->pageClient, std::move(pageConfig));
     if (!handle->page) {
@@ -1258,6 +1260,12 @@ ZAWRA_API ZawraPageHandle* zawra_page_create(
         return nullptr;
     }
     handle->pageClient->attachPage(handle->page.get());
+    if (handle->config.dark_mode || engine->darkMode) {
+        handle->config.dark_mode = true;
+        handle->pageClient->setDarkMode(true);
+        handle->page->setUseColorAppearance(true, false);
+        handle->page->effectiveAppearanceDidChange();
+    }
 
     handle->page->setNavigationClient(makeUniqueRef<ZawraNavigationClient>(handle.get()));
     handle->page->setUIClient(makeUnique<ZawraUIClient>(handle.get()));

@@ -318,11 +318,17 @@ void NetworkStorageSession::hydrateCookiesFromBrowserDB()
             return cookieKeyMatches(existing, cookie);
         });
         if (existingIt != m_cookies.end()) {
-            // Keep the existing entry on collision: the TSV jar does not persist
-            // a creation/last-updated timestamp (loadCookiesFromPersistentStorage()
-            // sets cookie.created = now), and a later expires value does not imply
-            // a newer cookie (e.g., a rotated shorter-TTL token would be clobbered).
-            ++skippedExisting;
+            // BrowserDB is updated immediately on every Set-Cookie, whereas the legacy
+            // TSV jar can hold stale session tokens and does not store a last-updated
+            // timestamp. Prefer BrowserDB when it has a newer/equal expiry until the
+            // TSV jar is removed or persists real last-updated timestamps.
+            bool dbIsNewer = cookie.expires && (!existingIt->expires || *cookie.expires >= *existingIt->expires);
+            if (dbIsNewer) {
+                *existingIt = WTF::move(cookie);
+                ++hydrated;
+            } else {
+                ++skippedExisting;
+            }
             continue;
         }
         m_cookies.append(WTF::move(cookie));

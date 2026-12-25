@@ -699,7 +699,7 @@ const String& convertEnumerationToString(FetchMetadataSite enumerationValue)
     return emptyString();
 }
 
-static void updateRequestFetchMetadataHeaders(ResourceRequest& request, const ResourceLoaderOptions& options, FetchMetadataSite site)
+static void updateRequestFetchMetadataHeaders(ResourceRequest& request, const ResourceLoaderOptions& options, FetchMetadataSite site, bool isDirectlyUserInitiated = false)
 {
     // Implementing step 13 of https://fetch.spec.whatwg.org/#http-network-or-cache-fetch as of 22 Feb 2022
     // https://w3c.github.io/webappsec-fetch-metadata/#fetch-integration
@@ -719,8 +719,10 @@ static void updateRequestFetchMetadataHeaders(ResourceRequest& request, const Re
     request.setHTTPHeaderField(HTTPHeaderName::SecFetchDest, WTF::move(destinationString));
     request.setHTTPHeaderField(HTTPHeaderName::SecFetchMode, convertEnumerationToString(options.mode));
     request.setHTTPHeaderField(HTTPHeaderName::SecFetchSite, convertEnumerationToString(site));
-    if (isDocumentNavigation)
+    if (isDocumentNavigation && isDirectlyUserInitiated)
         request.setHTTPHeaderField("Sec-Fetch-User"_s, "?1"_s);
+    else
+        request.removeHTTPHeaderField("Sec-Fetch-User"_s);
 }
 
 static FetchMetadataSite computeFetchMetadataSiteInternal(const ResourceRequest& request, CachedResource::Type type, FetchOptions::Mode mode, const SecurityOrigin* originalOrigin, const LocalFrame* frame, FetchMetadataSite originalSite, bool isDirectlyUserInitiatedRequest)
@@ -832,8 +834,9 @@ bool CachedResourceLoader::updateRequestAfterRedirection(CachedResource::Type ty
                 request.removeHTTPHeaderField(HTTPHeaderName::SecFetchDest);
                 request.removeHTTPHeaderField(HTTPHeaderName::SecFetchMode);
                 request.removeHTTPHeaderField(HTTPHeaderName::SecFetchSite);
+                request.removeHTTPHeaderField("Sec-Fetch-User"_s);
             } else
-                updateRequestFetchMetadataHeaders(request, options, site);
+                updateRequestFetchMetadataHeaders(request, options, site, false);
         }
     }
 
@@ -1025,8 +1028,9 @@ void CachedResourceLoader::updateHTTPRequestHeaders(FrameLoader& frameLoader, Ca
     // all of them or none.
     Ref frame = frameLoader.frame();
     if (shouldUpdateFetchMetadata(frame, request.resourceRequest(), type, request.options().mode)) {
-        auto site = computeFetchMetadataSite(request.resourceRequest(), type, request.options().mode, frame, frame->isMainFrame() && m_documentLoader && m_documentLoader->isRequestFromClientOrUserInput(), m_documentLoader.get());
-        updateRequestFetchMetadataHeaders(request.resourceRequest(), request.options(), site);
+        const bool isDirectlyUserInitiated = frame->isMainFrame() && m_documentLoader && m_documentLoader->isRequestFromClientOrUserInput();
+        auto site = computeFetchMetadataSite(request.resourceRequest(), type, request.options().mode, frame, isDirectlyUserInitiated, m_documentLoader.get());
+        updateRequestFetchMetadataHeaders(request.resourceRequest(), request.options(), site, isDirectlyUserInitiated);
     }
     request.updateUserAgentHeader(frameLoader);
 

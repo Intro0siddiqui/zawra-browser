@@ -44,6 +44,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <wtf/HashMap.h>
@@ -145,15 +146,17 @@ struct ZrtRunLoopState {
         void* userdata { nullptr };
     };
 
-    ZrLoop* loop { nullptr };
+    std::shared_ptr<ZrLoop> loop;
     uint64_t nextToken { 1 };
-    uint64_t nextWatchToken { kZrtFirstWatchToken };
     HashMap<int, uint64_t> fdTokens;
     HashMap<int, uint32_t> fdMasks;
     HashMap<uint64_t, FdWatch> fdWatches;
 
     ZrtRunLoopState()
-        : loop(zr_loop_create())
+        : loop(zr_loop_create(), [](ZrLoop* raw) {
+            if (raw)
+                zr_loop_destroy(raw);
+        })
     {
         if (!loop)
             zrtLog(ZRT_LOG_ERROR, "zr_loop_create() returned nullptr; falling back to GLib poll");
@@ -162,10 +165,7 @@ struct ZrtRunLoopState {
     ~ZrtRunLoopState()
     {
         fdWatches.clear();
-        if (loop) {
-            zr_loop_destroy(loop);
-            loop = nullptr;
-        }
+        loop.reset();
     }
 
     uint64_t allocateToken()
@@ -178,11 +178,13 @@ struct ZrtRunLoopState {
         return token;
     }
 
-    uint64_t allocateWatchToken()
+    static uint64_t allocateWatchToken()
     {
-        uint64_t token = nextWatchToken++;
+        static std::atomic<uint64_t> nextWatchToken { kZrtFirstWatchToken };
+        uint64_t token = nextWatchToken.fetch_add(1, std::memory_order_relaxed);
         if (token < kZrtFirstWatchToken || token == std::numeric_limits<uint64_t>::max()) {
-            nextWatchToken = kZrtFirstWatchToken + 1;
+            uint64_t expected = token + 1;
+            nextWatchToken.compare_exchange_strong(expected, kZrtFirstWatchToken + 1, std::memory_order_relaxed);
             token = kZrtFirstWatchToken;
         }
         return token;
@@ -217,7 +219,7 @@ struct ZrtRunLoopState {
 
         auto existingToken = fdTokens.find(fd);
         if (existingToken != fdTokens.end()) {
-            if (!zr_loop_mod_fd(loop, fd, watchId, desiredMask)) {
+            if (!zr_loop_mod_fd(loop.get(), fd, watchId, desiredMask)) {
                 char buf[192];
                 std::snprintf(buf, sizeof(buf), "zr_loop_mod_fd(fd=%d, token=%llu, mask=0x%x) failed in addFdWatch",
                     fd, static_cast<unsigned long long>(watchId), desiredMask);
@@ -225,7 +227,7 @@ struct ZrtRunLoopState {
                 return 0;
             }
         } else {
-            if (!zr_loop_add_fd(loop, fd, watchId, desiredMask)) {
+            if (!zr_loop_add_fd(loop.get(), fd, watchId, desiredMask)) {
                 char buf[192];
                 std::snprintf(buf, sizeof(buf), "zr_loop_add_fd(fd=%d, token=%llu, mask=0x%x) failed in addFdWatch",
                     fd, static_cast<unsigned long long>(watchId), desiredMask);
@@ -255,7 +257,7 @@ struct ZrtRunLoopState {
         uint64_t remainingToken = 0;
         uint32_t remainingMask = combinedWatchMaskForFd(fd, &remainingToken);
         if (remainingToken) {
-            if (!zr_loop_mod_fd(loop, fd, remainingToken, remainingMask)) {
+            if (!zr_loop_mod_fd(loop.get(), fd, remainingToken, remainingMask)) {
                 char buf[192];
                 std::snprintf(buf, sizeof(buf), "zr_loop_mod_fd(fd=%d, token=%llu, mask=0x%x) failed in removeFdWatch",
                     fd, static_cast<unsigned long long>(remainingToken), remainingMask);
@@ -264,7 +266,7 @@ struct ZrtRunLoopState {
             fdTokens.set(fd, remainingToken);
             fdMasks.set(fd, remainingMask);
         } else {
-            if (!zr_loop_remove_fd(loop, fd)) {
+            if (!zr_loop_remove_fd(loop.get(), fd)) {
                 char buf[160];
                 std::snprintf(buf, sizeof(buf), "zr_loop_remove_fd(fd=%d) returned false in removeFdWatch", fd);
                 zrtLog(ZRT_LOG_WARN, buf);
@@ -302,7 +304,7 @@ struct ZrtRunLoopState {
                 staleFDs.append(entry.key);
         }
         for (int staleFd : staleFDs) {
-            if (!zr_loop_remove_fd(loop, staleFd)) {
+            if (!zr_loop_remove_fd(loop.get(), staleFd)) {
                 char buf[160];
                 std::snprintf(buf, sizeof(buf), "zr_loop_remove_fd(fd=%d) returned false", staleFd);
                 zrtLog(ZRT_LOG_WARN, buf);
@@ -321,7 +323,7 @@ struct ZrtRunLoopState {
                 uint64_t desiredToken = watchToken ? watchToken : existingToken->value;
                 auto existingMask = fdMasks.find(fd);
                 if (existingMask == fdMasks.end() || existingMask->value != mask || existingToken->value != desiredToken) {
-                    if (!zr_loop_mod_fd(loop, fd, desiredToken, mask)) {
+                    if (!zr_loop_mod_fd(loop.get(), fd, desiredToken, mask)) {
                         char buf[192];
                         std::snprintf(buf, sizeof(buf), "zr_loop_mod_fd(fd=%d, token=%llu, mask=0x%x) returned false",
                             fd, static_cast<unsigned long long>(desiredToken), mask);
@@ -333,7 +335,7 @@ struct ZrtRunLoopState {
                 }
             } else {
                 uint64_t token = watchToken ? watchToken : allocateToken();
-                if (!zr_loop_add_fd(loop, fd, token, mask)) {
+                if (!zr_loop_add_fd(loop.get(), fd, token, mask)) {
                     char buf[192];
                     std::snprintf(buf, sizeof(buf), "zr_loop_add_fd(fd=%d, token=%llu, mask=0x%x) returned false",
                         fd, static_cast<unsigned long long>(token), mask);
@@ -376,7 +378,7 @@ void destroyZrtStateForLoop(const RunLoop* runLoop)
     zrtLoopStates().remove(runLoop);
 }
 
-ZrLoop* zrtLoopHandleFor(const RunLoop* runLoop)
+std::shared_ptr<ZrLoop> zrtLoopHandleFor(const RunLoop* runLoop)
 {
     Locker locker { zrtStateLock() };
     auto* state = zrtLoopStates().get(runLoop);
@@ -563,7 +565,7 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
     ) {
 #if defined(ZAWRA_USE_ZRUNTIME_LOOP)
         bool polledWithZrt = false;
-        ZrLoop* pollLoop = nullptr;
+        std::shared_ptr<ZrLoop> pollLoop;
         size_t eventCapacity = 16;
         {
             Locker locker { zrtStateLock() };
@@ -581,7 +583,7 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
         if (pollLoop) {
             Vector<ZrReadyEvent> readyEvents;
             readyEvents.resize(eventCapacity);
-            int32_t readyCount = zr_loop_poll(pollLoop, readyEvents.mutableSpan().data(), readyEvents.size(), timeoutInMilliseconds);
+            int32_t readyCount = zr_loop_poll(pollLoop.get(), readyEvents.mutableSpan().data(), readyEvents.size(), timeoutInMilliseconds);
             if (readyCount < 0) {
                 char buf[192];
                 std::snprintf(buf, sizeof(buf), "zr_loop_poll(numFDs=%d, timeoutMs=%d) failed with rc=%d; falling back to GLib poll",
@@ -600,14 +602,17 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
                     if (auto* zrtState = zrtLoopStates().get(this)) {
                         for (int32_t r = 0; r < readyCount; ++r) {
                             const auto& ev = readyEvents[r];
-                            auto it = zrtState->fdWatches.find(ev.token);
-                            if (it != zrtState->fdWatches.end() && it->value.callback) {
+                            for (const auto& entry : zrtState->fdWatches) {
+                                if (entry.value.fd != ev.fd || !entry.value.callback)
+                                    continue;
+                                if (((entry.value.events | ZR_EVENT_ERROR | ZR_EVENT_HANGUP) & ev.events) == 0)
+                                    continue;
                                 pendingWatchCallbacks.append(ZrtRunLoopState::PendingFdWatchCallback {
-                                    it->key,
-                                    it->value.fd,
+                                    entry.key,
+                                    entry.value.fd,
                                     ev.events,
-                                    it->value.callback,
-                                    it->value.userdata,
+                                    entry.value.callback,
+                                    entry.value.userdata,
                                 });
                             }
                         }
@@ -633,7 +638,13 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
 
 #if defined(ZAWRA_USE_ZRUNTIME_LOOP)
     for (const auto& pending : pendingWatchCallbacks) {
-        if (pending.callback)
+        bool stillRegistered = false;
+        {
+            Locker locker { zrtStateLock() };
+            if (auto* zrtState = zrtLoopStates().get(this))
+                stillRegistered = zrtState->fdWatches.contains(pending.watchId);
+        }
+        if (stillRegistered && pending.callback)
             pending.callback(pending.fd, pending.revents, pending.userdata);
     }
 #endif
@@ -678,8 +689,8 @@ void RunLoop::wakeUp()
 {
     g_source_set_ready_time(m_source.get(), 0);
 #if defined(ZAWRA_USE_ZRUNTIME_LOOP)
-    if (ZrLoop* loop = zrtLoopHandleFor(this)) {
-        if (!zr_loop_wake(loop)) {
+    if (std::shared_ptr<ZrLoop> loop = zrtLoopHandleFor(this)) {
+        if (!zr_loop_wake(loop.get())) {
             static std::atomic<bool> loggedOnce { false };
             if (!loggedOnce.exchange(true))
                 zrtLog(ZRT_LOG_ERROR, "zr_loop_wake() returned false during RunLoop::wakeUp() (suppressing repeats)");
@@ -839,13 +850,17 @@ extern "C" __attribute__((visibility("default"))) uint64_t zawra_wtf_run_loop_wa
 #endif
 }
 
-extern "C" __attribute__((visibility("default"))) bool zawra_wtf_run_loop_unwatch_fd(void*, uint64_t watchId)
+extern "C" __attribute__((visibility("default"))) bool zawra_wtf_run_loop_unwatch_fd(void* runLoopPtr, uint64_t watchId)
 {
     if (!watchId)
         return false;
 
 #if defined(ZAWRA_USE_ZRUNTIME_LOOP)
     Locker locker { zrtStateLock() };
+    if (runLoopPtr) {
+        auto* zrtState = zrtLoopStates().get(static_cast<RunLoop*>(runLoopPtr));
+        return zrtState ? zrtState->removeFdWatch(watchId) : false;
+    }
     for (auto& entry : zrtLoopStates()) {
         if (entry.value && entry.value->removeFdWatch(watchId))
             return true;
@@ -979,8 +994,8 @@ RunLoop::TimerBase::~TimerBase()
 #if defined(ZAWRA_USE_ZRUNTIME_LOOP)
     auto& runLoopSource = *reinterpret_cast<RunLoopSource*>(m_source.get());
     if (runLoopSource.zrtTimerId) {
-        if (ZrLoop* loop = zrtLoopHandleFor(m_runLoop.ptr())) {
-            if (!zr_loop_cancel_timer(loop, runLoopSource.zrtTimerId)) {
+        if (std::shared_ptr<ZrLoop> loop = zrtLoopHandleFor(m_runLoop.ptr())) {
+            if (!zr_loop_cancel_timer(loop.get(), runLoopSource.zrtTimerId)) {
                 char buf[192];
                 std::snprintf(buf, sizeof(buf), "zr_loop_cancel_timer(id=%llu) returned false in ~TimerBase('%s')",
                     static_cast<unsigned long long>(runLoopSource.zrtTimerId), m_description.characters());
@@ -1003,10 +1018,10 @@ void RunLoop::TimerBase::updateReadyTime()
 #if defined(ZAWRA_USE_ZRUNTIME_LOOP)
     auto& runLoopSource = *reinterpret_cast<RunLoopSource*>(m_source.get());
     const bool onLoopThread = m_runLoop->isCurrent();
-    ZrLoop* zrtLoop = zrtLoopHandleFor(m_runLoop.ptr());
+    std::shared_ptr<ZrLoop> zrtLoop = zrtLoopHandleFor(m_runLoop.ptr());
 
     if (onLoopThread && zrtLoop && runLoopSource.zrtTimerId) {
-        if (!zr_loop_cancel_timer(zrtLoop, runLoopSource.zrtTimerId)) {
+        if (!zr_loop_cancel_timer(zrtLoop.get(), runLoopSource.zrtTimerId)) {
             char buf[192];
             std::snprintf(buf, sizeof(buf), "zr_loop_cancel_timer(id=%llu) returned false in updateReadyTime('%s')",
                 static_cast<unsigned long long>(runLoopSource.zrtTimerId), m_description.characters());
@@ -1017,7 +1032,7 @@ void RunLoop::TimerBase::updateReadyTime()
 
     if (!m_interval) {
         g_source_set_ready_time(m_source.get(), 0);
-        if (zrtLoop && !zr_loop_wake(zrtLoop))
+        if (zrtLoop && !zr_loop_wake(zrtLoop.get()))
             zrtLog(ZRT_LOG_ERROR, "zr_loop_wake() returned false for immediate timer in updateReadyTime()");
         return;
     }
@@ -1031,7 +1046,7 @@ void RunLoop::TimerBase::updateReadyTime()
     if (zrtLoop) {
         if (onLoopThread) {
             uint64_t delayNs = intervalUs > 0 ? static_cast<uint64_t>(intervalUs) * 1000ULL : 0ULL;
-            uint64_t timerId = zr_loop_add_timer(zrtLoop, delayNs, 0, onZrtTimerFired, m_source.get());
+            uint64_t timerId = zr_loop_add_timer(zrtLoop.get(), delayNs, 0, onZrtTimerFired, m_source.get());
             if (!timerId) {
                 char buf[192];
                 std::snprintf(buf, sizeof(buf), "zr_loop_add_timer(delayNs=%llu) returned 0 for timer '%s'",
@@ -1040,7 +1055,7 @@ void RunLoop::TimerBase::updateReadyTime()
             } else {
                 runLoopSource.zrtTimerId = timerId;
             }
-        } else if (!zr_loop_wake(zrtLoop)) {
+        } else if (!zr_loop_wake(zrtLoop.get())) {
             zrtLog(ZRT_LOG_ERROR, "zr_loop_wake() returned false for cross-thread timer in updateReadyTime()");
         }
     }
@@ -1084,8 +1099,8 @@ void RunLoop::TimerBase::stop()
 #if defined(ZAWRA_USE_ZRUNTIME_LOOP)
     auto& runLoopSource = *reinterpret_cast<RunLoopSource*>(m_source.get());
     if (runLoopSource.zrtTimerId) {
-        if (ZrLoop* loop = zrtLoopHandleFor(m_runLoop.ptr())) {
-            if (!zr_loop_cancel_timer(loop, runLoopSource.zrtTimerId)) {
+        if (std::shared_ptr<ZrLoop> loop = zrtLoopHandleFor(m_runLoop.ptr())) {
+            if (!zr_loop_cancel_timer(loop.get(), runLoopSource.zrtTimerId)) {
                 char buf[192];
                 std::snprintf(buf, sizeof(buf), "zr_loop_cancel_timer(id=%llu) returned false in stop('%s')",
                     static_cast<unsigned long long>(runLoopSource.zrtTimerId), m_description.characters());

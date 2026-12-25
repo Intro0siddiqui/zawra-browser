@@ -1,7 +1,10 @@
 #include "config.h"
 #include "ZawraGraphicsBridge.h"
 #include "z_runtime.h"
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
+#include <fcntl.h>
 #include <wtf/Assertions.h>
 
 #define ZLOG(msg, ...) do { \
@@ -153,8 +156,13 @@ int ZawraGraphicsBridge::exportCompositorFD()
 {
     ZLOG("exportCompositorFD called: m_surfaceHandle=%p, m_hostFD=%d", m_surfaceHandle, m_hostFD);
     if (m_hostFD >= 0) {
-        ZLOG("exportCompositorFD: returning shared hostFD=%d", m_hostFD);
-        return m_hostFD;
+        int dupedFD = fcntl(m_hostFD, F_DUPFD_CLOEXEC, 0);
+        if (dupedFD < 0) {
+            ZLOG("ERROR: exportCompositorFD failed to dup m_hostFD=%d: errno=%d (%s)", m_hostFD, errno, std::strerror(errno));
+            return -1;
+        }
+        ZLOG("exportCompositorFD: returning duplicated hostFD=%d (from m_hostFD=%d)", dupedFD, m_hostFD);
+        return dupedFD;
     }
     if (!m_surfaceHandle) {
         ZLOG("FATAL ERROR: exportCompositorFD called but m_surfaceHandle is null!");

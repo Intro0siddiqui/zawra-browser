@@ -340,8 +340,13 @@ void AcceleratedBackingStore::didDestroyBuffer(RendererBufferIdentifier id)
     }
 #endif
 
-    if (m_pendingZawraBufferID && *m_pendingZawraBufferID == id)
+    if (m_pendingZawraBufferID && *m_pendingZawraBufferID == id) {
+        std::fprintf(stderr,
+            "[ZAWRA-BACKING-STORE] didDestroyBuffer: destroying pending buffer; sending frameDone to avoid compositor stall\n");
+        frameDone();
         m_pendingZawraBufferID.reset();
+        m_pendingDamageRects = { };
+    }
     if (m_committedZawraBufferID && *m_committedZawraBufferID == id)
         m_committedZawraBufferID.reset();
     m_zawraBuffers.remove(id);
@@ -377,6 +382,12 @@ void AcceleratedBackingStore::frame(RendererBufferIdentifier bufferID, Rects&& d
         return;
     }
 
+    if (m_pendingZawraBufferID) {
+        std::fprintf(stderr,
+            "[ZAWRA-BACKING-STORE] frame: displacing already-pending buffer; releasing and sending frameDone to avoid stall/leak\n");
+        releaseZawraBuffer(*m_pendingZawraBufferID);
+        frameDone();
+    }
     m_pendingZawraBufferID = bufferID;
     m_pendingDamageRects = WTF::move(damageRects);
     if (renderingFenceFD)

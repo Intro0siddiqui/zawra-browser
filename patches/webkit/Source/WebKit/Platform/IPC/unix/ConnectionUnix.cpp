@@ -48,9 +48,13 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <vector>
+#include <limits>
 #include <wtf/Assertions.h>
 #include <wtf/Borrow.h>
+#include <wtf/HashMap.h>
+#include <wtf/Lock.h>
 #include <wtf/MallocSpan.h>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/SafeStrerror.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -130,14 +134,81 @@ namespace {
 constexpr uint32_t kZrEventReadable = 1u;
 constexpr uint32_t kZrEventError = 4u;
 constexpr uint32_t kZrEventHangup = 8u;
+
+Lock& hajrWatchLock()
+{
+    static Lock lock;
+    return lock;
+}
+
+HashMap<uintptr_t, ThreadSafeWeakPtr<Connection>>& hajrWatchesByToken()
+{
+    static NeverDestroyed<HashMap<uintptr_t, ThreadSafeWeakPtr<Connection>>> map;
+    return map;
+}
+
+HashMap<uint64_t, uintptr_t>& hajrWatchTokensById()
+{
+    static NeverDestroyed<HashMap<uint64_t, uintptr_t>> map;
+    return map;
+}
+
+uintptr_t allocateHajrWatchTokenLocked()
+{
+    static uintptr_t nextToken = 1;
+    uintptr_t token = nextToken++;
+    if (!token || nextToken == std::numeric_limits<uintptr_t>::max()) {
+        if (!token)
+            token = 1;
+        nextToken = 1;
+    }
+    while (hajrWatchesByToken().contains(token)) {
+        token = nextToken++;
+        if (!token)
+            token = 1;
+    }
+    return token;
+}
+
+void removeHajrWatchTokenByWatchId(uint64_t watchId)
+{
+    if (!watchId)
+        return;
+    Locker locker { hajrWatchLock() };
+    uintptr_t token = hajrWatchTokensById().take(watchId);
+    if (token)
+        hajrWatchesByToken().remove(token);
+}
+
+void unwatchHajrFd(void* runLoopPtr, uint64_t& watchId)
+{
+    if (!watchId)
+        return;
+    uint64_t id = watchId;
+    watchId = 0;
+    removeHajrWatchTokenByWatchId(id);
+    if (!zawra_wtf_run_loop_unwatch_fd(runLoopPtr, id))
+        fprintf(stderr, "[ZAWRA] unwatchHajrFd: zawra_wtf_run_loop_unwatch_fd(id=%llu) returned false\n", static_cast<unsigned long long>(id));
+}
 } // namespace
 
 void Connection::hajrWatchCallback(int32_t fd, uint32_t revents, void* userdata)
 {
-    auto* connection = static_cast<Connection*>(userdata);
-    if (!connection)
+    const uintptr_t token = reinterpret_cast<uintptr_t>(userdata);
+    if (!token)
         return;
-    RefPtr<Connection> protectedThis(connection);
+    RefPtr<Connection> protectedThis;
+    {
+        Locker locker { hajrWatchLock() };
+        auto it = hajrWatchesByToken().find(token);
+        if (it == hajrWatchesByToken().end())
+            return;
+        protectedThis = it->value.get();
+        if (!protectedThis) {
+            hajrWatchesByToken().remove(it);
+            return;
+        }
+    }
     if (revents & kZrEventReadable) {
 #if OS(LINUX)
         uint64_t val = 0;
@@ -145,8 +216,7 @@ void Connection::hajrWatchCallback(int32_t fd, uint32_t revents, void* userdata)
         if (rc == -1 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             fprintf(stderr, "[ZAWRA] hajrWatchCallback: read(eventfd=%d) failed: errno=%d (%s)\n", fd, errno, safeStrerror(errno).data());
             if (errno == EBADF && protectedThis->m_hajrWatchId) {
-                zawra_wtf_run_loop_unwatch_fd(&protectedThis->m_connectionQueue->runLoop(), protectedThis->m_hajrWatchId);
-                protectedThis->m_hajrWatchId = 0;
+                unwatchHajrFd(&protectedThis->m_connectionQueue->runLoop(), protectedThis->m_hajrWatchId);
                 return;
             }
         }
@@ -159,10 +229,8 @@ void Connection::hajrWatchCallback(int32_t fd, uint32_t revents, void* userdata)
 #endif
         protectedThis->readyReadHandler();
     }
-    if ((revents & (kZrEventHangup | kZrEventError)) && protectedThis->m_hajrWatchId) {
-        zawra_wtf_run_loop_unwatch_fd(&protectedThis->m_connectionQueue->runLoop(), protectedThis->m_hajrWatchId);
-        protectedThis->m_hajrWatchId = 0;
-    }
+    if ((revents & (kZrEventHangup | kZrEventError)) && protectedThis->m_hajrWatchId)
+        unwatchHajrFd(&protectedThis->m_connectionQueue->runLoop(), protectedThis->m_hajrWatchId);
 }
 #endif
 
@@ -307,16 +375,17 @@ void Connection::platformInvalidate()
     if (m_socketDescriptor.value() != -1)
         closeWithRetry(m_socketDescriptor.release());
 
+#if USE(GLIB)
+    if (m_hajrWatchId)
+        unwatchHajrFd(&m_connectionQueue->runLoop(), m_hajrWatchId);
+    m_readSocketMonitor.stop();
+    m_writeSocketMonitor.stop();
+#endif
+
     if (!m_isConnected)
         return;
 
 #if USE(GLIB)
-    if (m_hajrWatchId) {
-        zawra_wtf_run_loop_unwatch_fd(&m_connectionQueue->runLoop(), m_hajrWatchId);
-        m_hajrWatchId = 0;
-    }
-    m_readSocketMonitor.stop();
-    m_writeSocketMonitor.stop();
     m_socket = nullptr;
 #endif
 
@@ -850,14 +919,26 @@ void Connection::platformOpen()
                     fprintf(stderr, "[ZAWRA] Connection::platformOpen: fcntl(hajrFd=%d, F_GETFL) failed: errno=%d (%s)\n", hajrFd, errno, safeStrerror(errno).data());
                 else if (fcntl(hajrFd, F_SETFL, flags | O_NONBLOCK) == -1)
                     fprintf(stderr, "[ZAWRA] Connection::platformOpen: fcntl(hajrFd=%d, F_SETFL, O_NONBLOCK) failed: errno=%d (%s)\n", hajrFd, errno, safeStrerror(errno).data());
+                uintptr_t hajrToken = 0;
+                {
+                    Locker locker { hajrWatchLock() };
+                    hajrToken = allocateHajrWatchTokenLocked();
+                    hajrWatchesByToken().set(hajrToken, ThreadSafeWeakPtr<Connection> { *this });
+                }
                 m_hajrWatchId = zawra_wtf_run_loop_watch_fd(
                     &m_connectionQueue->runLoop(),
                     hajrFd,
                     kZrEventReadable | kZrEventHangup | kZrEventError,
                     Connection::hajrWatchCallback,
-                    this);
-                if (!m_hajrWatchId)
+                    reinterpret_cast<void*>(hajrToken));
+                if (!m_hajrWatchId) {
+                    Locker locker { hajrWatchLock() };
+                    hajrWatchesByToken().remove(hajrToken);
                     fprintf(stderr, "[ZAWRA-ERROR] Connection::platformOpen: zawra_wtf_run_loop_watch_fd failed for hajrFd=%d\n", hajrFd);
+                } else {
+                    Locker locker { hajrWatchLock() };
+                    hajrWatchTokensById().set(m_hajrWatchId, hajrToken);
+                }
             }
         }
 #endif

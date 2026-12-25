@@ -110,7 +110,7 @@ struct WatchEntry {
     uint64_t watchId { 0 };
     GRefPtr<GCancellable> cancellable;
     bool shouldCancelOnStop { false };
-    Function<gboolean(GIOCondition)> callback;
+    std::shared_ptr<Function<gboolean(GIOCondition)>> callback;
     bool active { false };
     bool isExecutingCallback { false };
 };
@@ -157,8 +157,9 @@ void fdWatchCallback(int32_t, uint32_t revents, void* userdata)
         return;
 
     std::shared_ptr<WatchEntry> entry;
+    std::shared_ptr<Function<gboolean(GIOCondition)>> callbackToInvoke;
     GRefPtr<GCancellable> cancelledToFinish;
-    Function<gboolean(GIOCondition)> callbackToDestroy;
+    std::shared_ptr<Function<gboolean(GIOCondition)>> callbackToDestroy;
     RunLoop* unwatchLoop = nullptr;
     uint64_t unwatchId = 0;
     bool shouldCancelOnStop = false;
@@ -186,6 +187,7 @@ void fdWatchCallback(int32_t, uint32_t revents, void* userdata)
                 activeWatches().remove(activeIt);
         } else {
             entry->isExecutingCallback = true;
+            callbackToInvoke = entry->callback;
         }
     }
 
@@ -198,7 +200,8 @@ void fdWatchCallback(int32_t, uint32_t revents, void* userdata)
     }
 
     const GIOCondition condition = zrMaskToIoCondition(revents);
-    gboolean result = entry->callback(condition);
+    gboolean result = (*callbackToInvoke)(condition);
+    callbackToInvoke.reset();
 
     {
         Locker locker { watchMapLock() };
@@ -232,7 +235,14 @@ void fdWatchCallback(int32_t, uint32_t revents, void* userdata)
 
 GSocketMonitor::~GSocketMonitor()
 {
-    RELEASE_ASSERT(!m_isExecutingCallback);
+    bool isExecuting = m_isExecutingCallback;
+    if (!isExecuting) {
+        Locker locker { watchMapLock() };
+        auto it = activeWatches().find(this);
+        if (it != activeWatches().end() && it->value)
+            isExecuting = it->value->isExecutingCallback;
+    }
+    RELEASE_ASSERT(!isExecuting);
     stop();
 }
 
@@ -317,7 +327,7 @@ void GSocketMonitor::start(GSocket* socket, GIOCondition condition, RunLoop& run
     entry->runLoop = &runLoop;
     entry->cancellable = watchCancellable;
     entry->shouldCancelOnStop = shouldCancelOnStop;
-    entry->callback = std::move(callback);
+    entry->callback = std::make_shared<Function<gboolean(GIOCondition)>>(std::move(callback));
     entry->active = true;
 
     uintptr_t token = 0;
@@ -341,7 +351,7 @@ void GSocketMonitor::start(GSocket* socket, GIOCondition condition, RunLoop& run
 #else
         WTFLogAlways("WTF::GSocketMonitor: %s", buf);
 #endif
-        Function<gboolean(GIOCondition)> callbackToDestroy;
+        std::shared_ptr<Function<gboolean(GIOCondition)>> callbackToDestroy;
         GRefPtr<GCancellable> cancellableToFinish;
         {
             Locker locker { watchMapLock() };
@@ -378,7 +388,7 @@ void GSocketMonitor::stop()
     uint64_t unwatchId = 0;
     bool shouldCancelOnStop = false;
     GRefPtr<GCancellable> cancellableToFinish;
-    Function<gboolean(GIOCondition)> callbackToDestroy;
+    std::shared_ptr<Function<gboolean(GIOCondition)>> callbackToDestroy;
 
     {
         Locker locker { watchMapLock() };

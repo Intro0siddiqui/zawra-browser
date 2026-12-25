@@ -413,6 +413,7 @@ public:
             std::fprintf(stderr,
                 "[ZAWRA-PAGE-CLIENT] hostFileDescriptor: ZawraGraphicsBridge::initialize failed (size=%dx%d handle=%p)\n",
                 size.width(), size.height(), static_cast<void*>(m_handle));
+            return { };
         }
         int fd = WebCore::ZawraGraphicsBridge::singleton().exportCompositorFD();
         if (fd < 0) {

@@ -34,6 +34,7 @@ extern "C" {
     void Z_Hash_String(const char* input, uint64_t* out_hi, uint64_t* out_lo);
     int32_t Z_Cookie_Put(uint64_t hi, uint64_t lo, const char* name, const char* value, const char* path, const char* domain, uint64_t expiry, uint8_t flags);
     int32_t Z_Cookie_GetForDomain(uint64_t hi, uint64_t lo, const char* path, char* out_buf, size_t out_buf_len);
+    int32_t Z_Cookie_GetForDomainEx(uint64_t hi, uint64_t lo, const char* path, uint8_t is_secure, uint8_t same_site_context, char* out_buf, size_t out_buf_len);
     int32_t Z_Cookie_GetAll(uint8_t** out_ptr, size_t* out_len);
     int32_t Z_History_Put(uint64_t hi, uint64_t lo, const char* url, const char* title, uint64_t timestamp);
     int32_t Z_History_Increment(uint64_t hi, uint64_t lo, int64_t delta);
@@ -224,12 +225,16 @@ String ZSB::getCookies(const URL& url)
 {
     uint64_t hi, lo;
     hashString(normalizeDomainForHash(url.host().toString()), hi, lo);
-    // Z_Cookie_GetForDomain has no *_Dynamic variant; allocate on the heap
+    // Z_Cookie_GetForDomainEx has no *_Dynamic variant; allocate on the heap
     // rather than placing 128 KiB on the stack.
+    constexpr uint8_t kCookieSameSiteCtxSameSite = 2;
+    constexpr int32_t kNsErrorNotFound = -2147023878;
+    const uint8_t isSecure = url.protocolIs("https"_s) ? 1 : 0;
     std::vector<char> buf(kFixedStorageBufSize);
-    int32_t rc = Z_Cookie_GetForDomain(hi, lo, url.path().utf8().data(), buf.data(), buf.size());
+    int32_t rc = Z_Cookie_GetForDomainEx(hi, lo, url.path().utf8().data(), isSecure, kCookieSameSiteCtxSameSite, buf.data(), buf.size());
     if (rc != 0) {
-        checkZsbResult("Z_Cookie_GetForDomain", rc);
+        if (rc != kNsErrorNotFound)
+            checkZsbResult("Z_Cookie_GetForDomainEx", rc);
         return String();
     }
     return String::fromUTF8(buf.data());

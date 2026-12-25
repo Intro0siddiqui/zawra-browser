@@ -200,6 +200,26 @@ pub(crate) fn cookie_matches_security_context(
     }
 }
 
+pub(crate) fn join_cookies_bounded(entries: &[&CookieEntry], max_len: usize) -> (String, usize) {
+    let mut combined = String::new();
+    let mut omitted = 0usize;
+    for entry in entries {
+        let sep = if combined.is_empty() { 0 } else { 2 }; // "; "
+        let pair_len = entry.name.len() + 1 + entry.value.len(); // "name=value"
+        if combined.len().saturating_add(sep).saturating_add(pair_len) > max_len {
+            omitted += 1;
+            continue;
+        }
+        if sep != 0 {
+            combined.push_str("; ");
+        }
+        combined.push_str(&entry.name);
+        combined.push('=');
+        combined.push_str(&entry.value);
+    }
+    (combined, omitted)
+}
+
 unsafe fn get_for_domain_impl(
     domain_hash_hi: u64,
     domain_hash_lo: u64,
@@ -252,27 +272,26 @@ unsafe fn get_for_domain_impl(
             if filtered.is_empty() {
                 return NS_ERROR_NOT_FOUND;
             }
-            let combined: String = filtered
-                .iter()
-                .map(|e| format!("{}={}", e.name, e.value))
-                .collect::<Vec<_>>()
-                .join("; ");
-            let bytes = combined.as_bytes();
             let max_len = out_buf_len - 1;
-            let copy_len = if bytes.len() > max_len {
+            let (combined, omitted) = join_cookies_bounded(&filtered, max_len);
+            if omitted > 0 {
                 eprintln!(
-                    "[ZAWRA-RUST] {} output buffer truncated (domain_hash={:#x}, path='{}', required={} bytes, capacity={} bytes)",
+                    "[ZAWRA-STORAGE] {} omitted {} of {} cookie(s) to preserve whole-cookie boundaries (domain_hash={:#x}, path='{}', written={} bytes, capacity={} bytes)",
                     fn_name,
+                    omitted,
+                    filtered.len(),
                     domain_hash,
                     path_str,
-                    bytes.len() + 1,
+                    combined.len(),
                     out_buf_len
                 );
-                max_len
-            } else {
-                bytes.len()
-            };
-            // SAFETY: `out_buf` is non-null, `copy_len < out_buf_len`, and caller
+            }
+            if combined.is_empty() {
+                return NS_ERROR_FAILURE;
+            }
+            let bytes = combined.as_bytes();
+            let copy_len = bytes.len();
+            // SAFETY: `out_buf` is non-null, `copy_len <= max_len == out_buf_len - 1`, and caller
             // guarantees `out_buf_len` writable bytes non-overlapping with `combined`.
             if unsafe {
                 ffi::write_out_bytes(
@@ -593,6 +612,55 @@ mod tests {
         assert!(!cookie_matches_security_context(secure_lax, true, COOKIE_SAME_SITE_CTX_CROSS_SITE));
         assert!(cookie_matches_security_context(secure_lax, true, COOKIE_SAME_SITE_CTX_LAX_TOP_LEVEL));
         assert!(cookie_matches_security_context(secure_lax, true, COOKIE_SAME_SITE_CTX_SAME_SITE));
+    }
+
+    #[test]
+    fn test_join_cookies_bounded_preserves_whole_pairs() {
+        let a = CookieEntry {
+            domain_hash: 1,
+            domain: "example.com".into(),
+            path: "/".into(),
+            name: "a".into(),
+            value: "111".into(),
+            expiry: 0,
+            flags: 0,
+        };
+        let b = CookieEntry {
+            domain_hash: 1,
+            domain: "example.com".into(),
+            path: "/".into(),
+            name: "b".into(),
+            value: "éé".into(), // 4 UTF-8 bytes
+            expiry: 0,
+            flags: 0,
+        };
+        let c = CookieEntry {
+            domain_hash: 1,
+            domain: "example.com".into(),
+            path: "/".into(),
+            name: "c".into(),
+            value: "2".into(),
+            expiry: 0,
+            flags: 0,
+        };
+        let refs = vec![&a, &b, &c];
+
+        // "a=111" is 5 bytes; "; b=éé" is 8 bytes (total 13); "; c=2" is 5 bytes (total 18).
+        // With max_len = 12, `b` must be omitted cleanly rather than sliced mid-UTF-8;
+        // `c` ("; c=2" = 5 bytes, total 10) still fits as a complete pair.
+        let (joined, omitted) = join_cookies_bounded(&refs, 12);
+        assert_eq!(joined, "a=111; c=2");
+        assert_eq!(omitted, 1);
+
+        // When only `c=2` (3 bytes) fits within max_len = 4, earlier oversized pairs are omitted.
+        let (only_c, omitted_two) = join_cookies_bounded(&refs, 4);
+        assert_eq!(only_c, "c=2");
+        assert_eq!(omitted_two, 2);
+
+        // If no complete pair fits within max_len, nothing is emitted.
+        let (empty, omitted_all) = join_cookies_bounded(&refs, 2);
+        assert_eq!(empty, "");
+        assert_eq!(omitted_all, 3);
     }
 }
 

@@ -40,15 +40,16 @@ if (ENABLE_API_TESTS)
     enable_testing()
 endif ()
 
+# --- Zawra z-runtime event loop integration for WTF ---
+# Declare before add_subdirectory(Source) so Source/cmake/OptionsWPE.cmake sees the default ON.
+option(ZAWRA_USE_ZRUNTIME_LOOP "Drive WTF GLib RunLoop/GSocketMonitor polling and timers through z-runtime C ABI" ON)
+set(ZAWRA_ZRUNTIME_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/../../dependencies/z-runtime/include" CACHE PATH "Path to z-runtime include directory")
+set(ZAWRA_ZRUNTIME_LIBRARY "${CMAKE_SOURCE_DIR}/../../dependencies/z-runtime/zig-out/lib/libz_runtime.a" CACHE FILEPATH "Path to libz_runtime.a")
+
 # -----------------------------------------------------------------------------
 # Add module directories
 # -----------------------------------------------------------------------------
 add_subdirectory(Source)
-
-# --- Zawra z-runtime event loop integration for WTF ---
-option(ZAWRA_USE_ZRUNTIME_LOOP "Drive WTF GLib RunLoop/GSocketMonitor polling and timers through z-runtime C ABI" ON)
-set(ZAWRA_ZRUNTIME_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/../../dependencies/z-runtime/include" CACHE PATH "Path to z-runtime include directory")
-set(ZAWRA_ZRUNTIME_LIBRARY "${CMAKE_SOURCE_DIR}/../../dependencies/z-runtime/zig-out/lib/libz_runtime.a" CACHE FILEPATH "Path to libz_runtime.a")
 
 if (ZAWRA_USE_ZRUNTIME_LOOP AND TARGET WTF)
     if (EXISTS "${ZAWRA_ZRUNTIME_INCLUDE_DIR}/z_runtime.h" AND EXISTS "${ZAWRA_ZRUNTIME_LIBRARY}")

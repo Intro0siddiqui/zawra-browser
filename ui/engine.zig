@@ -315,7 +315,11 @@ fn onSessionFullscreen(_: u32, entering: bool, _: ?*anyopaque) void {
     if (g_fullscreen_cb) |cb| cb(entering);
 }
 
-fn onSessionFrameReady(_: u32, frame: *const page.FrameReadyInfo, _: ?*anyopaque) void {
+fn onSessionFrameReady(tab_id: u32, frame: *const page.FrameReadyInfo, _: ?*anyopaque) void {
+    if (g_session) |*sess| {
+        const active_id = sess.activeTabId();
+        if (active_id != 0 and tab_id != active_id) return;
+    }
     if (g_frame_sink) |*sink| {
         sink.ingestFrame(frame) catch |err| {
             logEngineErr("FrameSink ingest failed: {}", .{err});

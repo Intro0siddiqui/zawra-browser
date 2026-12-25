@@ -158,9 +158,10 @@ pub unsafe extern "C" fn Zawra_Session_Save(urls_tsv: *const c_char) -> c_int {
                 return -1;
             }
         }
-        let tmp = path.with_extension("tsv.tmp");
+        let tmp = path.with_extension(format!("{}.tsv.tmp", std::process::id()));
         if let Err(e) = std::fs::write(&tmp, bytes) {
             eprintln!("[ZAWRA-SETTINGS] Zawra_Session_Save write '{}' failed: {}", tmp.display(), e);
+            let _ = std::fs::remove_file(&tmp);
             return -1;
         }
         if let Err(e) = std::fs::rename(&tmp, &path) {

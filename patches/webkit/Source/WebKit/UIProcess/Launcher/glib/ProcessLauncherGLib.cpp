@@ -259,8 +259,12 @@ void ProcessLauncher::launchProcess()
         int sockType = 0;
         socklen_t sockTypeLen = sizeof(sockType);
         if (getsockopt(fdTransferSendFd, SOL_SOCKET, SO_TYPE, &sockType, &sockTypeLen) != 0) {
+            int savedErrno = errno;
             fprintf(stderr, "[HAJR-CONN] ERROR: fdTransferSendFd=%d is not a valid socket before dispatch: errno=%d (%s)\n",
-                fdTransferSendFd, errno, safeStrerror(errno).data());
+                fdTransferSendFd, savedErrno, safeStrerror(savedErrno).data());
+            if (savedErrno != EBADF) {
+                while (close(fdTransferSendFd) == -1 && errno == EINTR) { }
+            }
             fdTransferSendFd = -1;
         }
     }

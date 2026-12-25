@@ -186,8 +186,7 @@ pub const FrameSink = struct {
         return true;
     }
 
-    /// Destroys the active texture (if any) and resets all frame state. Safe to call repeatedly.
-    pub fn deinit(self: *FrameSink) void {
+    fn resetActiveFrame(self: *FrameSink) void {
         if (self.texture) |tex| {
             self.backend.destroyTexture(self.backend.ctx, tex);
             self.texture = null;
@@ -196,6 +195,17 @@ pub const FrameSink = struct {
         self.height = 0;
         self.format = 0;
         self.is_dmabuf = false;
+    }
+
+    /// Clears the active texture/frame state for reuse (e.g. tab switch) and marks dirty.
+    pub fn clear(self: *FrameSink) void {
+        self.resetActiveFrame();
+        self.dirty = true;
+    }
+
+    /// Destroys the active texture (if any) and resets all frame state. Safe to call repeatedly.
+    pub fn deinit(self: *FrameSink) void {
+        self.resetActiveFrame();
         self.dirty = false;
     }
 

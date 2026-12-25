@@ -318,15 +318,11 @@ void NetworkStorageSession::hydrateCookiesFromBrowserDB()
             return cookieKeyMatches(existing, cookie);
         });
         if (existingIt != m_cookies.end()) {
-            // Prefer the cookie with the newer expiration (BrowserDB is updated
-            // immediately on every Set-Cookie, so it can be fresher than the TSV jar).
-            bool dbIsNewer = cookie.expires && (!existingIt->expires || *cookie.expires >= *existingIt->expires);
-            if (dbIsNewer) {
-                *existingIt = WTF::move(cookie);
-                ++hydrated;
-            } else {
-                ++skippedExisting;
-            }
+            // Keep the existing entry on collision: the TSV jar does not persist
+            // a creation/last-updated timestamp (loadCookiesFromPersistentStorage()
+            // sets cookie.created = now), and a later expires value does not imply
+            // a newer cookie (e.g., a rotated shorter-TTL token would be clobbered).
+            ++skippedExisting;
             continue;
         }
         m_cookies.append(WTF::move(cookie));

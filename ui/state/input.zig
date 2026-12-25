@@ -899,6 +899,7 @@ pub fn handleMouseDown(self: anytype, mx: f32, my: f32) void {
         if (self.layout.nav_reload_rect.contains(mx, my)) {
             if (self.is_loading) {
                 std.log.info("[ZAWRA-UI] stop button clicked at ({d:.1}, {d:.1})", .{ mx, my });
+                self.is_loading = false;
                 wpe.stopLoading();
             } else {
                 std.log.info("[ZAWRA-UI] reload button clicked at ({d:.1}, {d:.1})", .{ mx, my });

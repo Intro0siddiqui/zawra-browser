@@ -109,6 +109,7 @@ const TabMeta = struct {
     in_use: bool = false,
     tab_id: u32 = 0,
     loaded: bool = false,
+    loading: bool = false,
     can_go_back: bool = false,
     can_go_forward: bool = false,
     muted: bool = false,
@@ -336,15 +337,17 @@ fn onSessionLoadChanged(
     _: ?[]const u8,
     _: ?*anyopaque,
 ) void {
+    const loading = switch (event) {
+        .started, .redirected, .committed => true,
+        .finished, .failed => false,
+    };
     if (findTabMeta(tab_id)) |m| {
+        m.loading = loading;
         if (event == .finished) m.loaded = true;
     }
     if (g_session) |*sess| {
         if (tab_id == sess.activeTabId()) {
-            switch (event) {
-                .started, .redirected, .committed => g_active_loading = true,
-                .finished, .failed => g_active_loading = false,
-            }
+            g_active_loading = loading;
         }
     }
 }
@@ -642,13 +645,15 @@ pub fn setActiveTab(tab_id: u32, visible: bool, _: i32, _: i32, width: u32, heig
         };
         if (prev_active != tab_id) {
             if (g_frame_sink) |*sink| {
-                sink.deinit();
-                sink.dirty = true;
+                sink.clear();
             }
         }
     }
     if (findTabMeta(tab_id)) |m| {
         g_active_zoom = m.zoom;
+        g_active_loading = m.loading;
+    } else {
+        g_active_loading = false;
     }
 }
 
@@ -741,8 +746,10 @@ pub fn reloadBypassCache() void {
 }
 
 pub fn stopLoading() void {
+    g_active_loading = false;
     if (g_session) |*sess| {
         const tab_id = sess.activeTabId();
+        if (findTabMeta(tab_id)) |m| m.loading = false;
         sess.stop(tab_id) catch |err| {
             logEngineErr("stop(tab={d}) failed: {}", .{ tab_id, err });
         };

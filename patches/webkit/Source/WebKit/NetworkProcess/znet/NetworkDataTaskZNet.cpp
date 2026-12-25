@@ -368,11 +368,12 @@ void NetworkDataTaskZNet::cancel()
         WTFLogAlways("NetworkDataTaskZNet::cancel() called for %s", m_firstRequest.url().string().utf8().data());
     }
     m_isCancelled.store(true);
-    m_state.store(State::Canceling);
+    State expectedState = m_state.load();
+    while (expectedState != State::Completed && !m_state.compare_exchange_weak(expectedState, State::Canceling)) { }
     std::shared_ptr<StreamContext> ctx;
     {
         std::lock_guard<std::mutex> lock(m_streamContextMutex);
-        ctx = m_streamContext;
+        ctx = std::move(m_streamContext);
     }
     if (ctx) {
         ctx->cancelled.store(true);
@@ -469,7 +470,9 @@ void NetworkDataTaskZNet::resume()
 
     uint64_t sessionId = session ? session->sessionID().toUInt64() : 0;
 
-    m_state.store(State::Running);
+    State expected = State::Suspended;
+    if (m_isCancelled.load() || !m_state.compare_exchange_strong(expected, State::Running))
+        return;
     m_thread = Thread::create("ZNetFetcher"_s, [this, protectedThis = Ref { *this }, sessionId] {
         startFetch(sessionId);
     });
@@ -594,12 +597,15 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
 {
     NetEngineHandle engine = sharedNetEngine();
     if (!engine) {
+        m_state.store(State::Completed);
+        if (m_isCancelled.load())
+            return;
         RunLoop::mainSingleton().dispatch([this, protectedThis = Ref { *this }] {
-            if (m_isCancelled.load()) return;
+            if (m_isCancelled.load())
+                return;
             if (RefPtr client = this->client())
                 client->didCompleteWithError(ResourceError(String(), 0, m_firstRequest.url(), "Failed to initialize z-net engine"_s));
         });
-        m_state.store(State::Completed);
         return;
     }
 
@@ -624,13 +630,15 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                 sieveReqType,
                 sieveMethod.data()
             );
+            if (m_isCancelled.load())
+                break;
             if (sieveDecision == 1) {
                 if (znetDebugEnabled())
                     WTFLogAlways("NetworkDataTaskZNet: [ZAWRA-SIEVE] Blocked %s (type=%s, method=%s, source=%s)",
                         sieveUrl.data(), sieveReqType, sieveMethod.data(), sieveSourceUrl.data());
                 m_state.store(State::Completed);
                 RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, blockedUrl = url.isolatedCopy()]() mutable {
-                    if (protectedTask->isCancelled())
+                    if (protectedTask->m_isCancelled.load())
                         return;
                     protectedTask->setCompleted();
                     if (RefPtr client = protectedTask->client())
@@ -645,6 +653,11 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                     sieveReqType,
                     sieveMethod.data()
                 );
+                if (m_isCancelled.load()) {
+                    if (payloadPtr)
+                        Zawra_Sieve_FreeString(payloadPtr);
+                    break;
+                }
                 String mimeStr = "text/plain"_s;
                 std::string bodyStr;
                 if (payloadPtr) {
@@ -663,7 +676,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                         sieveUrl.data(), mimeStr.utf8().data(), bodyStr.size());
                 m_state.store(State::Completed);
                 RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, redirUrl = url.isolatedCopy(), mimeStr = WTF::move(mimeStr).isolatedCopy(), bodyStr = WTF::move(bodyStr)]() mutable {
-                    if (protectedTask->isCancelled())
+                    if (protectedTask->m_isCancelled.load())
                         return;
                     ResourceResponse resp;
                     resp.setURL(WTF::move(redirUrl));
@@ -676,7 +689,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                         ? RefPtr<SharedBuffer>()
                         : RefPtr<SharedBuffer>(SharedBuffer::create(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(bodyStr.data()), bodyStr.size())));
                     protectedTask->didReceiveResponse(WTF::move(resp), NegotiatedLegacyTLS::No, PrivateRelayed::No, std::nullopt, [protectedTask, bodyData = WTF::move(bodyData)](WebCore::PolicyAction action) mutable {
-                        if (protectedTask->isCancelled())
+                        if (protectedTask->m_isCancelled.load())
                             return;
                         if (RefPtr client = protectedTask->client()) {
                             if (action == WebCore::PolicyAction::Use && bodyData && !bodyData->isEmpty())
@@ -867,27 +880,31 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                                 }
                             } else {
                                 WTFLogAlways("NetworkDataTaskZNet: FAILED to read EncodedFileData path=%s", fileData.filename.utf8().data());
-                                RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, path = fileData.filename.isolatedCopy()] {
-                                    if (protectedTask->isCancelled())
-                                        return;
-                                    protectedTask->setCompleted();
-                                    if (RefPtr client = protectedTask->client())
-                                        client->didCompleteWithError(ResourceError("z-net"_s, -1, protectedTask->firstRequest().url(), makeString("Failed to read upload file: "_s, path)));
-                                });
                                 m_state.store(State::Completed);
+                                if (!m_isCancelled.load()) {
+                                    RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, path = fileData.filename.isolatedCopy()] {
+                                        if (protectedTask->m_isCancelled.load())
+                                            return;
+                                        protectedTask->setCompleted();
+                                        if (RefPtr client = protectedTask->client())
+                                            client->didCompleteWithError(ResourceError("z-net"_s, -1, protectedTask->firstRequest().url(), makeString("Failed to read upload file: "_s, path)));
+                                    });
+                                }
                                 bodyError = true;
                             }
                         },
                         [&](const WebCore::FormDataElement::EncodedBlobData& blobData) {
                             WTFLogAlways("NetworkDataTaskZNet: FAILED unresolved Blob in upload body url=%s", blobData.url.string().utf8().data());
-                            RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, blobUrl = blobData.url.string().isolatedCopy()] {
-                                if (protectedTask->isCancelled())
-                                    return;
-                                protectedTask->setCompleted();
-                                if (RefPtr client = protectedTask->client())
-                                    client->didCompleteWithError(ResourceError("z-net"_s, -1, protectedTask->firstRequest().url(), makeString("Unresolved upload blob: "_s, blobUrl)));
-                            });
                             m_state.store(State::Completed);
+                            if (!m_isCancelled.load()) {
+                                RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }, blobUrl = blobData.url.string().isolatedCopy()] {
+                                    if (protectedTask->m_isCancelled.load())
+                                        return;
+                                    protectedTask->setCompleted();
+                                    if (RefPtr client = protectedTask->client())
+                                        client->didCompleteWithError(ResourceError("z-net"_s, -1, protectedTask->firstRequest().url(), makeString("Unresolved upload blob: "_s, blobUrl)));
+                                });
+                            }
                             bodyError = true;
                         }
                     );
@@ -903,6 +920,10 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
         auto context = std::make_shared<StreamContext>(Ref { *this });
         {
             std::lock_guard<std::mutex> lock(m_streamContextMutex);
+            if (m_isCancelled.load() || m_state.load() == State::Canceling) {
+                context->cancelled.store(true);
+                break;
+            }
             m_streamContext = context;
         }
 
@@ -910,7 +931,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             if (znetDebugEnabled())
                 WTFLogAlways("NetworkDataTaskZNet: onHeadersCallback status=%u, count=%zu", status, headerCount);
             auto* rawCtx = static_cast<StreamContext*>(userData);
-            if (!rawCtx || rawCtx->cancelled.load() || rawCtx->task->isCancelled())
+            if (!rawCtx || rawCtx->cancelled.load() || rawCtx->task->m_isCancelled.load())
                 return;
             auto ctx = rawCtx->shared_from_this();
 
@@ -972,8 +993,11 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             contentType = { };
             location = { };
 
+            if (ctx->cancelled.load() || ctx->task->m_isCancelled.load())
+                return;
+
             RunLoop::mainSingleton().dispatch([ctx, response = WTF::move(response), isRedirect, location = WTF::move(isolatedLocation), setCookieHeaders = WTF::move(setCookieHeaders)]() mutable {
-                if (ctx->cancelled.load() || ctx->task->isCancelled()) {
+                if (ctx->cancelled.load() || ctx->task->m_isCancelled.load()) {
                     if (isRedirect)
                         ctx->redirectRejected.store(true);
                     ctx->policyAction.store(WebCore::PolicyAction::Ignore);
@@ -1133,12 +1157,14 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
 
             // Block ZNetFetcher thread until WebKit's main thread completes evaluation
             ctx->policySemaphore.wait();
+            if (ctx->cancelled.load() || ctx->task->m_isCancelled.load())
+                return;
             ctx->responseDispatched = true;
         };
 
         auto onDataCallback = [](const uint8_t* chunk, size_t chunkLen, void* userData) {
             auto* ctx = static_cast<StreamContext*>(userData);
-            if (!ctx || ctx->cancelled.load() || ctx->task->isCancelled() || !chunk || chunkLen == 0)
+            if (!ctx || ctx->cancelled.load() || ctx->task->m_isCancelled.load() || !chunk || chunkLen == 0)
                 return;
 
             const auto action = ctx->policyAction.load();
@@ -1153,6 +1179,8 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                 if (!written || *written != chunkLen) {
                     ctx->cancelled.store(true);
                     RunLoop::mainSingleton().dispatch([protectedTask = Ref { ctx->task.get() }] {
+                        if (protectedTask->m_isCancelled.load())
+                            return;
                         WebCore::ResourceResponse responseCopy;
                         {
                             std::lock_guard<std::mutex> lock(protectedTask->m_responseMutex);
@@ -1169,7 +1197,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                     return;
                 }
                 RunLoop::mainSingleton().dispatch([protectedTask = Ref { ctx->task.get() }, writtenCount = *written] {
-                    if (protectedTask->isCancelled())
+                    if (protectedTask->m_isCancelled.load())
                         return;
                     if (protectedTask->m_download)
                         protectedTask->m_download->didReceiveData(writtenCount, 0, 0);
@@ -1182,7 +1210,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
 
             auto bodyData = SharedBuffer::create(std::span<const uint8_t>(chunk, chunkLen));
             RunLoop::mainSingleton().dispatch([protectedTask = Ref { ctx->task.get() }, bodyData = WTF::move(bodyData)]() mutable {
-                if (protectedTask->isCancelled())
+                if (protectedTask->m_isCancelled.load())
                     return;
                 if (RefPtr client = protectedTask->client())
                     client->didReceiveData(bodyData.get());
@@ -1193,7 +1221,7 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             if (znetDebugEnabled())
                 WTFLogAlways("NetworkDataTaskZNet: onCompleteCallback");
             auto* ctx = static_cast<StreamContext*>(userData);
-            if (!ctx || ctx->completedDispatched.exchange(true))
+            if (!ctx || ctx->cancelled.load() || ctx->task->m_isCancelled.load() || ctx->completedDispatched.exchange(true))
                 return;
 
             if (ctx->isRedirected.load() || ctx->redirectRejected.load() || ctx->isAuthRetry.load() || ctx->authRejected.load()) {
@@ -1206,13 +1234,15 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
 
             if (ctx->downloadStarted.load()) {
                 RunLoop::mainSingleton().dispatch([protectedTask = Ref { ctx->task.get() }] {
+                    if (protectedTask->m_isCancelled.load())
+                        return;
                     protectedTask->finishDownloadOnMainThread();
                 });
                 return;
             }
 
             RunLoop::mainSingleton().dispatch([protectedTask = Ref { ctx->task.get() }]() mutable {
-                if (protectedTask->isCancelled())
+                if (protectedTask->m_isCancelled.load())
                     return;
                 protectedTask->setCompleted();
                 if (RefPtr client = protectedTask->client())
@@ -1257,6 +1287,16 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
         CString methodStr = m_firstRequest.httpMethod().utf8();
         CString urlStr = m_firstRequest.url().string().utf8();
 
+        if (m_isCancelled.load() || m_state.load() == State::Canceling) {
+            context->cancelled.store(true);
+            {
+                std::lock_guard<std::mutex> lock(m_streamContextMutex);
+                if (m_streamContext == context)
+                    m_streamContext.reset();
+            }
+            break;
+        }
+
         if (znetDebugEnabled())
             WTFLogAlways("NetworkDataTaskZNet: calling net_http_execute_streaming for %s", urlStr.data());
         int32_t res = net_http_execute_streaming(
@@ -1292,14 +1332,16 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
 
         if (context->isRedirected.load()) {
             if (++redirectCount > maxRedirects) {
-                RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }] {
-                    if (protectedTask->isCancelled())
-                        return;
-                    protectedTask->setCompleted();
-                    if (RefPtr client = protectedTask->client())
-                        client->didCompleteWithError(ResourceError(String(), 0, protectedTask->firstRequest().url(), "Too many redirects"_s));
-                });
                 m_state.store(State::Completed);
+                if (!m_isCancelled.load()) {
+                    RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }] {
+                        if (protectedTask->m_isCancelled.load())
+                            return;
+                        protectedTask->setCompleted();
+                        if (RefPtr client = protectedTask->client())
+                            client->didCompleteWithError(ResourceError(String(), 0, protectedTask->firstRequest().url(), "Too many redirects"_s));
+                    });
+                }
                 break;
             }
 
@@ -1315,13 +1357,15 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
         if (context->isAuthRetry.load()) {
             if (m_authAttemptCount > 3) {
                 m_state.store(State::Completed);
-                RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }] {
-                    if (protectedTask->isCancelled())
-                        return;
-                    protectedTask->setCompleted();
-                    if (RefPtr client = protectedTask->client())
-                        client->didCompleteWithError(ResourceError("WebKitNetworkError"_s, 401, protectedTask->firstRequest().url(), "Too many authentication attempts"_s));
-                });
+                if (!m_isCancelled.load()) {
+                    RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }] {
+                        if (protectedTask->m_isCancelled.load())
+                            return;
+                        protectedTask->setCompleted();
+                        if (RefPtr client = protectedTask->client())
+                            client->didCompleteWithError(ResourceError("WebKitNetworkError"_s, 401, protectedTask->firstRequest().url(), "Too many authentication attempts"_s));
+                    });
+                }
                 break;
             }
             {
@@ -1335,19 +1379,21 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
 
         if (context->authRejected.load()) {
             m_state.store(State::Completed);
-            RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }] {
-                if (protectedTask->isCancelled())
-                    return;
-                protectedTask->setCompleted();
-                if (RefPtr client = protectedTask->client())
-                    client->didCompleteWithError(cancelledError(protectedTask->firstRequest()));
-            });
+            if (!m_isCancelled.load()) {
+                RunLoop::mainSingleton().dispatch([protectedTask = Ref { *this }] {
+                    if (protectedTask->m_isCancelled.load())
+                        return;
+                    protectedTask->setCompleted();
+                    if (RefPtr client = protectedTask->client())
+                        client->didCompleteWithError(cancelledError(protectedTask->firstRequest()));
+                });
+            }
             break;
         }
 
-        if (!context->downloadFailed.load() && !context->completedDispatched.exchange(true)) {
+        if (!m_isCancelled.load() && !context->downloadFailed.load() && !context->completedDispatched.exchange(true)) {
             RunLoop::mainSingleton().dispatch([protectedTask = Ref { context->task.get() }, res]() mutable {
-                if (protectedTask->isCancelled())
+                if (protectedTask->m_isCancelled.load())
                     return;
                 if (protectedTask->m_isDownloadStarted) {
                     if (res == 0)

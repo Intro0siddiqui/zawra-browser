@@ -2077,7 +2077,7 @@ ZAWRA_API int32_t zawra_page_send_scroll_event(
 
     WebCore::IntPoint position(static_cast<int>(x), static_cast<int>(y));
     WebCore::FloatSize delta(static_cast<float>(delta_x), static_cast<float>(delta_y));
-    WebCore::FloatSize wheelTicks(static_cast<float>(delta_x), static_cast<float>(delta_y));
+    WebCore::FloatSize wheelTicks(static_cast<float>(delta_x) / 120.0f, static_cast<float>(delta_y) / 120.0f);
     auto timestamp = MonotonicTime::fromRawSeconds(static_cast<double>(time_ms) / 1000.0);
     auto phase = is_stop
         ? WebKit::WebWheelEvent::Phase::Ended

@@ -930,7 +930,9 @@ pub fn handleMouseDown(self: anytype, mx: f32, my: f32) void {
         }
         if (self.layout.settings_btn_rect.contains(mx, my)) {
             self.history_open = false;
-            self.navigateToUrl("zawra://settings");
+            self.openUrlInNewTab("zawra://settings", false) catch {
+                self.navigateToUrl("zawra://settings");
+            };
             return;
         }
     }
@@ -1050,7 +1052,9 @@ pub fn handleMouseDown(self: anytype, mx: f32, my: f32) void {
                     self.navigateToUrl("zawra://downloads");
                 } else if (std.mem.eql(u8, item.name, "Settings")) {
                     self.history_open = false;
-                    self.navigateToUrl("zawra://settings");
+                    self.openUrlInNewTab("zawra://settings", false) catch {
+                        self.navigateToUrl("zawra://settings");
+                    };
                 }
                 return;
             }

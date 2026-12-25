@@ -897,9 +897,14 @@ pub fn handleMouseDown(self: anytype, mx: f32, my: f32) void {
     } else {
         // Nav cluster controls (Back, Forward, Reload)
         if (self.layout.nav_reload_rect.contains(mx, my)) {
-            std.log.info("[ZAWRA-UI] reload button clicked at ({d:.1}, {d:.1})", .{ mx, my });
-            self.is_loading = true;
-            wpe.reload();
+            if (self.is_loading) {
+                std.log.info("[ZAWRA-UI] stop button clicked at ({d:.1}, {d:.1})", .{ mx, my });
+                wpe.stopLoading();
+            } else {
+                std.log.info("[ZAWRA-UI] reload button clicked at ({d:.1}, {d:.1})", .{ mx, my });
+                self.is_loading = true;
+                wpe.reload();
+            }
             self.syncNavState();
             self.ui_dirty = true;
             return;

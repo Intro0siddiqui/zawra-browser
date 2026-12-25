@@ -120,6 +120,9 @@ void ProcessLauncher::launchProcess()
     } else {
         if (fcntl(fdTransferFds[0], F_SETFD, FD_CLOEXEC) == -1)
             fprintf(stderr, "[HAJR-CONN] ProcessLauncher::launchProcess: fcntl(fdTransferFds[0]=%d, F_SETFD, FD_CLOEXEC) failed: errno=%d (%s)\n", fdTransferFds[0], errno, safeStrerror(errno).data());
+        // Move parent end to a high fd (>= 200) so low-fd reuse/closure during
+        // Z_Hajr_SpawnProcess() cannot overwrite fdTransferFds[0] with a non-socket
+        // (ENOTSOCK) before didFinishLaunchingProcess() runs.
         int highFd = fcntl(fdTransferFds[0], F_DUPFD_CLOEXEC, 200);
         if (highFd != -1) {
             close(fdTransferFds[0]);

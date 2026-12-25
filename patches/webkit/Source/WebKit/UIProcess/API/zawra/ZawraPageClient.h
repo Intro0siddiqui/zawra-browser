@@ -464,9 +464,18 @@ public:
     void processDidExit() override
     {
         std::fprintf(stderr, "[ZAWRA-PAGE-CLIENT] processDidExit (handle=%p)\n", static_cast<void*>(m_handle));
+        m_layerTreeContextID = 0;
     }
 
-    void didRelaunchProcess() override { }
+    void didRelaunchProcess() override
+    {
+        std::fprintf(stderr, "[ZAWRA-PAGE-CLIENT] didRelaunchProcess (handle=%p size=%dx%d)\n",
+            static_cast<void*>(m_handle), m_size.width(), m_size.height());
+        if (m_page && !m_size.isEmpty()) {
+            if (auto* drawingArea = m_page->drawingArea())
+                drawingArea->setSize(m_size);
+        }
+    }
     void pageClosed() override { m_page = nullptr; }
     void preferencesDidChange() override { }
     void toolTipChanged(const WTF::String&, const WTF::String&) override { }

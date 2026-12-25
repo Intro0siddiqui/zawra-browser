@@ -679,8 +679,11 @@ void RunLoop::wakeUp()
     g_source_set_ready_time(m_source.get(), 0);
 #if defined(ZAWRA_USE_ZRUNTIME_LOOP)
     if (ZrLoop* loop = zrtLoopHandleFor(this)) {
-        if (!zr_loop_wake(loop))
-            zrtLog(ZRT_LOG_ERROR, "zr_loop_wake() returned false during RunLoop::wakeUp()");
+        if (!zr_loop_wake(loop)) {
+            static std::atomic<bool> loggedOnce { false };
+            if (!loggedOnce.exchange(true))
+                zrtLog(ZRT_LOG_ERROR, "zr_loop_wake() returned false during RunLoop::wakeUp() (suppressing repeats)");
+        }
     }
 #endif
 }

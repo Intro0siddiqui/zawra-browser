@@ -708,6 +708,22 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
                 if (!effective_headless) {
                     if (window) |win| {
                         zgraphics.ZG_Flush(win);
+                        if (zgraphics.ZG_ShouldClose(win)) {
+                            std.debug.print("[ZAWRA-SHELL] Close requested by compositor (xdg_toplevel::close); exiting cleanly.\n", .{});
+                            break;
+                        }
+                        var pending_w: u32 = 0;
+                        var pending_h: u32 = 0;
+                        if (zgraphics.ZG_CheckWindowResize(win, &pending_w, &pending_h)) {
+                            if (pending_w > 0 and pending_h > 0 and (pending_w != shell_state.window_width or pending_h != shell_state.window_height)) {
+                                shell_state.setWindowSize(pending_w, pending_h);
+                                if (!zgraphics.ZG_RecreateSwapchain(surface, pending_w, pending_h)) {
+                                    std.debug.print("[ZAWRA-SHELL] WARNING: ZG_RecreateSwapchain failed for {}x{}\n", .{ pending_w, pending_h });
+                                }
+                                continue;
+                            }
+                        }
+                        if (shell_state.ui_dirty) continue;
                         const next_timeout_ms: i32 = zgraphics.ZG_GetNextRepeatTimeoutMs(win);
                         wpe.pumpEventsTimeout(next_timeout_ms);
                     } else {

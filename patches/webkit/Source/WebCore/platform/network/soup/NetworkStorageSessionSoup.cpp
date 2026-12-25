@@ -318,9 +318,15 @@ void NetworkStorageSession::hydrateCookiesFromBrowserDB()
             return cookieKeyMatches(existing, cookie);
         });
         if (existingIt != m_cookies.end()) {
-            // Do not overwrite cookies already loaded from the TSV jar; it may
-            // hold fresher rotated auth tokens than an older BrowserDB import.
-            ++skippedExisting;
+            // Prefer the cookie with the newer expiration (BrowserDB is updated
+            // immediately on every Set-Cookie, so it can be fresher than the TSV jar).
+            bool dbIsNewer = cookie.expires && (!existingIt->expires || *cookie.expires >= *existingIt->expires);
+            if (dbIsNewer) {
+                *existingIt = WTF::move(cookie);
+                ++hydrated;
+            } else {
+                ++skippedExisting;
+            }
             continue;
         }
         m_cookies.append(WTF::move(cookie));

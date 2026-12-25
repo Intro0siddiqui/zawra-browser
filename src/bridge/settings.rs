@@ -135,6 +135,14 @@ pub unsafe extern "C" fn Zawra_Setting_Get(
 ///
 /// # Safety
 /// `urls_tsv` must be a valid, NUL-terminated UTF-8 C string.
+fn session_file_path() -> Option<std::path::PathBuf> {
+    let profile = std::env::var_os("ZAWRA_PROFILE_DIR")?;
+    if profile.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(profile).join("session_open_tabs.tsv"))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Zawra_Session_Save(urls_tsv: *const c_char) -> c_int {
     // SAFETY: Caller guarantees non-null `urls_tsv` points to a valid NUL-terminated C string.
@@ -143,6 +151,26 @@ pub unsafe extern "C" fn Zawra_Session_Save(urls_tsv: *const c_char) -> c_int {
     };
 
     let bytes = tsv_str.as_bytes();
+    if let Some(path) = session_file_path() {
+        if let Some(parent) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("[ZAWRA-SETTINGS] Zawra_Session_Save mkdir '{}' failed: {}", parent.display(), e);
+                return -1;
+            }
+        }
+        let tmp = path.with_extension("tsv.tmp");
+        if let Err(e) = std::fs::write(&tmp, bytes) {
+            eprintln!("[ZAWRA-SETTINGS] Zawra_Session_Save write '{}' failed: {}", tmp.display(), e);
+            return -1;
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            eprintln!("[ZAWRA-SETTINGS] Zawra_Session_Save rename '{}' -> '{}' failed: {}", tmp.display(), path.display(), e);
+            let _ = std::fs::remove_file(&tmp);
+            return -1;
+        }
+        return 0;
+    }
+
     // SAFETY: `SESSION_OPEN_TABS_KEY` and `bytes` are live slices valid for this call.
     let rc = unsafe {
         Z_IDBStore_Put(
@@ -172,6 +200,27 @@ pub unsafe extern "C" fn Zawra_Session_Load(out_len: *mut usize) -> *mut c_char 
     // SAFETY: `out_len` was checked non-null above and caller guarantees it is writable.
     unsafe {
         *out_len = 0;
+    }
+
+    if let Some(path) = session_file_path() {
+        match std::fs::read(&path) {
+            Ok(data) if !data.is_empty() => {
+                let len = data.len();
+                let mut boxed = data.into_boxed_slice();
+                let ptr = boxed.as_mut_ptr();
+                std::mem::forget(boxed);
+                // SAFETY: `out_len` was checked non-null above.
+                unsafe {
+                    *out_len = len;
+                }
+                return ptr as *mut c_char;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!("[ZAWRA-SETTINGS] Zawra_Session_Load read '{}' failed: {}", path.display(), e);
+            }
+        }
     }
 
     let mut out_ptr: *mut u8 = null_mut();

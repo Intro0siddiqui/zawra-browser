@@ -255,6 +255,15 @@ void ProcessLauncher::launchProcess()
     // UIProcess connection handle is signal2_fd
     int serverSocket = ringPair.signal2_fd;
     int fdTransferSendFd = fdTransferFds[0];
+    if (fdTransferSendFd != -1) {
+        int sockType = 0;
+        socklen_t sockTypeLen = sizeof(sockType);
+        if (getsockopt(fdTransferSendFd, SOL_SOCKET, SO_TYPE, &sockType, &sockTypeLen) != 0) {
+            fprintf(stderr, "[HAJR-CONN] ERROR: fdTransferSendFd=%d is not a valid socket before dispatch: errno=%d (%s)\n",
+                fdTransferSendFd, errno, safeStrerror(errno).data());
+            fdTransferSendFd = -1;
+        }
+    }
 
     RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }, this, serverSocket, ringPair, childPidFD, fdTransferSendFd, processTypeName] {
         IPC::Connection::Identifier identifier { UnixFileDescriptor { serverSocket, UnixFileDescriptor::Borrow } };

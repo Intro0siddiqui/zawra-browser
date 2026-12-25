@@ -228,7 +228,18 @@ void Connection::platformInitialize(Identifier&& identifier)
     m_hajrSig1 = identifier.hajrSig1;
     m_hajrSig2 = identifier.hajrSig2;
     m_hajrPidfd = identifier.hajrPidfd;
-    m_fdTransferFd = identifier.hajrFdTransferFd;
+    if (identifier.hajrFdTransferFd != -1) {
+        int dupFd = fcntl(identifier.hajrFdTransferFd, F_DUPFD_CLOEXEC, 0);
+        if (dupFd >= 0) {
+            m_fdTransferFd = dupFd;
+        } else {
+            fprintf(stderr, "[HAJR-CONN] ERROR: F_DUPFD_CLOEXEC on hajrFdTransferFd=%d failed: errno=%d (%s)\n",
+                identifier.hajrFdTransferFd, errno, safeStrerror(errno).data());
+            m_fdTransferFd = identifier.hajrFdTransferFd;
+        }
+    } else {
+        m_fdTransferFd = -1;
+    }
 
     const char* ring1Str = getenv("ZAWRA_HAJR_RING1");
     if (!ring1Str)
@@ -289,6 +300,7 @@ void Connection::platformInvalidate()
     }
 
     if (m_fdTransferFd != -1) {
+        fprintf(stderr, "[HAJR-CONN] closing m_fdTransferFd=%d in platformInvalidate\n", m_fdTransferFd);
         closeWithRetry(m_fdTransferFd);
         m_fdTransferFd = -1;
     }

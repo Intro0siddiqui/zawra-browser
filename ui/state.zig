@@ -200,6 +200,7 @@ pub const ShellState = struct {
     pending_internal_nav_t0_ns: i64 = 0,
     can_go_back: bool = false,
     can_go_forward: bool = false,
+    is_loading: bool = false,
 
     // Daily-driver session UX, context menu, and permission/auth/TLS prompt state
     closed_tabs: session.ClosedTabStack = .{},

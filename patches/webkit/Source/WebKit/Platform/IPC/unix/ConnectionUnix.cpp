@@ -142,8 +142,14 @@ void Connection::hajrWatchCallback(int32_t fd, uint32_t revents, void* userdata)
 #if OS(LINUX)
         uint64_t val = 0;
         ssize_t rc = read(fd, &val, sizeof(val));
-        if (rc == -1 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+        if (rc == -1 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             fprintf(stderr, "[ZAWRA] hajrWatchCallback: read(eventfd=%d) failed: errno=%d (%s)\n", fd, errno, safeStrerror(errno).data());
+            if (errno == EBADF && protectedThis->m_hajrWatchId) {
+                zawra_wtf_run_loop_unwatch_fd(&protectedThis->m_connectionQueue->runLoop(), protectedThis->m_hajrWatchId);
+                protectedThis->m_hajrWatchId = 0;
+                return;
+            }
+        }
 #else
         // On non-Linux POSIX (e.g. macOS self-signaling AF_UNIX DGRAM socket), drain 1-byte signal.
         uint8_t val = 0;

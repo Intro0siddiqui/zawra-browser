@@ -650,8 +650,8 @@ pub const DrawList = struct {
         widgets.drawButton(self, state.layout.nav_fwd_rect, ">", state.nav_fwd_hovered, fwd_style);
 
         var reload_style = nav_base;
-        reload_style.text_color = state_mod.Color.text_main;
-        widgets.drawButton(self, state.layout.nav_reload_rect, "r", state.nav_reload_hovered, reload_style);
+        reload_style.text_color = if (state.is_loading) state_mod.Color.text_gold else state_mod.Color.text_main;
+        widgets.drawButton(self, state.layout.nav_reload_rect, if (state.is_loading) "..." else "r", state.nav_reload_hovered, reload_style);
 
         // Omnibar / Address Container
         const active_is_private = if (active_tab) |t| t.is_private else false;

@@ -662,6 +662,11 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             ui_renderer.setWpeTexture(wpe.getFrameTexture());
             shell_state.ui_dirty = true;
         }
+        const now_loading = wpe.isLoading();
+        if (shell_state.is_loading != now_loading) {
+            shell_state.is_loading = now_loading;
+            shell_state.ui_dirty = true;
+        }
 
         // 4. Render Zawra UI Shell frame only when UI is dirty
         if (shell_state.ui_dirty) {

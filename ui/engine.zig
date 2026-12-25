@@ -82,6 +82,7 @@ var g_viewport_w: u32 = 1280;
 var g_viewport_h: u32 = 800;
 var g_visible: bool = true;
 var g_active_zoom: f64 = 1.0;
+var g_active_loading: bool = false;
 
 pub var web_dark_mode: bool = true;
 
@@ -338,6 +339,18 @@ fn onSessionLoadChanged(
     if (findTabMeta(tab_id)) |m| {
         if (event == .finished) m.loaded = true;
     }
+    if (g_session) |*sess| {
+        if (tab_id == sess.activeTabId()) {
+            switch (event) {
+                .started, .redirected, .committed => g_active_loading = true,
+                .finished, .failed => g_active_loading = false,
+            }
+        }
+    }
+}
+
+pub fn isLoading() bool {
+    return g_active_loading;
 }
 
 fn onSessionProcessTerminated(
@@ -623,9 +636,16 @@ pub fn setActiveTab(tab_id: u32, visible: bool, _: i32, _: i32, width: u32, heig
     g_viewport_w = safe_w;
     g_viewport_h = safe_h;
     if (g_session) |*sess| {
+        const prev_active = sess.activeTabId();
         sess.setActiveTab(tab_id, visible, safe_w, safe_h) catch |err| {
             logEngineErr("setActiveTab({d}) failed: {}", .{ tab_id, err });
         };
+        if (prev_active != tab_id) {
+            if (g_frame_sink) |*sink| {
+                sink.deinit();
+                sink.dirty = true;
+            }
+        }
     }
     if (findTabMeta(tab_id)) |m| {
         g_active_zoom = m.zoom;
@@ -705,6 +725,8 @@ pub fn reload() void {
         sess.reload(tab_id) catch |err| {
             logEngineErr("reload(tab={d}) failed: {}", .{ tab_id, err });
         };
+    } else {
+        logEngineErr("reload() called with null session", .{});
     }
 }
 

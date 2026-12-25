@@ -266,6 +266,7 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
     // Reload shortcut: Ctrl+R (evdev KEY_R 19) or F5 (evdev 63)
     // Shift modifier triggers reloadBypassCache()
     if ((is_ctrl and key == 19) or key == 63) {
+        self.is_loading = true;
         self.ui_dirty = true;
         if (self.shift_pressed) {
             wpe.reloadBypassCache();
@@ -896,6 +897,8 @@ pub fn handleMouseDown(self: anytype, mx: f32, my: f32) void {
     } else {
         // Nav cluster controls (Back, Forward, Reload)
         if (self.layout.nav_reload_rect.contains(mx, my)) {
+            std.log.info("[ZAWRA-UI] reload button clicked at ({d:.1}, {d:.1})", .{ mx, my });
+            self.is_loading = true;
             wpe.reload();
             self.syncNavState();
             self.ui_dirty = true;

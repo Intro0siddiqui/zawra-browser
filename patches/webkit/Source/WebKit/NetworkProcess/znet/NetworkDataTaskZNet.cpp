@@ -700,7 +700,16 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
         bool hasSecChUa = false;
         bool hasSecChUaMobile = false;
         bool hasSecChUaPlatform = false;
+        bool hasUpgradeInsecureRequests = false;
+        bool hasSecFetchSite = false;
+        bool hasSecFetchMode = false;
+        bool hasSecFetchUser = false;
+        bool hasSecFetchDest = false;
+        bool isDocumentNavigation = false;
+        String secFetchDestValue;
+        String acceptValue;
         std::optional<size_t> userAgentIndex;
+        std::optional<size_t> acceptIndex;
 
         for (auto& header : m_firstRequest.httpHeaderFields()) {
             if (equalLettersIgnoringASCIICase(header.key, "user-agent"_s)) {
@@ -714,15 +723,36 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                 hasSecChUaMobile = true;
             else if (equalLettersIgnoringASCIICase(header.key, "sec-ch-ua-platform"_s))
                 hasSecChUaPlatform = true;
+            else if (equalLettersIgnoringASCIICase(header.key, "upgrade-insecure-requests"_s))
+                hasUpgradeInsecureRequests = true;
+            else if (equalLettersIgnoringASCIICase(header.key, "sec-fetch-site"_s))
+                hasSecFetchSite = true;
+            else if (equalLettersIgnoringASCIICase(header.key, "sec-fetch-mode"_s))
+                hasSecFetchMode = true;
+            else if (equalLettersIgnoringASCIICase(header.key, "sec-fetch-user"_s))
+                hasSecFetchUser = true;
+            else if (equalLettersIgnoringASCIICase(header.key, "sec-fetch-dest"_s)) {
+                hasSecFetchDest = true;
+                secFetchDestValue = header.value;
+            } else if (equalLettersIgnoringASCIICase(header.key, "accept"_s)) {
+                if (!acceptIndex)
+                    acceptIndex = headerNames.size();
+                acceptValue = header.value;
+            }
 
             headerNames.append(header.key.utf8());
             headerValues.append(header.value.utf8());
         }
 
+        if (equalLettersIgnoringASCIICase(secFetchDestValue, "document"_s)
+            || acceptValue.contains("text/html"_s))
+            isDocumentNavigation = true;
+
         // Inject matching Chrome/134 Client Hints on HTTPS requests when the Chrome UA
         // is active: z-net uses BoringSSL, and sending a Chrome UA without Sec-CH-UA*
         // headers causes anti-bot mismatch triggers (e.g. Google /sorry/index CAPTCHA).
-        // Prepend them before User-Agent to match Chromium's header ordering.
+        // Order matches Chromium:
+        //   sec-ch-ua* -> upgrade-insecure-requests -> user-agent -> accept -> sec-fetch-*
         if (url.protocolIs("https"_s) && isChrome134UA) {
             Vector<CString> chNames;
             Vector<CString> chValues;
@@ -744,11 +774,56 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                 chValues.append(String("\"Linux\""_s).utf8());
 #endif
             }
+            if (isDocumentNavigation && !hasUpgradeInsecureRequests) {
+                chNames.append(String("upgrade-insecure-requests"_s).utf8());
+                chValues.append(String("1"_s).utf8());
+            }
             if (!chNames.isEmpty()) {
                 size_t insertPos = userAgentIndex.value_or(0);
                 for (size_t i = 0; i < chNames.size(); ++i) {
                     headerNames.insert(insertPos + i, WTF::move(chNames[i]));
                     headerValues.insert(insertPos + i, WTF::move(chValues[i]));
+                }
+                if (userAgentIndex && *userAgentIndex >= insertPos)
+                    *userAgentIndex += chNames.size();
+                if (acceptIndex && *acceptIndex >= insertPos)
+                    *acceptIndex += chNames.size();
+            }
+
+            Vector<CString> fetchNames;
+            Vector<CString> fetchValues;
+            if (!hasSecFetchSite) {
+                URL firstParty = m_firstRequest.firstPartyForCookies();
+                String siteValue;
+                if (firstParty.isEmpty() || firstParty.protocolIsAbout())
+                    siteValue = "none"_s;
+                else if (SecurityOrigin::create(firstParty)->isSameOriginAs(SecurityOrigin::create(url)))
+                    siteValue = "same-origin"_s;
+                else if (equalIgnoringASCIICase(firstParty.host(), url.host()))
+                    siteValue = "same-site"_s;
+                else
+                    siteValue = "cross-site"_s;
+                fetchNames.append(String("sec-fetch-site"_s).utf8());
+                fetchValues.append(siteValue.utf8());
+            }
+            if (!hasSecFetchMode) {
+                fetchNames.append(String("sec-fetch-mode"_s).utf8());
+                fetchValues.append(String(isDocumentNavigation ? "navigate"_s : "cors"_s).utf8());
+            }
+            if (isDocumentNavigation && !hasSecFetchUser) {
+                fetchNames.append(String("sec-fetch-user"_s).utf8());
+                fetchValues.append(String("?1"_s).utf8());
+            }
+            if (!hasSecFetchDest) {
+                fetchNames.append(String("sec-fetch-dest"_s).utf8());
+                fetchValues.append(String(isDocumentNavigation ? "document"_s : "empty"_s).utf8());
+            }
+            if (!fetchNames.isEmpty()) {
+                size_t fetchInsertPos = acceptIndex ? (*acceptIndex + 1)
+                    : (userAgentIndex ? (*userAgentIndex + 1) : headerNames.size());
+                for (size_t i = 0; i < fetchNames.size(); ++i) {
+                    headerNames.insert(fetchInsertPos + i, WTF::move(fetchNames[i]));
+                    headerValues.insert(fetchInsertPos + i, WTF::move(fetchValues[i]));
                 }
             }
         }

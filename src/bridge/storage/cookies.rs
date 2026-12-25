@@ -178,17 +178,44 @@ pub(crate) fn path_matches_rfc6265(cookie_path: &str, request_path: &str) -> boo
                 || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')))
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn Z_Cookie_GetForDomain(
+/// SameSite request context values for `Z_Cookie_GetForDomainEx`.
+pub const COOKIE_SAME_SITE_CTX_CROSS_SITE: u8 = 0;
+pub const COOKIE_SAME_SITE_CTX_LAX_TOP_LEVEL: u8 = 1;
+pub const COOKIE_SAME_SITE_CTX_SAME_SITE: u8 = 2;
+
+pub(crate) fn cookie_matches_security_context(
+    flags: u8,
+    is_secure_transport: bool,
+    same_site_context: u8,
+) -> bool {
+    if !is_secure_transport && (flags & COOKIE_FLAG_SECURE) != 0 {
+        return false;
+    }
+    let is_strict = (flags & COOKIE_FLAG_SAME_SITE_STRICT) != 0;
+    let is_lax = (flags & COOKIE_FLAG_SAME_SITE_LAX) != 0;
+    match same_site_context {
+        COOKIE_SAME_SITE_CTX_CROSS_SITE => !is_strict && !is_lax,
+        COOKIE_SAME_SITE_CTX_LAX_TOP_LEVEL => !is_strict,
+        _ => true,
+    }
+}
+
+unsafe fn get_for_domain_impl(
     domain_hash_hi: u64,
     domain_hash_lo: u64,
-    path:           *const c_char,
-    out_buf:        *mut c_char,
-    out_buf_len:    usize,
+    path: *const c_char,
+    filter_security: Option<(bool, u8)>,
+    out_buf: *mut c_char,
+    out_buf_len: usize,
+    fn_name: &str,
 ) -> i32 {
-    if out_buf.is_null() || out_buf_len == 0 { return NS_ERROR_INVALID_ARG; }
+    if out_buf.is_null() || out_buf_len == 0 {
+        return NS_ERROR_INVALID_ARG;
+    }
     let domain_hash = ((domain_hash_hi as u128) << 64) | (domain_hash_lo as u128);
-    let path_str = if path.is_null() { String::new() } else {
+    let path_str = if path.is_null() {
+        String::new()
+    } else {
         // SAFETY: `path` is non-null and caller guarantees a valid NUL-terminated C string.
         unsafe { CStr::from_ptr(path).to_string_lossy().into_owned() }
     };
@@ -199,8 +226,8 @@ pub unsafe extern "C" fn Z_Cookie_GetForDomain(
     match db!().cookies().get_by_domain(domain_hash) {
         Err(e) => {
             eprintln!(
-                "[ZAWRA-RUST] Z_Cookie_GetForDomain failed (domain_hash={:#x}, path='{}'): {}",
-                domain_hash, path_str, e
+                "[ZAWRA-RUST] {} failed (domain_hash={:#x}, path='{}'): {}",
+                fn_name, domain_hash, path_str, e
             );
             NS_ERROR_FAILURE
         }
@@ -211,11 +238,22 @@ pub unsafe extern "C" fn Z_Cookie_GetForDomain(
                     if e.expiry > 0 && e.expiry <= now_secs {
                         return false;
                     }
-                    path_str.is_empty() || path_matches_rfc6265(&e.path, &path_str)
+                    if !path_str.is_empty() && !path_matches_rfc6265(&e.path, &path_str) {
+                        return false;
+                    }
+                    if let Some((is_secure, same_site_ctx)) = filter_security {
+                        if !cookie_matches_security_context(e.flags, is_secure, same_site_ctx) {
+                            return false;
+                        }
+                    }
+                    true
                 })
                 .collect();
-            if filtered.is_empty() { return NS_ERROR_NOT_FOUND; }
-            let combined: String = filtered.iter()
+            if filtered.is_empty() {
+                return NS_ERROR_NOT_FOUND;
+            }
+            let combined: String = filtered
+                .iter()
                 .map(|e| format!("{}={}", e.name, e.value))
                 .collect::<Vec<_>>()
                 .join("; ");
@@ -223,7 +261,8 @@ pub unsafe extern "C" fn Z_Cookie_GetForDomain(
             let max_len = out_buf_len - 1;
             let copy_len = if bytes.len() > max_len {
                 eprintln!(
-                    "[ZAWRA-RUST] Z_Cookie_GetForDomain output buffer truncated (domain_hash={:#x}, path='{}', required={} bytes, capacity={} bytes)",
+                    "[ZAWRA-RUST] {} output buffer truncated (domain_hash={:#x}, path='{}', required={} bytes, capacity={} bytes)",
+                    fn_name,
                     domain_hash,
                     path_str,
                     bytes.len() + 1,
@@ -253,6 +292,59 @@ pub unsafe extern "C" fn Z_Cookie_GetForDomain(
             }
             NS_OK
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Z_Cookie_GetForDomain(
+    domain_hash_hi: u64,
+    domain_hash_lo: u64,
+    path:           *const c_char,
+    out_buf:        *mut c_char,
+    out_buf_len:    usize,
+) -> i32 {
+    // SAFETY: Caller upholds the same contract as `Z_Cookie_GetForDomain`.
+    unsafe {
+        get_for_domain_impl(
+            domain_hash_hi,
+            domain_hash_lo,
+            path,
+            None,
+            out_buf,
+            out_buf_len,
+            "Z_Cookie_GetForDomain",
+        )
+    }
+}
+
+/// Non-ABI-breaking extended variant of `Z_Cookie_GetForDomain` adding
+/// `Secure` and `SameSite` filtering.
+///
+/// - `is_secure`: non-zero for HTTPS / secure transport; `0` omits `Secure` cookies.
+/// - `same_site_context`: `0` = cross-site subresource (`None` only),
+///   `1` = top-level safe cross-site navigation (`Lax` and `None`),
+///   `2` = same-site (`Strict`, `Lax`, and `None`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Z_Cookie_GetForDomainEx(
+    domain_hash_hi:    u64,
+    domain_hash_lo:    u64,
+    path:              *const c_char,
+    is_secure:         u8,
+    same_site_context: u8,
+    out_buf:           *mut c_char,
+    out_buf_len:       usize,
+) -> i32 {
+    // SAFETY: Caller upholds the same pointer/buffer validity guarantees.
+    unsafe {
+        get_for_domain_impl(
+            domain_hash_hi,
+            domain_hash_lo,
+            path,
+            Some((is_secure != 0, same_site_context)),
+            out_buf,
+            out_buf_len,
+            "Z_Cookie_GetForDomainEx",
+        )
     }
 }
 
@@ -479,6 +571,28 @@ mod tests {
         assert!(!path_matches_rfc6265("/api/", "/api"));
         assert!(path_matches_rfc6265("/", "/anything"));
         assert!(path_matches_rfc6265("", "/anything"));
+    }
+
+    #[test]
+    fn test_cookie_matches_security_context() {
+        let secure_strict = COOKIE_FLAG_SECURE | COOKIE_FLAG_SAME_SITE_STRICT;
+        let secure_lax = COOKIE_FLAG_SECURE | COOKIE_FLAG_SAME_SITE_LAX;
+        let secure_none = COOKIE_FLAG_SECURE;
+        let plain_none = 0u8;
+
+        // Secure cookie withheld on non-secure transport.
+        assert!(!cookie_matches_security_context(secure_none, false, COOKIE_SAME_SITE_CTX_SAME_SITE));
+        assert!(cookie_matches_security_context(plain_none, false, COOKIE_SAME_SITE_CTX_SAME_SITE));
+        assert!(cookie_matches_security_context(secure_none, true, COOKIE_SAME_SITE_CTX_CROSS_SITE));
+
+        // SameSite gating.
+        assert!(!cookie_matches_security_context(secure_strict, true, COOKIE_SAME_SITE_CTX_CROSS_SITE));
+        assert!(!cookie_matches_security_context(secure_strict, true, COOKIE_SAME_SITE_CTX_LAX_TOP_LEVEL));
+        assert!(cookie_matches_security_context(secure_strict, true, COOKIE_SAME_SITE_CTX_SAME_SITE));
+
+        assert!(!cookie_matches_security_context(secure_lax, true, COOKIE_SAME_SITE_CTX_CROSS_SITE));
+        assert!(cookie_matches_security_context(secure_lax, true, COOKIE_SAME_SITE_CTX_LAX_TOP_LEVEL));
+        assert!(cookie_matches_security_context(secure_lax, true, COOKIE_SAME_SITE_CTX_SAME_SITE));
     }
 }
 

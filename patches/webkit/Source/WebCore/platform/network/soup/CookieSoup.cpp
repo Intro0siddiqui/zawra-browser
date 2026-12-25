@@ -82,10 +82,14 @@ std::optional<Cookie> parseSetCookie(const String& cookieString, const URL& orig
     bool hasMaxAge = false;
     bool secure = false;
     bool httpOnly = false;
-    Cookie::SameSitePolicy sameSite = Cookie::SameSitePolicy::None;
+    // RFC 6265bis §5.7 step 17: cookies without a valid SameSite attribute
+    // default to Lax behavior rather than None. (Verify WebCore/Cookie.h in
+    // WebKit 2.54.4 before switching to SameSitePolicy::Default if present.)
+    Cookie::SameSitePolicy sameSite = Cookie::SameSitePolicy::Lax;
     bool hasDomainAttribute = false;
     bool hasPathAttribute = false;
     bool sameSiteExplicitNone = false;
+    bool partitioned = false;
 
     for (size_t i = 1; i < parts.size(); ++i) {
         auto attribute = parts[i].trim(isASCIIWhitespace<char16_t>);
@@ -128,6 +132,8 @@ std::optional<Cookie> parseSetCookie(const String& cookieString, const URL& orig
             secure = true;
         } else if (equalLettersIgnoringASCIICase(attrName, "httponly"_s)) {
             httpOnly = true;
+        } else if (equalLettersIgnoringASCIICase(attrName, "partitioned"_s)) {
+            partitioned = true;
         } else if (equalLettersIgnoringASCIICase(attrName, "samesite"_s)) {
             if (attrEquals == notFound || equalLettersIgnoringASCIICase(attrValue, "lax"_s)) {
                 sameSite = Cookie::SameSitePolicy::Lax;
@@ -148,10 +154,13 @@ std::optional<Cookie> parseSetCookie(const String& cookieString, const URL& orig
     // to this parser, only the origin URL).
     bool isSecureOrigin = origin.protocolIs("https"_s);
 
-    // Step 19 applies to an explicit SameSite=None only: §5.7 step 17
-    // gives cookies without a valid SameSite attribute a distinct
-    // "Default" flag, which this Cookie representation folds into None.
+    // Step 19 applies to an explicit SameSite=None only; unset/invalid
+    // SameSite now defaults to Lax above.
     if (sameSiteExplicitNone && !secure)
+        return std::nullopt;
+
+    // CHIPS: Partitioned cookies must carry the Secure attribute.
+    if (partitioned && !secure)
         return std::nullopt;
 
     if (name.startsWithIgnoringASCIICase("__Secure-"_s) && !(secure && isSecureOrigin))
@@ -174,6 +183,12 @@ std::optional<Cookie> parseSetCookie(const String& cookieString, const URL& orig
     cookie.secure = secure;
     cookie.session = !expires.has_value();
     cookie.sameSite = sameSite;
+    // NOTE: WebCore/Cookie.h (WebKit 2.54.4) is not in this snapshot; verify
+    // whether Cookie exposes a `partitioned` or `partitionKey` field before
+    // uncommenting the assignment below (libsoup-3.0 has no
+    // `soup_cookie_get_partitioned`, and CookieSoup.cpp no longer uses libsoup).
+    // cookie.partitioned = partitioned;
+    UNUSED_PARAM(partitioned);
     return cookie;
 }
 

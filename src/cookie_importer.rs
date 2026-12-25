@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ring::pbkdf2;
+use ring::{digest, pbkdf2};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedCookie {
@@ -660,6 +660,7 @@ pub fn decrypt_chromium_linux_cookie(
     v10_key: &[u8; 16],
     v11_key: &[u8; 16],
     db_version: i64,
+    host_key: &str,
 ) -> Option<String> {
     if encrypted.len() < 3 {
         return None;
@@ -671,8 +672,25 @@ pub fn decrypt_chromium_linux_cookie(
     };
     let ciphertext = &encrypted[3..];
     let mut plaintext = aes_128_cbc_decrypt_pkcs7(key, &[0x20u8; 16], ciphertext)?;
-    // Chromium DB >= v24 prepends a 32-byte SHA-256 host_key hash.
-    if db_version >= 24 && plaintext.len() >= 32 {
+    // Chromium DB >= v24 prepends a 32-byte SHA-256 hash of `host_key`.
+    if db_version >= 24 {
+        if plaintext.len() < 32 {
+            eprintln!(
+                "[ZAWRA-IMPORT] Chromium v{} cookie plaintext too short for SHA-256(host_key) prefix (host_key='{}', len={})",
+                db_version,
+                host_key,
+                plaintext.len()
+            );
+            return None;
+        }
+        let expected = digest::digest(&digest::SHA256, host_key.as_bytes());
+        if &plaintext[..32] != expected.as_ref() {
+            eprintln!(
+                "[ZAWRA-IMPORT] Chromium v{} cookie SHA-256(host_key) prefix mismatch for host_key='{}' — rejecting decrypted bytes",
+                db_version, host_key
+            );
+            return None;
+        }
         plaintext.drain(..32);
     }
     String::from_utf8(plaintext).ok()
@@ -729,7 +747,7 @@ fn read_brave_cookies() -> Result<Vec<ImportedCookie>, String> {
         let value = if !plain_val.is_empty() {
             plain_val
         } else if let Some(dec) =
-            decrypt_chromium_linux_cookie(&enc_val, &v10_key, &v11_key, db_version)
+            decrypt_chromium_linux_cookie(&enc_val, &v10_key, &v11_key, db_version, &domain)
         {
             dec
         } else {

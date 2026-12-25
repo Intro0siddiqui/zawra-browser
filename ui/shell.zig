@@ -206,26 +206,15 @@ fn onScrollEvent(x: f32, y: f32, delta_x: f64, delta_y: f64, source: u32, time_m
     }
 }
 
-var shift_l_pressed: bool = false;
-var shift_r_pressed: bool = false;
-var caps_lock_active: bool = false;
-
 fn onKeyboardEvent(key: u32, state: u32, modifiers: u32) callconv(.c) void {
     if (global_shell_state) |shell| {
         const is_down = (state == 1);
-        if (key == 42) {
-            shift_l_pressed = is_down;
-        } else if (key == 54) {
-            shift_r_pressed = is_down;
-        } else if (key == 58 and is_down) {
-            caps_lock_active = !caps_lock_active;
-        }
 
-        const shift = (modifiers & 1) != 0 or shift_l_pressed or shift_r_pressed;
+        const shift = (modifiers & 1) != 0;
         const alt = (modifiers & 2) != 0;
         const ctrl = (modifiers & 4) != 0;
         const meta = (modifiers & 8) != 0;
-        const caps = (modifiers & (1 << 4)) != 0 or caps_lock_active;
+        const caps = (modifiers & (1 << 4)) != 0;
 
         var effective_mods: u32 = 0;
         if (shift) effective_mods |= (1 << 0);

@@ -121,6 +121,34 @@ gushort zrMaskToPollRevents(uint32_t events, gushort requested)
     return revents;
 }
 
+gushort zrMaskToPollEvents(uint32_t mask)
+{
+    gushort events = 0;
+    if (mask & ZR_EVENT_READABLE)
+        events |= G_IO_IN;
+    if (mask & ZR_EVENT_WRITABLE)
+        events |= G_IO_OUT;
+    if (mask & ZR_EVENT_ERROR)
+        events |= G_IO_ERR;
+    if (mask & ZR_EVENT_HANGUP)
+        events |= G_IO_HUP;
+    return events;
+}
+
+uint32_t pollReventsToZrMask(gushort revents)
+{
+    uint32_t mask = 0;
+    if (revents & G_IO_IN)
+        mask |= ZR_EVENT_READABLE;
+    if (revents & G_IO_OUT)
+        mask |= ZR_EVENT_WRITABLE;
+    if (revents & G_IO_ERR)
+        mask |= ZR_EVENT_ERROR;
+    if (revents & (G_IO_HUP | G_IO_NVAL))
+        mask |= ZR_EVENT_HANGUP;
+    return mask;
+}
+
 gint64 zrtMonotonicTimeUs()
 {
     uint64_t ns = zr_clock_now_ns();
@@ -259,12 +287,14 @@ struct ZrtRunLoopState {
         if (remainingToken) {
             if (!zr_loop_mod_fd(loop.get(), fd, remainingToken, remainingMask)) {
                 char buf[192];
-                std::snprintf(buf, sizeof(buf), "zr_loop_mod_fd(fd=%d, token=%llu, mask=0x%x) failed in removeFdWatch",
+                std::snprintf(buf, sizeof(buf), "zr_loop_mod_fd(fd=%d, token=%llu, mask=0x%x) failed in removeFdWatch; invalidating cached mask",
                     fd, static_cast<unsigned long long>(remainingToken), remainingMask);
                 zrtLog(ZRT_LOG_WARN, buf);
+                fdMasks.remove(fd);
+            } else {
+                fdTokens.set(fd, remainingToken);
+                fdMasks.set(fd, remainingMask);
             }
-            fdTokens.set(fd, remainingToken);
-            fdMasks.set(fd, remainingMask);
         } else {
             if (!zr_loop_remove_fd(loop.get(), fd)) {
                 char buf[160];
@@ -622,10 +652,54 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
             }
         }
         if (!polledWithZrt) {
+            Vector<ZrtRunLoopState::FdWatch> fallbackWatches;
+            {
+                Locker locker { zrtStateLock() };
+                if (auto* zrtState = zrtLoopStates().get(this)) {
+                    for (const auto& entry : zrtState->fdWatches) {
+                        if (entry.value.fd >= 0 && entry.value.callback)
+                            fallbackWatches.append(entry.value);
+                    }
+                }
+            }
+            Vector<GPollFD> combinedFDs;
+            combinedFDs.reserveInitialCapacity(static_cast<size_t>(std::max<gint>(numFDs, 0)) + fallbackWatches.size());
+            for (gint i = 0; i < numFDs; ++i)
+                combinedFDs.append(m_pollFDs[i]);
+            for (const auto& watch : fallbackWatches) {
+                GPollFD pfd { };
+                pfd.fd = watch.fd;
+                pfd.events = static_cast<gushort>(zrMaskToPollEvents(watch.events) | G_IO_ERR | G_IO_HUP);
+                pfd.revents = 0;
+                combinedFDs.append(pfd);
+            }
+            gint fallbackTimeout = timeoutInMilliseconds;
+            if (combinedFDs.isEmpty() && fallbackTimeout < 0)
+                fallbackTimeout = 100;
             auto* pollFunction = g_main_context_get_poll_func(m_mainContext.get());
-            auto result = (*pollFunction)(m_pollFDs.mutableSpan().data(), numFDs, timeoutInMilliseconds);
+            auto result = (*pollFunction)(combinedFDs.mutableSpan().data(), static_cast<guint>(combinedFDs.size()), fallbackTimeout);
             if (result < 0 && errno != EINTR)
                 LOG_ERROR("RunLoop::runGLibMainLoopIteration() - GLib fallback polling failed. Error message: %s", safeStrerror(errno).data());
+            else if (result > 0) {
+                for (gint i = 0; i < numFDs; ++i)
+                    m_pollFDs[i].revents = combinedFDs[i].revents;
+                for (size_t w = 0; w < fallbackWatches.size(); ++w) {
+                    const gushort revents = combinedFDs[static_cast<size_t>(std::max<gint>(numFDs, 0)) + w].revents;
+                    if (!revents)
+                        continue;
+                    const uint32_t zrRevents = pollReventsToZrMask(revents);
+                    if (!zrRevents)
+                        continue;
+                    const auto& watch = fallbackWatches[w];
+                    pendingWatchCallbacks.append(ZrtRunLoopState::PendingFdWatchCallback {
+                        watch.id,
+                        watch.fd,
+                        zrRevents,
+                        watch.callback,
+                        watch.userdata,
+                    });
+                }
+            }
         }
 #else
         auto* pollFunction = g_main_context_get_poll_func(m_mainContext.get());

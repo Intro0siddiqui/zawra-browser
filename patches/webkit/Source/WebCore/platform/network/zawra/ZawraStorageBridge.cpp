@@ -3,8 +3,10 @@
 #include "ZawraUrlSanitizer.h"
 #include "HTTPParsers.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <span>
 #include <utility>
@@ -49,6 +51,11 @@ extern "C" {
 namespace {
 
 constexpr size_t kFixedStorageBufSize = 131072;
+
+static bool hasEmbeddedNul(const CString& s)
+{
+    return s.data() && std::memchr(s.data(), '\0', s.length()) != nullptr;
+}
 
 struct RustBuffer {
     char* ptr = nullptr;
@@ -136,7 +143,10 @@ void ZSB::storeCookie(const URL& url, const String& cookieStr)
                     expirySecs = 0;
                 } else {
                     shouldDelete = false;
-                    expirySecs = nowSecs + *maxAge;
+                    if (*maxAge > std::numeric_limits<int64_t>::max() - nowSecs)
+                        expirySecs = std::numeric_limits<int64_t>::max();
+                    else
+                        expirySecs = nowSecs + *maxAge;
                 }
             }
         } else if (lower.startsWith("path="_s)) {
@@ -164,14 +174,27 @@ void ZSB::storeCookie(const URL& url, const String& cookieStr)
     uint64_t hi, lo;
     hashString(normalizeDomainForHash(cookieDomain), hi, lo);
 
+    CString nameUtf8 = name.utf8();
+    if (hasEmbeddedNul(nameUtf8)) {
+        fprintf(stderr, "[ZAWRA-STORAGE] storeCookie rejected: name contains embedded NUL\n");
+        return;
+    }
     if (shouldDelete) {
-        checkZsbResult("Z_Cookie_Delete", Z_Cookie_Delete(hi, lo, name.utf8().data()));
+        checkZsbResult("Z_Cookie_Delete", Z_Cookie_Delete(hi, lo, nameUtf8.data()));
+        return;
+    }
+
+    CString valueUtf8 = value.utf8();
+    CString pathUtf8 = cookiePath.utf8();
+    CString domainUtf8 = cookieDomain.utf8();
+    if (hasEmbeddedNul(valueUtf8) || hasEmbeddedNul(pathUtf8) || hasEmbeddedNul(domainUtf8)) {
+        fprintf(stderr, "[ZAWRA-STORAGE] storeCookie rejected: cookie value/path/domain contains embedded NUL\n");
         return;
     }
 
     checkZsbResult("Z_Cookie_Put", Z_Cookie_Put(hi, lo,
-        name.utf8().data(), value.utf8().data(),
-        cookiePath.utf8().data(), cookieDomain.utf8().data(),
+        nameUtf8.data(), valueUtf8.data(),
+        pathUtf8.data(), domainUtf8.data(),
         static_cast<uint64_t>(expirySecs), flags));
 }
 
@@ -183,18 +206,37 @@ void ZSB::storeCookie(const Cookie& cookie)
     uint64_t hi, lo;
     hashString(normalizeDomainForHash(cookie.domain), hi, lo);
 
+    CString nameUtf8 = cookie.name.utf8();
+    if (hasEmbeddedNul(nameUtf8)) {
+        fprintf(stderr, "[ZAWRA-STORAGE] storeCookie(Cookie) rejected: name contains embedded NUL\n");
+        return;
+    }
+
     if (cookie.session) {
         constexpr int32_t kNsErrorNotFound = -2147023878;
-        int32_t rc = Z_Cookie_Delete(hi, lo, cookie.name.utf8().data());
+        int32_t rc = Z_Cookie_Delete(hi, lo, nameUtf8.data());
         if (rc != kNsErrorNotFound)
             checkZsbResult("Z_Cookie_Delete", rc);
         return;
     }
 
-    int64_t expirySecs = cookie.expires ? static_cast<int64_t>(*cookie.expires / 1000.0) : 0;
+    int64_t expirySecs = 0;
+    if (cookie.expires) {
+        double secs = *cookie.expires / 1000.0;
+        constexpr double kMaxExpirySecs = static_cast<double>(std::numeric_limits<int64_t>::max() - 1024);
+        if (!std::isfinite(secs) || secs < 0.0) {
+            fprintf(stderr, "[ZAWRA-STORAGE] storeCookie(Cookie) received non-finite or negative expiry (%f); clamping to 0\n", secs);
+            expirySecs = 0;
+        } else if (secs > kMaxExpirySecs) {
+            fprintf(stderr, "[ZAWRA-STORAGE] storeCookie(Cookie) expiry (%f) exceeds int64 safe bound; clamping\n", secs);
+            expirySecs = std::numeric_limits<int64_t>::max() - 1024;
+        } else {
+            expirySecs = static_cast<int64_t>(secs);
+        }
+    }
     int64_t nowSecs = static_cast<int64_t>(WallTime::now().secondsSinceEpoch().value());
     if (cookie.expires && expirySecs <= nowSecs) {
-        checkZsbResult("Z_Cookie_Delete", Z_Cookie_Delete(hi, lo, cookie.name.utf8().data()));
+        checkZsbResult("Z_Cookie_Delete", Z_Cookie_Delete(hi, lo, nameUtf8.data()));
         return;
     }
 
@@ -215,9 +257,16 @@ void ZSB::storeCookie(const Cookie& cookie)
     }
 
     String cookiePath = cookie.path.isEmpty() ? "/"_s : cookie.path;
+    CString valueUtf8 = cookie.value.utf8();
+    CString pathUtf8 = cookiePath.utf8();
+    CString domainUtf8 = cookie.domain.utf8();
+    if (hasEmbeddedNul(valueUtf8) || hasEmbeddedNul(pathUtf8) || hasEmbeddedNul(domainUtf8)) {
+        fprintf(stderr, "[ZAWRA-STORAGE] storeCookie(Cookie) rejected: cookie value/path/domain contains embedded NUL\n");
+        return;
+    }
     checkZsbResult("Z_Cookie_Put", Z_Cookie_Put(hi, lo,
-        cookie.name.utf8().data(), cookie.value.utf8().data(),
-        cookiePath.utf8().data(), cookie.domain.utf8().data(),
+        nameUtf8.data(), valueUtf8.data(),
+        pathUtf8.data(), domainUtf8.data(),
         static_cast<uint64_t>(expirySecs), flags));
 }
 
@@ -230,8 +279,13 @@ String ZSB::getCookies(const URL& url)
     constexpr uint8_t kCookieSameSiteCtxSameSite = 2;
     constexpr int32_t kNsErrorNotFound = -2147023878;
     const uint8_t isSecure = url.protocolIs("https"_s) ? 1 : 0;
+    CString pathUtf8 = url.path().utf8();
+    if (hasEmbeddedNul(pathUtf8)) {
+        fprintf(stderr, "[ZAWRA-STORAGE] getCookies rejected: path contains embedded NUL\n");
+        return String();
+    }
     std::vector<char> buf(kFixedStorageBufSize);
-    int32_t rc = Z_Cookie_GetForDomainEx(hi, lo, url.path().utf8().data(), isSecure, kCookieSameSiteCtxSameSite, buf.data(), buf.size());
+    int32_t rc = Z_Cookie_GetForDomainEx(hi, lo, pathUtf8.data(), isSecure, kCookieSameSiteCtxSameSite, buf.data(), buf.size());
     if (rc != 0) {
         if (rc != kNsErrorNotFound)
             checkZsbResult("Z_Cookie_GetForDomainEx", rc);
@@ -352,15 +406,28 @@ void ZSB::recordHistory(const URL& url, const String& title)
     String safeUrl = Zawra::stripUrlUserinfo(url.string());
     uint64_t hi, lo;
     hashString(safeUrl, hi, lo);
+    CString safeUrlUtf8 = safeUrl.utf8();
+    CString titleUtf8 = title.utf8();
+    if (hasEmbeddedNul(safeUrlUtf8) || hasEmbeddedNul(titleUtf8)) {
+        fprintf(stderr, "[ZAWRA-STORAGE] recordHistory rejected: url/title contains embedded NUL\n");
+        return;
+    }
     uint64_t ts = static_cast<uint64_t>(WallTime::now().secondsSinceEpoch().value());
-    checkZsbResult("Z_History_Put", Z_History_Put(hi, lo, safeUrl.utf8().data(), title.utf8().data(), ts));
+    checkZsbResult("Z_History_Put", Z_History_Put(hi, lo, safeUrlUtf8.data(), titleUtf8.data(), ts));
 }
 
 void ZSB::addBookmark(const URL& url, const String& title, const String& folder)
 {
     uint64_t hi, lo;
+    CString urlUtf8 = url.string().utf8();
+    CString titleUtf8 = title.utf8();
+    CString folderUtf8 = folder.utf8();
+    if (hasEmbeddedNul(urlUtf8) || hasEmbeddedNul(titleUtf8) || hasEmbeddedNul(folderUtf8)) {
+        fprintf(stderr, "[ZAWRA-STORAGE] addBookmark rejected: url/title/folder contains embedded NUL\n");
+        return;
+    }
     hashString(url.string(), hi, lo);
-    checkZsbResult("Z_Bookmark_Put", Z_Bookmark_Put(hi, lo, url.string().utf8().data(), title.utf8().data(), folder.utf8().data()));
+    checkZsbResult("Z_Bookmark_Put", Z_Bookmark_Put(hi, lo, urlUtf8.data(), titleUtf8.data(), folderUtf8.data()));
 }
 
 void ZSB::removeBookmark(const URL& url)
@@ -393,8 +460,13 @@ void ZSB::deleteCookiesForDomain(const String& domain)
 void ZSB::deleteCookie(const URL& url, const String& name)
 {
     uint64_t hi, lo;
+    CString nameUtf8 = name.utf8();
+    if (hasEmbeddedNul(nameUtf8)) {
+        fprintf(stderr, "[ZAWRA-STORAGE] deleteCookie rejected: name contains embedded NUL\n");
+        return;
+    }
     hashString(normalizeDomainForHash(url.host().toString()), hi, lo);
-    checkZsbResult("Z_Cookie_Delete", Z_Cookie_Delete(hi, lo, name.utf8().data()));
+    checkZsbResult("Z_Cookie_Delete", Z_Cookie_Delete(hi, lo, nameUtf8.data()));
 }
 
 void ZSB::deleteAllCookies()

@@ -1136,8 +1136,11 @@ ZAWRA_API int32_t zawra_engine_set_dark_mode(ZawraEngineContext* engine, bool en
     engine->darkMode = enabled;
     engine->config.dark_mode = enabled;
     for (auto* pageHandle : engine->pages) {
-        if (pageHandle)
-            pageHandle->config.dark_mode = enabled;
+        if (!pageHandle)
+            continue;
+        pageHandle->config.dark_mode = enabled;
+        if (pageHandle->pageClient)
+            pageHandle->pageClient->setDarkMode(enabled);
     }
     return ZAWRA_OK;
 }
@@ -1246,6 +1249,8 @@ ZAWRA_API ZawraPageHandle* zawra_page_create(
     handle->pageClient->setScaleFactor(handle->scaleFactor);
     handle->pageClient->setVisible(handle->visible);
     handle->pageClient->setFocused(handle->focused);
+    if (handle->config.dark_mode)
+        handle->pageClient->setDarkMode(true);
 
     handle->page = engine->processPool->createWebPage(*handle->pageClient, std::move(pageConfig));
     if (!handle->page) {

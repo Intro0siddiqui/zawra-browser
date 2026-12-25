@@ -212,10 +212,13 @@ void Connection::hajrWatchCallback(int32_t fd, uint32_t revents, void* userdata)
     if (revents & kZrEventReadable) {
 #if OS(LINUX)
         uint64_t val = 0;
-        ssize_t rc = read(fd, &val, sizeof(val));
-        if (rc == -1 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-            fprintf(stderr, "[ZAWRA] hajrWatchCallback: read(eventfd=%d) failed: errno=%d (%s)\n", fd, errno, safeStrerror(errno).data());
-            if (errno == EBADF && protectedThis->m_hajrWatchId) {
+        ssize_t rc;
+        do {
+            rc = read(fd, &val, sizeof(val));
+        } while (rc == -1 && errno == EINTR);
+        if (rc == -1 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            fprintf(stderr, "[ZAWRA-ERROR] hajrWatchCallback: read(eventfd=%d) failed: errno=%d (%s)\n", fd, errno, safeStrerror(errno).data());
+            if ((errno == EBADF || errno == EIO || errno == EINVAL) && protectedThis->m_hajrWatchId) {
                 unwatchHajrFd(&protectedThis->m_connectionQueue->runLoop(), protectedThis->m_hajrWatchId);
                 return;
             }
@@ -223,14 +226,25 @@ void Connection::hajrWatchCallback(int32_t fd, uint32_t revents, void* userdata)
 #else
         // On non-Linux POSIX (e.g. macOS self-signaling AF_UNIX DGRAM socket), drain 1-byte signal.
         uint8_t val = 0;
-        ssize_t rc = read(fd, &val, sizeof(val));
-        if (rc == -1 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-            fprintf(stderr, "[ZAWRA] hajrWatchCallback: read(signal_fd=%d) failed: errno=%d (%s)\n", fd, errno, safeStrerror(errno).data());
+        ssize_t rc;
+        do {
+            rc = read(fd, &val, sizeof(val));
+        } while (rc == -1 && errno == EINTR);
+        if (rc == -1 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            fprintf(stderr, "[ZAWRA-ERROR] hajrWatchCallback: read(signal_fd=%d) failed: errno=%d (%s)\n", fd, errno, safeStrerror(errno).data());
+            if ((errno == EBADF || errno == EIO || errno == EINVAL) && protectedThis->m_hajrWatchId) {
+                unwatchHajrFd(&protectedThis->m_connectionQueue->runLoop(), protectedThis->m_hajrWatchId);
+                return;
+            }
+        }
 #endif
         protectedThis->readyReadHandler();
     }
-    if ((revents & (kZrEventHangup | kZrEventError)) && protectedThis->m_hajrWatchId)
-        unwatchHajrFd(&protectedThis->m_connectionQueue->runLoop(), protectedThis->m_hajrWatchId);
+    if (revents & (kZrEventHangup | kZrEventError)) {
+        if (protectedThis->m_hajrWatchId)
+            unwatchHajrFd(&protectedThis->m_connectionQueue->runLoop(), protectedThis->m_hajrWatchId);
+        protectedThis->connectionDidClose();
+    }
 }
 #endif
 
@@ -932,9 +946,14 @@ void Connection::platformOpen()
                     Connection::hajrWatchCallback,
                     reinterpret_cast<void*>(hajrToken));
                 if (!m_hajrWatchId) {
-                    Locker locker { hajrWatchLock() };
-                    hajrWatchesByToken().remove(hajrToken);
-                    fprintf(stderr, "[ZAWRA-ERROR] Connection::platformOpen: zawra_wtf_run_loop_watch_fd failed for hajrFd=%d\n", hajrFd);
+                    {
+                        Locker locker { hajrWatchLock() };
+                        hajrWatchesByToken().remove(hajrToken);
+                    }
+                    fprintf(stderr, "[ZAWRA-ERROR] Connection::platformOpen: zawra_wtf_run_loop_watch_fd failed for hajrFd=%d; closing connection\n", hajrFd);
+                    m_connectionQueue->dispatch([protectedThis] {
+                        protectedThis->connectionDidClose();
+                    });
                 } else {
                     Locker locker { hajrWatchLock() };
                     hajrWatchTokensById().set(m_hajrWatchId, hajrToken);

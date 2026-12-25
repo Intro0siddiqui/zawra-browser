@@ -207,6 +207,7 @@ public:
 
     void setVisible(bool visible) { m_visible = visible; }
     void setFocused(bool focused) { m_focused = focused; }
+    void setDarkMode(bool enabled) { m_darkMode = enabled; }
 
     void setScaleFactor(double scaleFactor)
     {
@@ -466,6 +467,11 @@ public:
     {
         std::fprintf(stderr, "[ZAWRA-PAGE-CLIENT] processDidExit (handle=%p)\n", static_cast<void*>(m_handle));
         m_layerTreeContextID = 0;
+        if (!m_presentationUpdateCallbacks.isEmpty()) {
+            std::fprintf(stderr, "[ZAWRA-PAGE-CLIENT] processDidExit: flushing %zu pending presentation callback(s) (handle=%p)\n",
+                m_presentationUpdateCallbacks.size(), static_cast<void*>(m_handle));
+        }
+        flushPresentationUpdateCallbacks();
     }
 
     void didRelaunchProcess() override
@@ -477,7 +483,15 @@ public:
                 drawingArea->setSize(m_size);
         }
     }
-    void pageClosed() override { m_page = nullptr; }
+    void pageClosed() override
+    {
+        if (!m_presentationUpdateCallbacks.isEmpty()) {
+            std::fprintf(stderr, "[ZAWRA-PAGE-CLIENT] pageClosed: flushing %zu pending presentation callback(s) (handle=%p)\n",
+                m_presentationUpdateCallbacks.size(), static_cast<void*>(m_handle));
+        }
+        flushPresentationUpdateCallbacks();
+        m_page = nullptr;
+    }
     void preferencesDidChange() override { }
     void toolTipChanged(const WTF::String&, const WTF::String&) override { }
     void didCommitLoadForMainFrame(const WTF::String&, bool) override
@@ -643,6 +657,8 @@ public:
 
     bool effectiveAppearanceIsDark() const override
     {
+        if (m_darkMode.has_value())
+            return *m_darkMode;
         return WebCore::SystemSettings::singleton().darkMode().value_or(false);
     }
     void didChangeWebPageID() const override { }
@@ -695,6 +711,7 @@ private:
     WebCore::IntSize m_size;
     bool m_visible { true };
     bool m_focused { false };
+    std::optional<bool> m_darkMode;
     double m_scaleFactor { 1.0 };
     int32_t m_subsurfaceX { 0 };
     int32_t m_subsurfaceY { 0 };

@@ -120,6 +120,11 @@ void ProcessLauncher::launchProcess()
     } else {
         if (fcntl(fdTransferFds[0], F_SETFD, FD_CLOEXEC) == -1)
             fprintf(stderr, "[HAJR-CONN] ProcessLauncher::launchProcess: fcntl(fdTransferFds[0]=%d, F_SETFD, FD_CLOEXEC) failed: errno=%d (%s)\n", fdTransferFds[0], errno, safeStrerror(errno).data());
+        int highFd = fcntl(fdTransferFds[0], F_DUPFD_CLOEXEC, 200);
+        if (highFd != -1) {
+            close(fdTransferFds[0]);
+            fdTransferFds[0] = highFd;
+        }
         // Prevent fdTransferFds[1] from leaking into unrelated forks; Hajr clears
         // FD_CLOEXEC on ZAWRA_HAJR_FDTRANSFER in the target child before execve.
         if (fcntl(fdTransferFds[1], F_SETFD, FD_CLOEXEC) == -1)

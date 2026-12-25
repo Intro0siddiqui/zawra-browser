@@ -721,7 +721,8 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
                             }
                         }
                         if (shell_state.ui_dirty) continue;
-                        const next_timeout_ms: i32 = zgraphics.ZG_GetNextRepeatTimeoutMs(win);
+                        const raw_timeout_ms: i32 = zgraphics.ZG_GetNextRepeatTimeoutMs(win);
+                        const next_timeout_ms: i32 = if (raw_timeout_ms == 0) 1 else raw_timeout_ms;
                         wpe.pumpEventsTimeout(next_timeout_ms);
                     } else {
                         wpe.pumpEventsTimeout(-1);

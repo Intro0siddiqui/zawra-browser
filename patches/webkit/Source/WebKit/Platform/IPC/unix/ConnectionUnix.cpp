@@ -249,7 +249,6 @@ void Connection::hajrWatchCallback(int32_t fd, uint32_t revents, void* userdata)
 #endif
 
 static const size_t messageMaxSize = 4096;
-static const size_t maxInlineSize = 512 * 1024;
 static const size_t attachmentMaxAmount = 254;
 
 class AttachmentInfo {
@@ -352,7 +351,7 @@ void Connection::platformInitialize(Identifier&& identifier)
     if (m_hasHajrInfo) {
         // When Hajr is enabled, identifier.handle is an eventfd (signal2_fd), not a socket.
         // Explicitly release so its destructor does not close the eventfd.
-        identifier.handle.release();
+        (void)identifier.handle.release();
     } else if (identifier.handle) {
         m_socketDescriptor = WTF::move(identifier.handle);
 #if USE(GLIB)
@@ -590,7 +589,7 @@ void Connection::readyReadHandler()
             }
 
             IpcPacketFrameHeader frameHeader;
-            memcpy(&frameHeader, oolMsg.data, sizeof(IpcPacketFrameHeader));
+            memcpy(static_cast<void*>(&frameHeader), oolMsg.data, sizeof(IpcPacketFrameHeader));
 
             auto& msgInfo = frameHeader.messageInfo;
             uint32_t attachmentCount = frameHeader.attachmentCount;

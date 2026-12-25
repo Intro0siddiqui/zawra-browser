@@ -176,11 +176,19 @@ void ZSB::storeCookie(const URL& url, const String& cookieStr)
 
 void ZSB::storeCookie(const Cookie& cookie)
 {
-    if (cookie.session || cookie.name.isEmpty() || cookie.domain.isEmpty())
+    if (cookie.name.isEmpty() || cookie.domain.isEmpty())
         return;
 
     uint64_t hi, lo;
     hashString(normalizeDomainForHash(cookie.domain), hi, lo);
+
+    if (cookie.session) {
+        constexpr int32_t kNsErrorNotFound = -2147023878;
+        int32_t rc = Z_Cookie_Delete(hi, lo, cookie.name.utf8().data());
+        if (rc != kNsErrorNotFound)
+            checkZsbResult("Z_Cookie_Delete", rc);
+        return;
+    }
 
     int64_t expirySecs = cookie.expires ? static_cast<int64_t>(*cookie.expires / 1000.0) : 0;
     int64_t nowSecs = static_cast<int64_t>(WallTime::now().secondsSinceEpoch().value());
@@ -215,7 +223,7 @@ void ZSB::storeCookie(const Cookie& cookie)
 String ZSB::getCookies(const URL& url)
 {
     uint64_t hi, lo;
-    hashString(url.host().toString(), hi, lo);
+    hashString(normalizeDomainForHash(url.host().toString()), hi, lo);
     // Z_Cookie_GetForDomain has no *_Dynamic variant; allocate on the heap
     // rather than placing 128 KiB on the stack.
     std::vector<char> buf(kFixedStorageBufSize);

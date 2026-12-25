@@ -113,7 +113,7 @@ static bool cookiePathMatches(const Cookie& cookie, StringView requestPath)
 
 static bool cookieKeyMatches(const Cookie& a, const Cookie& b)
 {
-    return a.name == b.name && normalizedCookieDomain(a.domain) == normalizedCookieDomain(b.domain) && a.path == b.path;
+    return a.name == b.name && a.domain.convertToASCIILowercase() == b.domain.convertToASCIILowercase() && a.path == b.path;
 }
 
 NetworkStorageSession::NetworkStorageSession(PAL::SessionID sessionID, IsInMemoryCookieStore isInMemoryCookieStore)
@@ -682,9 +682,11 @@ void NetworkStorageSession::setCookiesFromDOM(const URL& firstParty, const SameS
                 parsedCookie->expires = nowMilliseconds() + capMilliseconds;
         }
 
-        const_cast<NetworkStorageSession*>(this)->insertCookie(*parsedCookie, url, firstParty);
-        if (!m_isInMemoryCookieStore)
-            ZSB::storeCookie(url, cookieString);
+        double now = nowMilliseconds();
+        bool inserted = const_cast<NetworkStorageSession*>(this)->insertCookie(*parsedCookie, url, firstParty);
+        if (!m_isInMemoryCookieStore && !m_sessionID.isEphemeral()
+            && (inserted || cookieIsExpired(*parsedCookie, now)))
+            ZSB::storeCookie(*parsedCookie);
     }
 }
 
@@ -699,7 +701,12 @@ bool NetworkStorageSession::setCookieFromDOM(const URL& firstParty, const SameSi
     if (httpOnlyCookieExists(m_cookies, cookie))
         return false;
 
-    return const_cast<NetworkStorageSession*>(this)->insertCookie(cookie, url, firstParty);
+    double now = nowMilliseconds();
+    bool inserted = const_cast<NetworkStorageSession*>(this)->insertCookie(cookie, url, firstParty);
+    if (!m_isInMemoryCookieStore && !m_sessionID.isEphemeral()
+        && (inserted || cookieIsExpired(cookie, now)))
+        ZSB::storeCookie(cookie);
+    return inserted;
 }
 
 void NetworkStorageSession::setCookies(const Vector<Cookie>& cookies, const URL& url, const URL& firstParty)
@@ -771,21 +778,29 @@ void NetworkStorageSession::deleteCookie(const Cookie& cookie, CompletionHandler
 
 void NetworkStorageSession::deleteCookie(const URL&, const URL& url, const String& name, CompletionHandler<void()>&& completionHandler) const
 {
-    ZSB::deleteCookie(url, name);
-
-    size_t cookieIndex = notFound;
-    for (size_t i = 0; i < m_cookies.size(); ++i) {
-        if (m_cookies[i].name == name && cookieDomainMatchesHost(m_cookies[i], url.host())) {
-            cookieIndex = i;
-            break;
+    auto* self = const_cast<NetworkStorageSession*>(this);
+    Vector<Cookie> removedCookies;
+    HashSet<String> removedDomains;
+    for (size_t i = self->m_cookies.size(); i > 0; --i) {
+        if (self->m_cookies[i - 1].name == name && cookieDomainMatchesHost(self->m_cookies[i - 1], url.host())) {
+            Cookie oldCookie = self->m_cookies[i - 1];
+            String normalizedDomain = normalizedCookieDomain(oldCookie.domain);
+            if (!normalizedDomain.isEmpty())
+                removedDomains.add(normalizedDomain);
+            removedCookies.append(WTF::move(oldCookie));
+            self->m_cookies.removeAt(i - 1);
         }
     }
-    if (cookieIndex != notFound) {
-        Cookie oldCookie = m_cookies[cookieIndex];
-        auto* self = const_cast<NetworkStorageSession*>(this);
-        self->m_cookies.removeAt(cookieIndex);
-        self->cookiesDidChange(&oldCookie, nullptr);
+    if (!removedCookies.isEmpty()) {
+        for (auto& oldCookie : removedCookies)
+            self->cookiesDidChange(&oldCookie, nullptr);
         self->saveCookiesToPersistentStorage();
+    }
+    if (removedDomains.isEmpty())
+        ZSB::deleteCookie(url, name);
+    else {
+        for (const auto& removedDomain : removedDomains)
+            ZSB::deleteCookie(URL({ }, makeString("https://"_s, removedDomain, "/"_s)), name);
     }
     completionHandler();
 }
@@ -834,8 +849,12 @@ void NetworkStorageSession::deleteCookiesForHostnames(std::span<const String> ho
                 m_cookies.removeAt(i - 1);
             }
         }
-        for (auto& removed : removedCookies)
+        for (auto& removed : removedCookies) {
+            String domain = normalizedCookieDomain(removed.domain);
+            if (!domain.isEmpty() && !removed.name.isEmpty())
+                ZSB::deleteCookie(URL({ }, makeString("https://"_s, domain, "/"_s)), removed.name);
             cookiesDidChange(&removed, nullptr);
+        }
     }
     saveCookiesToPersistentStorage();
     completionHandler();

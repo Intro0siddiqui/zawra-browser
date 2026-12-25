@@ -111,7 +111,7 @@ impl ZawraModifierFlags {
     }
 
     /// Converts legacy Zig shell modifier bit layout (`ui/engine/input.zig`):
-    /// bit 0 = Shift, bit 1 = Alt, bit 2 = Control.
+    /// bit 0 = Shift, bit 1 = Alt, bit 2 = Control, bit 3 = Meta, bit 4 = CapsLock.
     #[inline]
     pub const fn from_ui_modifiers(raw: u32) -> Self {
         let mut bits = 0u32;
@@ -123,6 +123,12 @@ impl ZawraModifierFlags {
         }
         if (raw & (1 << 2)) != 0 {
             bits |= Self::CONTROL.bits;
+        }
+        if (raw & (1 << 3)) != 0 {
+            bits |= Self::META.bits;
+        }
+        if (raw & (1 << 4)) != 0 {
+            bits |= Self::CAPS_LOCK.bits;
         }
         Self { bits }
     }

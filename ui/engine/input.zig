@@ -93,12 +93,14 @@ pub const ModifierFlags = extern struct {
     }
 
     /// Converts legacy Zig shell modifier bit layout:
-    /// bit 0 = Shift, bit 1 = Alt, bit 2 = Control.
+    /// bit 0 = Shift, bit 1 = Alt, bit 2 = Control, bit 3 = Meta, bit 4 = CapsLock.
     pub fn fromUiModifiers(raw: u32) ModifierFlags {
         var out_bits: u32 = MOD_NONE;
         if ((raw & (1 << 0)) != 0) out_bits |= MOD_SHIFT;
         if ((raw & (1 << 1)) != 0) out_bits |= MOD_ALT;
         if ((raw & (1 << 2)) != 0) out_bits |= MOD_CONTROL;
+        if ((raw & (1 << 3)) != 0) out_bits |= MOD_META;
+        if ((raw & (1 << 4)) != 0) out_bits |= MOD_CAPS_LOCK;
         return .{ .bits = out_bits };
     }
 

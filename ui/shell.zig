@@ -206,12 +206,34 @@ fn onScrollEvent(x: f32, y: f32, delta_x: f64, delta_y: f64, source: u32, time_m
     }
 }
 
+var shift_l_pressed: bool = false;
+var shift_r_pressed: bool = false;
+var caps_lock_active: bool = false;
+
 fn onKeyboardEvent(key: u32, state: u32, modifiers: u32) callconv(.c) void {
     if (global_shell_state) |shell| {
         const is_down = (state == 1);
-        const shift = (modifiers & 1) != 0;
+        if (key == 42) {
+            shift_l_pressed = is_down;
+        } else if (key == 54) {
+            shift_r_pressed = is_down;
+        } else if (key == 58 and is_down) {
+            caps_lock_active = !caps_lock_active;
+        }
+
+        const shift = (modifiers & 1) != 0 or shift_l_pressed or shift_r_pressed;
         const alt = (modifiers & 2) != 0;
         const ctrl = (modifiers & 4) != 0;
+        const meta = (modifiers & 8) != 0;
+        const caps = (modifiers & (1 << 4)) != 0 or caps_lock_active;
+
+        var effective_mods: u32 = 0;
+        if (shift) effective_mods |= (1 << 0);
+        if (alt) effective_mods |= (1 << 1);
+        if (ctrl) effective_mods |= (1 << 2);
+        if (meta) effective_mods |= (1 << 3);
+        if (caps) effective_mods |= (1 << 4);
+
         shell.shift_pressed = shift;
         shell.alt_pressed = alt;
         shell.handleKey(key, is_down, ctrl);
@@ -221,7 +243,7 @@ fn onKeyboardEvent(key: u32, state: u32, modifiers: u32) callconv(.c) void {
             const active_tab = shell.getActiveTabConst();
             const is_internal = if (active_tab) |tab| state_mod.isNativeInternalPage(tab.getUrl()) else true;
             if (!is_internal) {
-                wpe.sendKeyboard(key, state, modifiers);
+                wpe.sendKeyboard(key, state, effective_mods);
             }
         }
     }

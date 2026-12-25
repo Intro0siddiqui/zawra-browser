@@ -12,20 +12,15 @@ const std = @import("std");
 const builtin = @import("builtin");
 const page = @import("page.zig");
 
-/// Translates legacy UI shell modifier layout (Shift=0, Alt=1, Control=2) to
-/// WPE modifier layout (Control=0, Shift=1, Alt=2).
-/// Delegates directly to `ui/engine/input.zig` in production builds; uses the
-/// identical pure-Zig mapping during standalone `zig test` so `input.zig`'s
-/// `libzawra_input` FFI roundtrip test is not pulled into the test binary.
+/// Translates UI shell modifier layout (Shift=0, Alt=1, Control=2, Meta=3) to
+/// ZawraPageAPI modifier layout (ZAWRA_MOD_SHIFT=0, ZAWRA_MOD_ALT=1,
+/// ZAWRA_MOD_CTRL=2, ZAWRA_MOD_META=3).
 pub fn translateUiToWpeModifiers(raw: u32) u32 {
-    if (!builtin.is_test) {
-        const input = @import("input.zig");
-        return input.ModifierFlags.fromUiModifiers(raw).toWpeModifiers();
-    }
     var out_bits: u32 = 0;
-    if ((raw & (1 << 2)) != 0) out_bits |= (1 << 0); // Control
-    if ((raw & (1 << 0)) != 0) out_bits |= (1 << 1); // Shift
-    if ((raw & (1 << 1)) != 0) out_bits |= (1 << 2); // Alt
+    if ((raw & (1 << 0)) != 0) out_bits |= page.ZAWRA_MOD_SHIFT;
+    if ((raw & (1 << 1)) != 0) out_bits |= page.ZAWRA_MOD_ALT;
+    if ((raw & (1 << 2)) != 0) out_bits |= page.ZAWRA_MOD_CTRL;
+    if ((raw & (1 << 3)) != 0) out_bits |= page.ZAWRA_MOD_META;
     return out_bits;
 }
 
@@ -1734,7 +1729,7 @@ test "input routing goes only to active tab and rejects when no active tab" {
     try sess.setActiveTab(20, true, 800, 600);
     const tab20_handle = @intFromPtr(sess.getTabSlot(20).?.page_handle.?);
 
-    // UI modifiers: Shift (bit 0) + Control (bit 2) -> WPE Control (bit 0) + Shift (bit 1)
+    // UI modifiers: Shift (bit 0) + Control (bit 2) -> ZAWRA_MOD_SHIFT (bit 0) + ZAWRA_MOD_CTRL (bit 2)
     const ui_mods: u32 = (1 << 0) | (1 << 2);
     try sess.sendPointer(.button_down, 15.0, 25.0, 1, ui_mods, 100);
     try sess.sendScroll(15.0, 25.0, 0.0, -12.0, 1, 101, true);
@@ -1742,12 +1737,12 @@ test "input routing goes only to active tab and rejects when no active tab" {
 
     try std.testing.expectEqual(@as(usize, 1), mock.pointer_calls);
     try std.testing.expectEqual(tab20_handle, mock.last_pointer_handle);
-    try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1)), mock.last_pointer_mods);
+    try std.testing.expectEqual(page.ZAWRA_MOD_SHIFT | page.ZAWRA_MOD_CTRL, mock.last_pointer_mods);
     try std.testing.expectEqual(@as(usize, 1), mock.scroll_calls);
     try std.testing.expectEqual(tab20_handle, mock.last_scroll_handle);
     try std.testing.expectEqual(@as(usize, 1), mock.key_calls);
     try std.testing.expectEqual(tab20_handle, mock.last_key_handle);
-    try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1)), mock.last_key_mods);
+    try std.testing.expectEqual(page.ZAWRA_MOD_SHIFT | page.ZAWRA_MOD_CTRL, mock.last_key_mods);
 }
 
 test "callback forwarding updates load state, crash state, and forwards frame_ready" {

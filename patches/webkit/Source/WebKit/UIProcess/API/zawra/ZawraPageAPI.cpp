@@ -1828,6 +1828,7 @@ static MappedWebKey mapXkbKeysymToWebKey(uint32_t keysym, bool isKeyDown)
     case 0xffea: return makeSpecial("", "Alt", "AltRight", "Alt", 0x12, isKeyDown);
     case 0xffeb: return makeSpecial("", "Meta", "MetaLeft", "Meta", 0x5B, isKeyDown);
     case 0xffec: return makeSpecial("", "Meta", "MetaRight", "Meta", 0x5C, isKeyDown);
+    case 0xffe5: return makeSpecial("", "CapsLock", "CapsLock", "CapsLock", 0x14, isKeyDown);
     default:
         break;
     }
@@ -1900,6 +1901,29 @@ static MappedWebKey mapXkbKeysymToWebKey(uint32_t keysym, bool isKeyDown)
     return { WTF::String(), WTF::String(), fallback, fallback, fallback, static_cast<int>(keysym) };
 }
 
+static const char* editCommandForCtrlShortcut(uint32_t keysym, uint32_t modifiers, bool isKeyDown)
+{
+    if (!isKeyDown)
+        return nullptr;
+    if ((modifiers & ZAWRA_MOD_CTRL) == 0 || (modifiers & (ZAWRA_MOD_ALT | ZAWRA_MOD_META)) != 0)
+        return nullptr;
+
+    const bool shift = (modifiers & ZAWRA_MOD_SHIFT) != 0;
+    uint32_t lower = keysym;
+    if (lower >= 'A' && lower <= 'Z')
+        lower = lower - 'A' + 'a';
+
+    switch (lower) {
+    case 'v': return shift ? nullptr : "Paste";
+    case 'c': return shift ? nullptr : "Copy";
+    case 'x': return shift ? nullptr : "Cut";
+    case 'a': return shift ? nullptr : "SelectAll";
+    case 'z': return shift ? "Redo" : "Undo";
+    case 'y': return shift ? nullptr : "Redo";
+    default: return nullptr;
+    }
+}
+
 ZAWRA_API int32_t zawra_page_send_key_event(
     ZawraPageHandle* page,
     uint32_t keycode,
@@ -1923,6 +1947,10 @@ ZAWRA_API int32_t zawra_page_send_key_event(
         : WebKit::WebEventType::KeyUp;
 
     MappedWebKey mapped = mapXkbKeysymToWebKey(keycode, isKeyDown);
+    if ((modifiers & (ZAWRA_MOD_CTRL | ZAWRA_MOD_ALT | ZAWRA_MOD_META)) != 0) {
+        mapped.text = WTF::String();
+        mapped.unmodifiedText = WTF::String();
+    }
     auto timestamp = MonotonicTime::fromRawSeconds(static_cast<double>(time_ms) / 1000.0);
 
 #if USE(LIBWPE) || ENABLE(WPE_PLATFORM)
@@ -1956,6 +1984,10 @@ ZAWRA_API int32_t zawra_page_send_key_event(
 #endif
     WebKit::NativeWebKeyboardEvent nativeEvent(WTF::move(webEvent));
     page->page->handleKeyboardEvent(nativeEvent);
+
+    if (const char* editCommand = editCommandForCtrlShortcut(keycode, modifiers, isKeyDown))
+        page->page->executeEditCommand(fromCStr(editCommand));
+
     return ZAWRA_OK;
 }
 

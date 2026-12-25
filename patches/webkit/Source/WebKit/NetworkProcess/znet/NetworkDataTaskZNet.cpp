@@ -380,7 +380,7 @@ void NetworkDataTaskZNet::cancel()
     }
     if (m_thread) {
         if (m_thread.get() != &Thread::currentSingleton())
-            m_thread->waitForCompletion();
+            m_thread->detach();
         m_thread = nullptr;
     }
     m_state.store(State::Completed);

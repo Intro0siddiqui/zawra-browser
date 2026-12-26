@@ -289,3 +289,67 @@ test "batcher: emitArena emits glyph_r8 for .icon nodes" {
     try testing.expect(qs[0].uv.w > 0.0 and qs[0].uv.h > 0.0);
 }
 
+test "batcher: focused .input emits caret quad at measured cursor position" {
+    const atlas = try FontAtlas.create(testing.allocator, null, null);
+    defer atlas.destroy(testing.allocator);
+
+    var arena: MockArena = .{};
+    const sample = "hello";
+    @memcpy(arena.text_inputs[0].buf[0..sample.len], sample);
+    arena.text_inputs[0].len = sample.len;
+    arena.text_inputs[0].cursor = 3; // after "hel"
+    arena.text_inputs[0].used = true;
+
+    _ = arena.addNode(
+        .{ .kind = .input, .layer = .base, .id = 42, .pad_l = 10, .pad_r = 10, .pad_t = 4, .pad_b = 4 },
+        .{ .input_slot = 0, .text_color = 0xECEEF2FF, .font_size = 14.0, .font_weight = .regular },
+        .{ .x = 20, .y = 10, .w = 200, .h = 34 },
+    );
+
+    var b = Batcher.init();
+    const scale: f32 = 2.0;
+    try b.emitArena(&arena, atlas, scale, 0, 0, .{ .input = 42 });
+
+    const expected_dx = atlas.measureText(sample[0..3], 14.0, .regular);
+    const expected_x = (20.0 + 10.0 + expected_dx) * scale;
+    const expected_w = 1.5 * scale;
+    const accent = types.DEFAULT_PALETTE[0].accent;
+
+    var found_caret = false;
+    for (b.slice()) |q| {
+        if (q.kind == @intFromEnum(types.QuadKind.rect_sdf) and
+            q.border_width == 0 and
+            q.color == accent and
+            @abs(q.rect.w - expected_w) < 0.01)
+        {
+            try testing.expectApproxEqAbs(expected_x, q.rect.x, 0.01);
+            found_caret = true;
+            break;
+        }
+    }
+    try testing.expect(found_caret);
+}
+
+test "batcher: empty .input emits dimmed placeholder glyphs" {
+    const atlas = try FontAtlas.create(testing.allocator, null, null);
+    defer atlas.destroy(testing.allocator);
+
+    var arena: MockArena = .{};
+    _ = arena.addNode(
+        .{ .kind = .input, .layer = .base, .id = 77, .pad_l = 8, .pad_r = 8, .pad_t = 4, .pad_b = 4 },
+        .{ .input_slot = 0, .text_color = 0xECEEF2FF, .font_size = 14.0, .font_weight = .regular },
+        .{ .x = 0, .y = 0, .w = 240, .h = 32 },
+    );
+
+    var b = Batcher.init();
+    try b.emitArena(&arena, atlas, 1.0, 0, 0, .web_view);
+
+    var glyph_count: usize = 0;
+    for (b.slice()) |q| {
+        if (q.kind == @intFromEnum(types.QuadKind.glyph_r8)) {
+            try testing.expectEqual(@as(types.Color, 0xECEEF280), q.color);
+            glyph_count += 1;
+        }
+    }
+    try testing.expect(glyph_count > 0);
+}

@@ -27,6 +27,92 @@ pub const SuggestionView = struct {
     url: []const u8,
 };
 
+pub const HistoryView = struct {
+    title: []const u8,
+    url: []const u8,
+    time: []const u8 = "",
+};
+
+pub const BookmarkView = struct {
+    title: []const u8,
+    url: []const u8,
+};
+
+pub const DownloadView = struct {
+    filename: []const u8,
+    status: []const u8,
+    progress: f32 = 0.0,
+};
+
+/// Zero-copy slice view wrapping `zui.runtime.arena.Arena` with live `text_inputs`
+/// so `zui.render.batcher.Batcher.emitArena` renders live omnibar/find text
+/// and the cursor caret without modifying `zui/runtime/arena.zig`.
+const ArenaWithInputs = struct {
+    node_len: u16,
+    layouts: []const zui.types.LayoutInput,
+    styles: []const zui.types.VisualStyle,
+    rects: []const zui.types.Rect,
+    text_scratch: []const u8,
+    text_inputs: []const zui.types.TextInputState,
+};
+
+fn syncTextInput(dst: *zui.types.TextInputState, text: []const u8, cursor_pos: usize) void {
+    const n = @min(text.len, dst.buf.len);
+    if (n > 0) @memcpy(dst.buf[0..n], text[0..n]);
+    dst.len = n;
+    dst.cursor = @min(cursor_pos, n);
+    dst.used = true;
+}
+
+fn findInputWidgetId(arena: *const zui.runtime.arena.Arena, input_slot: u8) u32 {
+    var i: u16 = 0;
+    while (i < arena.node_len) : (i += 1) {
+        const li = arena.layouts[i];
+        const st = arena.styles[i];
+        if (li.kind == .input and st.input_slot == input_slot and li.id != 0) {
+            return li.id;
+        }
+    }
+    return 0x3000;
+}
+
+/// Reparent `child_idx` under `parent_idx` inside the SoA layout arena so a
+/// `zui.pages.build*Page` root participates directly in the shell's root row.
+fn attachChild(arena: *zui.runtime.arena.Arena, parent_idx: u16, child_idx: u16) void {
+    if (parent_idx >= arena.node_len or child_idx >= arena.node_len or parent_idx == child_idx) return;
+    var parent = &arena.layouts[parent_idx];
+    var child = &arena.layouts[child_idx];
+    child.parent = parent_idx;
+    child.next_sibling = zui.types.NO_NODE;
+    if (parent.first_child == zui.types.NO_NODE) {
+        parent.first_child = child_idx;
+        parent.last_child = child_idx;
+        return;
+    }
+    const prev_last = parent.last_child;
+    if (prev_last != zui.types.NO_NODE and prev_last < arena.node_len) {
+        arena.layouts[prev_last].next_sibling = child_idx;
+        parent.last_child = child_idx;
+        return;
+    }
+    var cur = parent.first_child;
+    while (cur < arena.node_len) {
+        if (arena.layouts[cur].next_sibling == zui.types.NO_NODE) {
+            arena.layouts[cur].next_sibling = child_idx;
+            parent.last_child = child_idx;
+            return;
+        }
+        cur = arena.layouts[cur].next_sibling;
+    }
+}
+
+fn itemSlice(comptime method: []const u8, comptime field: []const u8, item: anytype) []const u8 {
+    const T = @TypeOf(item.*);
+    if (@hasDecl(T, method)) return @field(T, method)(item);
+    if (@hasField(T, field)) return @field(item.*, field);
+    return "";
+}
+
 pub fn isEnabled() bool {
     const val = std.c.getenv("ZAWRA_ZUI") orelse return false;
     return val[0] == '1';
@@ -106,6 +192,10 @@ pub const ZuiBridge = struct {
         self.arena.reset();
         self.batcher.reset();
 
+        // Sync live omnibar (slot 0) and find bar (slot 1) text + cursor caret.
+        syncTextInput(&self.rt_state.text_inputs[0], state.omnibar.getText(), state.omnibar.cursor_pos);
+        syncTextInput(&self.rt_state.text_inputs[1], state.search_hud_input.getText(), state.search_hud_input.cursor_pos);
+
         var tab_views: [64]TabView = undefined;
         const active_ptr = state.getActiveTabConst();
         var active_idx: usize = 0;
@@ -119,23 +209,87 @@ pub const ZuiBridge = struct {
             if (active_ptr != null and active_ptr.? == tab) active_idx = i;
         }
 
-        const current_url = if (active_ptr) |t| t.getUrl() else "";
+        var sug_views: [4]SuggestionView = undefined;
+        const sug_count = @min(state.autocomplete_count, sug_views.len);
+        for (state.autocomplete_items[0..sug_count], 0..) |*item, i| {
+            sug_views[i] = .{
+                .title = item.getTitle(),
+                .url = item.getUrl(),
+            };
+        }
+
+        const active_url = if (active_ptr) |t| t.getUrl() else "";
         const theme_idx: u1 = if (state.web_dark_mode) 0 else 1;
         const show_omnibar = (state.focus == .omnibar);
-        const show_find = (state.focus == .search_hud);
-        const empty_sugs: []const SuggestionView = &.{};
+        const show_find = (state.focus == .search_hud or state.focus == .find_bar);
 
-        _ = try zui.shell.buildZawraShell(
+        const root_idx = try zui.shell.buildZawraShell(
             self.arena,
             theme_idx,
             tab_views[0..tab_count],
             active_idx,
-            empty_sugs,
-            current_url,
+            sug_views[0..sug_count],
+            active_url,
             state.sidebar_collapsed,
             show_omnibar,
             show_find,
         );
+
+        // Attach built-in zawra://* pages as a fill child of root_idx.
+        if (state.history_open or state_mod.url_nav.isHistoryPage(active_url)) {
+            var hist_views: [64]HistoryView = undefined;
+            const hist_count = @min(state.history_items.items.len, hist_views.len);
+            for (state.history_items.items[0..hist_count], 0..) |*entry, i| {
+                hist_views[i] = .{
+                    .title = itemSlice("getTitle", "title", entry),
+                    .url = itemSlice("getUrl", "url", entry),
+                    .time = "",
+                };
+            }
+            const page_idx = try zui.pages.buildHistoryPage(self.arena, theme_idx, hist_views[0..hist_count]);
+            attachChild(self.arena, root_idx, page_idx);
+        } else if (state_mod.url_nav.isStartPage(active_url) or std.mem.eql(u8, active_url, "about:blank") or active_url.len == 0) {
+            const empty_shortcuts: []const SuggestionView = &.{};
+            const page_idx = try zui.pages.buildNewTabPage(self.arena, theme_idx, empty_shortcuts);
+            attachChild(self.arena, root_idx, page_idx);
+        } else if (state_mod.url_nav.isBookmarksPage(active_url)) {
+            var bm_views: [64]BookmarkView = undefined;
+            const bm_count = @min(state.bookmarks.items.len, bm_views.len);
+            for (state.bookmarks.items[0..bm_count], 0..) |*entry, i| {
+                bm_views[i] = .{
+                    .title = itemSlice("getTitle", "title", entry),
+                    .url = itemSlice("getUrl", "url", entry),
+                };
+            }
+            const page_idx = try zui.pages.buildBookmarksPage(self.arena, theme_idx, bm_views[0..bm_count]);
+            attachChild(self.arena, root_idx, page_idx);
+        } else if (state_mod.url_nav.isDownloadsPage(active_url)) {
+            var dl_views: [64]DownloadView = undefined;
+            const dl_count = @min(state.downloads.items.len, dl_views.len);
+            for (state.downloads.items[0..dl_count], 0..) |*item, i| {
+                dl_views[i] = .{
+                    .filename = itemSlice("getFilename", "filename", item),
+                    .status = @tagName(item.status),
+                    .progress = if (@hasField(@TypeOf(item.*), "progress")) item.progress else 0.0,
+                };
+            }
+            const page_idx = try zui.pages.buildDownloadsPage(self.arena, theme_idx, dl_views[0..dl_count]);
+            attachChild(self.arena, root_idx, page_idx);
+        } else if (state_mod.url_nav.isSettingsPage(active_url)) {
+            const page_idx = try zui.pages.buildSettingsPage(self.arena, theme_idx, state.web_dark_mode, state.sidebar_collapsed);
+            attachChild(self.arena, root_idx, page_idx);
+        }
+
+        if (state.hasPendingPrompt()) {
+            _ = try zui.modals.buildPromptModal(self.arena, theme_idx, "Permission Request", "Allow this site to proceed?");
+        }
+
+        const focus_target: zui.types.FocusTarget = switch (state.focus) {
+            .omnibar => .{ .input = findInputWidgetId(self.arena, 0) },
+            .search_hud, .find_bar => .{ .input = findInputWidgetId(self.arena, 1) },
+            else => .web_view,
+        };
+        self.rt_state.focus = focus_target;
 
         zui.runtime.layout.computeLayout(self.arena, &self.rt_state, .{
             .viewport_w = @floatFromInt(state.window_width),
@@ -145,13 +299,22 @@ pub const ZuiBridge = struct {
             .measure_ctx = self.atlas,
         });
 
+        const arena_view = ArenaWithInputs{
+            .node_len = self.arena.node_len,
+            .layouts = &self.arena.layouts,
+            .styles = &self.arena.styles,
+            .rects = &self.arena.rects,
+            .text_scratch = &self.arena.text_scratch,
+            .text_inputs = &self.rt_state.text_inputs,
+        };
+
         try self.batcher.emitArena(
-            self.arena,
+            &arena_view,
             self.atlas,
             scale,
             self.hovered_widget_id,
             self.active_widget_id,
-            .web_view,
+            focus_target,
         );
         return self.batcher.slice();
     }
@@ -300,7 +463,7 @@ pub fn dispatchAction(action: zui.types.Action, shell: *state_mod.ShellState) vo
         .nav_back => wpe.goBack(),
         .nav_forward => wpe.goForward(),
         .nav_reload => wpe.reload(),
-        .nav_home => shell.navigateToUrl("zawra://newtab"),
+        .nav_home => shell.navigateToUrl("zawra://start"),
         .toggle_sidebar => shell.toggleSidebar(),
         .select_tab => shell.switchToTab(@intCast(action.payload)),
         .close_tab => shell.closeTab(@intCast(action.payload)) catch |err| {

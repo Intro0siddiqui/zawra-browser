@@ -93,6 +93,29 @@ pub fn build(b: *std.Build) void {
     });
     zui_mod.link_libc = true;
 
+    // Host compiler executable to regenerate ZUI Zig sources from .zui files
+    const zui_gen_exe = b.addExecutable(.{
+        .name = "zui-gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("../zui/compiler/main.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseFast,
+        }),
+    });
+    const zui_gen_step = b.step("zui-gen", "Regenerate ZUI Zig sources from .zui files");
+    const zui_gen_pairs = [_][2][]const u8{
+        .{ "../zui/experimental_ui/zawra_shell.zui", "../zui/experimental_ui/zawra_shell_gen.zig" },
+        .{ "../zui/experimental_ui/pages.zui", "../zui/experimental_ui/pages_gen.zig" },
+        .{ "../zui/experimental_ui/modals.zui", "../zui/experimental_ui/modals_gen.zig" },
+    };
+    for (zui_gen_pairs) |pair| {
+        const run_gen = b.addRunArtifact(zui_gen_exe);
+        run_gen.addFileArg(b.path(pair[0]));
+        run_gen.addFileArg(b.path(pair[1]));
+        run_gen.addArg("../types.zig");
+        zui_gen_step.dependOn(&run_gen.step);
+    }
+
     // Zawra UI module
     const ui_mod = b.createModule(.{
         .root_source_file = b.path("shell.zig"),
@@ -147,7 +170,7 @@ pub fn build(b: *std.Build) void {
     engine_mod.link_libc = true;
 
     const engine_tests = b.addTest(.{
-        .root_module = engine_mod,
+        .root_source_file = engine_mod,
     });
     const run_engine_tests = b.addRunArtifact(engine_tests);
 
@@ -161,7 +184,7 @@ pub fn build(b: *std.Build) void {
     blackbox_mod.link_libc = true;
 
     const blackbox_tests = b.addTest(.{
-        .root_module = blackbox_mod,
+        .root_source_file = blackbox_mod,
     });
     const run_blackbox_tests = b.addRunArtifact(blackbox_tests);
 
@@ -174,7 +197,7 @@ pub fn build(b: *std.Build) void {
     renderer_tests_mod.link_libc = true;
 
     const renderer_tests = b.addTest(.{
-        .root_module = renderer_tests_mod,
+        .root_source_file = renderer_tests_mod,
     });
     const run_renderer_tests = b.addRunArtifact(renderer_tests);
 
@@ -187,7 +210,7 @@ pub fn build(b: *std.Build) void {
     control_socket_mod.link_libc = true;
 
     const control_socket_tests = b.addTest(.{
-        .root_module = control_socket_mod,
+        .root_source_file = control_socket_mod,
     });
     const run_control_socket_tests = b.addRunArtifact(control_socket_tests);
 

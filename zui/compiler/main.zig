@@ -30,13 +30,14 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 3) {
-        std.debug.print("usage: zui-gen <input.zui> <output.zig>\n", .{});
+    if (args.len != 3 and args.len != 4) {
+        std.debug.print("usage: zui-gen <input.zui> <output.zig> [types_import]\n", .{});
         std.process.exit(1);
     }
 
     const input_path = args[1];
     const output_path = args[2];
+    const types_import: []const u8 = if (args.len == 4) args[3] else "types.zig";
 
     const source = std.Io.Dir.cwd().readFileAlloc(
         io,
@@ -57,7 +58,7 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
 
-    var gen = codegen.Codegen.init(arena, .{});
+    var gen = codegen.Codegen.init(arena, .{ .types_import = types_import });
     const zig_code = try gen.generate(file);
 
     try std.Io.Dir.cwd().writeFile(io, .{

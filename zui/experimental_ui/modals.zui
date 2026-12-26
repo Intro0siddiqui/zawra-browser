@@ -1,0 +1,48 @@
+// ZUI Modal Components: ContextMenuModal and PromptModal
+
+theme dark {
+  bg_sidebar: #14161B,
+  bg_surface: #1B1E25,
+  surface_hover: #242832,
+  surface_active: #2E3340,
+  border_subtle: #FFFFFF14,
+  accent: #E5A04A,
+  text_primary: #ECEEF2,
+  text_muted: #9096A2,
+}
+
+theme light {
+  bg_sidebar: #F3F4F6,
+  bg_surface: #FFFFFF,
+  surface_hover: #E7E9EE,
+  surface_active: #DCE0E8,
+  border_subtle: #00000014,
+  accent: #C67A1B,
+  text_primary: #181A1F,
+  text_muted: #5C6270,
+}
+
+component ContextMenuModal(items: anytype) {
+  col(layer: modal, w: 220, h: hug, pad: 6, gap: 2, r: 10, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1) {
+    for item, i in items {
+      row(w: fill, h: 30, px: 10, py: 4, r: 6, gap: 8, align_cross: center, bg: theme.bg_surface, @click: Action.custom(i)) {
+        text(item.label) { w: fill, color: theme.text_primary, size: 12.5, ellipsis: true }
+      }
+    }
+  }
+}
+
+component PromptModal(title: str, message: str) {
+  col(layer: modal, w: 420, h: hug, pad: 18, gap: 12, r: 12, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1) {
+    text(title) { w: fill, color: theme.text_primary, size: 15, weight: semibold, ellipsis: true }
+    text(message) { w: fill, color: theme.text_muted, size: 13 }
+    row(w: fill, h: 34, gap: 8, align_main: end, align_cross: center) {
+      row(w: 84, h: 32, r: 6, align_main: center, align_cross: center, bg: theme.surface_hover, @click: Action.dismissOverlay()) {
+        text("Deny") { color: theme.text_primary, size: 12.5, weight: medium }
+      }
+      row(w: 84, h: 32, r: 6, align_main: center, align_cross: center, bg: theme.accent, @click: Action.submitOmnibar()) {
+        text("Allow") { color: theme.bg_sidebar, size: 12.5, weight: semibold }
+      }
+    }
+  }
+}

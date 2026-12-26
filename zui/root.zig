@@ -26,3 +26,4 @@ pub const render = struct {
 
 pub const shell = @import("experimental_ui/zawra_shell_gen.zig");
 pub const pages = @import("experimental_ui/pages_gen.zig");
+pub const modals = @import("experimental_ui/modals_gen.zig");

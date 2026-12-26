@@ -347,14 +347,15 @@ pub const Batcher = struct {
             },
             .input => {
                 const input_text = getInputText(arena, st);
+                const max_w = @max(0.0, nr.w - li.pad_l - li.pad_r);
+                const inner_h = nr.h - li.pad_t - li.pad_b;
                 if (input_text.len > 0) {
-                    const max_w = @max(0.0, nr.w - li.pad_l - li.pad_r);
                     try self.emitText(
                         input_text,
                         nr.x + li.pad_l,
                         nr.y + li.pad_t,
                         max_w,
-                        nr.h - li.pad_t - li.pad_b,
+                        inner_h,
                         clip,
                         st.text_color,
                         st.font_size,
@@ -363,6 +364,43 @@ pub const Batcher = struct {
                         atlas,
                         scale,
                     );
+                } else {
+                    const placeholder: []const u8 = switch (st.input_slot) {
+                        0 => "Search or enter URL...",
+                        1 => "Find in page...",
+                        else => "",
+                    };
+                    if (placeholder.len > 0) {
+                        const placeholder_color = (st.text_color & 0xFFFFFF00) | 0x80;
+                        try self.emitText(
+                            placeholder,
+                            nr.x + li.pad_l,
+                            nr.y + li.pad_t,
+                            max_w,
+                            inner_h,
+                            clip,
+                            placeholder_color,
+                            st.font_size,
+                            st.font_weight,
+                            true,
+                            atlas,
+                            scale,
+                        );
+                    }
+                }
+                if (is_focused) {
+                    const raw_cursor = getInputCursor(arena, st, input_text.len);
+                    const cursor = @min(raw_cursor, input_text.len);
+                    const caret_dx = atlas.measureText(input_text[0..cursor], st.font_size, st.font_weight);
+                    const caret_h = @max(1.0, @min(inner_h, st.font_size * 1.25));
+                    const caret_y = nr.y + (nr.h - caret_h) * 0.5;
+                    const caret_rect: types.Rect = .{
+                        .x = (nr.x + li.pad_l + caret_dx) * scale,
+                        .y = caret_y * scale,
+                        .w = 1.5 * scale,
+                        .h = caret_h * scale,
+                    };
+                    try self.pushRect(caret_rect, sclip, types.DEFAULT_PALETTE[0].accent, 0);
                 }
             },
             .icon => {
@@ -510,6 +548,17 @@ fn getInputText(arena: anytype, st: types.VisualStyle) []const u8 {
         }
     }
     return sliceArenaText(arena, st.text_offset, st.text_len);
+}
+
+fn getInputCursor(arena: anytype, st: types.VisualStyle, fallback_len: usize) usize {
+    const ArenaT = @TypeOf(arena.*);
+    if (@hasField(ArenaT, "text_inputs")) {
+        if (st.input_slot < arena.text_inputs.len) {
+            const inp = &arena.text_inputs[st.input_slot];
+            if (inp.used) return inp.cursor;
+        }
+    }
+    return fallback_len;
 }
 
 fn adjustBrightness(c: types.Color, factor: f32) types.Color {

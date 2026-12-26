@@ -2,6 +2,7 @@ const std = @import("std");
 const zrt = @import("zrt");
 const zgraphics = @import("lib");
 const state_mod = @import("state.zig");
+const zui_bridge_mod = @import("zui_bridge.zig");
 const renderer_mod = @import("renderer.zig");
 const wpe = @import("engine.zig");
 const control_socket_mod = @import("control_socket.zig");
@@ -130,6 +131,7 @@ const LoopTelemetry = struct {
 
 var global_shell_state: ?*state_mod.ShellState = null;
 var pointer_captured_by_web: bool = false;
+var global_zui_bridge: ?*zui_bridge_mod.ZuiBridge = null;
 
 fn onPointerEvent(event_type: u32, x: f32, y: f32, button: u32, state: u32) callconv(.c) void {
     if (global_shell_state) |shell| {
@@ -153,6 +155,8 @@ fn onPointerEvent(event_type: u32, x: f32, y: f32, button: u32, state: u32) call
                 pointer_captured_by_web = false;
                 if (button == 274) {
                     shell.handleMiddleClick(x, y);
+                } else if (global_zui_bridge) |zb| {
+                    if (!zb.handlePointerDown(x, y, shell)) shell.handleMouseDown(x, y);
                 } else {
                     shell.handleMouseDown(x, y);
                 }
@@ -170,6 +174,8 @@ fn onPointerEvent(event_type: u32, x: f32, y: f32, button: u32, state: u32) call
                 const local_x: f64 = @floatCast(x - vp.x);
                 const local_y: f64 = @floatCast(y - vp.y);
                 wpe.sendPointer(event_type, local_x, local_y, button, state);
+            } else if (global_zui_bridge) |zb| {
+                zb.handlePointerMove(x, y, shell);
             } else {
                 shell.handleMouseMove(x, y);
             }
@@ -202,6 +208,8 @@ fn onScrollEvent(x: f32, y: f32, delta_x: f64, delta_y: f64, source: u32, time_m
             const local_x: f64 = @floatCast(x - vp.x);
             const local_y: f64 = @floatCast(y - vp.y);
             wpe.sendScroll(local_x, local_y, delta_x, delta_y, source, time_ms, is_stop != 0);
+        } else if (global_zui_bridge) |zb| {
+            _ = zb.handleWheel(x, y, @floatCast(delta_y), shell);
         }
     }
 }
@@ -424,7 +432,11 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     shell_state.recomputeLayout();
 
     var ui_renderer = try renderer_mod.UIRenderer.init(allocator, surface);
-    defer ui_renderer.deinit();
+    global_zui_bridge = ui_renderer.zui_bridge;
+    defer {
+        global_zui_bridge = null;
+        ui_renderer.deinit();
+    }
 
     // Register global shell state & callbacks for input
     global_shell_state = &shell_state;

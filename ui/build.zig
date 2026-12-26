@@ -79,6 +79,14 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
+    // ZUI (Zawra UI language + SoA runtime + R8_Unorm SDF batcher)
+    const zui_mod = b.createModule(.{
+        .root_source_file = b.path("../zui/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .pic = true,
+    });
+
     // Zawra UI module
     const ui_mod = b.createModule(.{
         .root_source_file = b.path("shell.zig"),
@@ -89,6 +97,7 @@ pub fn build(b: *std.Build) void {
     ui_mod.addImport("shaders", shaders_mod);
     ui_mod.addImport("lib", zg_mod);
     ui_mod.addImport("zrt", zrt_mod);
+    ui_mod.addImport("zui", zui_mod);
     ui_mod.link_libc = true;
 
     // Static library libzawra-ui.a

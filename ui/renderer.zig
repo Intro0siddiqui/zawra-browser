@@ -4,6 +4,7 @@ const shaders = @import("shaders");
 const font = @import("font.zig");
 const state_mod = @import("state.zig");
 const draw_list_mod = @import("renderer/draw_list.zig");
+const zui_bridge_mod = @import("zui_bridge.zig");
 
 pub const DrawList = draw_list_mod.DrawList;
 pub const DrawCmd = draw_list_mod.DrawCmd;
@@ -38,6 +39,7 @@ pub const UIRenderer = struct {
     uploaded_favicon_gen: [16]u32 = @splat(0),
 
     draw_list: DrawList,
+    zui_bridge: ?*zui_bridge_mod.ZuiBridge = null,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator, surface: zgraphics.ZawraGraphicsHandle) !UIRenderer {
@@ -135,6 +137,17 @@ pub const UIRenderer = struct {
         // Register texture setter callback with zgraphics
         zgraphics.ZG_RegisterWpeTextureSetter(&wpeTextureCallback);
 
+        var zui_bridge: ?*zui_bridge_mod.ZuiBridge = null;
+        if (zui_bridge_mod.isEnabled()) {
+            zui_bridge = zui_bridge_mod.ZuiBridge.init(allocator) catch |err| blk: {
+                std.debug.print("[ZAWRA-ZUI] ZuiBridge.init failed: {}; falling back to legacy ui/\n", .{err});
+                break :blk null;
+            };
+            if (zui_bridge != null) {
+                std.debug.print("[ZAWRA-ZUI] enabled (ZAWRA_ZUI=1)\n", .{});
+            }
+        }
+
         return UIRenderer{
             .surface = surface,
             .pipeline = pipeline,
@@ -144,6 +157,7 @@ pub const UIRenderer = struct {
             .favicon_texture = favicon_texture,
             .vertex_buffer = vertex_buffer,
             .draw_list = DrawList.init(allocator),
+            .zui_bridge = zui_bridge,
             .allocator = allocator,
         };
     }
@@ -153,6 +167,7 @@ pub const UIRenderer = struct {
         if (global_ui_renderer == self) {
             global_ui_renderer = null;
         }
+        if (self.zui_bridge) |zb| zb.deinit();
         self.draw_list.deinit();
         zgraphics.ZG_DestroyBuffer(self.surface, self.vertex_buffer);
         zgraphics.ZG_DestroyTexture(self.surface, self.favicon_texture);
@@ -172,7 +187,42 @@ pub const UIRenderer = struct {
 
     pub fn render(self: *UIRenderer, state: *const state_mod.ShellState) void {
         self.syncFavicons(state);
+        if (self.zui_bridge) |zb| {
+            self.renderZui(zb, state);
+            return;
+        }
         self.draw_list.buildFrame(state);
+        self.submitFrame(state);
+    }
+
+    fn renderZui(self: *UIRenderer, zb: *zui_bridge_mod.ZuiBridge, state: *const state_mod.ShellState) void {
+        self.draw_list.vertices.clearRetainingCapacity();
+        self.draw_list.favicon_vertices.clearRetainingCapacity();
+
+        // Reserve 6 vertices at index 0 for the WPE viewport textured quad.
+        const zero_vert = std.mem.zeroes(font.UIVertex);
+        self.draw_list.vertices.appendNTimes(self.allocator, zero_vert, 6) catch |err| {
+            std.debug.print("[ZAWRA-ZUI] failed reserving WPE quad verts: {}\n", .{err});
+            return;
+        };
+
+        const quads = zb.buildAndEmit(state, 1.0) catch |err| {
+            std.debug.print("[ZAWRA-ZUI] buildAndEmit failed: {}; falling back to legacy ui/\n", .{err});
+            self.draw_list.buildFrame(state);
+            self.submitFrame(state);
+            return;
+        };
+
+        if (zb.takeAtlasRGBA() catch null) |rgba| {
+            _ = zgraphics.ZG_UploadTexture(self.surface, self.font_texture, rgba.ptr, rgba.len);
+            _ = zgraphics.ZG_SetTextureParams(self.surface, self.font_texture, 1, 1, 1, 1); // LINEAR, CLAMP_TO_EDGE
+        }
+
+        zui_bridge_mod.ZuiBridge.appendQuadsAsVertices(quads, &self.draw_list.vertices, self.allocator) catch |err| {
+            std.debug.print("[ZAWRA-ZUI] appendQuadsAsVertices failed: {}\n", .{err});
+            return;
+        };
+
         self.submitFrame(state);
     }
 

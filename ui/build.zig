@@ -86,6 +86,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .pic = true,
     });
+    zui_mod.addIncludePath(b.path("../zui/render"));
+    zui_mod.addCSourceFile(.{
+        .file = b.path("../zui/render/stb_impl.c"),
+        .flags = &.{"-O2"},
+    });
+    zui_mod.link_libc = true;
 
     // Zawra UI module
     const ui_mod = b.createModule(.{

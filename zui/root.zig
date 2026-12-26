@@ -21,6 +21,7 @@ pub const render = struct {
     pub const utf8 = @import("render/utf8.zig");
     pub const font_atlas = @import("render/font_atlas.zig");
     pub const batcher = @import("render/batcher.zig");
+    pub const ttf_rasterizer = @import("render/ttf_rasterizer.zig");
 };
 
 pub const shell = @import("experimental_ui/zawra_shell_gen.zig");

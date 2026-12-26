@@ -133,6 +133,12 @@ var global_shell_state: ?*state_mod.ShellState = null;
 var pointer_captured_by_web: bool = false;
 var global_zui_bridge: ?*zui_bridge_mod.ZuiBridge = null;
 
+fn markZuiChromeDirty() void {
+    if (renderer_mod.global_ui_renderer) |r| {
+        r.markZuiChromeDirty();
+    }
+}
+
 fn onPointerEvent(event_type: u32, x: f32, y: f32, button: u32, state: u32) callconv(.c) void {
     if (global_shell_state) |shell| {
         const vp = shell.layout.viewport_rect;
@@ -160,6 +166,7 @@ fn onPointerEvent(event_type: u32, x: f32, y: f32, button: u32, state: u32) call
                 } else {
                     shell.handleMouseDown(x, y);
                 }
+                markZuiChromeDirty();
                 if (shell.focus != .none) {
                     wpe.setFocus(false);
                 }
@@ -176,8 +183,10 @@ fn onPointerEvent(event_type: u32, x: f32, y: f32, button: u32, state: u32) call
                 wpe.sendPointer(event_type, local_x, local_y, button, state);
             } else if (global_zui_bridge) |zb| {
                 zb.handlePointerMove(x, y, shell);
+                if (shell.ui_dirty) markZuiChromeDirty();
             } else {
                 shell.handleMouseMove(x, y);
+                markZuiChromeDirty();
             }
         } else if (event_type == 2) {
             if (pointer_captured_by_web) {
@@ -187,6 +196,7 @@ fn onPointerEvent(event_type: u32, x: f32, y: f32, button: u32, state: u32) call
                 pointer_captured_by_web = false;
             } else {
                 shell.handleMouseUp(x, y);
+                markZuiChromeDirty();
             }
         } else if (event_type == 3) {
             if (web_active) {
@@ -209,7 +219,9 @@ fn onScrollEvent(x: f32, y: f32, delta_x: f64, delta_y: f64, source: u32, time_m
             const local_y: f64 = @floatCast(y - vp.y);
             wpe.sendScroll(local_x, local_y, delta_x, delta_y, source, time_ms, is_stop != 0);
         } else if (global_zui_bridge) |zb| {
-            _ = zb.handleWheel(x, y, @floatCast(delta_y), shell);
+            if (zb.handleWheel(x, y, @floatCast(delta_y), shell)) {
+                markZuiChromeDirty();
+            }
         }
     }
 }
@@ -234,6 +246,7 @@ fn onKeyboardEvent(key: u32, state: u32, modifiers: u32) callconv(.c) void {
         shell.shift_pressed = shift;
         shell.alt_pressed = alt;
         shell.handleKey(key, is_down, ctrl);
+        markZuiChromeDirty();
 
         // Forward keystrokes to WPE only when neither omnibar nor search_hud is focused and history drawer is closed
         if (shell.focus == .none and !shell.history_open) {
@@ -252,6 +265,7 @@ fn onFaviconReceived(tab_id: u32, page_uri: []const u8, rgba: *const [32 * 32 * 
             for (shell.tabs.items, 0..) |*tab, i| {
                 if (tab.id == tab_id) {
                     shell.setTabFavicon(i, rgba);
+                    markZuiChromeDirty();
                     return;
                 }
             }
@@ -261,6 +275,7 @@ fn onFaviconReceived(tab_id: u32, page_uri: []const u8, rgba: *const [32 * 32 * 
             for (shell.tabs.items, 0..) |*tab, i| {
                 if (std.mem.eql(u8, tab.getUrl(), page_uri)) {
                     shell.setTabFavicon(i, rgba);
+                    markZuiChromeDirty();
                     return;
                 }
             }
@@ -268,11 +283,13 @@ fn onFaviconReceived(tab_id: u32, page_uri: []const u8, rgba: *const [32 * 32 * 
         for (shell.tabs.items, 0..) |*tab, i| {
             if (tab.active) {
                 shell.setTabFavicon(i, rgba);
+                markZuiChromeDirty();
                 return;
             }
         }
         if (shell.tabs.items.len > 0) {
             shell.setTabFavicon(0, rgba);
+            markZuiChromeDirty();
         }
     }
 }
@@ -316,6 +333,7 @@ fn onPageMetadataChanged(tab_id: u32, maybe_uri: ?[]const u8, maybe_title: ?[]co
                 shell.refreshBookmarkStatus();
             }
             shell.ui_dirty = true;
+            markZuiChromeDirty();
         }
     }
 }
@@ -638,6 +656,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
                         current_vp_w = 0;
                         current_vp_h = 0;
                         shell_state.ui_dirty = true;
+                        ui_renderer.markZuiChromeDirty();
                         std.debug.print("[ZAWRA-SHELL] Window resized to {}x{}\n", .{ new_w, new_h });
                     }
                 }
@@ -662,6 +681,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         if (active_tab_ptr != current_active_tab_ptr) {
             current_active_tab_ptr = active_tab_ptr;
             pointer_captured_by_web = false;
+            ui_renderer.markZuiChromeDirty();
         }
         const is_internal = if (active_tab) |tab| state_mod.isNativeInternalPage(tab.getUrl()) else true;
         const hide_subsurface = is_internal or shell_state.history_open or shell_state.context_menu.open or shell_state.hasPendingPrompt();
@@ -670,6 +690,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             current_hide_subsurface = hide_subsurface;
             wpe.setVisible(!hide_subsurface);
             shell_state.ui_dirty = true;
+            ui_renderer.markZuiChromeDirty();
         }
 
         // 3b. Push newly ingested web page frame texture into renderer and force redraw
@@ -681,6 +702,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         if (shell_state.is_loading != now_loading) {
             shell_state.is_loading = now_loading;
             shell_state.ui_dirty = true;
+            ui_renderer.markZuiChromeDirty();
         }
 
         // 4. Render Zawra UI Shell frame only when UI is dirty
@@ -729,6 +751,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
                                 if (!zgraphics.ZG_RecreateSwapchain(surface, pending_w, pending_h)) {
                                     std.debug.print("[ZAWRA-SHELL] WARNING: ZG_RecreateSwapchain failed for {}x{}\n", .{ pending_w, pending_h });
                                 }
+                                ui_renderer.markZuiChromeDirty();
                                 continue;
                             }
                         }

@@ -40,6 +40,10 @@ pub const UIRenderer = struct {
 
     draw_list: DrawList,
     zui_bridge: ?*zui_bridge_mod.ZuiBridge = null,
+    zui_font_texture: ?zgraphics.ZawraGraphicsTexture = null,
+    zui_chrome_dirty: bool = true,
+    zui_has_cached_verts: bool = false,
+    zui_cached_ui_vert_count: usize = 0,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator, surface: zgraphics.ZawraGraphicsHandle) !UIRenderer {
@@ -138,13 +142,36 @@ pub const UIRenderer = struct {
         zgraphics.ZG_RegisterWpeTextureSetter(&wpeTextureCallback);
 
         var zui_bridge: ?*zui_bridge_mod.ZuiBridge = null;
+        var zui_font_texture: ?zgraphics.ZawraGraphicsTexture = null;
         if (zui_bridge_mod.isEnabled()) {
             zui_bridge = zui_bridge_mod.ZuiBridge.init(allocator) catch |err| blk: {
                 std.debug.print("[ZAWRA-ZUI] ZuiBridge.init failed: {}; falling back to legacy ui/\n", .{err});
                 break :blk null;
             };
+            errdefer if (zui_bridge) |zb| zb.deinit();
             if (zui_bridge != null) {
-                std.debug.print("[ZAWRA-ZUI] enabled (ZAWRA_ZUI=1)\n", .{});
+                const zui_atlas_w = zui_bridge_mod.ATLAS_WIDTH;
+                const zui_atlas_h = zui_bridge_mod.ATLAS_HEIGHT;
+                const use_r8_unorm = comptime @hasField(zgraphics.ZawraGraphicsTextureFormat, "R8_Unorm");
+                const zui_tex_format: zgraphics.ZawraGraphicsTextureFormat = if (use_r8_unorm) .R8_Unorm else .R8G8B8A8_Unorm;
+                const zui_tex_desc = zgraphics.ZawraGraphicsTextureDesc{
+                    .format = zui_tex_format,
+                    .width = zui_atlas_w,
+                    .height = zui_atlas_h,
+                    .external_handle = null,
+                };
+                const ztex = zgraphics.ZG_CreateTexture(surface, &zui_tex_desc) orelse return error.TextureCreationFailed;
+                errdefer zgraphics.ZG_DestroyTexture(surface, ztex);
+
+                const bytes_per_px: usize = if (use_r8_unorm) 1 else 4;
+                const zero_buf = try allocator.alloc(u8, @as(usize, zui_atlas_w) * @as(usize, zui_atlas_h) * bytes_per_px);
+                defer allocator.free(zero_buf);
+                @memset(zero_buf, 0);
+                _ = zgraphics.ZG_UploadTexture(surface, ztex, zero_buf.ptr, zero_buf.len);
+                _ = zgraphics.ZG_SetTextureParams(surface, ztex, 1, 1, 1, 1); // LINEAR, CLAMP_TO_EDGE
+                zui_font_texture = ztex;
+
+                std.debug.print("[ZAWRA-ZUI] enabled (ZAWRA_ZUI=1, r8_unorm={})\n", .{use_r8_unorm});
             }
         }
 
@@ -158,6 +185,7 @@ pub const UIRenderer = struct {
             .vertex_buffer = vertex_buffer,
             .draw_list = DrawList.init(allocator),
             .zui_bridge = zui_bridge,
+            .zui_font_texture = zui_font_texture,
             .allocator = allocator,
         };
     }
@@ -167,6 +195,10 @@ pub const UIRenderer = struct {
         if (global_ui_renderer == self) {
             global_ui_renderer = null;
         }
+        if (self.zui_font_texture) |ztex| {
+            zgraphics.ZG_DestroyTexture(self.surface, ztex);
+            self.zui_font_texture = null;
+        }
         if (self.zui_bridge) |zb| zb.deinit();
         self.draw_list.deinit();
         zgraphics.ZG_DestroyBuffer(self.surface, self.vertex_buffer);
@@ -175,6 +207,10 @@ pub const UIRenderer = struct {
         zgraphics.ZG_DestroyPipeline(self.surface, self.pipeline);
         zgraphics.ZG_DestroyShaderModule(self.surface, self.vert_module);
         zgraphics.ZG_DestroyShaderModule(self.surface, self.frag_module);
+    }
+
+    pub fn markZuiChromeDirty(self: *UIRenderer) void {
+        self.zui_chrome_dirty = true;
     }
 
     pub fn setWpeTexture(self: *UIRenderer, texture: ?zgraphics.ZawraGraphicsTexture) void {
@@ -196,6 +232,14 @@ pub const UIRenderer = struct {
     }
 
     fn renderZui(self: *UIRenderer, zb: *zui_bridge_mod.ZuiBridge, state: *const state_mod.ShellState) void {
+        if (!self.zui_chrome_dirty and self.zui_has_cached_verts) {
+            if (self.zui_cached_ui_vert_count <= self.draw_list.vertices.items.len) {
+                self.draw_list.vertices.items.len = self.zui_cached_ui_vert_count;
+            }
+            self.submitFrame(state);
+            return;
+        }
+
         self.draw_list.vertices.clearRetainingCapacity();
         self.draw_list.favicon_vertices.clearRetainingCapacity();
 
@@ -208,20 +252,63 @@ pub const UIRenderer = struct {
 
         const quads = zb.buildAndEmit(state, 1.0) catch |err| {
             std.debug.print("[ZAWRA-ZUI] buildAndEmit failed: {}; falling back to legacy ui/\n", .{err});
+            self.zui_has_cached_verts = false;
+            self.zui_cached_ui_vert_count = 0;
             self.draw_list.buildFrame(state);
             self.submitFrame(state);
             return;
         };
 
-        if (zb.takeAtlasRGBA() catch null) |rgba| {
-            _ = zgraphics.ZG_UploadTexture(self.surface, self.font_texture, rgba.ptr, rgba.len);
-            _ = zgraphics.ZG_SetTextureParams(self.surface, self.font_texture, 1, 1, 1, 1); // LINEAR, CLAMP_TO_EDGE
+        if (self.zui_font_texture) |ztex| {
+            if (zb.takeDirtyAtlasRows()) |rows| {
+                if (comptime @hasField(zgraphics.ZawraGraphicsTextureFormat, "R8_Unorm")) {
+                    _ = zgraphics.ZG_UploadTextureRegion(
+                        self.surface,
+                        ztex,
+                        0,
+                        rows.y,
+                        zui_bridge_mod.ATLAS_WIDTH,
+                        rows.h,
+                        rows.r8_pixels.ptr,
+                        rows.r8_pixels.len,
+                        zui_bridge_mod.ATLAS_WIDTH,
+                        0,
+                        0,
+                    );
+                } else {
+                    if (zb.expandDirtyRowsToRGBA(rows.r8_pixels) catch null) |rgba| {
+                        _ = zgraphics.ZG_UploadTextureRegion(
+                            self.surface,
+                            ztex,
+                            0,
+                            rows.y,
+                            zui_bridge_mod.ATLAS_WIDTH,
+                            rows.h,
+                            rgba.ptr,
+                            rgba.len,
+                            zui_bridge_mod.ATLAS_WIDTH * 4,
+                            0,
+                            0,
+                        );
+                    }
+                }
+            }
         }
 
-        zui_bridge_mod.ZuiBridge.appendQuadsAsVertices(quads, &self.draw_list.vertices, self.allocator) catch |err| {
+        zui_bridge_mod.ZuiBridge.appendQuadsAsVertices(
+            quads,
+            state,
+            &self.draw_list.vertices,
+            &self.draw_list.favicon_vertices,
+            self.allocator,
+        ) catch |err| {
             std.debug.print("[ZAWRA-ZUI] appendQuadsAsVertices failed: {}\n", .{err});
             return;
         };
+
+        self.zui_cached_ui_vert_count = self.draw_list.vertices.items.len;
+        self.zui_has_cached_verts = true;
+        self.zui_chrome_dirty = false;
 
         self.submitFrame(state);
     }
@@ -337,17 +424,19 @@ pub const UIRenderer = struct {
         const ui_draw_count: u32 = @intCast(ui_vertex_count_usize);
         const fav_draw_count: u32 = @intCast(appended_fav);
 
+        const ui_font_tex = if (self.zui_bridge != null and self.zui_font_texture != null) self.zui_font_texture.? else self.font_texture;
+
         if (wpe_vertex_count > 0 and active_tex != null) {
             zgraphics.ZG_BindTexture(cmd, active_tex.?, 0);
             zgraphics.ZG_CmdDraw(cmd, wpe_vertex_count, 1, 0, 0);
 
             const ui_pass_count: u32 = ui_draw_count - wpe_vertex_count;
             if (ui_pass_count > 0) {
-                zgraphics.ZG_BindTexture(cmd, self.font_texture, 0);
+                zgraphics.ZG_BindTexture(cmd, ui_font_tex, 0);
                 zgraphics.ZG_CmdDraw(cmd, ui_pass_count, 1, wpe_vertex_count, 0);
             }
         } else if (ui_draw_count > 0) {
-            zgraphics.ZG_BindTexture(cmd, self.font_texture, 0);
+            zgraphics.ZG_BindTexture(cmd, ui_font_tex, 0);
             zgraphics.ZG_CmdDraw(cmd, ui_draw_count, 1, 0, 0);
         }
 

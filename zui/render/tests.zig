@@ -265,3 +265,27 @@ test "batcher: fails loudly with error.QuadBufferFull when MAX_QUADS is reached"
     try testing.expectEqual(types.MAX_QUADS, b.slice().len);
     try testing.expectError(error.QuadBufferFull, b.pushRect(r, clip, 0xFFFFFFFF, 0));
 }
+
+test "batcher: emitArena emits glyph_r8 for .icon nodes" {
+    const atlas = try FontAtlas.create(testing.allocator, null, null);
+    defer atlas.destroy(testing.allocator);
+
+    var arena: MockArena = .{};
+    _ = arena.addNode(
+        .{ .kind = .icon, .layer = .base, .id = 10 },
+        .{ .icon_id = .search, .text_color = 0xECEEF2FF },
+        .{ .x = 20, .y = 30, .w = 24, .h = 24 },
+    );
+
+    var b = Batcher.init();
+    b.atlas_texture_id = 3;
+    try b.emitArena(&arena, atlas, 2.0, 0, 0, .web_view);
+
+    const qs = b.slice();
+    try testing.expectEqual(@as(usize, 1), qs.len);
+    try testing.expectEqual(@intFromEnum(types.QuadKind.glyph_r8), qs[0].kind);
+    try testing.expectEqual(@as(u32, 3), qs[0].texture_id);
+    try testing.expectEqual(@as(types.Color, 0xECEEF2FF), qs[0].color);
+    try testing.expect(qs[0].uv.w > 0.0 and qs[0].uv.h > 0.0);
+}
+

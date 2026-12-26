@@ -366,13 +366,35 @@ pub const Batcher = struct {
                 }
             },
             .icon => {
-                const icon_rect: types.Rect = .{
-                    .x = nr.x + li.pad_l,
-                    .y = nr.y + li.pad_t,
-                    .w = @max(0.0, nr.w - li.pad_l - li.pad_r),
-                    .h = @max(0.0, nr.h - li.pad_t - li.pad_b),
-                };
-                try self.pushIcon(scaleRect(icon_rect, scale), sclip, st.icon_id, st.text_color);
+                if (st.icon_id != .none) {
+                    const icon_rect: types.Rect = .{
+                        .x = nr.x + li.pad_l,
+                        .y = nr.y + li.pad_t,
+                        .w = @max(0.0, nr.w - li.pad_l - li.pad_r),
+                        .h = @max(0.0, nr.h - li.pad_t - li.pad_b),
+                    };
+                    const icon_px_size = @max(1.0, @min(icon_rect.w, icon_rect.h));
+                    const cp: u21 = 0xE000 + @as(u21, @intFromEnum(st.icon_id));
+                    if (atlas.ensureGlyph(cp, icon_px_size, .regular)) |g| {
+                        if (g.width > 0 and g.height > 0) {
+                            const cx = icon_rect.x + (icon_rect.w - g.width) * 0.5;
+                            const cy = icon_rect.y + (icon_rect.h - g.height) * 0.5;
+                            const grect: types.Rect = .{
+                                .x = cx * scale,
+                                .y = cy * scale,
+                                .w = g.width * scale,
+                                .h = g.height * scale,
+                            };
+                            const guv: types.Rect = .{
+                                .x = g.u0,
+                                .y = g.v0,
+                                .w = g.u1 - g.u0,
+                                .h = g.v1 - g.v0,
+                            };
+                            try self.pushGlyph(grect, sclip, guv, st.text_color, self.atlas_texture_id);
+                        }
+                    } else |_| {}
+                }
             },
             .image => {
                 const img_rect: types.Rect = .{

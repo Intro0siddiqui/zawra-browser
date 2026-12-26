@@ -1,0 +1,148 @@
+// Complete Built-in Browser Pages for Zawra in ZUI
+// Replaces `ui/renderer/pages.zig`: New Tab, History, Bookmarks, Downloads, Settings.
+
+theme dark {
+  bg_sidebar: #14161B,
+  bg_surface: #1B1E25,
+  surface_hover: #242832,
+  surface_active: #2E3340,
+  border_subtle: #FFFFFF14,
+  accent: #E5A04A,
+  text_primary: #ECEEF2,
+  text_muted: #9096A2,
+}
+
+theme light {
+  bg_sidebar: #F3F4F6,
+  bg_surface: #FFFFFF,
+  surface_hover: #E7E9EE,
+  surface_active: #DCE0E8,
+  border_subtle: #00000014,
+  accent: #C67A1B,
+  text_primary: #181A1F,
+  text_muted: #5C6270,
+}
+
+component NewTabPage(shortcuts: anytype) {
+  col(w: fill, h: fill, px: 36, py: 48, gap: 24, align_main: center, align_cross: center, bg: theme.bg_sidebar) {
+    text("Zawra") { color: theme.text_primary, size: 28, weight: semibold }
+    row(w: 560, h: 44, px: 14, gap: 10, r: 10, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, align_cross: center, @click: Action.focusOmnibar()) {
+      icon { icon: search, w: 16, h: 16, color: theme.accent }
+      text("Search or enter address...") { w: fill, color: theme.text_muted, size: 14 }
+    }
+    row(w: 560, h: hug, gap: 12, align_main: center) {
+      for item, i in shortcuts {
+        col(w: 100, h: 80, pad: 10, gap: 6, r: 10, align_main: center, align_cross: center, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, @click: Action.selectTab(i)) {
+          icon { icon: globe, w: 20, h: 20, color: theme.text_muted }
+          text(item.title) { w: fill, color: theme.text_primary, size: 12, ellipsis: true }
+        }
+      }
+    }
+  }
+}
+
+component HistoryPage(entries: anytype) {
+  col(w: fill, h: fill, px: 32, py: 24, gap: 16, bg: theme.bg_sidebar) {
+    row(w: fill, h: 36, align_cross: center, gap: 12) {
+      icon { icon: history, w: 18, h: 18, color: theme.accent }
+      text("History") { color: theme.text_primary, size: 20, weight: semibold }
+      spacer(w: fill)
+      row(w: 240, h: 32, px: 10, gap: 8, r: 8, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, align_cross: center) {
+        icon { icon: search, w: 14, h: 14, color: theme.text_muted }
+        input { w: fill, h: 28, slot: 2, color: theme.text_primary, size: 13 }
+      }
+    }
+    scroll(w: fill, h: fill, gap: 4) {
+      for entry, i in entries {
+        row(w: fill, h: 42, px: 12, gap: 12, r: 8, align_cross: center, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, @click: Action.selectTab(i)) {
+          icon { icon: globe, w: 15, h: 15, color: theme.text_muted }
+          text(entry.title) { w: fill, color: theme.text_primary, size: 13, weight: medium, ellipsis: true }
+          text(entry.url) { w: 260, color: theme.text_muted, size: 12, ellipsis: true }
+          text(entry.time) { w: 68, color: theme.text_muted, size: 11 }
+        }
+      }
+    }
+  }
+}
+
+component BookmarksPage(items: anytype) {
+  col(w: fill, h: fill, px: 32, py: 24, gap: 16, bg: theme.bg_sidebar) {
+    row(w: fill, h: 36, align_cross: center, gap: 12) {
+      icon { icon: bookmarks, w: 18, h: 18, color: theme.accent }
+      text("Bookmarks") { color: theme.text_primary, size: 20, weight: semibold }
+      spacer(w: fill)
+      row(w: hug, h: 30, px: 12, gap: 6, r: 6, bg: theme.surface_active, align_cross: center, @click: Action.openBookmarks()) {
+        icon { icon: plus, w: 14, h: 14, color: theme.text_primary }
+        text("Add") { color: theme.text_primary, size: 12.5, weight: medium }
+      }
+    }
+    scroll(w: fill, h: fill, gap: 4) {
+      for bm, i in items {
+        row(w: fill, h: 40, px: 12, gap: 10, r: 8, align_cross: center, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, @click: Action.selectTab(i)) {
+          icon { icon: globe, w: 15, h: 15, color: theme.text_muted }
+          text(bm.title) { w: fill, color: theme.text_primary, size: 13, weight: medium, ellipsis: true }
+          text(bm.url) { w: 280, color: theme.text_muted, size: 12, ellipsis: true }
+        }
+      }
+    }
+  }
+}
+
+component DownloadsPage(downloads: anytype) {
+  col(w: fill, h: fill, px: 32, py: 24, gap: 16, bg: theme.bg_sidebar) {
+    row(w: fill, h: 36, align_cross: center, gap: 12) {
+      icon { icon: downloads, w: 18, h: 18, color: theme.accent }
+      text("Downloads") { color: theme.text_primary, size: 20, weight: semibold }
+    }
+    scroll(w: fill, h: fill, gap: 8) {
+      for dl, i in downloads {
+        col(w: fill, h: hug, pad: 14, gap: 8, r: 10, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1) {
+          row(w: fill, h: 20, gap: 10, align_cross: center) {
+            icon { icon: downloads, w: 15, h: 15, color: theme.accent }
+            text(dl.filename) { w: fill, color: theme.text_primary, size: 13, weight: medium, ellipsis: true }
+            text(dl.status) { color: theme.text_muted, size: 12 }
+          }
+          row(w: fill, h: 4, r: 2, bg: theme.surface_active) {
+            rect(w: 180, h: 4, r: 2, bg: theme.accent)
+          }
+        }
+      }
+    }
+  }
+}
+
+component SettingsPage(dark_mode: bool, sidebar_collapsed: bool) {
+  col(w: fill, h: fill, px: 32, py: 24, gap: 20, bg: theme.bg_sidebar) {
+    row(w: fill, h: 36, align_cross: center, gap: 12) {
+      icon { icon: settings, w: 18, h: 18, color: theme.accent }
+      text("Settings") { color: theme.text_primary, size: 20, weight: semibold }
+    }
+    scroll(w: fill, h: fill, gap: 10) {
+      row(w: fill, h: 56, px: 16, gap: 12, r: 10, align_cross: center, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, @click: Action.toggleTheme()) {
+        col(w: fill, h: hug, gap: 2) {
+          text("Appearance") { color: theme.text_primary, size: 13.5, weight: medium }
+          text("Instant 2-slot dark and light theme palette") { color: theme.text_muted, size: 12 }
+        }
+        row(w: 76, h: 28, r: 6, align_main: center, align_cross: center, bg: dark_mode ? theme.surface_active : theme.surface_hover) {
+          text("Toggle") { color: theme.text_primary, size: 12, weight: medium }
+        }
+      }
+      row(w: fill, h: 56, px: 16, gap: 12, r: 10, align_cross: center, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, @click: Action.toggleSidebar()) {
+        col(w: fill, h: hug, gap: 2) {
+          text("Compact Sidebar") { color: theme.text_primary, size: 13.5, weight: medium }
+          text("Collapse sidebar to 52px icon rail") { color: theme.text_muted, size: 12 }
+        }
+        row(w: 76, h: 28, r: 6, align_main: center, align_cross: center, bg: sidebar_collapsed ? theme.surface_active : theme.surface_hover) {
+          text("Toggle") { color: theme.text_primary, size: 12, weight: medium }
+        }
+      }
+      row(w: fill, h: 56, px: 16, gap: 12, r: 10, align_cross: center, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1) {
+        col(w: fill, h: hug, gap: 2) {
+          text("Privacy & Fingerprint") { color: theme.text_primary, size: 13.5, weight: medium }
+          text("Chrome/134 parity profile active") { color: theme.text_muted, size: 12 }
+        }
+        icon { icon: lock, w: 16, h: 16, color: theme.accent }
+      }
+    }
+  }
+}

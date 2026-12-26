@@ -1,0 +1,126 @@
+// Experimental Complete Zawra Shell UI in ZUI
+// Covers: Sidebar, Nav Controls, Omnibar Pill, Scrollable Tabs (no 16-tab cap),
+// New Tab, Compact Bottom Icon Dock, Floating Ctrl+L Omnibar + Autocomplete,
+// and Find-in-Page Overlay.
+
+theme dark {
+  bg_sidebar: #14161B,
+  bg_surface: #1B1E25,
+  surface_hover: #242832,
+  surface_active: #2E3340,
+  border_subtle: #FFFFFF14,
+  accent: #E5A04A,
+  text_primary: #ECEEF2,
+  text_muted: #9096A2,
+}
+
+theme light {
+  bg_sidebar: #F3F4F6,
+  bg_surface: #FFFFFF,
+  surface_hover: #E7E9EE,
+  surface_active: #DCE0E8,
+  border_subtle: #00000014,
+  accent: #C67A1B,
+  text_primary: #181A1F,
+  text_muted: #5C6270,
+}
+
+component ZawraShell(
+  tabs: anytype,
+  active_tab: usize,
+  suggestions: anytype,
+  current_url: str,
+  sidebar_collapsed: bool,
+  show_omnibar: bool,
+  show_find: bool,
+) {
+  row(w: fill, h: fill, bg: theme.bg_sidebar) {
+    // Vertical Sidebar (244px expanded, 52px collapsed)
+    col(w: 244, h: fill, px: 8, py: 10, gap: 8, bg: theme.bg_sidebar, border: theme.border_subtle, border_w: 1) {
+      // Navigation controls + sidebar collapse toggle
+      row(w: fill, h: 30, gap: 2, align_cross: center) {
+        if !sidebar_collapsed {
+          icon { icon: back, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.navBack() }
+          icon { icon: forward, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.navForward() }
+          icon { icon: reload, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.navReload() }
+          spacer(w: fill)
+        }
+        icon { icon: sidebar_toggle, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.toggleSidebar() }
+      }
+
+      // Compact Omnibar pill (click or Ctrl+L opens wide floating overlay)
+      row(w: fill, h: 34, px: 10, gap: 8, r: 8, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, align_cross: center, @click: Action.focusOmnibar()) {
+        icon { icon: search, w: 14, h: 14, color: theme.text_muted }
+        if !sidebar_collapsed {
+          text(current_url) { w: fill, color: theme.text_primary, size: 12.5, ellipsis: true }
+        }
+      }
+
+      // Scrollable Tab List (no 16-tab cap)
+      scroll(w: fill, h: fill, gap: 2) {
+        for tab, i in tabs {
+          row(w: fill, h: 32, px: 9, py: 4, r: 6, gap: 9, align_cross: center,
+              bg: i == active_tab ? theme.surface_active : theme.bg_sidebar,
+              @click: Action.selectTab(i)) {
+            image { src: tab.favicon_id, w: 15, h: 15, r: 4 }
+            if !sidebar_collapsed {
+              text(tab.title) { w: fill, color: i == active_tab ? theme.text_primary : theme.text_muted, size: 12.5, weight: medium, ellipsis: true }
+              icon { icon: close, w: 14, h: 14, r: 4, color: theme.text_muted, @click: Action.closeTab(i) }
+            }
+          }
+        }
+      }
+
+      // Pinned New Tab trigger
+      row(w: fill, h: 32, px: 9, gap: 9, r: 6, align_cross: center, @click: Action.newTab()) {
+        icon { icon: plus, w: 15, h: 15, color: theme.text_muted }
+        if !sidebar_collapsed {
+          text("New Tab") { w: fill, color: theme.text_muted, size: 12.5 }
+        }
+      }
+
+      // Compact Bottom Icon Dock (replaces 4 always-visible full-width Explore rows)
+      row(w: fill, h: 36, pad_t: 8, gap: 2, align_cross: center, border: theme.border_subtle, border_w: 1) {
+        icon { icon: history, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.openHistory() }
+        if !sidebar_collapsed {
+          spacer(w: fill)
+          icon { icon: bookmarks, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.openBookmarks() }
+          spacer(w: fill)
+          icon { icon: downloads, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.openDownloads() }
+          spacer(w: fill)
+          icon { icon: sun, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.toggleTheme() }
+          spacer(w: fill)
+          icon { icon: settings, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.openSettings() }
+        }
+      }
+    }
+
+    // Floating Command Bar + Autocomplete Overlay (Ctrl+L)
+    if show_omnibar {
+      col(layer: overlay, w: 560, h: hug, pad: 10, gap: 6, r: 12, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1) {
+        row(w: fill, h: 38, px: 10, gap: 10, r: 8, bg: theme.bg_sidebar, align_cross: center) {
+          icon { icon: search, w: 16, h: 16, color: theme.accent }
+          input { w: fill, h: 34, slot: 0, color: theme.text_primary, size: 15, @submit: Action.submitOmnibar() }
+        }
+        col(w: fill, h: hug, gap: 2) {
+          for sug, s in suggestions {
+            row(w: fill, h: 34, px: 10, gap: 10, r: 6, align_cross: center, bg: theme.bg_surface, @click: Action.selectTab(s)) {
+              icon { icon: globe, w: 14, h: 14, color: theme.text_muted }
+              text(sug.title) { w: fill, color: theme.text_primary, size: 13, ellipsis: true }
+              text(sug.url) { w: 220, color: theme.text_muted, size: 11.5, ellipsis: true }
+            }
+          }
+        }
+      }
+    }
+
+    // Floating Find-in-Page Overlay (Ctrl+F)
+    if show_find {
+      row(layer: overlay, w: 320, h: 42, px: 10, gap: 8, r: 10, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, align_cross: center) {
+        icon { icon: search, w: 14, h: 14, color: theme.text_muted }
+        input { w: fill, h: 30, slot: 1, color: theme.text_primary, size: 13 }
+        icon { icon: close, w: 16, h: 16, r: 4, color: theme.text_muted, @click: Action.toggleFind() }
+      }
+    }
+  }
+}

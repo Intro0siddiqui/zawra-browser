@@ -33,6 +33,8 @@
 #include <WebCore/ShouldRelaxThirdPartyCookieBlocking.h>
 #include "z_runtime.h"
 #include <atomic>
+#include <condition_variable>
+#include <queue>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -387,6 +389,57 @@ void NetworkDataTaskZNet::cancel()
     m_state.store(State::Completed);
 }
 
+namespace {
+class ZNetWorkerPool {
+public:
+    static constexpr size_t kMaxWorkers = 8;
+
+    static ZNetWorkerPool& singleton()
+    {
+        static ZNetWorkerPool pool;
+        return pool;
+    }
+
+    void enqueue(WTF::Function<void()>&& task)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_queue.push(std::move(task));
+            if (m_idle == 0 && m_workers < kMaxWorkers) {
+                ++m_workers;
+                Thread::create("ZNetWorker"_s, [this] {
+                    workerLoop();
+                })->detach();
+            }
+        }
+        m_cv.notify_one();
+    }
+
+private:
+    void workerLoop()
+    {
+        while (true) {
+            WTF::Function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                ++m_idle;
+                m_cv.wait(lock, [this] { return !m_queue.empty(); });
+                --m_idle;
+                task = std::move(m_queue.front());
+                m_queue.pop();
+            }
+            task();
+        }
+    }
+
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    std::queue<WTF::Function<void()>> m_queue;
+    size_t m_workers { 0 };
+    size_t m_idle { 0 };
+};
+} // namespace
+
 void NetworkDataTaskZNet::resume()
 {
     if (znetDebugEnabled())
@@ -473,7 +526,7 @@ void NetworkDataTaskZNet::resume()
     State expected = State::Suspended;
     if (m_isCancelled.load() || !m_state.compare_exchange_strong(expected, State::Running))
         return;
-    m_thread = Thread::create("ZNetFetcher"_s, [this, protectedThis = Ref { *this }, sessionId] {
+    ZNetWorkerPool::singleton().enqueue([this, protectedThis = Ref { *this }, sessionId] {
         startFetch(sessionId);
     });
 }

@@ -20,6 +20,7 @@ pub const TabView = struct {
     title: []const u8,
     favicon_id: u32,
     has_favicon: bool = false,
+    native_icon: ?zui.types.IconId = null,
 };
 
 pub const SuggestionView = struct {
@@ -201,10 +202,24 @@ pub const ZuiBridge = struct {
         var active_idx: usize = 0;
         const tab_count = @min(state.tabs.items.len, tab_views.len);
         for (state.tabs.items[0..tab_count], 0..) |*tab, i| {
+            const url = tab.getUrl();
+            const native_icon: ?zui.types.IconId = if (std.mem.startsWith(u8, url, "zawra://settings"))
+                .settings
+            else if (std.mem.startsWith(u8, url, "zawra://history"))
+                .history
+            else if (std.mem.startsWith(u8, url, "zawra://bookmarks"))
+                .bookmarks
+            else if (std.mem.startsWith(u8, url, "zawra://downloads"))
+                .downloads
+            else if (std.mem.startsWith(u8, url, "zawra://"))
+                .globe
+            else
+                null;
             tab_views[i] = .{
                 .title = tab.getTitle(),
                 .favicon_id = @intCast(i),
                 .has_favicon = tab.has_favicon,
+                .native_icon = native_icon,
             };
             if (active_ptr != null and active_ptr.? == tab) active_idx = i;
         }
@@ -270,7 +285,7 @@ pub const ZuiBridge = struct {
                 dl_views[i] = .{
                     .filename = itemSlice("getFilename", "filename", item),
                     .status = @tagName(item.status),
-                    .progress = if (@hasField(@TypeOf(item.*), "progress")) item.progress else 0.0,
+                    .progress = if (@hasField(@TypeOf(item.*), "progress")) @floatCast(item.progress) else 0.0,
                 };
             }
             const page_idx = try zui.pages.buildDownloadsPage(self.arena, theme_idx, dl_views[0..dl_count]);
@@ -391,6 +406,17 @@ pub const ZuiBridge = struct {
             if (q.kind == @intFromEnum(zui.types.QuadKind.image_rgba)) {
                 const slot: usize = q.texture_id;
                 if (slot >= 16 or slot >= state.tabs.items.len or !state.tabs.items[slot].has_favicon) {
+                    const fallback_col = [4]f32{ 0.56, 0.59, 0.64, 0.75 };
+                    const fallback_params = [4]f32{ half_w, 1.0, 0.0, 0.0 };
+                    const fallback_verts = [_]font.UIVertex{
+                        .{ .position = .{ x0, y0 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ -half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = .{ 0.0, 0.0, 0.0, 0.0 }, .border_color = fallback_col, .params = fallback_params },
+                        .{ .position = .{ x1, y0 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = .{ 0.0, 0.0, 0.0, 0.0 }, .border_color = fallback_col, .params = fallback_params },
+                        .{ .position = .{ x1, y1 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ half_w, half_h }, .half_size = .{ half_w, half_h }, .color = .{ 0.0, 0.0, 0.0, 0.0 }, .border_color = fallback_col, .params = fallback_params },
+                        .{ .position = .{ x0, y0 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ -half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = .{ 0.0, 0.0, 0.0, 0.0 }, .border_color = fallback_col, .params = fallback_params },
+                        .{ .position = .{ x1, y1 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ half_w, half_h }, .half_size = .{ half_w, half_h }, .color = .{ 0.0, 0.0, 0.0, 0.0 }, .border_color = fallback_col, .params = fallback_params },
+                        .{ .position = .{ x0, y1 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ -half_w, half_h }, .half_size = .{ half_w, half_h }, .color = .{ 0.0, 0.0, 0.0, 0.0 }, .border_color = fallback_col, .params = fallback_params },
+                    };
+                    out_verts.appendSliceAssumeCapacity(&fallback_verts);
                     continue;
                 }
                 const fcol: f32 = @floatFromInt(slot % 4);

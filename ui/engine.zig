@@ -456,12 +456,22 @@ pub fn init(surface: ?*anyopaque, width: u32, height: u32, headless: bool) !void
     sess.setCallbacks(buildSessionCallbacks());
     g_session = sess;
     g_initialized = true;
+    portal.bindSymbols(&zawra_portal_syms);
     portal.setWakeCallback(&wake);
 }
+
+const zawra_portal_syms: portal.PortalSymbols = .{
+    .webkit_file_chooser_request_select_files = page.zawra_file_chooser_select_files,
+    .webkit_file_chooser_request_cancel = page.zawra_file_chooser_cancel,
+    .webkit_file_chooser_request_get_select_multiple = page.zawra_file_chooser_get_multiple,
+    .g_object_ref = page.zawra_file_chooser_ref,
+    .g_object_unref = page.zawra_file_chooser_unref,
+};
 
 /// Tears down the engine session and active frame sink cleanly.
 pub fn deinit() void {
     portal.setWakeCallback(null);
+    portal.bindSymbols(null);
     if (g_session) |*sess| {
         sess.deinit();
         g_session = null;

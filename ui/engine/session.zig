@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const page = @import("page.zig");
+const portal = @import("portal.zig");
 
 /// Translates UI shell modifier layout (Shift=0, Alt=1, Control=2, Meta=3) to
 /// ZawraPageAPI modifier layout (ZAWRA_MOD_SHIFT=0, ZAWRA_MOD_ALT=1,
@@ -1338,6 +1339,14 @@ fn onFindResultTrampoline(
     }
 }
 
+fn onRunFileChooserTrampoline(
+    handle: ?*page.ZawraPageHandle,
+    request: ?*anyopaque,
+    user_data: ?*anyopaque,
+) callconv(.c) bool {
+    return portal.onRunFileChooser(@ptrCast(handle), request, user_data) != 0;
+}
+
 fn makePageCallbacks(slot: *PageSlot) page.PageCallbacks {
     return .{
         .user_data = slot,
@@ -1356,6 +1365,7 @@ fn makePageCallbacks(slot: *PageSlot) page.PageCallbacks {
         .on_fullscreen_changed = onFullscreenChangedTrampoline,
         .on_hover_uri_changed = onHoverUriChangedTrampoline,
         .on_find_result = onFindResultTrampoline,
+        .on_run_file_chooser = onRunFileChooserTrampoline,
     };
 }
 

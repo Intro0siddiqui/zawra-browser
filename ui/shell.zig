@@ -208,7 +208,7 @@ fn onPointerEvent(event_type: u32, x: f32, y: f32, button: u32, state: u32) call
     }
 }
 
-fn onScrollEvent(x: f32, y: f32, delta_x: f64, delta_y: f64, source: u32, time_ms: u32, is_stop: u32) callconv(.c) void {
+fn onScrollEvent(x: f32, y: f32, delta_x: f64, delta_y: f64, source: u32, _: u32, is_stop: u32) callconv(.c) void {
     if (global_shell_state) |shell| {
         const vp = shell.layout.viewport_rect;
         const active_tab = shell.getActiveTabConst();
@@ -217,7 +217,18 @@ fn onScrollEvent(x: f32, y: f32, delta_x: f64, delta_y: f64, source: u32, time_m
         if (web_active) {
             const local_x: f64 = @floatCast(x - vp.x);
             const local_y: f64 = @floatCast(y - vp.y);
-            wpe.sendScroll(local_x, local_y, delta_x, delta_y, source, time_ms, is_stop != 0);
+            scroll_last_x = local_x;
+            scroll_last_y = local_y;
+            scroll_last_source = source;
+            if (is_stop == 0) {
+                const impulse_gain: f64 = 1.6;
+                scroll_rem_x += delta_x * impulse_gain;
+                scroll_rem_y += delta_y * impulse_gain;
+                if (!scroll_active) {
+                    scroll_last_tick_ns = getMonotonicNs();
+                    scroll_active = true;
+                }
+            }
         } else if (global_zui_bridge) |zb| {
             if (zb.handleWheel(x, y, @floatCast(delta_y), shell)) {
                 markZuiChromeDirty();
@@ -256,6 +267,38 @@ fn onKeyboardEvent(key: u32, state: u32, modifiers: u32) callconv(.c) void {
                 wpe.sendKeyboard(key, state, effective_mods);
             }
         }
+    }
+}
+
+// Smooth scroll inertia state (exponential decay per frame)
+var scroll_rem_x: f64 = 0.0;
+var scroll_rem_y: f64 = 0.0;
+var scroll_last_x: f64 = 0.0;
+var scroll_last_y: f64 = 0.0;
+var scroll_last_source: u32 = 0;
+var scroll_active: bool = false;
+var scroll_last_tick_ns: i64 = 0;
+
+fn stepScrollInertia(now_ns: i64) void {
+    if (!scroll_active) return;
+    const raw_dt_ns: i64 = if (scroll_last_tick_ns > 0) now_ns - scroll_last_tick_ns else 8_000_000;
+    scroll_last_tick_ns = now_ns;
+    const dt_s: f64 = std.math.clamp(@as(f64, @floatFromInt(raw_dt_ns)) / 1_000_000_000.0, 0.004, 0.05);
+    // Exponential smoothing factor: responsive start, silky coast-out
+    const alpha: f64 = @min(1.0, dt_s * 12.0);
+    const step_x: f64 = scroll_rem_x * alpha;
+    const step_y: f64 = scroll_rem_y * alpha;
+    scroll_rem_x -= step_x;
+    scroll_rem_y -= step_y;
+    const time_ms: u32 = @truncate(@as(u64, @intCast(@max(now_ns, 0) / 1_000_000)));
+    if (@abs(scroll_rem_x) < 0.25 and @abs(scroll_rem_y) < 0.25) {
+        wpe.sendScroll(scroll_last_x, scroll_last_y, step_x + scroll_rem_x, step_y + scroll_rem_y, scroll_last_source, time_ms, true);
+        scroll_rem_x = 0.0;
+        scroll_rem_y = 0.0;
+        scroll_active = false;
+        scroll_last_tick_ns = 0;
+    } else {
+        wpe.sendScroll(scroll_last_x, scroll_last_y, step_x, step_y, scroll_last_source, time_ms, false);
     }
 }
 
@@ -579,6 +622,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         // 1. Pump GLib & WebKit event loop directly on Thread 1
         const pump_start_ns = getMonotonicNs();
         wpe.pumpEvents();
+        stepScrollInertia(pump_start_ns);
         telemetry.recordPump(getMonotonicNs() - pump_start_ns);
 
         // 1b. Poll opt-in non-blocking control socket (if enabled)
@@ -757,7 +801,11 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
                         }
                         if (shell_state.ui_dirty) continue;
                         const raw_timeout_ms: i32 = zgraphics.ZG_GetNextRepeatTimeoutMs(win);
-                        const next_timeout_ms: i32 = if (raw_timeout_ms == 0) 1 else raw_timeout_ms;
+                        const base_timeout_ms: i32 = if (raw_timeout_ms == 0) 1 else raw_timeout_ms;
+                        const next_timeout_ms: i32 = if (scroll_active)
+                            if (base_timeout_ms < 0) 8 else @min(base_timeout_ms, 8)
+                        else
+                            base_timeout_ms;
                         wpe.pumpEventsTimeout(next_timeout_ms);
                     } else {
                         wpe.pumpEventsTimeout(-1);

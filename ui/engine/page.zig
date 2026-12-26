@@ -442,6 +442,11 @@ pub const PageCallbacks = extern struct {
         failed: bool,
         user_data: ?*anyopaque,
     ) callconv(.c) void = null,
+    on_run_file_chooser: ?*const fn (
+        page: ?*ZawraPageHandle,
+        request: ?*anyopaque,
+        user_data: ?*anyopaque,
+    ) callconv(.c) bool = null,
 };
 
 // ============================================================================
@@ -482,6 +487,11 @@ pub extern "c" fn zawra_page_set_callbacks(
     page: ?*ZawraPageHandle,
     callbacks: ?*const PageCallbacks,
 ) i32;
+pub extern "c" fn zawra_file_chooser_ref(request: ?*anyopaque) ?*anyopaque;
+pub extern "c" fn zawra_file_chooser_unref(request: ?*anyopaque) void;
+pub extern "c" fn zawra_file_chooser_get_multiple(request: ?*anyopaque) c_int;
+pub extern "c" fn zawra_file_chooser_select_files(request: ?*anyopaque, files: [*c]const [*c]const u8) void;
+pub extern "c" fn zawra_file_chooser_cancel(request: ?*anyopaque) void;
 pub extern "c" fn zawra_page_resize(page: ?*ZawraPageHandle, width: u32, height: u32) i32;
 pub extern "c" fn zawra_page_set_visible(page: ?*ZawraPageHandle, visible: bool) i32;
 pub extern "c" fn zawra_page_set_focus(page: ?*ZawraPageHandle, focused: bool) i32;

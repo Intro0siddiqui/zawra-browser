@@ -18,11 +18,19 @@
 
 #include "APIClient.h"
 #include "APIContentWorld.h"
+#include "APIData.h"
 #include "APIFindClient.h"
+#include "APIIconLoadingClient.h"
+#include <WebCore/BitmapImage.h>
+#include <WebCore/GraphicsContext.h>
+#include <WebCore/ImageBuffer.h>
+#include <WebCore/PixelBuffer.h>
+#include <WebCore/SharedBuffer.h>
 #include "APINavigation.h"
 #include "APINavigationAction.h"
 #include "APINavigationClient.h"
 #include "APINavigationResponse.h"
+#include "APIOpenPanelParameters.h"
 #include "APIPageConfiguration.h"
 #include "APISecurityOrigin.h"
 #include "APISerializedScriptValue.h"
@@ -49,6 +57,7 @@
 #include "WebInspectorUIProxy.h"
 #include "WebKeyboardEvent.h"
 #include "WebMouseEvent.h"
+#include "WebOpenPanelResultListenerProxy.h"
 #include "WebPageProxy.h"
 #include "WebPreferences.h"
 #include "WebProcessPool.h"
@@ -729,6 +738,18 @@ private:
  * API::UIClient Subclass
  * ============================================================================ */
 
+struct ZawraFileChooserRequest {
+    std::atomic<uint32_t> refCount { 1 };
+    Ref<WebKit::WebOpenPanelResultListenerProxy> listener;
+    bool allowsMultipleFiles { false };
+
+    ZawraFileChooserRequest(Ref<WebKit::WebOpenPanelResultListenerProxy>&& l, bool multiple)
+        : listener(std::move(l))
+        , allowsMultipleFiles(multiple)
+    {
+    }
+};
+
 class ZawraUIClient final : public API::UIClient {
 public:
     explicit ZawraUIClient(ZawraPageHandle* handle)
@@ -896,6 +917,24 @@ private:
         h->callbacks.on_hover_uri_changed(h, uri.c_str(), h->callbacks.user_data);
     }
 
+    bool runOpenPanel(
+        WebKit::WebPageProxy&,
+        WebKit::WebFrameProxy*,
+        WebKit::FrameInfoData&&,
+        API::OpenPanelParameters* parameters,
+        WebKit::WebOpenPanelResultListenerProxy* listener) override
+    {
+        auto* h = liveHandle();
+        if (!h || !h->callbacks.on_run_file_chooser || !listener)
+            return false;
+
+        bool multiple = parameters ? parameters->allowMultipleFiles() : false;
+        auto* req = new ZawraFileChooserRequest(Ref(*listener), multiple);
+        bool handled = h->callbacks.on_run_file_chooser(h, req, h->callbacks.user_data);
+        zawra_file_chooser_unref(req);
+        return handled;
+    }
+
     void dispatchPermissionRequest(
         ZawraPermissionKind kind,
         const std::string& origin,
@@ -934,6 +973,81 @@ private:
 /* ============================================================================
  * API::FindClient Subclass
  * ============================================================================ */
+
+class ZawraIconLoadingClient final : public API::IconLoadingClient {
+public:
+    explicit ZawraIconLoadingClient(ZawraPageHandle* handle)
+        : m_handle(handle)
+        , m_alive(handle ? handle->alive : nullptr)
+    {
+    }
+
+private:
+    ZawraPageHandle* liveHandle() const
+    {
+        return (m_handle && m_alive && m_alive->load()) ? m_handle : nullptr;
+    }
+
+    void getLoadDecisionForIcons(const HashMap<WebKit::CallbackID, WebCore::LinkIcon>& icons, CompletionHandler<void(HashSet<WebKit::CallbackID>&&)>&& completionHandler) override
+    {
+        auto* handle = liveHandle();
+        if (!handle || !handle->config.enable_favicons || !handle->callbacks.on_favicon_changed) {
+            completionHandler({ });
+            return;
+        }
+        HashSet<WebKit::CallbackID> accepted;
+        for (const auto& [callbackID, icon] : icons) {
+            if (icon.type == WebCore::LinkIconType::Favicon)
+                accepted.add(callbackID);
+        }
+        completionHandler(std::move(accepted));
+    }
+
+    void iconLoaded(const WebKit::CallbackID&, const WebCore::LinkIcon& icon, API::Data* data) override
+    {
+        auto* handle = liveHandle();
+        if (!handle || !handle->config.enable_favicons || !handle->callbacks.on_favicon_changed || !data)
+            return;
+        auto span = data->span();
+        if (span.empty())
+            return;
+
+        auto buffer = WebCore::SharedBuffer::create(span);
+        auto image = WebCore::BitmapImage::create();
+        auto encodedStatus = image->setData(buffer.copyRef(), true);
+        if (encodedStatus != WebCore::EncodedDataStatus::Complete) {
+            std::fprintf(stderr, "[ZAWRA-FAVICON] decode incomplete for %s (bytes=%zu)\n", icon.url.string().utf8().data(), span.size());
+            return;
+        }
+
+        constexpr int kSize = 32;
+        auto imageBuffer = WebCore::ImageBuffer::create(WebCore::FloatSize(kSize, kSize), WebCore::RenderingMode::Unaccelerated, WebCore::RenderingPurpose::Unspecified, 1.0f, WebCore::DestinationColorSpace::SRGB(), WebCore::ImageBufferFormat { WebCore::PixelFormat::BGRA8 });
+        if (!imageBuffer) {
+            std::fprintf(stderr, "[ZAWRA-FAVICON] ImageBuffer::create failed for %s\n", icon.url.string().utf8().data());
+            return;
+        }
+        auto& ctx = imageBuffer->context();
+        ctx.clearRect(WebCore::FloatRect(0, 0, kSize, kSize));
+        ctx.drawImage(image.get(), WebCore::FloatRect(0, 0, kSize, kSize));
+
+        WebCore::PixelBufferFormat format { WebCore::AlphaPremultiplication::Unpremultiplied, WebCore::PixelFormat::RGBA8, WebCore::DestinationColorSpace::SRGB() };
+        auto pixelBuffer = imageBuffer->getPixelBuffer(format, WebCore::IntRect(0, 0, kSize, kSize));
+        if (!pixelBuffer) {
+            std::fprintf(stderr, "[ZAWRA-FAVICON] getPixelBuffer failed for %s\n", icon.url.string().utf8().data());
+            return;
+        }
+        auto pixels = pixelBuffer->bytes();
+        if (pixels.size() != kSize * kSize * 4)
+            return;
+
+        std::string pageUri = handle->page ? handle->page->pageLoadState().activeURL().string().utf8().data() : "";
+        std::fprintf(stderr, "[ZAWRA-FAVICON] loaded %s for page %s (%dx%d)\n", icon.url.string().utf8().data(), pageUri.c_str(), kSize, kSize);
+        handle->callbacks.on_favicon_changed(handle, pageUri.c_str(), pixels.data(), kSize, kSize, handle->callbacks.user_data);
+    }
+
+    ZawraPageHandle* m_handle { nullptr };
+    std::shared_ptr<std::atomic<bool>> m_alive;
+};
 
 class ZawraFindClient final : public API::FindClient {
 public:
@@ -1270,6 +1384,7 @@ ZAWRA_API ZawraPageHandle* zawra_page_create(
     handle->page->setNavigationClient(makeUniqueRef<ZawraNavigationClient>(handle.get()));
     handle->page->setUIClient(makeUnique<ZawraUIClient>(handle.get()));
     handle->page->setFindClient(makeUnique<ZawraFindClient>(handle.get()));
+    handle->page->setIconLoadingClient(makeUnique<ZawraIconLoadingClient>(handle.get()));
 
     handle->loadObserver = ZawraPageLoadStateObserver::create(handle.get());
     handle->page->pageLoadState().addObserver(*handle->loadObserver);
@@ -2018,19 +2133,54 @@ ZAWRA_API int32_t zawra_page_send_pointer_event(
         return ZAWRA_ERROR_INVALID_ARG;
     }
 
+    struct PointerState {
+        unsigned short pressedButtons { 0 };
+        uint32_t lastClickTimeMs { 0 };
+        uint32_t lastClickButton { 0 };
+        double lastClickX { 0.0 };
+        double lastClickY { 0.0 };
+        int clickCount { 0 };
+    };
+    static std::unordered_map<ZawraPageHandle*, PointerState> s_pointerStates;
+    PointerState& pstate = s_pointerStates[page];
+
     WebKit::WebEventType eventType = WebKit::WebEventType::MouseMove;
+    WebKit::WebMouseEventButton eventButton = toWebMouseEventButton(button);
+    unsigned short eventButtons = 0;
     int clickCount = 0;
     switch (kind) {
     case ZAWRA_POINTER_MOVE:
         eventType = WebKit::WebEventType::MouseMove;
+        eventButtons = pstate.pressedButtons;
+        if (eventButtons & 1)
+            eventButton = WebKit::WebMouseEventButton::Left;
+        else if (eventButtons & 2)
+            eventButton = WebKit::WebMouseEventButton::Right;
+        else if (eventButtons & 4)
+            eventButton = WebKit::WebMouseEventButton::Middle;
         break;
-    case ZAWRA_POINTER_BUTTON_DOWN:
+    case ZAWRA_POINTER_BUTTON_DOWN: {
         eventType = WebKit::WebEventType::MouseDown;
-        clickCount = 1;
+        pstate.pressedButtons |= toWebMouseEventButtons(button, kind);
+        eventButtons = pstate.pressedButtons;
+        const bool withinTime = (time_ms >= pstate.lastClickTimeMs) && ((time_ms - pstate.lastClickTimeMs) <= 400);
+        const bool withinDist = std::abs(x - pstate.lastClickX) <= 4.0 && std::abs(y - pstate.lastClickY) <= 4.0;
+        if (button == pstate.lastClickButton && withinTime && withinDist && pstate.clickCount < 3)
+            pstate.clickCount += 1;
+        else
+            pstate.clickCount = 1;
+        pstate.lastClickTimeMs = time_ms;
+        pstate.lastClickButton = button;
+        pstate.lastClickX = x;
+        pstate.lastClickY = y;
+        clickCount = pstate.clickCount;
         break;
+    }
     case ZAWRA_POINTER_BUTTON_UP:
         eventType = WebKit::WebEventType::MouseUp;
-        clickCount = 1;
+        pstate.pressedButtons &= ~toWebMouseEventButtons(button, ZAWRA_POINTER_BUTTON_DOWN);
+        eventButtons = pstate.pressedButtons;
+        clickCount = pstate.clickCount > 0 ? pstate.clickCount : 1;
         break;
     case ZAWRA_POINTER_SCROLL:
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_send_pointer_event received ZAWRA_POINTER_SCROLL; use zawra_page_send_scroll_event\n");
@@ -2045,8 +2195,8 @@ ZAWRA_API int32_t zawra_page_send_pointer_event(
 
     WebKit::WebMouseEvent webEvent(
         WebKit::WebEvent(eventType, toWebEventModifiers(modifiers), timestamp),
-        toWebMouseEventButton(button),
-        toWebMouseEventButtons(button, kind),
+        eventButton,
+        eventButtons,
         position,
         position,
         0.0f /* deltaX */,
@@ -2356,6 +2506,56 @@ ZAWRA_API int32_t zawra_auth_cancel(void* request_handle)
     if (pending->challenge)
         pending->challenge->listener().completeChallenge(WebKit::AuthenticationChallengeDisposition::Cancel, { });
     return ZAWRA_OK;
+}
+
+ZAWRA_API void* zawra_file_chooser_ref(void* request)
+{
+    if (!request)
+        return nullptr;
+    auto* req = static_cast<ZawraFileChooserRequest*>(request);
+    req->refCount.fetch_add(1, std::memory_order_relaxed);
+    return request;
+}
+
+ZAWRA_API void zawra_file_chooser_unref(void* request)
+{
+    if (!request)
+        return;
+    auto* req = static_cast<ZawraFileChooserRequest*>(request);
+    if (req->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        delete req;
+}
+
+ZAWRA_API int32_t zawra_file_chooser_get_multiple(void* request)
+{
+    if (!request)
+        return 0;
+    auto* req = static_cast<ZawraFileChooserRequest*>(request);
+    return req->allowsMultipleFiles ? 1 : 0;
+}
+
+ZAWRA_API void zawra_file_chooser_select_files(void* request, const char* const* files)
+{
+    if (!request)
+        return;
+    auto* req = static_cast<ZawraFileChooserRequest*>(request);
+    Vector<WTF::String> paths;
+    if (files) {
+        for (size_t i = 0; files[i]; ++i)
+            paths.append(WTF::String::fromUTF8(files[i]));
+    }
+    if (paths.isEmpty())
+        req->listener->cancel();
+    else
+        req->listener->chooseFiles(paths);
+}
+
+ZAWRA_API void zawra_file_chooser_cancel(void* request)
+{
+    if (!request)
+        return;
+    auto* req = static_cast<ZawraFileChooserRequest*>(request);
+    req->listener->cancel();
 }
 
 } /* extern "C" */

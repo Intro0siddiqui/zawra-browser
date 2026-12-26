@@ -170,7 +170,7 @@ pub fn build(b: *std.Build) void {
     engine_mod.link_libc = true;
 
     const engine_tests = b.addTest(.{
-        .root_source_file = engine_mod,
+        .root_module = engine_mod,
     });
     const run_engine_tests = b.addRunArtifact(engine_tests);
 
@@ -184,7 +184,7 @@ pub fn build(b: *std.Build) void {
     blackbox_mod.link_libc = true;
 
     const blackbox_tests = b.addTest(.{
-        .root_source_file = blackbox_mod,
+        .root_module = blackbox_mod,
     });
     const run_blackbox_tests = b.addRunArtifact(blackbox_tests);
 
@@ -197,7 +197,7 @@ pub fn build(b: *std.Build) void {
     renderer_tests_mod.link_libc = true;
 
     const renderer_tests = b.addTest(.{
-        .root_source_file = renderer_tests_mod,
+        .root_module = renderer_tests_mod,
     });
     const run_renderer_tests = b.addRunArtifact(renderer_tests);
 
@@ -210,7 +210,7 @@ pub fn build(b: *std.Build) void {
     control_socket_mod.link_libc = true;
 
     const control_socket_tests = b.addTest(.{
-        .root_source_file = control_socket_mod,
+        .root_module = control_socket_mod,
     });
     const run_control_socket_tests = b.addRunArtifact(control_socket_tests);
 

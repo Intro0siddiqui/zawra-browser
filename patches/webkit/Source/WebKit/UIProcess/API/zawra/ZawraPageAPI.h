@@ -395,6 +395,12 @@ typedef struct ZawraPageCallbacks {
         uint32_t match_count,
         bool failed,
         void* user_data);
+
+    /* File chooser dialog (<input type="file">) */
+    bool (*on_run_file_chooser)(
+        ZawraPageHandle* page,
+        void* request,
+        void* user_data);
 } ZawraPageCallbacks;
 
 /* ============================================================================
@@ -555,6 +561,13 @@ ZAWRA_API int32_t zawra_auth_authenticate(
     const char* username,
     const char* password);
 ZAWRA_API int32_t zawra_auth_cancel(void* request_handle);
+
+/* File Chooser (<input type="file">) Helpers */
+ZAWRA_API void* zawra_file_chooser_ref(void* request);
+ZAWRA_API void zawra_file_chooser_unref(void* request);
+ZAWRA_API int32_t zawra_file_chooser_get_multiple(void* request);
+ZAWRA_API void zawra_file_chooser_select_files(void* request, const char* const* files);
+ZAWRA_API void zawra_file_chooser_cancel(void* request);
 
 #ifdef __cplusplus
 } /* extern "C" */

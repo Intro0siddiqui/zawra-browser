@@ -243,10 +243,27 @@ pub const UIRenderer = struct {
         self.draw_list.vertices.clearRetainingCapacity();
         self.draw_list.favicon_vertices.clearRetainingCapacity();
 
-        // Reserve 6 vertices at index 0 for the WPE viewport textured quad.
-        const zero_vert = std.mem.zeroes(font.UIVertex);
-        self.draw_list.vertices.appendNTimes(self.allocator, zero_vert, 6) catch |err| {
-            std.debug.print("[ZAWRA-ZUI] failed reserving WPE quad verts: {}\n", .{err});
+        // Emit the 6 vertices at index 0 for the WPE viewport textured quad.
+        const vp = state.layout.viewport_rect;
+        const vx0 = vp.x;
+        const vy0 = vp.y;
+        const vx1 = vp.x + vp.w;
+        const vy1 = vp.y + vp.h;
+        const vhw = vp.w * 0.5;
+        const vhh = vp.h * 0.5;
+        const wcol = [4]f32{ 1.0, 1.0, 1.0, 1.0 };
+        const zcol = [4]f32{ 0.0, 0.0, 0.0, 0.0 };
+        const wparams = [4]f32{ 0.0, 0.0, 2.0, 0.0 };
+        const wpe_verts = [_]font.UIVertex{
+            .{ .position = .{ vx0, vy0 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ -vhw, -vhh }, .half_size = .{ vhw, vhh }, .color = wcol, .border_color = zcol, .params = wparams },
+            .{ .position = .{ vx1, vy0 }, .tex_coord = .{ 1.0, 0.0 }, .local_pos = .{ vhw, -vhh }, .half_size = .{ vhw, vhh }, .color = wcol, .border_color = zcol, .params = wparams },
+            .{ .position = .{ vx1, vy1 }, .tex_coord = .{ 1.0, 1.0 }, .local_pos = .{ vhw, vhh }, .half_size = .{ vhw, vhh }, .color = wcol, .border_color = zcol, .params = wparams },
+            .{ .position = .{ vx0, vy0 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ -vhw, -vhh }, .half_size = .{ vhw, vhh }, .color = wcol, .border_color = zcol, .params = wparams },
+            .{ .position = .{ vx1, vy1 }, .tex_coord = .{ 1.0, 1.0 }, .local_pos = .{ vhw, vhh }, .half_size = .{ vhw, vhh }, .color = wcol, .border_color = zcol, .params = wparams },
+            .{ .position = .{ vx0, vy1 }, .tex_coord = .{ 0.0, 1.0 }, .local_pos = .{ -vhw, vhh }, .half_size = .{ vhw, vhh }, .color = wcol, .border_color = zcol, .params = wparams },
+        };
+        self.draw_list.vertices.appendSlice(self.allocator, &wpe_verts) catch |err| {
+            std.debug.print("[ZAWRA-ZUI] failed appending WPE quad verts: {}\n", .{err});
             return;
         };
 

@@ -355,8 +355,20 @@ pub const Codegen = struct {
                 try self.emitEnumVal(p.value, "regular");
             } else if (std.mem.eql(u8, p.name, "icon")) {
                 try self.visSep(&first_vis);
-                try self.write(".icon_id = .");
-                try self.emitEnumVal(p.value, "none");
+                switch (p.value) {
+                    .ident => |id| {
+                        try self.write(".icon_id = .");
+                        try self.write(id);
+                    },
+                    else => {
+                        try self.write(".icon_id = if (@typeInfo(@TypeOf(");
+                        try self.emitExpr(p.value);
+                        try self.write(")) == .optional) (");
+                        try self.emitExpr(p.value);
+                        try self.write(" orelse .none) else ");
+                        try self.emitExpr(p.value);
+                    },
+                }
             } else if (std.mem.eql(u8, p.name, "src")) {
                 try self.visSep(&first_vis);
                 try self.write(".texture_id = ");

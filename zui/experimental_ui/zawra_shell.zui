@@ -34,9 +34,9 @@ component ZawraShell(
   show_omnibar: bool,
   show_find: bool,
 ) {
-  row(w: fill, h: fill, bg: theme.bg_sidebar) {
-    // Vertical Sidebar (244px expanded, 52px collapsed)
-    col(w: 244, h: fill, px: 8, py: 10, gap: 8, bg: theme.bg_sidebar, border: theme.border_subtle, border_w: 1) {
+  row(w: fill, h: fill) {
+    // Vertical Sidebar (244px expanded, 48px collapsed)
+    col(w: sidebar_collapsed ? 48 : 244, h: fill, px: 8, py: 10, gap: 8, bg: theme.bg_sidebar, border: theme.border_subtle, border_w: 1) {
       // Navigation controls + sidebar collapse toggle
       row(w: fill, h: 30, gap: 2, align_cross: center) {
         if !sidebar_collapsed {
@@ -62,7 +62,11 @@ component ZawraShell(
           row(w: fill, h: 32, px: 9, py: 4, r: 6, gap: 9, align_cross: center,
               bg: i == active_tab ? theme.surface_active : theme.bg_sidebar,
               @click: Action.selectTab(i)) {
-            image { src: tab.favicon_id, w: 15, h: 15, r: 4 }
+            if tab.native_icon != null {
+              icon { icon: tab.native_icon, w: 15, h: 15, color: i == active_tab ? theme.text_primary : theme.text_muted }
+            } else {
+              image { src: tab.favicon_id, w: 15, h: 15, r: 4 }
+            }
             if !sidebar_collapsed {
               text(tab.title) { w: fill, color: i == active_tab ? theme.text_primary : theme.text_muted, size: 12.5, weight: medium, ellipsis: true }
               icon { icon: close, w: 14, h: 14, r: 4, color: theme.text_muted, @click: Action.closeTab(i) }
@@ -79,10 +83,16 @@ component ZawraShell(
         }
       }
 
-      // Compact Bottom Icon Dock (replaces 4 always-visible full-width Explore rows)
-      row(w: fill, h: 36, pad_t: 8, gap: 2, align_cross: center, border: theme.border_subtle, border_w: 1) {
-        icon { icon: history, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.openHistory() }
-        if !sidebar_collapsed {
+      // Compact Bottom Icon Dock (vertical rail when collapsed, horizontal row when expanded)
+      if sidebar_collapsed {
+        col(w: fill, h: hug, pad_t: 8, gap: 4, align_cross: center, border: theme.border_subtle, border_w: 1) {
+          icon { icon: history, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.openHistory() }
+          icon { icon: bookmarks, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.openBookmarks() }
+          icon { icon: settings, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.openSettings() }
+        }
+      } else {
+        row(w: fill, h: 36, pad_t: 8, gap: 2, align_cross: center, border: theme.border_subtle, border_w: 1) {
+          icon { icon: history, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.openHistory() }
           spacer(w: fill)
           icon { icon: bookmarks, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.openBookmarks() }
           spacer(w: fill)

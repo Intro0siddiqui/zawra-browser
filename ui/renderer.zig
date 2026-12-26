@@ -2,6 +2,7 @@ const std = @import("std");
 const zgraphics = @import("lib");
 const shaders = @import("shaders");
 const font = @import("font.zig");
+const vertex = @import("vertex.zig");
 const state_mod = @import("state.zig");
 const draw_list_mod = @import("renderer/draw_list.zig");
 const zui_bridge_mod = @import("zui_bridge.zig");
@@ -41,6 +42,8 @@ pub const UIRenderer = struct {
     draw_list: DrawList,
     zui_bridge: ?*zui_bridge_mod.ZuiBridge = null,
     zui_font_texture: ?zgraphics.ZawraGraphicsTexture = null,
+    zui_vertices: std.ArrayList(vertex.UIVertex) = .empty,
+    zui_favicon_vertices: std.ArrayList(vertex.UIVertex) = .empty,
     zui_chrome_dirty: bool = true,
     zui_has_cached_verts: bool = false,
     zui_cached_ui_vert_count: usize = 0,
@@ -64,19 +67,19 @@ pub const UIRenderer = struct {
 
         // 2. Vertex layout bindings & attributes (Stride: 80 bytes, 7 attributes)
         const bindings = [_]zgraphics.ZawraGraphicsVertexBinding{
-            .{ .binding = 0, .stride = @sizeOf(font.UIVertex), .input_rate = 0 },
+            .{ .binding = 0, .stride = @sizeOf(vertex.UIVertex), .input_rate = 0 },
         };
         const r32g32_sfloat: u32 = 101; // VK_FORMAT_R32G32_SFLOAT
         const r32g32b32a32_sfloat: u32 = 107; // VK_FORMAT_R32G32B32A32_SFLOAT
 
         const attributes = [_]zgraphics.ZawraGraphicsVertexAttribute{
-            .{ .location = 0, .binding = 0, .format = r32g32_sfloat, .offset = @offsetOf(font.UIVertex, "position") },
-            .{ .location = 1, .binding = 0, .format = r32g32_sfloat, .offset = @offsetOf(font.UIVertex, "tex_coord") },
-            .{ .location = 2, .binding = 0, .format = r32g32_sfloat, .offset = @offsetOf(font.UIVertex, "local_pos") },
-            .{ .location = 3, .binding = 0, .format = r32g32_sfloat, .offset = @offsetOf(font.UIVertex, "half_size") },
-            .{ .location = 4, .binding = 0, .format = r32g32b32a32_sfloat, .offset = @offsetOf(font.UIVertex, "color") },
-            .{ .location = 5, .binding = 0, .format = r32g32b32a32_sfloat, .offset = @offsetOf(font.UIVertex, "border_color") },
-            .{ .location = 6, .binding = 0, .format = r32g32b32a32_sfloat, .offset = @offsetOf(font.UIVertex, "params") },
+            .{ .location = 0, .binding = 0, .format = r32g32_sfloat, .offset = @offsetOf(vertex.UIVertex, "position") },
+            .{ .location = 1, .binding = 0, .format = r32g32_sfloat, .offset = @offsetOf(vertex.UIVertex, "tex_coord") },
+            .{ .location = 2, .binding = 0, .format = r32g32_sfloat, .offset = @offsetOf(vertex.UIVertex, "local_pos") },
+            .{ .location = 3, .binding = 0, .format = r32g32_sfloat, .offset = @offsetOf(vertex.UIVertex, "half_size") },
+            .{ .location = 4, .binding = 0, .format = r32g32b32a32_sfloat, .offset = @offsetOf(vertex.UIVertex, "color") },
+            .{ .location = 5, .binding = 0, .format = r32g32b32a32_sfloat, .offset = @offsetOf(vertex.UIVertex, "border_color") },
+            .{ .location = 6, .binding = 0, .format = r32g32b32a32_sfloat, .offset = @offsetOf(vertex.UIVertex, "params") },
         };
 
         // 3. Pipeline blend description for premultiplied alpha blending
@@ -135,7 +138,7 @@ pub const UIRenderer = struct {
         _ = zgraphics.ZG_SetTextureParams(surface, favicon_texture, 1, 1, 1, 1); // LINEAR, CLAMP_TO_EDGE
 
         // 5. Create vertex buffer (supports up to 16384 vertices = ~2730 quads)
-        const vb_size: usize = draw_list_mod.MAX_VERTICES * @sizeOf(font.UIVertex);
+        const vb_size: usize = vertex.MAX_VERTICES * @sizeOf(vertex.UIVertex);
         const vertex_buffer = zgraphics.ZG_CreateBuffer(surface, vb_size, .Vertex) orelse return error.BufferCreationFailed;
 
         // Register texture setter callback with zgraphics
@@ -199,6 +202,8 @@ pub const UIRenderer = struct {
             zgraphics.ZG_DestroyTexture(self.surface, ztex);
             self.zui_font_texture = null;
         }
+        self.zui_favicon_vertices.deinit(self.allocator);
+        self.zui_vertices.deinit(self.allocator);
         if (self.zui_bridge) |zb| zb.deinit();
         self.draw_list.deinit();
         zgraphics.ZG_DestroyBuffer(self.surface, self.vertex_buffer);
@@ -233,15 +238,15 @@ pub const UIRenderer = struct {
 
     fn renderZui(self: *UIRenderer, zb: *zui_bridge_mod.ZuiBridge, state: *const state_mod.ShellState) void {
         if (!self.zui_chrome_dirty and self.zui_has_cached_verts) {
-            if (self.zui_cached_ui_vert_count <= self.draw_list.vertices.items.len) {
-                self.draw_list.vertices.items.len = self.zui_cached_ui_vert_count;
+            if (self.zui_cached_ui_vert_count <= self.zui_vertices.items.len) {
+                self.zui_vertices.items.len = self.zui_cached_ui_vert_count;
             }
             self.submitFrame(state);
             return;
         }
 
-        self.draw_list.vertices.clearRetainingCapacity();
-        self.draw_list.favicon_vertices.clearRetainingCapacity();
+        self.zui_vertices.clearRetainingCapacity();
+        self.zui_favicon_vertices.clearRetainingCapacity();
 
         // Emit the 6 vertices at index 0 for the WPE viewport textured quad.
         const vp = state.layout.viewport_rect;
@@ -254,7 +259,7 @@ pub const UIRenderer = struct {
         const wcol = [4]f32{ 1.0, 1.0, 1.0, 1.0 };
         const zcol = [4]f32{ 0.0, 0.0, 0.0, 0.0 };
         const wparams = [4]f32{ 0.0, 0.0, 2.0, 0.0 };
-        const wpe_verts = [_]font.UIVertex{
+        const wpe_verts = [_]vertex.UIVertex{
             .{ .position = .{ vx0, vy0 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ -vhw, -vhh }, .half_size = .{ vhw, vhh }, .color = wcol, .border_color = zcol, .params = wparams },
             .{ .position = .{ vx1, vy0 }, .tex_coord = .{ 1.0, 0.0 }, .local_pos = .{ vhw, -vhh }, .half_size = .{ vhw, vhh }, .color = wcol, .border_color = zcol, .params = wparams },
             .{ .position = .{ vx1, vy1 }, .tex_coord = .{ 1.0, 1.0 }, .local_pos = .{ vhw, vhh }, .half_size = .{ vhw, vhh }, .color = wcol, .border_color = zcol, .params = wparams },
@@ -262,7 +267,7 @@ pub const UIRenderer = struct {
             .{ .position = .{ vx1, vy1 }, .tex_coord = .{ 1.0, 1.0 }, .local_pos = .{ vhw, vhh }, .half_size = .{ vhw, vhh }, .color = wcol, .border_color = zcol, .params = wparams },
             .{ .position = .{ vx0, vy1 }, .tex_coord = .{ 0.0, 1.0 }, .local_pos = .{ -vhw, vhh }, .half_size = .{ vhw, vhh }, .color = wcol, .border_color = zcol, .params = wparams },
         };
-        self.draw_list.vertices.appendSlice(self.allocator, &wpe_verts) catch |err| {
+        self.zui_vertices.appendSlice(self.allocator, &wpe_verts) catch |err| {
             std.debug.print("[ZAWRA-ZUI] failed appending WPE quad verts: {}\n", .{err});
             return;
         };
@@ -315,15 +320,15 @@ pub const UIRenderer = struct {
         zui_bridge_mod.ZuiBridge.appendQuadsAsVertices(
             quads,
             state,
-            &self.draw_list.vertices,
-            &self.draw_list.favicon_vertices,
+            &self.zui_vertices,
+            &self.zui_favicon_vertices,
             self.allocator,
         ) catch |err| {
             std.debug.print("[ZAWRA-ZUI] appendQuadsAsVertices failed: {}\n", .{err});
             return;
         };
 
-        self.zui_cached_ui_vert_count = self.draw_list.vertices.items.len;
+        self.zui_cached_ui_vert_count = self.zui_vertices.items.len;
         self.zui_has_cached_verts = true;
         self.zui_chrome_dirty = false;
 
@@ -363,7 +368,11 @@ pub const UIRenderer = struct {
         const show_wpe_quad = (active_tex != null and !is_internal and !state.history_open);
         var wpe_vertex_count: u32 = 0;
 
-        if (show_wpe_quad and self.draw_list.vertices.items.len >= 6) {
+        const use_zui_verts = (self.zui_bridge != null and self.zui_has_cached_verts);
+        const active_verts = if (use_zui_verts) &self.zui_vertices else &self.draw_list.vertices;
+        const active_fav_verts = if (use_zui_verts) &self.zui_favicon_vertices else &self.draw_list.favicon_vertices;
+
+        if (show_wpe_quad and active_verts.items.len >= 6) {
             const vp = state.layout.viewport_rect;
             const half_w = vp.w * 0.5;
             const half_h = vp.h * 0.5;
@@ -374,7 +383,7 @@ pub const UIRenderer = struct {
             const params = [4]f32{ 0.0, 0.0, 2.0, 0.0 }; // mode = 2 (textured quad)
             const tint = [4]f32{ 1.0, 1.0, 1.0, 1.0 };
             const bcol = [4]f32{ 0.0, 0.0, 0.0, 0.0 };
-            const wpe_verts = [_]font.UIVertex{
+            const wpe_verts = [_]vertex.UIVertex{
                 .{ .position = .{ x0, y0 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ -half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
                 .{ .position = .{ x1, y0 }, .tex_coord = .{ 1.0, 0.0 }, .local_pos = .{ half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
                 .{ .position = .{ x1, y1 }, .tex_coord = .{ 1.0, 1.0 }, .local_pos = .{ half_w, half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
@@ -382,29 +391,29 @@ pub const UIRenderer = struct {
                 .{ .position = .{ x1, y1 }, .tex_coord = .{ 1.0, 1.0 }, .local_pos = .{ half_w, half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
                 .{ .position = .{ x0, y1 }, .tex_coord = .{ 0.0, 1.0 }, .local_pos = .{ -half_w, half_h }, .half_size = .{ half_w, half_h }, .color = tint, .border_color = bcol, .params = params },
             };
-            @memcpy(self.draw_list.vertices.items[0..6], &wpe_verts);
+            @memcpy(active_verts.items[0..6], &wpe_verts);
             wpe_vertex_count = 6;
         }
 
-        const max_verts = draw_list_mod.MAX_VERTICES;
-        const ui_vertex_count_usize: usize = @min(self.draw_list.vertices.items.len, max_verts);
+        const max_verts = vertex.MAX_VERTICES;
+        const ui_vertex_count_usize: usize = @min(active_verts.items.len, max_verts);
         const remaining_verts: usize = max_verts - ui_vertex_count_usize;
-        const fav_vertex_count_usize: usize = @min(self.draw_list.favicon_vertices.items.len, remaining_verts);
+        const fav_vertex_count_usize: usize = @min(active_fav_verts.items.len, remaining_verts);
         var appended_fav: usize = fav_vertex_count_usize;
         if (fav_vertex_count_usize > 0) {
-            self.draw_list.vertices.appendSlice(self.allocator, self.draw_list.favicon_vertices.items[0..fav_vertex_count_usize]) catch |err| {
+            active_verts.appendSlice(self.allocator, active_fav_verts.items[0..fav_vertex_count_usize]) catch |err| {
                 std.debug.print("[ZAWRA-RENDERER] favicon vertex append failed ({d} verts): {}\n", .{ fav_vertex_count_usize, err });
                 appended_fav = 0;
             };
         }
-        const total_vertices: usize = @min(self.draw_list.vertices.items.len, max_verts);
+        const total_vertices: usize = @min(active_verts.items.len, max_verts);
         if (total_vertices == 0) return;
 
-        const upload_bytes: usize = total_vertices * @sizeOf(font.UIVertex);
+        const upload_bytes: usize = total_vertices * @sizeOf(vertex.UIVertex);
         if (!zgraphics.ZG_UploadBuffer(
             self.surface,
             self.vertex_buffer,
-            self.draw_list.vertices.items.ptr,
+            active_verts.items.ptr,
             upload_bytes,
         )) {
             std.debug.print("[ZAWRA-RENDERER] ZG_UploadBuffer failed ({d} bytes, {d} verts); skipping frame\n", .{ upload_bytes, total_vertices });

@@ -28,82 +28,84 @@ pub const PALETTE: [2]types.Theme = .{
     },
 };
 
-pub fn buildZawraShell(arena: anytype, theme_idx: u1, tabs: anytype, active_tab: usize, suggestions: anytype, current_url: anytype, sidebar_collapsed: bool, show_omnibar: bool, show_find: bool) types.ZuiError!u16 {
+pub fn buildZawraShell(arena: anytype, theme_idx: u1, tabs: anytype, active_tab: usize, suggestions: anytype, current_url: anytype, sidebar_collapsed: bool, headless: bool, show_omnibar: bool, show_find: bool) types.ZuiError!u16 {
     const theme = PALETTE[theme_idx];
     const n_0 = try arena.push(.{ .kind = .row, .id = 0x1000, .flags = types.F_FILL_W | types.F_FILL_H }, .{});
-    const n_1 = try arena.pushChild(n_0, .{ .kind = .col, .id = 0x1100, .flags = types.F_FILL_H, .w = if (sidebar_collapsed) 48 else 244, .pad_l = 8, .pad_r = 8, .pad_t = 10, .pad_b = 10, .gap = 8 }, .{ .bg = theme.bg_sidebar, .border_color = theme.border_subtle, .border_width = 1 });
-    const n_2 = try arena.pushChild(n_1, .{ .kind = .row, .id = 0x1200, .flags = types.F_FILL_W, .h = 30, .gap = 2, .align_cross = .center }, .{});
-    if (!sidebar_collapsed) {
-        const n_3 = try arena.pushChild(n_2, .{ .kind = .icon, .id = 0x1300, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .back, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .nav_back, .payload = 0 } });
-        _ = n_3;
-        const n_4 = try arena.pushChild(n_2, .{ .kind = .icon, .id = 0x1400, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .forward, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .nav_forward, .payload = 0 } });
-        _ = n_4;
-        const n_5 = try arena.pushChild(n_2, .{ .kind = .icon, .id = 0x1500, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .reload, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .nav_reload, .payload = 0 } });
-        _ = n_5;
-        const n_6 = try arena.pushChild(n_2, .{ .kind = .spacer, .id = 0x1600, .flags = types.F_FILL_W }, .{});
-        _ = n_6;
-    }
-    const n_7 = try arena.pushChild(n_2, .{ .kind = .icon, .id = 0x1700, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .sidebar_toggle, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .toggle_sidebar, .payload = 0 } });
-    _ = n_7;
-    const n_8 = try arena.pushChild(n_1, .{ .kind = .row, .id = 0x1800, .flags = types.F_FILL_W | types.F_INTERACTIVE, .h = 34, .pad_l = 10, .pad_r = 10, .gap = 8, .align_cross = .center }, .{ .radius = 8, .bg = theme.bg_surface, .border_color = theme.border_subtle, .border_width = 1, .action = types.Action{ .kind = .focus_omnibar, .payload = 0 } });
-    const n_9 = try arena.pushChild(n_8, .{ .kind = .icon, .id = 0x1900, .w = 14, .h = 14 }, .{ .icon_id = .search, .text_color = theme.text_muted });
-    _ = n_9;
-    if (!sidebar_collapsed) {
-        const n_10 = try arena.pushChild(n_8, .{ .kind = .text, .id = 0x1A00, .flags = types.F_FILL_W | types.F_ELLIPSIS }, .{ .text_color = theme.text_primary, .font_size = 12.5 });
-        try arena.setText(n_10, current_url);
-    }
-    const n_11 = try arena.pushChild(n_1, .{ .kind = .scroll, .id = 0x1B00, .flags = types.F_FILL_W | types.F_FILL_H | types.F_CLIP, .gap = 2 }, .{});
-    for (tabs, 0..) |tab, i| {
-        const n_12 = try arena.pushChild(n_11, .{ .kind = .row, .id = 0x1C00 | @as(u32, @intCast(i)), .flags = types.F_FILL_W | types.F_INTERACTIVE, .h = 32, .pad_l = 9, .pad_r = 9, .pad_t = 4, .pad_b = 4, .gap = 9, .align_cross = .center }, .{ .radius = 6, .bg = if ((i == active_tab)) theme.surface_active else theme.bg_sidebar, .action = types.Action{ .kind = .select_tab, .payload = @intCast(i) } });
-        if ((tab.native_icon != null)) {
-            const n_13 = try arena.pushChild(n_12, .{ .kind = .icon, .id = 0x1D00 | @as(u32, @intCast(i)), .w = 15, .h = 15 }, .{ .icon_id = if (@typeInfo(@TypeOf(tab.native_icon)) == .optional) (tab.native_icon orelse .none) else tab.native_icon, .text_color = if ((i == active_tab)) theme.text_primary else theme.text_muted });
-            _ = n_13;
-        } else {
-            const n_14 = try arena.pushChild(n_12, .{ .kind = .image, .id = 0x1E00 | @as(u32, @intCast(i)), .w = 15, .h = 15 }, .{ .texture_id = tab.favicon_id, .radius = 4 });
-            _ = n_14;
-        }
+    if (!headless) {
+        const n_1 = try arena.pushChild(n_0, .{ .kind = .col, .id = 0x1100, .flags = types.F_FILL_H, .w = if (sidebar_collapsed) 48 else 244, .pad_l = 8, .pad_r = 8, .pad_t = 10, .pad_b = 10, .gap = 8 }, .{ .bg = theme.bg_sidebar, .border_color = theme.border_subtle, .border_width = 1 });
+        const n_2 = try arena.pushChild(n_1, .{ .kind = .row, .id = 0x1200, .flags = types.F_FILL_W, .h = 30, .gap = 2, .align_cross = .center }, .{});
         if (!sidebar_collapsed) {
-            const n_15 = try arena.pushChild(n_12, .{ .kind = .text, .id = 0x1F00 | @as(u32, @intCast(i)), .flags = types.F_FILL_W | types.F_ELLIPSIS }, .{ .text_color = if ((i == active_tab)) theme.text_primary else theme.text_muted, .font_size = 12.5, .font_weight = .medium });
-            try arena.setText(n_15, tab.title);
-            const n_16 = try arena.pushChild(n_12, .{ .kind = .icon, .id = 0x2000 | @as(u32, @intCast(i)), .flags = types.F_INTERACTIVE, .w = 14, .h = 14 }, .{ .icon_id = .close, .radius = 4, .text_color = theme.text_muted, .action = types.Action{ .kind = .close_tab, .payload = @intCast(i) } });
-            _ = n_16;
+            const n_3 = try arena.pushChild(n_2, .{ .kind = .icon, .id = 0x1300, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .back, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .nav_back, .payload = 0 } });
+            _ = n_3;
+            const n_4 = try arena.pushChild(n_2, .{ .kind = .icon, .id = 0x1400, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .forward, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .nav_forward, .payload = 0 } });
+            _ = n_4;
+            const n_5 = try arena.pushChild(n_2, .{ .kind = .icon, .id = 0x1500, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .reload, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .nav_reload, .payload = 0 } });
+            _ = n_5;
+            const n_6 = try arena.pushChild(n_2, .{ .kind = .spacer, .id = 0x1600, .flags = types.F_FILL_W }, .{});
+            _ = n_6;
         }
-    }
-    const n_17 = try arena.pushChild(n_1, .{ .kind = .row, .id = 0x2100, .flags = types.F_FILL_W | types.F_INTERACTIVE, .h = 32, .pad_l = 9, .pad_r = 9, .gap = 9, .align_cross = .center }, .{ .radius = 6, .action = types.Action{ .kind = .new_tab, .payload = 0 } });
-    const n_18 = try arena.pushChild(n_17, .{ .kind = .icon, .id = 0x2200, .w = 15, .h = 15 }, .{ .icon_id = .plus, .text_color = theme.text_muted });
-    _ = n_18;
-    if (!sidebar_collapsed) {
-        const n_19 = try arena.pushChild(n_17, .{ .kind = .text, .id = 0x2300, .flags = types.F_FILL_W }, .{ .text_color = theme.text_muted, .font_size = 12.5 });
-        try arena.setText(n_19, "New Tab");
-    }
-    if (sidebar_collapsed) {
-        const n_20 = try arena.pushChild(n_1, .{ .kind = .col, .id = 0x2400, .flags = types.F_FILL_W | types.F_HUG_H, .pad_t = 8, .gap = 4, .align_cross = .center }, .{ .border_color = theme.border_subtle, .border_width = 1 });
-        const n_21 = try arena.pushChild(n_20, .{ .kind = .icon, .id = 0x2500, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .history, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .open_history, .payload = 0 } });
-        _ = n_21;
-        const n_22 = try arena.pushChild(n_20, .{ .kind = .icon, .id = 0x2600, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .bookmarks, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .open_bookmarks, .payload = 0 } });
-        _ = n_22;
-        const n_23 = try arena.pushChild(n_20, .{ .kind = .icon, .id = 0x2700, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .settings, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .open_settings, .payload = 0 } });
-        _ = n_23;
-    } else {
-        const n_24 = try arena.pushChild(n_1, .{ .kind = .row, .id = 0x2800, .flags = types.F_FILL_W, .h = 36, .pad_t = 8, .gap = 2, .align_cross = .center }, .{ .border_color = theme.border_subtle, .border_width = 1 });
-        const n_25 = try arena.pushChild(n_24, .{ .kind = .icon, .id = 0x2900, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .history, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .open_history, .payload = 0 } });
-        _ = n_25;
-        const n_26 = try arena.pushChild(n_24, .{ .kind = .spacer, .id = 0x2A00, .flags = types.F_FILL_W }, .{});
-        _ = n_26;
-        const n_27 = try arena.pushChild(n_24, .{ .kind = .icon, .id = 0x2B00, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .bookmarks, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .open_bookmarks, .payload = 0 } });
-        _ = n_27;
-        const n_28 = try arena.pushChild(n_24, .{ .kind = .spacer, .id = 0x2C00, .flags = types.F_FILL_W }, .{});
-        _ = n_28;
-        const n_29 = try arena.pushChild(n_24, .{ .kind = .icon, .id = 0x2D00, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .downloads, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .open_downloads, .payload = 0 } });
-        _ = n_29;
-        const n_30 = try arena.pushChild(n_24, .{ .kind = .spacer, .id = 0x2E00, .flags = types.F_FILL_W }, .{});
-        _ = n_30;
-        const n_31 = try arena.pushChild(n_24, .{ .kind = .icon, .id = 0x2F00, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .sun, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .toggle_theme, .payload = 0 } });
-        _ = n_31;
-        const n_32 = try arena.pushChild(n_24, .{ .kind = .spacer, .id = 0x3000, .flags = types.F_FILL_W }, .{});
-        _ = n_32;
-        const n_33 = try arena.pushChild(n_24, .{ .kind = .icon, .id = 0x3100, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .settings, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .open_settings, .payload = 0 } });
-        _ = n_33;
+        const n_7 = try arena.pushChild(n_2, .{ .kind = .icon, .id = 0x1700, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .sidebar_toggle, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .toggle_sidebar, .payload = 0 } });
+        _ = n_7;
+        const n_8 = try arena.pushChild(n_1, .{ .kind = .row, .id = 0x1800, .flags = types.F_FILL_W | types.F_INTERACTIVE, .h = 34, .pad_l = 10, .pad_r = 10, .gap = 8, .align_cross = .center }, .{ .radius = 8, .bg = theme.bg_surface, .border_color = theme.border_subtle, .border_width = 1, .action = types.Action{ .kind = .focus_omnibar, .payload = 0 } });
+        const n_9 = try arena.pushChild(n_8, .{ .kind = .icon, .id = 0x1900, .w = 14, .h = 14 }, .{ .icon_id = .search, .text_color = theme.text_muted });
+        _ = n_9;
+        if (!sidebar_collapsed) {
+            const n_10 = try arena.pushChild(n_8, .{ .kind = .text, .id = 0x1A00, .flags = types.F_FILL_W | types.F_ELLIPSIS }, .{ .text_color = theme.text_primary, .font_size = 12.5 });
+            try arena.setText(n_10, current_url);
+        }
+        const n_11 = try arena.pushChild(n_1, .{ .kind = .scroll, .id = 0x1B00, .flags = types.F_FILL_W | types.F_FILL_H | types.F_CLIP, .gap = 2 }, .{});
+        for (tabs, 0..) |tab, i| {
+            const n_12 = try arena.pushChild(n_11, .{ .kind = .row, .id = 0x1C00 | @as(u32, @intCast(i)), .flags = types.F_FILL_W | types.F_INTERACTIVE, .h = 32, .pad_l = 9, .pad_r = 9, .pad_t = 4, .pad_b = 4, .gap = 9, .align_cross = .center }, .{ .radius = 6, .bg = if ((i == active_tab)) theme.surface_active else theme.bg_sidebar, .action = types.Action{ .kind = .select_tab, .payload = @intCast(i) } });
+            if ((tab.native_icon != null)) {
+                const n_13 = try arena.pushChild(n_12, .{ .kind = .icon, .id = 0x1D00 | @as(u32, @intCast(i)), .w = 15, .h = 15 }, .{ .icon_id = if (@typeInfo(@TypeOf(tab.native_icon)) == .optional) (tab.native_icon orelse .none) else tab.native_icon, .text_color = if ((i == active_tab)) theme.text_primary else theme.text_muted });
+                _ = n_13;
+            } else {
+                const n_14 = try arena.pushChild(n_12, .{ .kind = .image, .id = 0x1E00 | @as(u32, @intCast(i)), .w = 15, .h = 15 }, .{ .texture_id = tab.favicon_id, .radius = 4 });
+                _ = n_14;
+            }
+            if (!sidebar_collapsed) {
+                const n_15 = try arena.pushChild(n_12, .{ .kind = .text, .id = 0x1F00 | @as(u32, @intCast(i)), .flags = types.F_FILL_W | types.F_ELLIPSIS }, .{ .text_color = if ((i == active_tab)) theme.text_primary else theme.text_muted, .font_size = 12.5, .font_weight = .medium });
+                try arena.setText(n_15, tab.title);
+                const n_16 = try arena.pushChild(n_12, .{ .kind = .icon, .id = 0x2000 | @as(u32, @intCast(i)), .flags = types.F_INTERACTIVE, .w = 14, .h = 14 }, .{ .icon_id = .close, .radius = 4, .text_color = theme.text_muted, .action = types.Action{ .kind = .close_tab, .payload = @intCast(i) } });
+                _ = n_16;
+            }
+        }
+        const n_17 = try arena.pushChild(n_1, .{ .kind = .row, .id = 0x2100, .flags = types.F_FILL_W | types.F_INTERACTIVE, .h = 32, .pad_l = 9, .pad_r = 9, .gap = 9, .align_cross = .center }, .{ .radius = 6, .action = types.Action{ .kind = .new_tab, .payload = 0 } });
+        const n_18 = try arena.pushChild(n_17, .{ .kind = .icon, .id = 0x2200, .w = 15, .h = 15 }, .{ .icon_id = .plus, .text_color = theme.text_muted });
+        _ = n_18;
+        if (!sidebar_collapsed) {
+            const n_19 = try arena.pushChild(n_17, .{ .kind = .text, .id = 0x2300, .flags = types.F_FILL_W }, .{ .text_color = theme.text_muted, .font_size = 12.5 });
+            try arena.setText(n_19, "New Tab");
+        }
+        if (sidebar_collapsed) {
+            const n_20 = try arena.pushChild(n_1, .{ .kind = .col, .id = 0x2400, .flags = types.F_FILL_W | types.F_HUG_H, .pad_t = 8, .gap = 4, .align_cross = .center }, .{ .border_color = theme.border_subtle, .border_width = 1 });
+            const n_21 = try arena.pushChild(n_20, .{ .kind = .icon, .id = 0x2500, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .history, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .open_history, .payload = 0 } });
+            _ = n_21;
+            const n_22 = try arena.pushChild(n_20, .{ .kind = .icon, .id = 0x2600, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .bookmarks, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .open_bookmarks, .payload = 0 } });
+            _ = n_22;
+            const n_23 = try arena.pushChild(n_20, .{ .kind = .icon, .id = 0x2700, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .settings, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .open_settings, .payload = 0 } });
+            _ = n_23;
+        } else {
+            const n_24 = try arena.pushChild(n_1, .{ .kind = .row, .id = 0x2800, .flags = types.F_FILL_W, .h = 36, .pad_t = 8, .gap = 2, .align_cross = .center }, .{ .border_color = theme.border_subtle, .border_width = 1 });
+            const n_25 = try arena.pushChild(n_24, .{ .kind = .icon, .id = 0x2900, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .history, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .open_history, .payload = 0 } });
+            _ = n_25;
+            const n_26 = try arena.pushChild(n_24, .{ .kind = .spacer, .id = 0x2A00, .flags = types.F_FILL_W }, .{});
+            _ = n_26;
+            const n_27 = try arena.pushChild(n_24, .{ .kind = .icon, .id = 0x2B00, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .bookmarks, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .open_bookmarks, .payload = 0 } });
+            _ = n_27;
+            const n_28 = try arena.pushChild(n_24, .{ .kind = .spacer, .id = 0x2C00, .flags = types.F_FILL_W }, .{});
+            _ = n_28;
+            const n_29 = try arena.pushChild(n_24, .{ .kind = .icon, .id = 0x2D00, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .downloads, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .open_downloads, .payload = 0 } });
+            _ = n_29;
+            const n_30 = try arena.pushChild(n_24, .{ .kind = .spacer, .id = 0x2E00, .flags = types.F_FILL_W }, .{});
+            _ = n_30;
+            const n_31 = try arena.pushChild(n_24, .{ .kind = .icon, .id = 0x2F00, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .sun, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .toggle_theme, .payload = 0 } });
+            _ = n_31;
+            const n_32 = try arena.pushChild(n_24, .{ .kind = .spacer, .id = 0x3000, .flags = types.F_FILL_W }, .{});
+            _ = n_32;
+            const n_33 = try arena.pushChild(n_24, .{ .kind = .icon, .id = 0x3100, .flags = types.F_INTERACTIVE, .w = 28, .h = 28 }, .{ .icon_id = .settings, .radius = 6, .text_color = theme.text_muted, .action = types.Action{ .kind = .open_settings, .payload = 0 } });
+            _ = n_33;
+        }
     }
     if (show_omnibar) {
         const n_34 = try arena.pushChild(n_0, .{ .kind = .col, .id = 0x3200, .flags = types.F_HUG_H, .layer = .overlay, .w = 560, .pad_l = 10, .pad_r = 10, .pad_t = 10, .pad_b = 10, .gap = 6 }, .{ .radius = 12, .bg = theme.bg_surface, .border_color = theme.border_subtle, .border_width = 1 });
@@ -114,7 +116,7 @@ pub fn buildZawraShell(arena: anytype, theme_idx: u1, tabs: anytype, active_tab:
         _ = n_37;
         const n_38 = try arena.pushChild(n_34, .{ .kind = .col, .id = 0x3600, .flags = types.F_FILL_W | types.F_HUG_H, .gap = 2 }, .{});
         for (suggestions, 0..) |sug, s| {
-            const n_39 = try arena.pushChild(n_38, .{ .kind = .row, .id = 0x3700 | @as(u32, @intCast(s)), .flags = types.F_FILL_W | types.F_INTERACTIVE, .h = 34, .pad_l = 10, .pad_r = 10, .gap = 10, .align_cross = .center }, .{ .radius = 6, .bg = theme.bg_surface, .action = types.Action{ .kind = .select_tab, .payload = @intCast(s) } });
+            const n_39 = try arena.pushChild(n_38, .{ .kind = .row, .id = 0x3700 | @as(u32, @intCast(s)), .flags = types.F_FILL_W | types.F_INTERACTIVE, .h = 34, .pad_l = 10, .pad_r = 10, .gap = 10, .align_cross = .center }, .{ .radius = 6, .bg = theme.bg_surface, .action = types.Action{ .kind = .select_suggestion, .payload = @intCast(s) } });
             const n_40 = try arena.pushChild(n_39, .{ .kind = .icon, .id = 0x3800 | @as(u32, @intCast(s)), .w = 14, .h = 14 }, .{ .icon_id = .globe, .text_color = theme.text_muted });
             _ = n_40;
             const n_41 = try arena.pushChild(n_39, .{ .kind = .text, .id = 0x3900 | @as(u32, @intCast(s)), .flags = types.F_FILL_W | types.F_ELLIPSIS }, .{ .text_color = theme.text_primary, .font_size = 13 });
@@ -124,13 +126,17 @@ pub fn buildZawraShell(arena: anytype, theme_idx: u1, tabs: anytype, active_tab:
         }
     }
     if (show_find) {
-        const n_43 = try arena.pushChild(n_0, .{ .kind = .row, .id = 0x3B00, .layer = .overlay, .w = 320, .h = 42, .pad_l = 10, .pad_r = 10, .gap = 8, .align_cross = .center }, .{ .radius = 10, .bg = theme.bg_surface, .border_color = theme.border_subtle, .border_width = 1 });
+        const n_43 = try arena.pushChild(n_0, .{ .kind = .row, .id = 0x3B00, .layer = .overlay, .w = 340, .h = 42, .pad_l = 10, .pad_r = 10, .gap = 6, .align_cross = .center }, .{ .radius = 10, .bg = theme.bg_surface, .border_color = theme.border_subtle, .border_width = 1 });
         const n_44 = try arena.pushChild(n_43, .{ .kind = .icon, .id = 0x3C00, .w = 14, .h = 14 }, .{ .icon_id = .search, .text_color = theme.text_muted });
         _ = n_44;
         const n_45 = try arena.pushChild(n_43, .{ .kind = .input, .id = 0x3D00, .flags = types.F_FILL_W, .h = 30 }, .{ .input_slot = 1, .text_color = theme.text_primary, .font_size = 13 });
         _ = n_45;
-        const n_46 = try arena.pushChild(n_43, .{ .kind = .icon, .id = 0x3E00, .flags = types.F_INTERACTIVE, .w = 16, .h = 16 }, .{ .icon_id = .close, .radius = 4, .text_color = theme.text_muted, .action = types.Action{ .kind = .toggle_find, .payload = 0 } });
+        const n_46 = try arena.pushChild(n_43, .{ .kind = .icon, .id = 0x3E00, .flags = types.F_INTERACTIVE, .w = 16, .h = 16 }, .{ .icon_id = .back, .radius = 4, .text_color = theme.text_muted, .action = types.Action{ .kind = .find_prev, .payload = 0 } });
         _ = n_46;
+        const n_47 = try arena.pushChild(n_43, .{ .kind = .icon, .id = 0x3F00, .flags = types.F_INTERACTIVE, .w = 16, .h = 16 }, .{ .icon_id = .forward, .radius = 4, .text_color = theme.text_muted, .action = types.Action{ .kind = .find_next, .payload = 0 } });
+        _ = n_47;
+        const n_48 = try arena.pushChild(n_43, .{ .kind = .icon, .id = 0x4000, .flags = types.F_INTERACTIVE, .w = 16, .h = 16 }, .{ .icon_id = .close, .radius = 4, .text_color = theme.text_muted, .action = types.Action{ .kind = .toggle_find, .payload = 0 } });
+        _ = n_48;
     }
     return n_0;
 }

@@ -32,7 +32,7 @@ component NewTabPage(shortcuts: anytype) {
     }
     row(w: 560, h: hug, gap: 12, align_main: center) {
       for item, i in shortcuts {
-        col(w: 100, h: 80, pad: 10, gap: 6, r: 10, align_main: center, align_cross: center, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, @click: Action.selectTab(i)) {
+        col(w: 100, h: 80, pad: 10, gap: 6, r: 10, align_main: center, align_cross: center, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, @click: Action.openShortcut(i)) {
           icon { icon: globe, w: 20, h: 20, color: theme.text_muted }
           text(item.title) { w: fill, color: theme.text_primary, size: 12, ellipsis: true }
         }
@@ -54,7 +54,7 @@ component HistoryPage(entries: anytype) {
     }
     scroll(w: fill, h: fill, gap: 4) {
       for entry, i in entries {
-        row(w: fill, h: 42, px: 12, gap: 12, r: 8, align_cross: center, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, @click: Action.selectTab(i)) {
+        row(w: fill, h: 42, px: 12, gap: 12, r: 8, align_cross: center, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, @click: Action.openHistoryItem(i)) {
           icon { icon: globe, w: 15, h: 15, color: theme.text_muted }
           text(entry.title) { w: fill, color: theme.text_primary, size: 13, weight: medium, ellipsis: true }
           text(entry.url) { w: 260, color: theme.text_muted, size: 12, ellipsis: true }
@@ -71,14 +71,14 @@ component BookmarksPage(items: anytype) {
       icon { icon: bookmarks, w: 18, h: 18, color: theme.accent }
       text("Bookmarks") { color: theme.text_primary, size: 20, weight: semibold }
       spacer(w: fill)
-      row(w: hug, h: 30, px: 12, gap: 6, r: 6, bg: theme.surface_active, align_cross: center, @click: Action.openBookmarks()) {
+      row(w: hug, h: 30, px: 12, gap: 6, r: 6, bg: theme.surface_active, align_cross: center, @click: Action.addBookmark()) {
         icon { icon: plus, w: 14, h: 14, color: theme.text_primary }
         text("Add") { color: theme.text_primary, size: 12.5, weight: medium }
       }
     }
     scroll(w: fill, h: fill, gap: 4) {
       for bm, i in items {
-        row(w: fill, h: 40, px: 12, gap: 10, r: 8, align_cross: center, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, @click: Action.selectTab(i)) {
+        row(w: fill, h: 40, px: 12, gap: 10, r: 8, align_cross: center, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, @click: Action.openBookmarkItem(i)) {
           icon { icon: globe, w: 15, h: 15, color: theme.text_muted }
           text(bm.title) { w: fill, color: theme.text_primary, size: 13, weight: medium, ellipsis: true }
           text(bm.url) { w: 280, color: theme.text_muted, size: 12, ellipsis: true }
@@ -130,7 +130,7 @@ component SettingsPage(dark_mode: bool, sidebar_collapsed: bool) {
       row(w: fill, h: 56, px: 16, gap: 12, r: 10, align_cross: center, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, @click: Action.toggleSidebar()) {
         col(w: fill, h: hug, gap: 2) {
           text("Compact Sidebar") { color: theme.text_primary, size: 13.5, weight: medium }
-          text("Collapse sidebar to 52px icon rail") { color: theme.text_muted, size: 12 }
+          text("Collapse sidebar to 48px icon rail") { color: theme.text_muted, size: 12 }
         }
         row(w: 76, h: 28, r: 6, align_main: center, align_cross: center, bg: sidebar_collapsed ? theme.surface_active : theme.surface_hover) {
           text("Toggle") { color: theme.text_primary, size: 12, weight: medium }

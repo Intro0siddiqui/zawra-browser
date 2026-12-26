@@ -142,6 +142,16 @@ pub const ActionKind = enum(u8) {
     toggle_find,
     dismiss_overlay,
     toggle_theme,
+    select_suggestion,
+    open_shortcut,
+    open_history_item,
+    open_bookmark_item,
+    add_bookmark,
+    find_next,
+    find_prev,
+    prompt_allow,
+    prompt_deny,
+    context_menu_item,
     custom,
 };
 

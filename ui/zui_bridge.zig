@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const zui = @import("zui");
-const font = @import("font.zig");
+const vertex = @import("vertex.zig");
 const state_mod = @import("state.zig");
 const wpe = @import("engine.zig");
 
@@ -195,7 +195,11 @@ pub const ZuiBridge = struct {
 
         // Sync live omnibar (slot 0) and find bar (slot 1) text + cursor caret.
         syncTextInput(&self.rt_state.text_inputs[0], state.omnibar.getText(), state.omnibar.cursor_pos);
-        syncTextInput(&self.rt_state.text_inputs[1], state.search_hud_input.getText(), state.search_hud_input.cursor_pos);
+        if (state.find_open or state.focus == .find_bar) {
+            syncTextInput(&self.rt_state.text_inputs[1], state.getFindText(), state.find_len);
+        } else {
+            syncTextInput(&self.rt_state.text_inputs[1], state.search_hud_input.getText(), state.search_hud_input.cursor_pos);
+        }
 
         var tab_views: [64]TabView = undefined;
         const active_ptr = state.getActiveTabConst();
@@ -236,7 +240,7 @@ pub const ZuiBridge = struct {
         const active_url = if (active_ptr) |t| t.getUrl() else "";
         const theme_idx: u1 = if (state.web_dark_mode) 0 else 1;
         const show_omnibar = (state.focus == .omnibar);
-        const show_find = (state.focus == .search_hud or state.focus == .find_bar);
+        const show_find = (state.find_open or state.focus == .find_bar);
 
         const root_idx = try zui.shell.buildZawraShell(
             self.arena,
@@ -246,6 +250,7 @@ pub const ZuiBridge = struct {
             sug_views[0..sug_count],
             active_url,
             state.sidebar_collapsed,
+            state.headless,
             show_omnibar,
             show_find,
         );
@@ -264,8 +269,15 @@ pub const ZuiBridge = struct {
             const page_idx = try zui.pages.buildHistoryPage(self.arena, theme_idx, hist_views[0..hist_count]);
             attachChild(self.arena, root_idx, page_idx);
         } else if (state_mod.url_nav.isStartPage(active_url) or std.mem.eql(u8, active_url, "about:blank") or active_url.len == 0) {
-            const empty_shortcuts: []const SuggestionView = &.{};
-            const page_idx = try zui.pages.buildNewTabPage(self.arena, theme_idx, empty_shortcuts);
+            var shortcut_views: [4]SuggestionView = undefined;
+            const sc_count = @min(state.shortcuts.len, shortcut_views.len);
+            for (state.shortcuts[0..sc_count], 0..) |sc, i| {
+                shortcut_views[i] = .{
+                    .title = sc.name,
+                    .url = sc.url,
+                };
+            }
+            const page_idx = try zui.pages.buildNewTabPage(self.arena, theme_idx, shortcut_views[0..sc_count]);
             attachChild(self.arena, root_idx, page_idx);
         } else if (state_mod.url_nav.isBookmarksPage(active_url)) {
             var bm_views: [64]BookmarkView = undefined;
@@ -295,8 +307,42 @@ pub const ZuiBridge = struct {
             attachChild(self.arena, root_idx, page_idx);
         }
 
+        if (state.context_menu.open) {
+            const items = state.context_menu.activeItems();
+            if (items.len > 0) {
+                _ = try zui.modals.buildContextMenuModal(self.arena, theme_idx, items);
+            }
+        }
+
         if (state.hasPendingPrompt()) {
-            _ = try zui.modals.buildPromptModal(self.arena, theme_idx, "Permission Request", "Allow this site to proceed?");
+            var msg_buf: [256]u8 = undefined;
+            var prompt_title: []const u8 = "Permission Request";
+            var prompt_msg: []const u8 = "Allow this site to proceed?";
+            if (state.pending_permission.in_use) {
+                prompt_title = switch (state.pending_permission.kind) {
+                    .geolocation => "Allow Location Access?",
+                    .camera => "Allow Camera Access?",
+                    .microphone => "Allow Microphone Access?",
+                    .notifications => "Allow Notifications?",
+                    .clipboard => "Allow Clipboard Access?",
+                    .media_key_system => "Allow Protected Media?",
+                    .device_info => "Allow Device Access?",
+                };
+                const origin = state.pending_permission.originSlice();
+                if (origin.len > 0) prompt_msg = origin;
+            } else if (state.pending_auth.in_use) {
+                prompt_title = if (state.pending_auth.is_proxy) "Proxy Authentication Required" else "Authentication Required";
+                const host = state.pending_auth.hostSlice();
+                const user = state.auth_input.username();
+                var mask_buf: [32]u8 = @splat('*');
+                const mask_len = @min(state.auth_input.password().len, mask_buf.len);
+                prompt_msg = std.fmt.bufPrint(&msg_buf, "{s} | User: {s} | Pass: {s}", .{ host, user, mask_buf[0..mask_len] }) catch host;
+            } else if (state.pending_tls.in_use) {
+                prompt_title = "TLS Certificate Warning";
+                const host = state.pending_tls.hostSlice();
+                prompt_msg = std.fmt.bufPrint(&msg_buf, "Untrusted certificate for {s}", .{host}) catch host;
+            }
+            _ = try zui.modals.buildPromptModal(self.arena, theme_idx, prompt_title, prompt_msg);
         }
 
         const focus_target: zui.types.FocusTarget = switch (state.focus) {
@@ -370,14 +416,14 @@ pub const ZuiBridge = struct {
         return dst;
     }
 
-    /// Convert ZUI `SdfQuad`s into the existing 6-vertex `font.UIVertex` format
+    /// Convert ZUI `SdfQuad`s into the existing 6-vertex `vertex.UIVertex` format
     /// accepted by `shaders/ui_sdf.{vert,frag}`, routing live favicons into
     /// `out_fav_verts` with 4x4 atlas UVs.
     pub fn appendQuadsAsVertices(
         quads: []const zui.types.SdfQuad,
         state: *const state_mod.ShellState,
-        out_verts: *std.ArrayList(font.UIVertex),
-        out_fav_verts: *std.ArrayList(font.UIVertex),
+        out_verts: *std.ArrayList(vertex.UIVertex),
+        out_fav_verts: *std.ArrayList(vertex.UIVertex),
         allocator: std.mem.Allocator,
     ) !void {
         try out_verts.ensureTotalCapacity(allocator, out_verts.items.len + quads.len * 6);
@@ -408,7 +454,7 @@ pub const ZuiBridge = struct {
                 if (slot >= 16 or slot >= state.tabs.items.len or !state.tabs.items[slot].has_favicon) {
                     const fallback_col = [4]f32{ 0.56, 0.59, 0.64, 0.75 };
                     const fallback_params = [4]f32{ half_w, 1.0, 0.0, 0.0 };
-                    const fallback_verts = [_]font.UIVertex{
+                    const fallback_verts = [_]vertex.UIVertex{
                         .{ .position = .{ x0, y0 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ -half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = .{ 0.0, 0.0, 0.0, 0.0 }, .border_color = fallback_col, .params = fallback_params },
                         .{ .position = .{ x1, y0 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = .{ 0.0, 0.0, 0.0, 0.0 }, .border_color = fallback_col, .params = fallback_params },
                         .{ .position = .{ x1, y1 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ half_w, half_h }, .half_size = .{ half_w, half_h }, .color = .{ 0.0, 0.0, 0.0, 0.0 }, .border_color = fallback_col, .params = fallback_params },
@@ -426,7 +472,7 @@ pub const ZuiBridge = struct {
                 const fav_u1: f32 = fav_u0 + 0.25;
                 const fav_v1: f32 = fav_v0 + 0.25;
                 const params = [4]f32{ q.radius, q.border_width, 2.0, 0.0 };
-                const verts = [_]font.UIVertex{
+                const verts = [_]vertex.UIVertex{
                     .{ .position = .{ x0, y0 }, .tex_coord = .{ fav_u0, fav_v0 }, .local_pos = .{ -half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = col, .border_color = bcol, .params = params },
                     .{ .position = .{ x1, y0 }, .tex_coord = .{ fav_u1, fav_v0 }, .local_pos = .{ half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = col, .border_color = bcol, .params = params },
                     .{ .position = .{ x1, y1 }, .tex_coord = .{ fav_u1, fav_v1 }, .local_pos = .{ half_w, half_h }, .half_size = .{ half_w, half_h }, .color = col, .border_color = bcol, .params = params },
@@ -448,7 +494,7 @@ pub const ZuiBridge = struct {
                 else => 0.0,
             };
             const params = [4]f32{ q.radius, q.border_width, mode, 0.0 };
-            const verts = [_]font.UIVertex{
+            const verts = [_]vertex.UIVertex{
                 .{ .position = .{ x0, y0 }, .tex_coord = .{ uv_u0, v0 }, .local_pos = .{ -half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = col, .border_color = bcol, .params = params },
                 .{ .position = .{ x1, y0 }, .tex_coord = .{ uv_u1, v0 }, .local_pos = .{ half_w, -half_h }, .half_size = .{ half_w, half_h }, .color = col, .border_color = bcol, .params = params },
                 .{ .position = .{ x1, y1 }, .tex_coord = .{ uv_u1, v1 }, .local_pos = .{ half_w, half_h }, .half_size = .{ half_w, half_h }, .color = col, .border_color = bcol, .params = params },
@@ -505,9 +551,53 @@ pub fn dispatchAction(action: zui.types.Action, shell: *state_mod.ShellState) vo
         .focus_omnibar => shell.focus = .omnibar,
         .submit_omnibar => shell.focus = .none,
         .toggle_find => {
-            if (shell.focus == .search_hud) shell.closeFindBar() else shell.openFindBar();
+            if (shell.find_open or shell.focus == .find_bar) shell.closeFindBar() else shell.openFindBar();
         },
-        .dismiss_overlay => shell.focus = .none,
+        .dismiss_overlay => {
+            if (shell.context_menu.open) shell.dismissContextMenu();
+            shell.focus = .none;
+        },
         .toggle_theme => shell.toggleDarkMode(),
+        .select_suggestion => {
+            const idx: usize = @intCast(action.payload);
+            if (idx < shell.autocomplete_count) {
+                shell.navigateToUrl(shell.autocomplete_items[idx].getUrl());
+                shell.focus = .none;
+                shell.clearAutocomplete();
+            }
+        },
+        .open_shortcut => {
+            const idx: usize = @intCast(action.payload);
+            if (idx < shell.shortcuts.len) {
+                shell.navigateToUrl(shell.shortcuts[idx].url);
+            }
+        },
+        .open_history_item => {
+            const idx: usize = @intCast(action.payload);
+            if (idx < shell.history_items.items.len) {
+                shell.history_open = false;
+                shell.navigateToUrl(itemSlice("getUrl", "url", &shell.history_items.items[idx]));
+            }
+        },
+        .open_bookmark_item => {
+            const idx: usize = @intCast(action.payload);
+            if (idx < shell.bookmarks.items.len) {
+                shell.navigateToUrl(itemSlice("getUrl", "url", &shell.bookmarks.items[idx]));
+            }
+        },
+        .add_bookmark => shell.toggleBookmark(),
+        .find_next => wpe.findNext(),
+        .find_prev => wpe.findPrev(),
+        .prompt_allow => shell.resolveActivePrompt(true),
+        .prompt_deny => shell.resolveActivePrompt(false),
+        .context_menu_item => {
+            const idx: usize = @intCast(action.payload);
+            const items = shell.context_menu.activeItems();
+            if (idx < items.len and items[idx].enabled) {
+                shell.executeContextAction(items[idx].action);
+            } else {
+                shell.dismissContextMenu();
+            }
+        },
     }
 }

@@ -32,7 +32,7 @@ pub fn buildContextMenuModal(arena: anytype, theme_idx: u1, items: anytype) type
     const theme = PALETTE[theme_idx];
     const n_0 = try arena.push(.{ .kind = .col, .id = 0x1000, .flags = types.F_HUG_H, .layer = .modal, .w = 220, .pad_l = 6, .pad_r = 6, .pad_t = 6, .pad_b = 6, .gap = 2 }, .{ .radius = 10, .bg = theme.bg_surface, .border_color = theme.border_subtle, .border_width = 1 });
     for (items, 0..) |item, i| {
-        const n_1 = try arena.pushChild(n_0, .{ .kind = .row, .id = 0x1100 | @as(u32, @intCast(i)), .flags = types.F_FILL_W | types.F_INTERACTIVE, .h = 30, .pad_l = 10, .pad_r = 10, .pad_t = 4, .pad_b = 4, .gap = 8, .align_cross = .center }, .{ .radius = 6, .bg = theme.bg_surface, .action = types.Action{ .kind = .custom, .payload = @intCast(i) } });
+        const n_1 = try arena.pushChild(n_0, .{ .kind = .row, .id = 0x1100 | @as(u32, @intCast(i)), .flags = types.F_FILL_W | types.F_INTERACTIVE, .h = 30, .pad_l = 10, .pad_r = 10, .pad_t = 4, .pad_b = 4, .gap = 8, .align_cross = .center }, .{ .radius = 6, .bg = theme.bg_surface, .action = types.Action{ .kind = .context_menu_item, .payload = @intCast(i) } });
         const n_2 = try arena.pushChild(n_1, .{ .kind = .text, .id = 0x1200 | @as(u32, @intCast(i)), .flags = types.F_FILL_W | types.F_ELLIPSIS }, .{ .text_color = theme.text_primary, .font_size = 12.5 });
         try arena.setText(n_2, item.label);
     }
@@ -47,10 +47,10 @@ pub fn buildPromptModal(arena: anytype, theme_idx: u1, title: anytype, message: 
     const n_2 = try arena.pushChild(n_0, .{ .kind = .text, .id = 0x1500, .flags = types.F_FILL_W }, .{ .text_color = theme.text_muted, .font_size = 13 });
     try arena.setText(n_2, message);
     const n_3 = try arena.pushChild(n_0, .{ .kind = .row, .id = 0x1600, .flags = types.F_FILL_W, .h = 34, .gap = 8, .align_main = .end, .align_cross = .center }, .{});
-    const n_4 = try arena.pushChild(n_3, .{ .kind = .row, .id = 0x1700, .flags = types.F_INTERACTIVE, .w = 84, .h = 32, .align_main = .center, .align_cross = .center }, .{ .radius = 6, .bg = theme.surface_hover, .action = types.Action{ .kind = .dismiss_overlay, .payload = 0 } });
+    const n_4 = try arena.pushChild(n_3, .{ .kind = .row, .id = 0x1700, .flags = types.F_INTERACTIVE, .w = 84, .h = 32, .align_main = .center, .align_cross = .center }, .{ .radius = 6, .bg = theme.surface_hover, .action = types.Action{ .kind = .prompt_deny, .payload = 0 } });
     const n_5 = try arena.pushChild(n_4, .{ .kind = .text, .id = 0x1800 }, .{ .text_color = theme.text_primary, .font_size = 12.5, .font_weight = .medium });
     try arena.setText(n_5, "Deny");
-    const n_6 = try arena.pushChild(n_3, .{ .kind = .row, .id = 0x1900, .flags = types.F_INTERACTIVE, .w = 84, .h = 32, .align_main = .center, .align_cross = .center }, .{ .radius = 6, .bg = theme.accent, .action = types.Action{ .kind = .submit_omnibar, .payload = 0 } });
+    const n_6 = try arena.pushChild(n_3, .{ .kind = .row, .id = 0x1900, .flags = types.F_INTERACTIVE, .w = 84, .h = 32, .align_main = .center, .align_cross = .center }, .{ .radius = 6, .bg = theme.accent, .action = types.Action{ .kind = .prompt_allow, .payload = 0 } });
     const n_7 = try arena.pushChild(n_6, .{ .kind = .text, .id = 0x1A00 }, .{ .text_color = theme.bg_sidebar, .font_size = 12.5, .font_weight = .semibold });
     try arena.setText(n_7, "Allow");
     return n_0;

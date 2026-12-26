@@ -106,7 +106,7 @@ pub fn dispatchClick(arena: *const Arena, state: *RuntimeState, px: f32, py: f32
 
     if (hit.is_input) {
         state.setFocus(.{ .input = arena.layouts[hit.hovered_id].id });
-        return hit.action;
+        return Action.none;
     }
 
     if (hit.action.kind == .dismiss_overlay) {

@@ -368,14 +368,16 @@ test "focus handoff between web_view and input with overlay dismissal" {
     const omnibar_id: u32 = 99;
     _ = try arena.push(.{ .kind = .input, .id = omnibar_id, .w = 200, .h = 32 }, .{
         .input_slot = 0,
+        .action = .{ .kind = .submit_omnibar },
     });
     layout_mod.computeLayout(&arena, &state, .{ .viewport_w = 400, .viewport_h = 300 });
 
     try testing.expectEqual(types.FocusTarget.web_view, state.focus);
 
-    // Clicking input focuses `.input(omnibar_id)`
-    _ = hit_mod.dispatchClick(&arena, &state, 50, 10);
+    // Clicking input focuses `.input(omnibar_id)` without firing its @submit action
+    const input_click_action = hit_mod.dispatchClick(&arena, &state, 50, 10);
     try testing.expectEqual(types.FocusTarget{ .input = omnibar_id }, state.focus);
+    try testing.expectEqual(types.ActionKind.none, input_click_action.kind);
 
     // Escape returns `.web_view` and dismisses overlay when open
     state.overlay_open = true;

@@ -31,12 +31,14 @@ component ZawraShell(
   suggestions: anytype,
   current_url: str,
   sidebar_collapsed: bool,
+  headless: bool,
   show_omnibar: bool,
   show_find: bool,
 ) {
   row(w: fill, h: fill) {
-    // Vertical Sidebar (244px expanded, 48px collapsed)
-    col(w: sidebar_collapsed ? 48 : 244, h: fill, px: 8, py: 10, gap: 8, bg: theme.bg_sidebar, border: theme.border_subtle, border_w: 1) {
+    // Vertical Sidebar (244px expanded, 48px collapsed, hidden in headless mode)
+    if !headless {
+      col(w: sidebar_collapsed ? 48 : 244, h: fill, px: 8, py: 10, gap: 8, bg: theme.bg_sidebar, border: theme.border_subtle, border_w: 1) {
       // Navigation controls + sidebar collapse toggle
       row(w: fill, h: 30, gap: 2, align_cross: center) {
         if !sidebar_collapsed {
@@ -103,6 +105,7 @@ component ZawraShell(
           icon { icon: settings, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.openSettings() }
         }
       }
+      }
     }
 
     // Floating Command Bar + Autocomplete Overlay (Ctrl+L)
@@ -114,7 +117,7 @@ component ZawraShell(
         }
         col(w: fill, h: hug, gap: 2) {
           for sug, s in suggestions {
-            row(w: fill, h: 34, px: 10, gap: 10, r: 6, align_cross: center, bg: theme.bg_surface, @click: Action.selectTab(s)) {
+            row(w: fill, h: 34, px: 10, gap: 10, r: 6, align_cross: center, bg: theme.bg_surface, @click: Action.selectSuggestion(s)) {
               icon { icon: globe, w: 14, h: 14, color: theme.text_muted }
               text(sug.title) { w: fill, color: theme.text_primary, size: 13, ellipsis: true }
               text(sug.url) { w: 220, color: theme.text_muted, size: 11.5, ellipsis: true }
@@ -126,9 +129,11 @@ component ZawraShell(
 
     // Floating Find-in-Page Overlay (Ctrl+F)
     if show_find {
-      row(layer: overlay, w: 320, h: 42, px: 10, gap: 8, r: 10, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, align_cross: center) {
+      row(layer: overlay, w: 340, h: 42, px: 10, gap: 6, r: 10, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, align_cross: center) {
         icon { icon: search, w: 14, h: 14, color: theme.text_muted }
         input { w: fill, h: 30, slot: 1, color: theme.text_primary, size: 13 }
+        icon { icon: back, w: 16, h: 16, r: 4, color: theme.text_muted, @click: Action.findPrev() }
+        icon { icon: forward, w: 16, h: 16, r: 4, color: theme.text_muted, @click: Action.findNext() }
         icon { icon: close, w: 16, h: 16, r: 4, color: theme.text_muted, @click: Action.toggleFind() }
       }
     }

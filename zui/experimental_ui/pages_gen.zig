@@ -40,7 +40,7 @@ pub fn buildNewTabPage(arena: anytype, theme_idx: u1, shortcuts: anytype) types.
     try arena.setText(n_4, "Search or enter address...");
     const n_5 = try arena.pushChild(n_0, .{ .kind = .row, .id = 0x1500, .flags = types.F_HUG_H, .w = 560, .gap = 12, .align_main = .center }, .{});
     for (shortcuts, 0..) |item, i| {
-        const n_6 = try arena.pushChild(n_5, .{ .kind = .col, .id = 0x1600 | @as(u32, @intCast(i)), .flags = types.F_INTERACTIVE, .w = 100, .h = 80, .pad_l = 10, .pad_r = 10, .pad_t = 10, .pad_b = 10, .gap = 6, .align_main = .center, .align_cross = .center }, .{ .radius = 10, .bg = theme.bg_surface, .border_color = theme.border_subtle, .border_width = 1, .action = types.Action{ .kind = .select_tab, .payload = @intCast(i) } });
+        const n_6 = try arena.pushChild(n_5, .{ .kind = .col, .id = 0x1600 | @as(u32, @intCast(i)), .flags = types.F_INTERACTIVE, .w = 100, .h = 80, .pad_l = 10, .pad_r = 10, .pad_t = 10, .pad_b = 10, .gap = 6, .align_main = .center, .align_cross = .center }, .{ .radius = 10, .bg = theme.bg_surface, .border_color = theme.border_subtle, .border_width = 1, .action = types.Action{ .kind = .open_shortcut, .payload = @intCast(i) } });
         const n_7 = try arena.pushChild(n_6, .{ .kind = .icon, .id = 0x1700 | @as(u32, @intCast(i)), .w = 20, .h = 20 }, .{ .icon_id = .globe, .text_color = theme.text_muted });
         _ = n_7;
         const n_8 = try arena.pushChild(n_6, .{ .kind = .text, .id = 0x1800 | @as(u32, @intCast(i)), .flags = types.F_FILL_W | types.F_ELLIPSIS }, .{ .text_color = theme.text_primary, .font_size = 12 });
@@ -66,7 +66,7 @@ pub fn buildHistoryPage(arena: anytype, theme_idx: u1, entries: anytype) types.Z
     _ = n_7;
     const n_8 = try arena.pushChild(n_0, .{ .kind = .scroll, .id = 0x2100, .flags = types.F_FILL_W | types.F_FILL_H | types.F_CLIP, .gap = 4 }, .{});
     for (entries, 0..) |entry, i| {
-        const n_9 = try arena.pushChild(n_8, .{ .kind = .row, .id = 0x2200 | @as(u32, @intCast(i)), .flags = types.F_FILL_W | types.F_INTERACTIVE, .h = 42, .pad_l = 12, .pad_r = 12, .gap = 12, .align_cross = .center }, .{ .radius = 8, .bg = theme.bg_surface, .border_color = theme.border_subtle, .border_width = 1, .action = types.Action{ .kind = .select_tab, .payload = @intCast(i) } });
+        const n_9 = try arena.pushChild(n_8, .{ .kind = .row, .id = 0x2200 | @as(u32, @intCast(i)), .flags = types.F_FILL_W | types.F_INTERACTIVE, .h = 42, .pad_l = 12, .pad_r = 12, .gap = 12, .align_cross = .center }, .{ .radius = 8, .bg = theme.bg_surface, .border_color = theme.border_subtle, .border_width = 1, .action = types.Action{ .kind = .open_history_item, .payload = @intCast(i) } });
         const n_10 = try arena.pushChild(n_9, .{ .kind = .icon, .id = 0x2300 | @as(u32, @intCast(i)), .w = 15, .h = 15 }, .{ .icon_id = .globe, .text_color = theme.text_muted });
         _ = n_10;
         const n_11 = try arena.pushChild(n_9, .{ .kind = .text, .id = 0x2400 | @as(u32, @intCast(i)), .flags = types.F_FILL_W | types.F_ELLIPSIS }, .{ .text_color = theme.text_primary, .font_size = 13, .font_weight = .medium });
@@ -89,14 +89,14 @@ pub fn buildBookmarksPage(arena: anytype, theme_idx: u1, items: anytype) types.Z
     try arena.setText(n_3, "Bookmarks");
     const n_4 = try arena.pushChild(n_1, .{ .kind = .spacer, .id = 0x2B00, .flags = types.F_FILL_W }, .{});
     _ = n_4;
-    const n_5 = try arena.pushChild(n_1, .{ .kind = .row, .id = 0x2C00, .flags = types.F_HUG_W | types.F_INTERACTIVE, .h = 30, .pad_l = 12, .pad_r = 12, .gap = 6, .align_cross = .center }, .{ .radius = 6, .bg = theme.surface_active, .action = types.Action{ .kind = .open_bookmarks, .payload = 0 } });
+    const n_5 = try arena.pushChild(n_1, .{ .kind = .row, .id = 0x2C00, .flags = types.F_HUG_W | types.F_INTERACTIVE, .h = 30, .pad_l = 12, .pad_r = 12, .gap = 6, .align_cross = .center }, .{ .radius = 6, .bg = theme.surface_active, .action = types.Action{ .kind = .add_bookmark, .payload = 0 } });
     const n_6 = try arena.pushChild(n_5, .{ .kind = .icon, .id = 0x2D00, .w = 14, .h = 14 }, .{ .icon_id = .plus, .text_color = theme.text_primary });
     _ = n_6;
     const n_7 = try arena.pushChild(n_5, .{ .kind = .text, .id = 0x2E00 }, .{ .text_color = theme.text_primary, .font_size = 12.5, .font_weight = .medium });
     try arena.setText(n_7, "Add");
     const n_8 = try arena.pushChild(n_0, .{ .kind = .scroll, .id = 0x2F00, .flags = types.F_FILL_W | types.F_FILL_H | types.F_CLIP, .gap = 4 }, .{});
     for (items, 0..) |bm, i| {
-        const n_9 = try arena.pushChild(n_8, .{ .kind = .row, .id = 0x3000 | @as(u32, @intCast(i)), .flags = types.F_FILL_W | types.F_INTERACTIVE, .h = 40, .pad_l = 12, .pad_r = 12, .gap = 10, .align_cross = .center }, .{ .radius = 8, .bg = theme.bg_surface, .border_color = theme.border_subtle, .border_width = 1, .action = types.Action{ .kind = .select_tab, .payload = @intCast(i) } });
+        const n_9 = try arena.pushChild(n_8, .{ .kind = .row, .id = 0x3000 | @as(u32, @intCast(i)), .flags = types.F_FILL_W | types.F_INTERACTIVE, .h = 40, .pad_l = 12, .pad_r = 12, .gap = 10, .align_cross = .center }, .{ .radius = 8, .bg = theme.bg_surface, .border_color = theme.border_subtle, .border_width = 1, .action = types.Action{ .kind = .open_bookmark_item, .payload = @intCast(i) } });
         const n_10 = try arena.pushChild(n_9, .{ .kind = .icon, .id = 0x3100 | @as(u32, @intCast(i)), .w = 15, .h = 15 }, .{ .icon_id = .globe, .text_color = theme.text_muted });
         _ = n_10;
         const n_11 = try arena.pushChild(n_9, .{ .kind = .text, .id = 0x3200 | @as(u32, @intCast(i)), .flags = types.F_FILL_W | types.F_ELLIPSIS }, .{ .text_color = theme.text_primary, .font_size = 13, .font_weight = .medium });
@@ -155,7 +155,7 @@ pub fn buildSettingsPage(arena: anytype, theme_idx: u1, dark_mode: bool, sidebar
     const n_13 = try arena.pushChild(n_12, .{ .kind = .text, .id = 0x4D00 }, .{ .text_color = theme.text_primary, .font_size = 13.5, .font_weight = .medium });
     try arena.setText(n_13, "Compact Sidebar");
     const n_14 = try arena.pushChild(n_12, .{ .kind = .text, .id = 0x4E00 }, .{ .text_color = theme.text_muted, .font_size = 12 });
-    try arena.setText(n_14, "Collapse sidebar to 52px icon rail");
+    try arena.setText(n_14, "Collapse sidebar to 48px icon rail");
     const n_15 = try arena.pushChild(n_11, .{ .kind = .row, .id = 0x4F00, .w = 76, .h = 28, .align_main = .center, .align_cross = .center }, .{ .radius = 6, .bg = if (sidebar_collapsed) theme.surface_active else theme.surface_hover });
     const n_16 = try arena.pushChild(n_15, .{ .kind = .text, .id = 0x5000 }, .{ .text_color = theme.text_primary, .font_size = 12, .font_weight = .medium });
     try arena.setText(n_16, "Toggle");

@@ -202,19 +202,6 @@ pub fn build(b: *std.Build) void {
     });
     const run_blackbox_tests = b.addRunArtifact(blackbox_tests);
 
-    const renderer_tests_mod = b.createModule(.{
-        .root_source_file = b.path("renderer_tests.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    renderer_tests_mod.addImport("zrt", zrt_mod);
-    renderer_tests_mod.link_libc = true;
-
-    const renderer_tests = b.addTest(.{
-        .root_module = renderer_tests_mod,
-    });
-    const run_renderer_tests = b.addRunArtifact(renderer_tests);
-
     const control_socket_mod = b.createModule(.{
         .root_source_file = b.path("control_socket.zig"),
         .target = target,
@@ -326,7 +313,6 @@ pub fn build(b: *std.Build) void {
     test_headless_step.dependOn(&run_state_tests.step);
     test_headless_step.dependOn(&run_engine_tests.step);
     test_headless_step.dependOn(&run_blackbox_tests.step);
-    test_headless_step.dependOn(&run_renderer_tests.step);
     test_headless_step.dependOn(&run_control_socket_tests.step);
     test_headless_step.dependOn(&run_session_tests.step);
     test_headless_step.dependOn(&run_context_menu_tests.step);

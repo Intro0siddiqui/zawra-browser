@@ -915,12 +915,12 @@ test "Ctrl+L auto-expands collapsed sidebar and focuses omnibar" {
 
     state.toggleSidebar();
     try std.testing.expect(state.sidebar_collapsed);
-    try std.testing.expectApproxEqAbs(@as(f32, 36.0), state.layout.sidebar_rect.w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 48.0), state.layout.sidebar_rect.w, 0.001);
 
     // Ctrl+L (evdev KEY_L = 38) expands sidebar, recomputes layout, and focuses omnibar
     state.handleKey(38, true, true);
     try std.testing.expect(!state.sidebar_collapsed);
-    try std.testing.expectApproxEqAbs(@as(f32, 260.0), state.layout.sidebar_rect.w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 244.0), state.layout.sidebar_rect.w, 0.001);
     try std.testing.expectEqual(FocusTarget.omnibar, state.focus);
     try std.testing.expect(state.omnibar.focused);
 }

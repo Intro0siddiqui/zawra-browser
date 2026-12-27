@@ -1,5 +1,4 @@
-//! Runtime bridge connecting Zawra's `ShellState` / `UIRenderer` to ZUI
-//! when launched with `ZAWRA_ZUI=1`. Zero overhead when unset.
+//! Runtime bridge connecting Zawra's `ShellState` / `UIRenderer` to ZUI.
 
 const std = @import("std");
 const zui = @import("zui");
@@ -112,11 +111,6 @@ fn itemSlice(comptime method: []const u8, comptime field: []const u8, item: anyt
     if (@hasDecl(T, method)) return @field(T, method)(item);
     if (@hasField(T, field)) return @field(item.*, field);
     return "";
-}
-
-pub fn isEnabled() bool {
-    const val = std.c.getenv("ZAWRA_ZUI") orelse return false;
-    return val[0] == '1';
 }
 
 pub const ZuiBridge = struct {

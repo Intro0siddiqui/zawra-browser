@@ -1,0 +1,45 @@
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.cpp
+@@ -2200,7 +2200,12 @@
+             gst_value_list_append_and_take_value(&drmSupportedFormats, &value);
+         }
+         gst_caps_set_value(caps.get(), "drm-format", &drmSupportedFormats);
+         g_value_unset(&drmSupportedFormats);
++        if (g_getenv("WEBKIT_GST_DMABUF_SINK_NO_EGL")) {
++            char* capsStr = gst_caps_to_string(caps.get());
++            fprintf(stderr, "[ZAWRA-GST-VA] buildDMABufCaps (env): %s\n", capsStr ? capsStr : "(null)");
++            g_free(capsStr);
++        }
+         return caps;
+     }
+ #endif
+@@ -2231,6 +2236,11 @@
+     gst_caps_set_value(caps.get(), "format", &supportedFormats);
+ #endif
+     g_value_unset(&supportedFormats);
++    if (g_getenv("WEBKIT_GST_DMABUF_SINK_NO_EGL")) {
++        char* capsStr = gst_caps_to_string(caps.get());
++        fprintf(stderr, "[ZAWRA-GST-VA] buildDMABufCaps (default): %s\n", capsStr ? capsStr : "(null)");
++        g_free(capsStr);
++    }
+     return caps;
+ #else
+     GValue supportedFormats = G_VALUE_INIT;
+--- a/Source/WebCore/platform/graphics/gstreamer/GLVideoSinkGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GLVideoSinkGStreamer.cpp
+@@ -162,6 +162,14 @@
+ #if USE(GBM) || USE(LIBDRM)
+     const bool noEGLDMABuf = !PlatformDisplay::sharedDisplay().gstGLContext() && isNoEGLDMABufModeEnabled() && !s_isDMABufDisabled;
+     if (!s_isDMABufDisabled)
+         gst_caps_append(caps.get(), buildDMABufCaps().leakRef());
++    {
++        char* capsStr = gst_caps_to_string(caps.get());
++        fprintf(stderr, "[ZAWRA-GST-VA] GLVideoSink constructed: noEGL=%d dmabufDisabled=%d hasGLCtx=%d renderNode=%s caps=%s\n",
++            noEGLDMABuf ? 1 : 0, s_isDMABufDisabled ? 1 : 0, PlatformDisplay::sharedDisplay().gstGLContext() ? 1 : 0,
++            g_getenv("ZAWRA_DRM_RENDER_NODE") ? g_getenv("ZAWRA_DRM_RENDER_NODE") : "(null)",
++            capsStr ? capsStr : "(null)");
++        g_free(capsStr);
++    }
+ #else
+     const bool noEGLDMABuf = false;
+ #endif

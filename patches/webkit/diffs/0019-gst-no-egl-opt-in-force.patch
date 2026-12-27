@@ -1,0 +1,20 @@
+--- a/Source/WebCore/platform/graphics/gstreamer/GLVideoSinkGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GLVideoSinkGStreamer.cpp
+@@ -160,7 +160,7 @@
+         gst_caps_append(caps.get(), quirkGLCaps.ref());
+ 
+ #if USE(GBM) || USE(LIBDRM)
+-    const bool noEGLDMABuf = !PlatformDisplay::sharedDisplay().gstGLContext() && isNoEGLDMABufModeEnabled() && !s_isDMABufDisabled;
++    const bool noEGLDMABuf = isNoEGLDMABufModeEnabled() && !s_isDMABufDisabled;
+     if (!s_isDMABufDisabled)
+         gst_caps_append(caps.get(), buildDMABufCaps().leakRef());
+     {
+@@ -271,7 +271,7 @@
+     case GST_STATE_CHANGE_READY_TO_READY:
+     case GST_STATE_CHANGE_READY_TO_PAUSED: {
+ #if USE(GBM) || USE(LIBDRM)
+-        const bool skipGLContext = !PlatformDisplay::sharedDisplay().gstGLContext() && isNoEGLDMABufModeEnabled() && !s_isDMABufDisabled;
++        const bool skipGLContext = isNoEGLDMABufModeEnabled() && !s_isDMABufDisabled;
+ #else
+         const bool skipGLContext = false;
+ #endif

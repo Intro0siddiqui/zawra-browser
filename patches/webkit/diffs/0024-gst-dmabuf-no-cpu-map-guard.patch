@@ -1,0 +1,31 @@
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayerBufferVideo.cpp
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayerBufferVideo.cpp
+@@ -48,6 +48,8 @@
+ #include <drm_fourcc.h>
+ #include <gst/allocators/gstdmabuf.h>
+ #include <wtf/unix/UnixFileDescriptor.h>
++#elif USE(LIBDRM)
++#include <gst/allocators/gstdmabuf.h>
+ #endif
+ 
+ namespace WebCore {
+@@ -143,6 +145,19 @@
+     // When not having a texture, we map the frame here and upload the pixels to a texture in the
+     // compositor thread, in paintToTextureMapper(), which also allows us to use the texture mapper
+     // bitmap texture pool.
++#if USE(LIBDRM) && !USE(GBM)
++    if (gst_is_dmabuf_memory(memory)) {
++        static bool warned = false;
++        if (!warned) {
++            warned = true;
++            auto* caps = gst_sample_get_caps(sample.get());
++            auto* capsStr = caps ? gst_caps_to_string(caps) : nullptr;
++            WTFLogAlways("[ZAWRA-GST-VA] Refusing CPU GST_MAP_READ on DMA-BUF frame (USE_GBM=OFF, pure-Vulkan DMABuf bridge required): %s", capsStr ? capsStr : "(null)");
++            g_free(capsStr);
++        }
++        return nullptr;
++    }
++#endif
+     m_mappedVideoFrame.emplace(GstMappedFrame(sample, GST_MAP_READ));
+     if (!*m_mappedVideoFrame) {
+         // If mapping failed, clear the GstMappedFrame holder.

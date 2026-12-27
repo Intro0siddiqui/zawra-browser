@@ -36,6 +36,8 @@ pub const TextureFormat = enum(u32) {
     YUV420_3Plane = 1,
     NV12_2Plane = 2,
     P010_10bit = 3,
+    R8_Unorm = 4,
+    B8G8R8A8_Unorm = 5,
 };
 
 /// Mirror of `zgraphics.ZawraGraphicsTextureDesc`.
@@ -72,9 +74,10 @@ pub const FrameError = error{
 /// Format `0` (unspecified, as used by `ZG_BindWpeDMABuf`) maps to `.R8G8B8A8_Unorm`.
 pub fn drmFormatToTextureFormat(drm_format: u32) FrameError!TextureFormat {
     return switch (drm_format) {
-        0,
         DRM_FORMAT_XRGB8888,
         DRM_FORMAT_ARGB8888,
+        => .B8G8R8A8_Unorm,
+        0,
         DRM_FORMAT_XBGR8888,
         DRM_FORMAT_ABGR8888,
         => .R8G8B8A8_Unorm,
@@ -174,7 +177,6 @@ pub const FrameSink = struct {
     dirty: bool = false,
     frame_count: u64 = 0,
     dropped_frames: u64 = 0,
-    shm_rgba_buf: ?[]u8 = null,
 
     pub fn init(backend: Backend) FrameSink {
         return .{ .backend = backend };
@@ -207,35 +209,7 @@ pub const FrameSink = struct {
     /// Destroys the active texture (if any) and resets all frame state. Safe to call repeatedly.
     pub fn deinit(self: *FrameSink) void {
         self.resetActiveFrame();
-        if (self.shm_rgba_buf) |buf| {
-            std.heap.c_allocator.free(buf);
-            self.shm_rgba_buf = null;
-        }
         self.dirty = false;
-    }
-
-    fn prepareShmPixels(self: *FrameSink, format: u32, pixels: [*]const u8, len: usize) [*]const u8 {
-        const is_bgra = (format == DRM_FORMAT_ARGB8888);
-        const is_bgrx = (format == DRM_FORMAT_XRGB8888);
-        if (!is_bgra and !is_bgrx) return pixels;
-
-        if (self.shm_rgba_buf == null or self.shm_rgba_buf.?.len < len) {
-            if (self.shm_rgba_buf) |old| std.heap.c_allocator.free(old);
-            self.shm_rgba_buf = std.heap.c_allocator.alloc(u8, len) catch |err| {
-                logErr("[ZAWRA-FRAME] shm_rgba_buf alloc failed ({d} bytes): {}", .{ len, err });
-                return pixels;
-            };
-        }
-        const dst = self.shm_rgba_buf.?[0..len];
-        const src = pixels[0..len];
-        var i: usize = 0;
-        while (i + 3 < len) : (i += 4) {
-            dst[i + 0] = src[i + 2]; // R <- B
-            dst[i + 1] = src[i + 1]; // G <- G
-            dst[i + 2] = src[i + 0]; // B <- R
-            dst[i + 3] = if (is_bgrx) 0xFF else src[i + 3];
-        }
-        return dst.ptr;
     }
 
     /// Validates and ingests a `FrameReadyInfo` from `ZawraPageAPI` into a texture.
@@ -341,11 +315,9 @@ pub const FrameSink = struct {
             self.height == info.height and
             self.format == info.format;
 
-        const upload_pixels = self.prepareShmPixels(info.format, pixels, required_bytes);
-
         if (can_reuse) {
             const existing = self.texture.?;
-            if (!self.backend.uploadTexture(self.backend.ctx, existing, upload_pixels, required_bytes)) {
+            if (!self.backend.uploadTexture(self.backend.ctx, existing, pixels, required_bytes)) {
                 self.dropped_frames += 1;
                 logErr(
                     "[ZAWRA-FRAME] SHM upload failed (reuse): size={d}x{d} bytes={d}",
@@ -373,7 +345,7 @@ pub const FrameSink = struct {
             return FrameError.CreateFailed;
         };
 
-        if (!self.backend.uploadTexture(self.backend.ctx, new_tex, upload_pixels, required_bytes)) {
+        if (!self.backend.uploadTexture(self.backend.ctx, new_tex, pixels, required_bytes)) {
             self.backend.destroyTexture(self.backend.ctx, new_tex);
             self.dropped_frames += 1;
             logErr(
@@ -498,8 +470,8 @@ test "DRM format constants and mapping" {
     try std.testing.expectEqual(@as(u32, 0x34324241), DRM_FORMAT_ABGR8888);
 
     try std.testing.expectEqual(TextureFormat.R8G8B8A8_Unorm, try drmFormatToTextureFormat(0));
-    try std.testing.expectEqual(TextureFormat.R8G8B8A8_Unorm, try drmFormatToTextureFormat(DRM_FORMAT_XRGB8888));
-    try std.testing.expectEqual(TextureFormat.R8G8B8A8_Unorm, try drmFormatToTextureFormat(DRM_FORMAT_ARGB8888));
+    try std.testing.expectEqual(TextureFormat.B8G8R8A8_Unorm, try drmFormatToTextureFormat(DRM_FORMAT_XRGB8888));
+    try std.testing.expectEqual(TextureFormat.B8G8R8A8_Unorm, try drmFormatToTextureFormat(DRM_FORMAT_ARGB8888));
     try std.testing.expectEqual(TextureFormat.R8G8B8A8_Unorm, try drmFormatToTextureFormat(DRM_FORMAT_XBGR8888));
     try std.testing.expectEqual(TextureFormat.R8G8B8A8_Unorm, try drmFormatToTextureFormat(DRM_FORMAT_ABGR8888));
     try std.testing.expectError(FrameError.UnsupportedFormat, drmFormatToTextureFormat(0xdeadbeef));

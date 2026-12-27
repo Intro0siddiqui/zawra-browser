@@ -748,7 +748,20 @@ impl ZawraShield {
         request_type: &str,
         http_method: &str,
     ) -> ShieldDecision {
-        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        self.evaluate_network_request(url, source_url, request_type, http_method, true)
+    }
+
+    fn evaluate_network_request(
+        &self,
+        url: &str,
+        source_url: &str,
+        request_type: &str,
+        http_method: &str,
+        record_stats: bool,
+    ) -> ShieldDecision {
+        if record_stats {
+            self.total_requests.fetch_add(1, Ordering::Relaxed);
+        }
 
         // Check if sieve is disabled for the source domain or target URL
         if !source_url.is_empty() && !self.is_enabled_for_domain(source_url) {
@@ -791,9 +804,11 @@ impl ZawraShield {
         let blocker_result = self.engine.check_network_request(&req);
 
         if blocker_result.should_block() {
-            self.blocked_count.fetch_add(1, Ordering::Relaxed);
-            self.bytes_saved_estimate
-                .fetch_add(ESTIMATED_BYTES_PER_BLOCKED_REQUEST, Ordering::Relaxed);
+            if record_stats {
+                self.blocked_count.fetch_add(1, Ordering::Relaxed);
+                self.bytes_saved_estimate
+                    .fetch_add(ESTIMATED_BYTES_PER_BLOCKED_REQUEST, Ordering::Relaxed);
+            }
 
             if let Some(redirect) = blocker_result.redirect {
                 ShieldDecision::Redirect(redirect)
@@ -1082,11 +1097,12 @@ pub extern "C" fn Zawra_Sieve_GetRedirectPayload(
     // SAFETY: Caller guarantees non-null `http_method` points to a valid NUL-terminated C string.
     let method_str = unsafe { c_str(http_method) }.unwrap_or("GET");
 
-    let ShieldDecision::Redirect(data_url) = ZawraSieve::global().check_network_request_with_method(
+    let ShieldDecision::Redirect(data_url) = ZawraSieve::global().evaluate_network_request(
         url_str,
         source_str,
         type_str,
         method_str,
+        false,
     ) else {
         return ptr::null_mut();
     };

@@ -224,6 +224,8 @@ pub const PageOps = struct {
     pageSendPointer: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle, kind: page.PointerEventKind, x: f64, y: f64, button: u32, modifiers: u32, time_ms: u32) page.PageError!void,
     pageSendScroll: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle, x: f64, y: f64, delta_x: f64, delta_y: f64, source: u32, time_ms: u32, is_stop: bool) page.PageError!void,
     pageSendKey: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle, keycode: u32, state: page.KeyEventState, modifiers: u32, time_ms: u32) page.PageError!void,
+    pageAddUserscript: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle, spec: *const page.UserScriptSpec) page.PageError!void,
+    pageClearUserscripts: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle) page.PageError!void,
 
     permissionResolve: *const fn (ctx: ?*anyopaque, request_handle: ?*anyopaque, allow: bool) page.PageError!void,
     authAuthenticate: *const fn (ctx: ?*anyopaque, request_handle: ?*anyopaque, username: [:0]const u8, password: [:0]const u8) page.PageError!void,
@@ -343,6 +345,12 @@ const RealOpsImpl = struct {
     fn pageSendKey(_: ?*anyopaque, handle: *page.ZawraPageHandle, keycode: u32, state: page.KeyEventState, modifiers: u32, time_ms: u32) page.PageError!void {
         return (page.Page{ .handle = handle }).sendKeyEvent(keycode, state, modifiers, time_ms);
     }
+    fn pageAddUserscript(_: ?*anyopaque, handle: *page.ZawraPageHandle, spec: *const page.UserScriptSpec) page.PageError!void {
+        return (page.Page{ .handle = handle }).addUserscript(spec);
+    }
+    fn pageClearUserscripts(_: ?*anyopaque, handle: *page.ZawraPageHandle) page.PageError!void {
+        return (page.Page{ .handle = handle }).clearUserscripts();
+    }
     fn permissionResolve(_: ?*anyopaque, request_handle: ?*anyopaque, allow: bool) page.PageError!void {
         return page.permissionResolve(request_handle, allow);
     }
@@ -396,6 +404,8 @@ pub fn realPageOps() PageOps {
         .pageSendPointer = RealOpsImpl.pageSendPointer,
         .pageSendScroll = RealOpsImpl.pageSendScroll,
         .pageSendKey = RealOpsImpl.pageSendKey,
+        .pageAddUserscript = RealOpsImpl.pageAddUserscript,
+        .pageClearUserscripts = RealOpsImpl.pageClearUserscripts,
         .permissionResolve = RealOpsImpl.permissionResolve,
         .authAuthenticate = RealOpsImpl.authAuthenticate,
         .authCancel = RealOpsImpl.authCancel,
@@ -736,6 +746,24 @@ pub const Session = struct {
         };
         slot.loaded = false;
         slot.crashed = false;
+    }
+
+    pub fn addUserscript(self: *Session, tab_id: u32, spec: *const page.UserScriptSpec) SessionError!void {
+        const slot = try self.requireTab(tab_id);
+        const handle = try requireHandle(slot);
+        self.ops.pageAddUserscript(self.ops.ctx, handle, spec) catch |err| {
+            logErr("[ZAWRA-SESSION] addUserscript failed for tab_id={d}: {}", .{ tab_id, err });
+            return SessionError.PageFailure;
+        };
+    }
+
+    pub fn clearUserscripts(self: *Session, tab_id: u32) SessionError!void {
+        const slot = try self.requireTab(tab_id);
+        const handle = try requireHandle(slot);
+        self.ops.pageClearUserscripts(self.ops.ctx, handle) catch |err| {
+            logErr("[ZAWRA-SESSION] clearUserscripts failed for tab_id={d}: {}", .{ tab_id, err });
+            return SessionError.PageFailure;
+        };
     }
 
     pub fn reload(self: *Session, tab_id: u32) SessionError!void {
@@ -1450,6 +1478,10 @@ const MockPageOps = struct {
     auth_cancel_calls: usize = 0,
     download_cancel_calls: usize = 0,
     tls_allow_calls: usize = 0,
+    add_userscript_calls: usize = 0,
+    clear_userscript_calls: usize = 0,
+    last_userscript_handle: usize = 0,
+    last_userscript_kind: page.UserScriptKind = .js,
 
     fn asSelf(ctx: ?*anyopaque) *MockPageOps {
         return @ptrCast(@alignCast(ctx.?));
@@ -1493,6 +1525,8 @@ const MockPageOps = struct {
             .pageSendPointer = pageSendPointer,
             .pageSendScroll = pageSendScroll,
             .pageSendKey = pageSendKey,
+            .pageAddUserscript = pageAddUserscript,
+            .pageClearUserscripts = pageClearUserscripts,
             .permissionResolve = permissionResolve,
             .authAuthenticate = authAuthenticate,
             .authCancel = authCancel,
@@ -1641,6 +1675,17 @@ const MockPageOps = struct {
         self.key_calls += 1;
         self.last_key_handle = @intFromPtr(handle);
         self.last_key_mods = modifiers;
+    }
+    fn pageAddUserscript(ctx: ?*anyopaque, handle: *page.ZawraPageHandle, spec: *const page.UserScriptSpec) page.PageError!void {
+        const self = asSelf(ctx);
+        self.add_userscript_calls += 1;
+        self.last_userscript_handle = @intFromPtr(handle);
+        self.last_userscript_kind = spec.kind;
+    }
+    fn pageClearUserscripts(ctx: ?*anyopaque, handle: *page.ZawraPageHandle) page.PageError!void {
+        const self = asSelf(ctx);
+        self.clear_userscript_calls += 1;
+        self.last_userscript_handle = @intFromPtr(handle);
     }
     fn permissionResolve(ctx: ?*anyopaque, _: ?*anyopaque, _: bool) page.PageError!void {
         asSelf(ctx).permission_calls += 1;
@@ -1861,4 +1906,34 @@ test "capacity boundary MAX_TABS and unknown tab error handling" {
     try std.testing.expectError(SessionError.TabNotFound, sess.navigate(999, "https://example.com"));
     try std.testing.expectError(SessionError.TabNotFound, sess.destroyTab(999));
     try std.testing.expectError(SessionError.TabNotFound, sess.setActiveTab(999, true, 400, 300));
+}
+
+test "addUserscript and clearUserscripts dispatch to target tab handle" {
+    var mock: MockPageOps = .{};
+    const cfg: page.EngineConfig = .{};
+    var sess = try Session.initWithOps(&cfg, mock.ops());
+    defer sess.deinit();
+
+    try sess.createTab(5, 800, 600, false);
+    const hid = @intFromPtr(sess.getTabSlot(5).?.page_handle.?);
+
+    try sess.clearUserscripts(5);
+    try std.testing.expectEqual(@as(usize, 1), mock.clear_userscript_calls);
+    try std.testing.expectEqual(hid, mock.last_userscript_handle);
+
+    const js = "window.__test = 1;";
+    const spec: page.UserScriptSpec = .{
+        .kind = .js,
+        .injection_time = .document_start,
+        .source = js.ptr,
+        .source_len = js.len,
+        .top_frame_only = false,
+    };
+    try sess.addUserscript(5, &spec);
+    try std.testing.expectEqual(@as(usize, 1), mock.add_userscript_calls);
+    try std.testing.expectEqual(hid, mock.last_userscript_handle);
+    try std.testing.expectEqual(page.UserScriptKind.js, mock.last_userscript_kind);
+
+    try std.testing.expectError(SessionError.TabNotFound, sess.clearUserscripts(999));
+    try std.testing.expectError(SessionError.TabNotFound, sess.addUserscript(999, &spec));
 }

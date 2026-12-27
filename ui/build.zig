@@ -233,12 +233,15 @@ pub fn build(b: *std.Build) void {
     });
     const run_frame_sink_tests = b.addRunArtifact(frame_sink_tests);
 
+    const engine_session_tests_mod = b.createModule(.{
+        .root_source_file = b.path("engine/session.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    engine_session_tests_mod.addImport("zrt", zrt_mod);
+    engine_session_tests_mod.link_libc = true;
     const engine_session_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("engine/session.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
+        .root_module = engine_session_tests_mod,
     });
     const run_engine_session_tests = b.addRunArtifact(engine_session_tests);
 

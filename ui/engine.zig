@@ -104,7 +104,9 @@ var g_auth_prompt_cb: ?AuthPromptCallback = null;
 var g_tls_error_cb: ?TlsErrorCallback = null;
 var g_fullscreen_cb: ?FullscreenCallback = null;
 
-// Per-tab lightweight tracking (zoom, loaded flag, history availability, mute)
+const MAX_TAB_URI_LEN: usize = 2048;
+
+// Per-tab lightweight tracking (zoom, loaded flag, history availability, mute, Sieve URI)
 const TabMeta = struct {
     in_use: bool = false,
     tab_id: u32 = 0,
@@ -114,9 +116,34 @@ const TabMeta = struct {
     can_go_forward: bool = false,
     muted: bool = false,
     zoom: f64 = 1.0,
+    current_uri_buf: [MAX_TAB_URI_LEN]u8 = @splat(0),
+    current_uri_len: usize = 0,
+    last_sieve_uri_buf: [MAX_TAB_URI_LEN]u8 = @splat(0),
+    last_sieve_uri_len: usize = 0,
+
+    fn currentUri(self: *const TabMeta) []const u8 {
+        return self.current_uri_buf[0..self.current_uri_len];
+    }
+
+    fn setCurrentUri(self: *TabMeta, uri: []const u8) void {
+        const n = @min(uri.len, MAX_TAB_URI_LEN);
+        @memcpy(self.current_uri_buf[0..n], uri[0..n]);
+        self.current_uri_len = n;
+    }
+
+    fn lastSieveUri(self: *const TabMeta) []const u8 {
+        return self.last_sieve_uri_buf[0..self.last_sieve_uri_len];
+    }
+
+    fn setLastSieveUri(self: *TabMeta, uri: []const u8) void {
+        const n = @min(uri.len, MAX_TAB_URI_LEN);
+        @memcpy(self.last_sieve_uri_buf[0..n], uri[0..n]);
+        self.last_sieve_uri_len = n;
+    }
 };
 
 var g_tab_meta: [session.MAX_TABS]TabMeta = @splat(.{});
+var g_profile_userscripts: []userscripts.LoadedScript = &.{};
 
 // Test counters & inspection buffers (preserved for state/blackbox tests)
 pub var test_auth_submit_count: u32 = 0;
@@ -214,7 +241,86 @@ fn logEngineErr(comptime fmt: []const u8, args: anytype) void {
     }
 }
 
+fn isHttpUrl(url: []const u8) bool {
+    return std.mem.startsWith(u8, url, "http://") or std.mem.startsWith(u8, url, "https://");
+}
+
+/// Clears stale injected scripts/styles on `tab_id` and injects fresh Zawra Sieve
+/// scriptlets (`DOCUMENT_START`), Sieve cosmetic CSS, and matching profile userscripts
+/// for `url` via `ZawraPageAPI`.
+fn applyContentScriptsForTab(tab_id: u32, url: []const u8) void {
+    const sess = &(g_session orelse return);
+    sess.clearUserscripts(tab_id) catch |err| {
+        logEngineErr("clearUserscripts(tab={d}) failed: {}", .{ tab_id, err });
+        return;
+    };
+
+    if (findTabMeta(tab_id)) |m| {
+        m.setLastSieveUri(url);
+    }
+
+    if (!isHttpUrl(url)) return;
+
+    if (sieve_ffi.sieveGetInjectedScript(url)) |js_ptr| {
+        defer sieve_ffi.sieveFreeString(js_ptr);
+        const js_slice = std.mem.span(js_ptr);
+        if (js_slice.len > 0) {
+            const spec: page.UserScriptSpec = .{
+                .kind = .js,
+                .injection_time = .document_start,
+                .source = js_slice.ptr,
+                .source_len = js_slice.len,
+                .top_frame_only = false,
+            };
+            sess.addUserscript(tab_id, &spec) catch |err| {
+                logEngineErr("addUserscript(sieve JS, tab={d}) failed: {}", .{ tab_id, err });
+            };
+        }
+    }
+
+    if (sieve_ffi.sieveGetCosmeticCss(url)) |css_ptr| {
+        defer sieve_ffi.sieveFreeString(css_ptr);
+        const css_slice = std.mem.span(css_ptr);
+        if (css_slice.len > 0) {
+            const spec: page.UserScriptSpec = .{
+                .kind = .css,
+                .injection_time = .document_start,
+                .source = css_slice.ptr,
+                .source_len = css_slice.len,
+                .top_frame_only = false,
+            };
+            sess.addUserscript(tab_id, &spec) catch |err| {
+                logEngineErr("addUserscript(sieve CSS, tab={d}) failed: {}", .{ tab_id, err });
+            };
+        }
+    }
+
+    for (g_profile_userscripts) |*script| {
+        if (!userscripts.shouldInject(&script.meta, url)) continue;
+        const spec: page.UserScriptSpec = .{
+            .kind = if (script.kind == .js) .js else .css,
+            .injection_time = if (script.meta.run_at == .document_start) .document_start else .document_end,
+            .source = script.source.ptr,
+            .source_len = script.source.len,
+            .top_frame_only = false,
+        };
+        sess.addUserscript(tab_id, &spec) catch |err| {
+            logEngineErr("addUserscript(profile '{s}', tab={d}) failed: {}", .{ script.filename, tab_id, err });
+        };
+    }
+}
+
 fn onSessionMetadata(tab_id: u32, uri: ?[]const u8, title: ?[]const u8, _: ?*anyopaque) void {
+    if (uri) |u| {
+        if (u.len > 0) {
+            if (findTabMeta(tab_id)) |m| {
+                m.setCurrentUri(u);
+                if (m.loading and !std.mem.eql(u8, m.lastSieveUri(), u)) {
+                    applyContentScriptsForTab(tab_id, u);
+                }
+            }
+        }
+    }
     if (g_metadata_cb) |cb| cb(tab_id, uri, title);
 }
 
@@ -392,6 +498,12 @@ fn onSessionLoadChanged(
     if (findTabMeta(tab_id)) |m| {
         m.loading = loading;
         if (event == .finished) m.loaded = true;
+        if (event == .started or event == .redirected) {
+            const cur = m.currentUri();
+            if (cur.len > 0 and !std.mem.eql(u8, m.lastSieveUri(), cur)) {
+                applyContentScriptsForTab(tab_id, cur);
+            }
+        }
     }
     if (g_session) |*sess| {
         if (tab_id == sess.activeTabId()) {
@@ -519,6 +631,10 @@ const zawra_portal_syms: portal.PortalSymbols = .{
 
 /// Tears down the engine session and active frame sink cleanly.
 pub fn deinit() void {
+    if (g_profile_userscripts.len > 0) {
+        userscripts.deinitScripts(std.heap.page_allocator, g_profile_userscripts);
+        g_profile_userscripts = &.{};
+    }
     portal.setWakeCallback(null);
     portal.bindSymbols(null);
     if (g_session) |*sess| {
@@ -776,6 +892,10 @@ pub fn loadUrl(url: []const u8) void {
     };
     if (g_session) |*sess| {
         const tab_id = sess.activeTabId();
+        if (findTabMeta(tab_id)) |m| {
+            m.setCurrentUri(url);
+        }
+        applyContentScriptsForTab(tab_id, url);
         sess.navigate(tab_id, url_z) catch |err| {
             logEngineErr("navigate(tab={d}) failed: {}", .{ tab_id, err });
         };
@@ -786,6 +906,10 @@ pub fn reload() void {
     test_reload_count +%= 1;
     if (g_session) |*sess| {
         const tab_id = sess.activeTabId();
+        if (findTabMeta(tab_id)) |m| {
+            const cur = m.currentUri();
+            if (cur.len > 0) applyContentScriptsForTab(tab_id, cur);
+        }
         sess.reload(tab_id) catch |err| {
             logEngineErr("reload(tab={d}) failed: {}", .{ tab_id, err });
         };
@@ -798,6 +922,10 @@ pub fn reloadBypassCache() void {
     test_reload_bypass_count +%= 1;
     if (g_session) |*sess| {
         const tab_id = sess.activeTabId();
+        if (findTabMeta(tab_id)) |m| {
+            const cur = m.currentUri();
+            if (cur.len > 0) applyContentScriptsForTab(tab_id, cur);
+        }
         sess.reloadBypassCache(tab_id) catch |err| {
             logEngineErr("reloadBypassCache(tab={d}) failed: {}", .{ tab_id, err });
         };
@@ -1146,7 +1274,36 @@ pub fn allowTlsCertificateForHost(host: []const u8, cert_ptr: ?*anyopaque) bool 
 pub fn unrefGObject(_: ?*anyopaque) callconv(.c) void {}
 
 pub fn loadUserscriptsFromProfile() usize {
-    return 0;
+    if (g_profile_userscripts.len > 0) {
+        userscripts.deinitScripts(std.heap.page_allocator, g_profile_userscripts);
+        g_profile_userscripts = &.{};
+    }
+
+    const prof_ptr = std.c.getenv("ZAWRA_PROFILE_DIR") orelse {
+        logEngineErr("loadUserscriptsFromProfile skipped: ZAWRA_PROFILE_DIR is unset", .{});
+        return 0;
+    };
+    const prof = std.mem.span(prof_ptr);
+    if (prof.len == 0) {
+        logEngineErr("loadUserscriptsFromProfile skipped: ZAWRA_PROFILE_DIR is empty", .{});
+        return 0;
+    }
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = std.fmt.bufPrint(&dir_buf, "{s}/userscripts", .{prof}) catch |err| {
+        logEngineErr("loadUserscriptsFromProfile path overflow: {}", .{err});
+        return 0;
+    };
+
+    const loaded = userscripts.loadFromDir(std.heap.page_allocator, dir_path) catch |err| {
+        logEngineErr("loadUserscriptsFromProfile failed to read '{s}': {}", .{ dir_path, err });
+        return 0;
+    };
+    g_profile_userscripts = loaded;
+    if (loaded.len > 0 and !builtin.is_test) {
+        std.debug.print("[ZAWRA-ENGINE] loaded {d} profile userscript(s) from {s}\n", .{ loaded.len, dir_path });
+    }
+    return loaded.len;
 }
 
 pub fn prewarmWebProcessFontconfigCache() void {}

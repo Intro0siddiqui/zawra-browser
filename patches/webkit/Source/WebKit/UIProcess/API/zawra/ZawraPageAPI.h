@@ -235,6 +235,24 @@ typedef struct ZawraFrameReadyInfo {
     size_t shm_len;
 } ZawraFrameReadyInfo;
 
+typedef struct ZawraDmaBufPlane {
+    int32_t fd;
+    uint32_t offset;
+    uint32_t stride;
+    uint32_t _pad;
+} ZawraDmaBufPlane;
+
+typedef struct ZawraDmaBufMultiPlaneInfo {
+    uint32_t width;
+    uint32_t height;
+    uint32_t drm_format;
+    uint32_t plane_count;
+    uint64_t drm_modifier;
+    uint32_t color_model;
+    uint32_t color_range;
+    ZawraDmaBufPlane planes[4];
+} ZawraDmaBufMultiPlaneInfo;
+
 typedef struct ZawraUserScriptSpec {
     ZawraUserScriptKind kind;
     ZawraUserScriptInjectionTime injection_time;
@@ -400,6 +418,12 @@ typedef struct ZawraPageCallbacks {
     bool (*on_run_file_chooser)(
         ZawraPageHandle* page,
         void* request,
+        void* user_data);
+
+    /* Multi-plane DMA-BUF frame readiness (e.g. NV12 / P010 hardware video) */
+    void (*on_multiplane_frame_ready)(
+        ZawraPageHandle* page,
+        const ZawraDmaBufMultiPlaneInfo* frame,
         void* user_data);
 } ZawraPageCallbacks;
 

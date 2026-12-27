@@ -511,6 +511,44 @@ pub const FrameSink = struct {
             logErr("[ZAWRA-FRAME] onFrameReadyCallback dropped frame: {s}", .{@errorName(err)});
         };
     }
+
+    /// C-ABI callback adapter matching `page.PageCallbacks.on_multiplane_frame_ready`.
+    /// `user_data` must point to an initialized `*FrameSink`.
+    pub fn onMultiPlaneFrameReadyCallback(
+        page_handle: ?*page.ZawraPageHandle,
+        frame: ?*const page.DmaBufMultiPlaneInfo,
+        user_data: ?*anyopaque,
+    ) callconv(.c) void {
+        _ = page_handle;
+        const sink_ptr = user_data orelse {
+            logErr("[ZAWRA-FRAME] onMultiPlaneFrameReadyCallback invoked with null user_data", .{});
+            return;
+        };
+        const sink: *FrameSink = @ptrCast(@alignCast(sink_ptr));
+        const info = frame orelse {
+            sink.dropped_frames += 1;
+            logErr("[ZAWRA-FRAME] onMultiPlaneFrameReadyCallback invoked with null frame", .{});
+            return;
+        };
+        const mp = DmaBufMultiPlaneInfo{
+            .width = info.width,
+            .height = info.height,
+            .drm_format = info.drm_format,
+            .plane_count = info.plane_count,
+            .drm_modifier = info.drm_modifier,
+            .color_model = info.color_model,
+            .color_range = info.color_range,
+            .planes = .{
+                .{ .fd = info.planes[0].fd, .offset = info.planes[0].offset, .stride = info.planes[0].stride, ._pad = info.planes[0]._pad },
+                .{ .fd = info.planes[1].fd, .offset = info.planes[1].offset, .stride = info.planes[1].stride, ._pad = info.planes[1]._pad },
+                .{ .fd = info.planes[2].fd, .offset = info.planes[2].offset, .stride = info.planes[2].stride, ._pad = info.planes[2]._pad },
+                .{ .fd = info.planes[3].fd, .offset = info.planes[3].offset, .stride = info.planes[3].stride, ._pad = info.planes[3]._pad },
+            },
+        };
+        sink.ingestDmaBufMultiPlane(&mp) catch |err| {
+            logErr("[ZAWRA-FRAME] onMultiPlaneFrameReadyCallback dropped frame: {s}", .{@errorName(err)});
+        };
+    }
 };
 
 // ============================================================================

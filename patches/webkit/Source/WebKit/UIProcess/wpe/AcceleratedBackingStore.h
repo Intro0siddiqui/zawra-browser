@@ -127,7 +127,10 @@ private:
         uint32_t stride { 0 };
         uint32_t format { 0 };
         uint64_t modifier { 0 };
-        WTF::UnixFileDescriptor dmabufFD;
+        uint32_t planeCount { 0 };
+        std::array<WTF::UnixFileDescriptor, 4> dmabufFDs;
+        std::array<uint32_t, 4> offsets { 0, 0, 0, 0 };
+        std::array<uint32_t, 4> strides { 0, 0, 0, 0 };
         RefPtr<WebCore::ShareableBitmap> shmBitmap;
     };
 

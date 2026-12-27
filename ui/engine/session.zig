@@ -153,6 +153,12 @@ pub const SessionCallbacks = struct {
         user_data: ?*anyopaque,
     ) void = null,
 
+    on_multiplane_frame_ready: ?*const fn (
+        tab_id: u32,
+        frame: *const page.DmaBufMultiPlaneInfo,
+        user_data: ?*anyopaque,
+    ) void = null,
+
     on_load_changed: ?*const fn (
         tab_id: u32,
         event: page.LoadEvent,
@@ -553,6 +559,9 @@ pub const Session = struct {
     }
     pub fn setFrameReadyCallback(self: *Session, cb: @TypeOf(SessionCallbacks.on_frame_ready)) void {
         self.callbacks.on_frame_ready = cb;
+    }
+    pub fn setMultiPlaneFrameReadyCallback(self: *Session, cb: @TypeOf(SessionCallbacks.on_multiplane_frame_ready)) void {
+        self.callbacks.on_multiplane_frame_ready = cb;
     }
     pub fn setLoadChangedCallback(self: *Session, cb: @TypeOf(SessionCallbacks.on_load_changed)) void {
         self.callbacks.on_load_changed = cb;
@@ -1302,6 +1311,22 @@ fn onFrameReadyTrampoline(
     }
 }
 
+fn onMultiPlaneFrameReadyTrampoline(
+    _: ?*page.ZawraPageHandle,
+    frame: ?*const page.DmaBufMultiPlaneInfo,
+    user_data: ?*anyopaque,
+) callconv(.c) void {
+    const slot = slotFromUserData(user_data) orelse return;
+    const sess = slot.session orelse return;
+    const f = frame orelse {
+        logErr("[ZAWRA-SESSION] onMultiPlaneFrameReady received null frame for tab_id={d}", .{slot.tab_id});
+        return;
+    };
+    if (sess.callbacks.on_multiplane_frame_ready) |cb| {
+        cb(slot.tab_id, f, sess.callbacks.user_data);
+    }
+}
+
 fn onFullscreenChangedTrampoline(
     _: ?*page.ZawraPageHandle,
     entering: bool,
@@ -1366,6 +1391,7 @@ fn makePageCallbacks(slot: *PageSlot) page.PageCallbacks {
         .on_hover_uri_changed = onHoverUriChangedTrampoline,
         .on_find_result = onFindResultTrampoline,
         .on_run_file_chooser = onRunFileChooserTrampoline,
+        .on_multiplane_frame_ready = onMultiPlaneFrameReadyTrampoline,
     };
 }
 

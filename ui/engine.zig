@@ -329,6 +329,54 @@ fn onSessionFrameReady(tab_id: u32, frame: *const page.FrameReadyInfo, _: ?*anyo
     }
 }
 
+fn closeDroppedMultiPlaneFds(frame: *const page.DmaBufMultiPlaneInfo) void {
+    if (@import("builtin").os.tag != .linux) return;
+    const count: usize = @min(@as(usize, frame.plane_count), 4);
+    for (frame.planes[0..count], 0..) |pl, i| {
+        if (pl.fd < 0) continue;
+        var seen = false;
+        for (frame.planes[0..i]) |prev| {
+            if (prev.fd == pl.fd) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) _ = std.c.close(pl.fd);
+    }
+}
+
+fn onSessionMultiPlaneFrameReady(tab_id: u32, frame: *const page.DmaBufMultiPlaneInfo, _: ?*anyopaque) void {
+    if (g_session) |*sess| {
+        const active_id = sess.activeTabId();
+        if (active_id != 0 and tab_id != active_id) {
+            closeDroppedMultiPlaneFds(frame);
+            return;
+        }
+    }
+    if (g_frame_sink) |*sink| {
+        const mp = frame_sink.DmaBufMultiPlaneInfo{
+            .width = frame.width,
+            .height = frame.height,
+            .drm_format = frame.drm_format,
+            .plane_count = frame.plane_count,
+            .drm_modifier = frame.drm_modifier,
+            .color_model = frame.color_model,
+            .color_range = frame.color_range,
+            .planes = .{
+                .{ .fd = frame.planes[0].fd, .offset = frame.planes[0].offset, .stride = frame.planes[0].stride, ._pad = frame.planes[0]._pad },
+                .{ .fd = frame.planes[1].fd, .offset = frame.planes[1].offset, .stride = frame.planes[1].stride, ._pad = frame.planes[1]._pad },
+                .{ .fd = frame.planes[2].fd, .offset = frame.planes[2].offset, .stride = frame.planes[2].stride, ._pad = frame.planes[2]._pad },
+                .{ .fd = frame.planes[3].fd, .offset = frame.planes[3].offset, .stride = frame.planes[3].stride, ._pad = frame.planes[3]._pad },
+            },
+        };
+        sink.ingestDmaBufMultiPlane(&mp) catch |err| {
+            logEngineErr("FrameSink multi-plane ingest failed: {}", .{err});
+        };
+    } else {
+        closeDroppedMultiPlaneFds(frame);
+    }
+}
+
 fn onSessionLoadChanged(
     tab_id: u32,
     event: page.LoadEvent,
@@ -388,6 +436,7 @@ fn buildSessionCallbacks() session.SessionCallbacks {
         .on_tls_error = &onSessionTlsError,
         .on_fullscreen = &onSessionFullscreen,
         .on_frame_ready = &onSessionFrameReady,
+        .on_multiplane_frame_ready = &onSessionMultiPlaneFrameReady,
         .on_load_changed = &onSessionLoadChanged,
         .on_process_terminated = &onSessionProcessTerminated,
         .on_find_result = &onSessionFindResult,

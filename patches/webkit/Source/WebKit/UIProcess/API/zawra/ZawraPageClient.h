@@ -64,6 +64,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <unistd.h>
 #include <cstdlib>
 #include <limits>
 #include <memory>
@@ -370,6 +371,97 @@ public:
         uint64_t modifier) override
     {
         const bool delivered = deliverDmaBufFrame(width, height, stride, format, dmabufFd, modifier);
+        if (delivered)
+            flushPresentationUpdateCallbacks();
+        return delivered;
+    }
+
+    static void closeUniquePlaneFds(const int32_t fds[4], uint32_t planeCount)
+    {
+        const uint32_t count = planeCount > 4 ? 4 : planeCount;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (fds[i] < 0)
+                continue;
+            bool seen = false;
+            for (uint32_t j = 0; j < i; ++j) {
+                if (fds[j] == fds[i]) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen)
+                ::close(fds[i]);
+        }
+    }
+
+    bool deliverDmaBufMultiPlaneFrame(
+        uint32_t width,
+        uint32_t height,
+        uint32_t drmFormat,
+        uint32_t planeCount,
+        uint64_t drmModifier,
+        uint32_t colorModel,
+        uint32_t colorRange,
+        const int32_t fds[4],
+        const uint32_t offsets[4],
+        const uint32_t strides[4])
+    {
+        if (width == 0 || height == 0 || planeCount == 0 || planeCount > 4) {
+            std::fprintf(stderr,
+                "[ZAWRA-PAGE-CLIENT] deliverDmaBufMultiPlaneFrame: invalid arguments %ux%u planes=%u\n",
+                width, height, planeCount);
+            closeUniquePlaneFds(fds, planeCount);
+            return false;
+        }
+        for (uint32_t i = 0; i < planeCount; ++i) {
+            if (fds[i] < 0 || strides[i] == 0) {
+                std::fprintf(stderr,
+                    "[ZAWRA-PAGE-CLIENT] deliverDmaBufMultiPlaneFrame: invalid plane[%u] fd=%d stride=%u\n",
+                    i, fds[i], strides[i]);
+                closeUniquePlaneFds(fds, planeCount);
+                return false;
+            }
+        }
+        if (!m_handle || !m_callbacks || !m_callbacks->on_multiplane_frame_ready) {
+            std::fprintf(stderr,
+                "[ZAWRA-PAGE-CLIENT] deliverDmaBufMultiPlaneFrame: dropping %ux%u multi-plane frame (no callback)\n",
+                width, height);
+            closeUniquePlaneFds(fds, planeCount);
+            return false;
+        }
+
+        ZawraDmaBufMultiPlaneInfo info { };
+        info.width = width;
+        info.height = height;
+        info.drm_format = drmFormat;
+        info.plane_count = planeCount;
+        info.drm_modifier = drmModifier;
+        info.color_model = colorModel;
+        info.color_range = colorRange;
+        for (uint32_t i = 0; i < 4; ++i) {
+            info.planes[i].fd = i < planeCount ? fds[i] : -1;
+            info.planes[i].offset = i < planeCount ? offsets[i] : 0;
+            info.planes[i].stride = i < planeCount ? strides[i] : 0;
+            info.planes[i]._pad = 0;
+        }
+        m_callbacks->on_multiplane_frame_ready(m_handle, &info, m_callbacks->user_data);
+        return true;
+    }
+
+    bool deliverZawraDmaBufMultiPlaneFrame(
+        uint32_t width,
+        uint32_t height,
+        uint32_t drmFormat,
+        uint32_t planeCount,
+        uint64_t drmModifier,
+        uint32_t colorModel,
+        uint32_t colorRange,
+        const int32_t fds[4],
+        const uint32_t offsets[4],
+        const uint32_t strides[4]) override
+    {
+        const bool delivered = deliverDmaBufMultiPlaneFrame(
+            width, height, drmFormat, planeCount, drmModifier, colorModel, colorRange, fds, offsets, strides);
         if (delivered)
             flushPresentationUpdateCallbacks();
         return delivered;

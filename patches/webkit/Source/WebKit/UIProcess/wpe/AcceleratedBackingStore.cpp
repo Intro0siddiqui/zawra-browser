@@ -36,6 +36,8 @@
 #include <WebCore/ShareableBitmap.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <cstdio>
+#include <fcntl.h>
+#include <unistd.h>
 #if ENABLE(WPE_PLATFORM)
 #include <wpe/wpe-platform.h>
 #include <wtf/glib/GUniquePtr.h>
@@ -235,16 +237,8 @@ void AcceleratedBackingStore::didCreateDMABufBuffer(RendererBufferIdentifier id,
         std::fprintf(stderr, "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: no Zawra frame sink attached; dropping buffer\n");
         return;
     }
-    if (dmaBufAttributes.fds.size() > 1) {
-        std::fprintf(stderr,
-            "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: multi-planar DMA-BUF (%zu planes) not supported; only plane 0 will be used\n",
-            dmaBufAttributes.fds.size());
-    }
-    if (!dmaBufAttributes.offsets.isEmpty() && dmaBufAttributes.offsets[0] != 0) {
-        std::fprintf(stderr,
-            "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: non-zero plane 0 offset (%u) is not propagated through ZawraFrameReadyInfo\n",
-            dmaBufAttributes.offsets[0]);
-    }
+    const size_t rawPlanes = dmaBufAttributes.fds.size();
+    const uint32_t planeCount = static_cast<uint32_t>(rawPlanes > 4 ? 4 : rawPlanes);
 
     ZawraBuffer zawraBuffer;
     zawraBuffer.type = ZawraBuffer::Type::DMABuf;
@@ -253,15 +247,23 @@ void AcceleratedBackingStore::didCreateDMABufBuffer(RendererBufferIdentifier id,
     zawraBuffer.stride = !dmaBufAttributes.strides.isEmpty() ? dmaBufAttributes.strides[0] : 0;
     zawraBuffer.format = dmaBufAttributes.fourcc.value;
     zawraBuffer.modifier = dmaBufAttributes.modifier;
-    if (!dmaBufAttributes.fds.isEmpty())
-        zawraBuffer.dmabufFD = WTF::move(dmaBufAttributes.fds[0]);
+    zawraBuffer.planeCount = planeCount;
 
-    if (zawraBuffer.width > 0 && zawraBuffer.height > 0 && zawraBuffer.stride > 0 && zawraBuffer.dmabufFD) {
+    bool planesValid = planeCount > 0;
+    for (uint32_t i = 0; i < planeCount; ++i) {
+        zawraBuffer.dmabufFDs[i] = WTF::move(dmaBufAttributes.fds[i]);
+        zawraBuffer.offsets[i] = i < dmaBufAttributes.offsets.size() ? dmaBufAttributes.offsets[i] : 0;
+        zawraBuffer.strides[i] = i < dmaBufAttributes.strides.size() ? dmaBufAttributes.strides[i] : 0;
+        if (!zawraBuffer.dmabufFDs[i] || zawraBuffer.strides[i] == 0)
+            planesValid = false;
+    }
+
+    if (zawraBuffer.width > 0 && zawraBuffer.height > 0 && zawraBuffer.stride > 0 && planesValid) {
         m_zawraBuffers.set(id, WTF::move(zawraBuffer));
     } else {
         std::fprintf(stderr,
-            "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: rejecting invalid buffer width=%u height=%u stride=%u has_fd=%d\n",
-            zawraBuffer.width, zawraBuffer.height, zawraBuffer.stride, zawraBuffer.dmabufFD ? 1 : 0);
+            "[ZAWRA-BACKING-STORE] didCreateDMABufBuffer: rejecting invalid buffer width=%u height=%u stride=%u planes=%u\n",
+            zawraBuffer.width, zawraBuffer.height, zawraBuffer.stride, planeCount);
     }
 }
 
@@ -534,17 +536,97 @@ bool AcceleratedBackingStore::deliverZawraFrame(RendererBufferIdentifier bufferI
 
     const auto& buffer = it->value;
     if (buffer.type == ZawraBuffer::Type::DMABuf) {
-        if (!buffer.dmabufFD) {
+        if (buffer.planeCount == 0 || !buffer.dmabufFDs[0]) {
             std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverZawraFrame: DMA-BUF buffer has invalid FD\n");
             return false;
         }
-        return pageClient->deliverZawraDmaBufFrame(
+
+        // Duplicate unique plane FDs with FD_CLOEXEC so downstream Vulkan import
+        // can take ownership and close them without invalidating m_zawraBuffers.
+        constexpr uint32_t kDrmFormatNV12 = 0x3231564Eu;
+        constexpr uint32_t kDrmFormatP010 = 0x30313050u;
+        const bool useMultiPlane = buffer.planeCount > 1
+            || buffer.offsets[0] != 0
+            || buffer.format == kDrmFormatNV12
+            || buffer.format == kDrmFormatP010;
+
+        if (useMultiPlane) {
+            int32_t dupFds[4] = { -1, -1, -1, -1 };
+            uint32_t planeOffsets[4] = { 0, 0, 0, 0 };
+            uint32_t planeStrides[4] = { 0, 0, 0, 0 };
+            const uint32_t count = buffer.planeCount > 4 ? 4 : buffer.planeCount;
+            bool dupOk = true;
+            for (uint32_t i = 0; i < count; ++i) {
+                const int srcFd = buffer.dmabufFDs[i].value();
+                if (srcFd < 0) {
+                    dupOk = false;
+                    break;
+                }
+                int reusedDup = -1;
+                for (uint32_t j = 0; j < i; ++j) {
+                    if (buffer.dmabufFDs[j].value() == srcFd) {
+                        reusedDup = dupFds[j];
+                        break;
+                    }
+                }
+                if (reusedDup >= 0) {
+                    dupFds[i] = reusedDup;
+                } else {
+                    const int d = ::fcntl(srcFd, F_DUPFD_CLOEXEC, 0);
+                    if (d < 0) {
+                        dupOk = false;
+                        break;
+                    }
+                    dupFds[i] = d;
+                }
+                planeOffsets[i] = buffer.offsets[i];
+                planeStrides[i] = buffer.strides[i];
+            }
+            if (!dupOk) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (dupFds[i] < 0)
+                        continue;
+                    bool seen = false;
+                    for (uint32_t j = 0; j < i; ++j) {
+                        if (dupFds[j] == dupFds[i]) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen)
+                        ::close(dupFds[i]);
+                }
+                std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverZawraFrame: fcntl(F_DUPFD_CLOEXEC) failed\n");
+                return false;
+            }
+            return pageClient->deliverZawraDmaBufMultiPlaneFrame(
+                buffer.width,
+                buffer.height,
+                buffer.format,
+                count,
+                buffer.modifier,
+                0, // color_model: 0 = default BT.709
+                0, // color_range: 0 = default ITU narrow
+                dupFds,
+                planeOffsets,
+                planeStrides);
+        }
+
+        const int dupFd = ::fcntl(buffer.dmabufFDs[0].value(), F_DUPFD_CLOEXEC, 0);
+        if (dupFd < 0) {
+            std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverZawraFrame: fcntl(F_DUPFD_CLOEXEC) failed for single-plane DMA-BUF\n");
+            return false;
+        }
+        const bool ok = pageClient->deliverZawraDmaBufFrame(
             buffer.width,
             buffer.height,
             buffer.stride,
             buffer.format,
-            buffer.dmabufFD.value(),
+            dupFd,
             buffer.modifier);
+        if (!ok)
+            ::close(dupFd);
+        return ok;
     }
     if (buffer.type == ZawraBuffer::Type::SHM) {
         if (!buffer.shmBitmap) {

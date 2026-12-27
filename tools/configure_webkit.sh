@@ -138,7 +138,7 @@ cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja \
     -DZAWRA_ZRUNTIME_INCLUDE_DIR="$ROOT_DIR/dependencies/z-runtime/include" \
     -DZAWRA_ZRUNTIME_LIBRARY="$ROOT_DIR/dependencies/z-runtime/zig-out/lib/libz_runtime.a" \
     -DUSE_GBM=OFF \
-    -DUSE_LIBDRM=OFF \
+    -DUSE_LIBDRM=ON \
     -DENABLE_GPU_PROCESS=OFF \
     -DENABLE_WPE_PLATFORM="$ENABLE_WPE_PLATFORM_FLAG" \
     -DENABLE_WPE_PLATFORM_DRM=OFF \

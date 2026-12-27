@@ -28,6 +28,23 @@ fn print_usage() {
 /// # Safety
 /// Must only be called once at the start of `main()` while the process is
 /// strictly single-threaded.
+/// Probe `/dev/dri` generically for the first available `renderD*` node (vendor-neutral).
+fn discover_drm_render_node() -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir("/dev/dri").ok()?;
+    let mut nodes: Vec<std::path::PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("renderD"))
+                .unwrap_or(false)
+        })
+        .collect();
+    nodes.sort();
+    nodes.into_iter().next()
+}
+
 unsafe fn init_early_process_env(
     profile: &str,
     import_cookies: Option<&str>,
@@ -50,6 +67,17 @@ unsafe fn init_early_process_env(
         // Prevent GStreamer from spawning gst-plugin-scanner (fork/execve blocked by Hajr seccomp).
         if std::env::var_os("GST_REGISTRY_FORK").is_none() {
             std::env::set_var("GST_REGISTRY_FORK", "no");
+        }
+
+        // Vendor-neutral DRM render node probe for VA-API / GStreamer hardware decode.
+        // Never hardcode LIBVA_DRIVER_NAME or a specific renderD128 path; preserve host LIBVA_* env vars.
+        if let Some(render_node) = discover_drm_render_node() {
+            if std::env::var_os("ZAWRA_DRM_RENDER_NODE").is_none() {
+                std::env::set_var("ZAWRA_DRM_RENDER_NODE", &render_node);
+            }
+            if std::env::var_os("GST_VAAPI_ALL_DRIVERS").is_none() {
+                std::env::set_var("GST_VAAPI_ALL_DRIVERS", "1");
+            }
         }
     }
 

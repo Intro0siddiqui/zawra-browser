@@ -716,6 +716,22 @@ if [[ -d "${BUNDLE_DIR}/lib/gstreamer-1.0" ]]; then
 fi
 export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
 export WEBKIT_SKIA_ENABLE_CPU_RENDERING="${WEBKIT_SKIA_ENABLE_CPU_RENDERING:-1}"
+# Preserve host VA-API driver overrides (vendor-neutral; never hardcode iHD/radeonsi)
+# and enable generic /dev/dri/renderD* detection when a DRM render node exists.
+if [[ -n "${LIBVA_DRIVERS_PATH:-}" ]]; then
+    export LIBVA_DRIVERS_PATH
+fi
+if [[ -n "${LIBVA_DRIVER_NAME:-}" ]]; then
+    export LIBVA_DRIVER_NAME
+fi
+for _dri_node in /dev/dri/renderD*; do
+    if [[ -e "${_dri_node}" ]]; then
+        export ZAWRA_DRM_RENDER_NODE="${ZAWRA_DRM_RENDER_NODE:-${_dri_node}}"
+        export GST_VAAPI_ALL_DRIVERS="${GST_VAAPI_ALL_DRIVERS:-1}"
+        break
+    fi
+done
+unset _dri_node
 
 # Unify BrowserDB profile path across UIProcess/auxiliary processes (absolute only)
 # Honor legacy ZAWRA_PROFILE when ZAWRA_PROFILE_DIR is unset (direct bin/zawra does).

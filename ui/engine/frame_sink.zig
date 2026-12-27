@@ -29,6 +29,8 @@ pub const DRM_FORMAT_XRGB8888: u32 = fourccCode('X', 'R', '2', '4'); // 0x343252
 pub const DRM_FORMAT_ARGB8888: u32 = fourccCode('A', 'R', '2', '4'); // 0x34325241
 pub const DRM_FORMAT_XBGR8888: u32 = fourccCode('X', 'B', '2', '4'); // 0x34324258
 pub const DRM_FORMAT_ABGR8888: u32 = fourccCode('A', 'B', '2', '4'); // 0x34324241
+pub const DRM_FORMAT_NV12: u32 = fourccCode('N', 'V', '1', '2'); // 0x3231564E
+pub const DRM_FORMAT_P010: u32 = fourccCode('P', '0', '1', '0'); // 0x30313050
 
 /// Mirror of `zgraphics.ZawraGraphicsTextureFormat`.
 pub const TextureFormat = enum(u32) {
@@ -59,11 +61,39 @@ pub const DmaBufInfo = extern struct {
     drm_modifier: u64,
 };
 
+/// Mirror of `zgraphics.DMABufPlane` (16 B).
+pub const DmaBufPlane = extern struct {
+    fd: i32,
+    offset: u32,
+    stride: u32,
+    _pad: u32 = 0,
+};
+
+/// Mirror of `zgraphics.ZawraGraphicsDMABufMultiPlaneInfo` (96 B, align 8).
+pub const DmaBufMultiPlaneInfo = extern struct {
+    width: u32,
+    height: u32,
+    drm_format: u32,
+    plane_count: u32,
+    drm_modifier: u64,
+    color_model: u32,
+    color_range: u32,
+    planes: [4]DmaBufPlane,
+};
+
+comptime {
+    if (@sizeOf(DmaBufPlane) != 16) @compileError("DmaBufPlane ABI size mismatch");
+    if (@sizeOf(DmaBufMultiPlaneInfo) != 96) @compileError("DmaBufMultiPlaneInfo ABI size mismatch");
+    if (@alignOf(DmaBufMultiPlaneInfo) != 8) @compileError("DmaBufMultiPlaneInfo ABI alignment mismatch");
+}
+
 /// Errors produced while validating or ingesting a frame.
 pub const FrameError = error{
     InvalidDimensions,
     InvalidStride,
+    InvalidPlaneCount,
     UnsupportedFormat,
+    MultiPlaneUnsupported,
     EmptyFrame,
     ImportFailed,
     CreateFailed,
@@ -81,6 +111,8 @@ pub fn drmFormatToTextureFormat(drm_format: u32) FrameError!TextureFormat {
         DRM_FORMAT_XBGR8888,
         DRM_FORMAT_ABGR8888,
         => .R8G8B8A8_Unorm,
+        DRM_FORMAT_NV12 => .NV12_2Plane,
+        DRM_FORMAT_P010 => .P010_10bit,
         else => FrameError.UnsupportedFormat,
     };
 }
@@ -93,6 +125,7 @@ pub fn drmFormatToTextureFormat(drm_format: u32) FrameError!TextureFormat {
 pub const Backend = struct {
     ctx: ?*anyopaque = null,
     importDmaBuf: *const fn (ctx: ?*anyopaque, info: *const DmaBufInfo) ?*anyopaque,
+    importDmaBufMultiPlane: ?*const fn (ctx: ?*anyopaque, info: *const DmaBufMultiPlaneInfo) ?*anyopaque = null,
     createTexture: *const fn (ctx: ?*anyopaque, desc: *const TextureDesc) ?*anyopaque,
     uploadTexture: *const fn (ctx: ?*anyopaque, texture: *anyopaque, data: [*]const u8, data_len: usize) bool,
     destroyTexture: *const fn (ctx: ?*anyopaque, texture: *anyopaque) void,
@@ -121,6 +154,33 @@ pub fn zGraphicsBackend(surface: *anyopaque) Backend {
                 .drm_modifier = info.drm_modifier,
             };
             return zgraphics.ZG_ImportTextureDMABuf(surf, &zg_info);
+        }
+
+        fn importDmaBufMultiPlane(ctx: ?*anyopaque, info: *const DmaBufMultiPlaneInfo) ?*anyopaque {
+            const surf = ctx orelse {
+                logErr("[ZAWRA-FRAME] zGraphicsBackend.importDmaBufMultiPlane called with null surface ctx", .{});
+                return null;
+            };
+            var zg_planes: [4]zgraphics.DMABufPlane = undefined;
+            for (info.planes, 0..) |pl, i| {
+                zg_planes[i] = .{
+                    .fd = pl.fd,
+                    .offset = pl.offset,
+                    .stride = pl.stride,
+                    ._pad = pl._pad,
+                };
+            }
+            const zg_info = zgraphics.ZawraGraphicsDMABufMultiPlaneInfo{
+                .width = info.width,
+                .height = info.height,
+                .drm_format = info.drm_format,
+                .plane_count = info.plane_count,
+                .drm_modifier = info.drm_modifier,
+                .color_model = info.color_model,
+                .color_range = info.color_range,
+                .planes = zg_planes,
+            };
+            return zgraphics.ZG_ImportTextureDMABufMultiPlane(surf, &zg_info);
         }
 
         fn createTexture(ctx: ?*anyopaque, desc: *const TextureDesc) ?*anyopaque {
@@ -156,6 +216,7 @@ pub fn zGraphicsBackend(surface: *anyopaque) Backend {
     return .{
         .ctx = surface,
         .importDmaBuf = Adapter.importDmaBuf,
+        .importDmaBufMultiPlane = Adapter.importDmaBufMultiPlane,
         .createTexture = Adapter.createTexture,
         .uploadTexture = Adapter.uploadTexture,
         .destroyTexture = Adapter.destroyTexture,
@@ -363,6 +424,67 @@ pub const FrameSink = struct {
         self.height = info.height;
         self.format = info.format;
         self.is_dmabuf = false;
+        self.dirty = true;
+        self.frame_count += 1;
+    }
+
+    /// Ingests a multi-plane Linux DMA-BUF frame (e.g. NV12 or P010 hardware video).
+    pub fn ingestDmaBufMultiPlane(self: *FrameSink, info: *const DmaBufMultiPlaneInfo) FrameError!void {
+        if (info.width == 0 or info.height == 0) {
+            self.dropped_frames += 1;
+            logErr("[ZAWRA-FRAME] multi-plane invalid dimensions: {d}x{d}", .{ info.width, info.height });
+            return FrameError.InvalidDimensions;
+        }
+        if (info.plane_count == 0 or info.plane_count > 4) {
+            self.dropped_frames += 1;
+            logErr("[ZAWRA-FRAME] multi-plane invalid plane_count={d}", .{info.plane_count});
+            return FrameError.InvalidPlaneCount;
+        }
+        const tex_format = drmFormatToTextureFormat(info.drm_format) catch |err| {
+            self.dropped_frames += 1;
+            logErr("[ZAWRA-FRAME] multi-plane unsupported drm_format=0x{x}", .{info.drm_format});
+            return err;
+        };
+        if ((tex_format == .NV12_2Plane or tex_format == .P010_10bit) and info.plane_count != 2) {
+            self.dropped_frames += 1;
+            logErr("[ZAWRA-FRAME] multi-plane YUV format 0x{x} requires 2 planes, got {d}", .{ info.drm_format, info.plane_count });
+            return FrameError.InvalidPlaneCount;
+        }
+        for (info.planes[0..info.plane_count], 0..) |pl, idx| {
+            if (pl.fd < 0) {
+                self.dropped_frames += 1;
+                logErr("[ZAWRA-FRAME] multi-plane plane[{d}] has negative fd={d}", .{ idx, pl.fd });
+                return FrameError.EmptyFrame;
+            }
+            if (pl.stride == 0) {
+                self.dropped_frames += 1;
+                logErr("[ZAWRA-FRAME] multi-plane plane[{d}] has zero stride", .{idx});
+                return FrameError.InvalidStride;
+            }
+        }
+        const import_fn = self.backend.importDmaBufMultiPlane orelse {
+            self.dropped_frames += 1;
+            logErr("[ZAWRA-FRAME] multi-plane backend does not support importDmaBufMultiPlane", .{});
+            return FrameError.MultiPlaneUnsupported;
+        };
+
+        const new_tex = import_fn(self.backend.ctx, info) orelse {
+            self.dropped_frames += 1;
+            logErr(
+                "[ZAWRA-FRAME] multi-plane DMA-BUF import failed: size={d}x{d} fmt=0x{x} planes={d} mod=0x{x}",
+                .{ info.width, info.height, info.drm_format, info.plane_count, info.drm_modifier },
+            );
+            return FrameError.ImportFailed;
+        };
+
+        if (self.texture) |old_tex| {
+            self.backend.destroyTexture(self.backend.ctx, old_tex);
+        }
+        self.texture = new_tex;
+        self.width = info.width;
+        self.height = info.height;
+        self.format = info.drm_format;
+        self.is_dmabuf = true;
         self.dirty = true;
         self.frame_count += 1;
     }
@@ -738,4 +860,168 @@ test "deinit is idempotent and leaves zero leaked handles" {
     try std.testing.expect(!sink.is_dmabuf);
     try std.testing.expectEqual(@as(usize, 0), mock.active_handles);
     try std.testing.expectEqual(@as(usize, 1), mock.destroy_calls);
+}
+
+// ============================================================================
+// Multi-Plane DMA-BUF Unit Tests (NV12 / P010)
+// ============================================================================
+
+const MultiPlaneMock = struct {
+    next_id: usize = 100,
+    import_calls: usize = 0,
+    destroy_calls: usize = 0,
+    fail_import: bool = false,
+    last_format: u32 = 0,
+    last_plane_count: u32 = 0,
+
+    fn importSingle(_: ?*anyopaque, _: *const DmaBufInfo) ?*anyopaque {
+        return null;
+    }
+
+    fn importMulti(ctx: ?*anyopaque, info: *const DmaBufMultiPlaneInfo) ?*anyopaque {
+        const self: *MultiPlaneMock = @ptrCast(@alignCast(ctx.?));
+        self.import_calls += 1;
+        self.last_format = info.drm_format;
+        self.last_plane_count = info.plane_count;
+        if (self.fail_import) return null;
+        self.next_id += 1;
+        return @ptrFromInt(self.next_id);
+    }
+
+    fn createTex(_: ?*anyopaque, _: *const TextureDesc) ?*anyopaque {
+        return null;
+    }
+
+    fn uploadTex(_: ?*anyopaque, _: *anyopaque, _: [*]const u8, _: usize) bool {
+        return false;
+    }
+
+    fn destroyTex(ctx: ?*anyopaque, _: *anyopaque) void {
+        const self: *MultiPlaneMock = @ptrCast(@alignCast(ctx.?));
+        self.destroy_calls += 1;
+    }
+
+    fn backend(self: *MultiPlaneMock) Backend {
+        return .{
+            .ctx = self,
+            .importDmaBuf = importSingle,
+            .importDmaBufMultiPlane = importMulti,
+            .createTexture = createTex,
+            .uploadTexture = uploadTex,
+            .destroyTexture = destroyTex,
+        };
+    }
+};
+
+fn sampleNv12Info() DmaBufMultiPlaneInfo {
+    return .{
+        .width = 1280,
+        .height = 720,
+        .drm_format = DRM_FORMAT_NV12,
+        .plane_count = 2,
+        .drm_modifier = 0,
+        .color_model = 2,
+        .color_range = 0,
+        .planes = .{
+            .{ .fd = 10, .offset = 0, .stride = 1280 },
+            .{ .fd = 10, .offset = 1280 * 720, .stride = 1280 },
+            .{ .fd = -1, .offset = 0, .stride = 0 },
+            .{ .fd = -1, .offset = 0, .stride = 0 },
+        },
+    };
+}
+
+test "multi-plane ABI layout and FourCC mapping" {
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(DmaBufPlane));
+    try std.testing.expectEqual(@as(usize, 96), @sizeOf(DmaBufMultiPlaneInfo));
+    try std.testing.expectEqual(@as(usize, 8), @alignOf(DmaBufMultiPlaneInfo));
+    try std.testing.expectEqual(@as(u32, 0x3231564E), DRM_FORMAT_NV12);
+    try std.testing.expectEqual(@as(u32, 0x30313050), DRM_FORMAT_P010);
+    try std.testing.expectEqual(TextureFormat.NV12_2Plane, try drmFormatToTextureFormat(DRM_FORMAT_NV12));
+    try std.testing.expectEqual(TextureFormat.P010_10bit, try drmFormatToTextureFormat(DRM_FORMAT_P010));
+}
+
+test "ingestDmaBufMultiPlane NV12 and P010 replace texture cleanly" {
+    var mock = MultiPlaneMock{};
+    var sink = FrameSink.init(mock.backend());
+    defer sink.deinit();
+
+    const nv12 = sampleNv12Info();
+    try sink.ingestDmaBufMultiPlane(&nv12);
+    try std.testing.expect(sink.texture != null);
+    try std.testing.expect(sink.is_dmabuf);
+    try std.testing.expect(sink.dirty);
+    try std.testing.expectEqual(@as(u64, 1), sink.frame_count);
+    try std.testing.expectEqual(@as(u32, DRM_FORMAT_NV12), sink.format);
+    try std.testing.expectEqual(@as(usize, 0), mock.destroy_calls);
+
+    var p010 = sampleNv12Info();
+    p010.drm_format = DRM_FORMAT_P010;
+    p010.planes[0].stride = 2560;
+    p010.planes[1].fd = 11;
+    p010.planes[1].stride = 2560;
+    try sink.ingestDmaBufMultiPlane(&p010);
+    try std.testing.expectEqual(@as(u64, 2), sink.frame_count);
+    try std.testing.expectEqual(@as(u32, DRM_FORMAT_P010), sink.format);
+    try std.testing.expectEqual(@as(usize, 1), mock.destroy_calls);
+}
+
+test "ingestDmaBufMultiPlane validation and failure paths" {
+    var mock = MultiPlaneMock{};
+    var sink = FrameSink.init(mock.backend());
+    defer sink.deinit();
+
+    // Zero dimensions
+    var bad_w = sampleNv12Info();
+    bad_w.width = 0;
+    try std.testing.expectError(FrameError.InvalidDimensions, sink.ingestDmaBufMultiPlane(&bad_w));
+
+    var bad_h = sampleNv12Info();
+    bad_h.height = 0;
+    try std.testing.expectError(FrameError.InvalidDimensions, sink.ingestDmaBufMultiPlane(&bad_h));
+
+    // Invalid plane_count (0, 5, NV12 with 1 plane, P010 with 3 planes)
+    var pc0 = sampleNv12Info();
+    pc0.plane_count = 0;
+    try std.testing.expectError(FrameError.InvalidPlaneCount, sink.ingestDmaBufMultiPlane(&pc0));
+
+    var pc5 = sampleNv12Info();
+    pc5.plane_count = 5;
+    try std.testing.expectError(FrameError.InvalidPlaneCount, sink.ingestDmaBufMultiPlane(&pc5));
+
+    var nv12_1 = sampleNv12Info();
+    nv12_1.plane_count = 1;
+    try std.testing.expectError(FrameError.InvalidPlaneCount, sink.ingestDmaBufMultiPlane(&nv12_1));
+
+    var p010_3 = sampleNv12Info();
+    p010_3.drm_format = DRM_FORMAT_P010;
+    p010_3.plane_count = 3;
+    try std.testing.expectError(FrameError.InvalidPlaneCount, sink.ingestDmaBufMultiPlane(&p010_3));
+
+    // Unsupported FourCC
+    var bad_fmt = sampleNv12Info();
+    bad_fmt.drm_format = 0xDEADBEEF;
+    try std.testing.expectError(FrameError.UnsupportedFormat, sink.ingestDmaBufMultiPlane(&bad_fmt));
+
+    // Negative FD and zero stride
+    var bad_fd = sampleNv12Info();
+    bad_fd.planes[1].fd = -1;
+    try std.testing.expectError(FrameError.EmptyFrame, sink.ingestDmaBufMultiPlane(&bad_fd));
+
+    var bad_stride = sampleNv12Info();
+    bad_stride.planes[0].stride = 0;
+    try std.testing.expectError(FrameError.InvalidStride, sink.ingestDmaBufMultiPlane(&bad_stride));
+
+    // Backend returns null (ImportFailed)
+    mock.fail_import = true;
+    const valid = sampleNv12Info();
+    try std.testing.expectError(FrameError.ImportFailed, sink.ingestDmaBufMultiPlane(&valid));
+    try std.testing.expectEqual(@as(u64, 10), sink.dropped_frames);
+
+    // Backend without multi-plane hook (MultiPlaneUnsupported)
+    var no_mp_backend = mock.backend();
+    no_mp_backend.importDmaBufMultiPlane = null;
+    var sink2 = FrameSink.init(no_mp_backend);
+    defer sink2.deinit();
+    try std.testing.expectError(FrameError.MultiPlaneUnsupported, sink2.ingestDmaBufMultiPlane(&valid));
 }

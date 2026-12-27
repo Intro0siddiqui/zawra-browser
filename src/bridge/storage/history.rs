@@ -75,7 +75,7 @@ static HISTORY_TX: OnceLock<std::sync::mpsc::SyncSender<HistoryMsg>> = OnceLock:
 fn get_history_tx() -> &'static std::sync::mpsc::SyncSender<HistoryMsg> {
     HISTORY_TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<HistoryMsg>(HISTORY_CHANNEL_CAPACITY);
-        let _ = std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("zawra-history-writer".to_string())
             .spawn(move || {
                 while let Ok(msg) = rx.recv() {
@@ -108,7 +108,9 @@ fn get_history_tx() -> &'static std::sync::mpsc::SyncSender<HistoryMsg> {
                         }
                     }
                 }
-            });
+            }) {
+            eprintln!("[ZAWRA-HISTORY] ERROR: failed to spawn zawra-history-writer thread: {e}");
+        }
         tx
     })
 }
@@ -206,7 +208,10 @@ pub unsafe extern "C" fn Zawra_History_Record(
 pub unsafe extern "C" fn Zawra_History_Clear() -> i32 {
     flush_history_worker();
     if let Some(db) = GLOBAL_DB.get() {
-        let _ = db.history().delete_since(0);
+        if let Err(e) = db.history().delete_since(0) {
+            eprintln!("[ZAWRA-HISTORY] ERROR: Zawra_History_Clear delete_since(0) failed: {e}");
+            return NS_ERROR_FAILURE;
+        }
     }
     NS_OK
 }
@@ -221,7 +226,10 @@ pub unsafe extern "C" fn Zawra_History_Clear_Last_Hour() -> i32 {
             .unwrap_or_default()
             .as_secs();
         let cutoff = now.saturating_sub(3600) as u128;
-        let _ = db.history().delete_since(cutoff);
+        if let Err(e) = db.history().delete_since(cutoff) {
+            eprintln!("[ZAWRA-HISTORY] ERROR: Zawra_History_Clear_Last_Hour delete_since({cutoff}) failed: {e}");
+            return NS_ERROR_FAILURE;
+        }
     }
     NS_OK
 }
@@ -236,11 +244,20 @@ pub unsafe extern "C" fn Zawra_History_Delete_Url(url: *const c_char) -> i32 {
     let url_str = unsafe { CStr::from_ptr(url) }.to_string_lossy();
     flush_history_worker();
     if let Some(db) = GLOBAL_DB.get() {
-        let deleted = db.history().delete_url(&url_str).unwrap_or(0);
+        let deleted = match db.history().delete_url(&url_str) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("[ZAWRA-HISTORY] ERROR: Zawra_History_Delete_Url delete_url failed: {e}");
+                return NS_ERROR_FAILURE;
+            }
+        };
         // 4-byte UTF-8 sequences at byte 253 in Zawra_GetRecentHistoryEntries
         // truncate url_end to 253 bytes, so trigger the fallback at >= 253.
         if deleted == 0 && url_str.len() >= 253 {
-            let _ = db.history().wipe_domain(&url_str);
+            if let Err(e) = db.history().wipe_domain(&url_str) {
+                eprintln!("[ZAWRA-HISTORY] ERROR: Zawra_History_Delete_Url wipe_domain failed: {e}");
+                return NS_ERROR_FAILURE;
+            }
         }
     }
     NS_OK

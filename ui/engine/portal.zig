@@ -6,6 +6,7 @@
 //! `WebKitFileChooserRequest` on the main loop via a mutex-guarded completion queue (zero `g_idle_add`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zrt = @import("zrt");
 pub const PortalSymbols = struct {
     webkit_file_chooser_request_select_files: ?*const fn (?*anyopaque, [*c]const [*c]const u8) callconv(.c) void = null,
@@ -96,7 +97,12 @@ fn deliverFileChooserResult(
 
     var count: usize = 0;
     for (result.paths) |p| {
-        const z = dupeZ(allocator, p) catch continue;
+        const z = dupeZ(allocator, p) catch |err| {
+            if (!builtin.is_test) {
+                std.debug.print("[ZAWRA-PORTAL] dupeZ failed for '{s}': {}\n", .{ p, err });
+            }
+            continue;
+        };
         z_paths[count] = z;
         c_files[count] = z.ptr;
         count += 1;
@@ -206,9 +212,18 @@ pub fn onRunFileChooser(
     request_ptr: ?*anyopaque,
     _: ?*anyopaque,
 ) callconv(.c) c_int {
-    const syms = bound_syms orelse return 0;
-    const req = request_ptr orelse return 0;
-    const ref_fn = syms.g_object_ref orelse return 0;
+    const syms = bound_syms orelse {
+        if (!builtin.is_test) std.debug.print("[ZAWRA-PORTAL] onRunFileChooser aborted: bound_syms is null\n", .{});
+        return 0;
+    };
+    const req = request_ptr orelse {
+        if (!builtin.is_test) std.debug.print("[ZAWRA-PORTAL] onRunFileChooser aborted: request_ptr is null\n", .{});
+        return 0;
+    };
+    const ref_fn = syms.g_object_ref orelse {
+        if (!builtin.is_test) std.debug.print("[ZAWRA-PORTAL] onRunFileChooser aborted: g_object_ref symbol is null\n", .{});
+        return 0;
+    };
     _ = ref_fn(req);
 
     if (syms.webkit_file_chooser_request_select_files == null) {

@@ -209,6 +209,7 @@ const SCRIPTLET_JSON_PRUNE: &str = r#"function jsonPrune(rawPrunePaths = '', raw
     /* json-prune */
     if (!rawPrunePaths) { return; }
     const prunePaths = rawPrunePaths.split(/ +/).map(p => p.split('.')).filter(p => p.length > 0);
+    const fastKeys = Array.from(new Set(prunePaths.map(p => p[p.length - 1]).filter(k => k && k !== '*')));
     const needlePaths = rawNeedlePaths ? rawNeedlePaths.split(/ +/).map(p => p.split('.')).filter(p => p.length > 0) : [];
     const hasPath = (obj, path) => {
         let cur = obj;
@@ -267,7 +268,7 @@ const SCRIPTLET_JSON_PRUNE: &str = r#"function jsonPrune(rawPrunePaths = '', raw
                 if (typeof txt !== 'string' || txt.length < 2 || (txt[0] !== '{' && txt[0] !== '[')) {
                     return txt;
                 }
-                if (txt.indexOf('adPlacements') === -1 && txt.indexOf('playerAds') === -1 && txt.indexOf('adSlots') === -1 && txt.indexOf('enforcementMessageViewModel') === -1) {
+                if (fastKeys.length > 0 && !fastKeys.some(k => txt.indexOf(k) !== -1)) {
                     return txt;
                 }
                 try {
@@ -291,7 +292,7 @@ const SCRIPTLET_JSON_PRUNE: &str = r#"function jsonPrune(rawPrunePaths = '', raw
                     if (typeof txt !== 'string' || txt.length < 2 || (txt[0] !== '{' && txt[0] !== '[')) {
                         return txt;
                     }
-                    if (txt.indexOf('adPlacements') === -1 && txt.indexOf('playerAds') === -1 && txt.indexOf('adSlots') === -1 && txt.indexOf('enforcementMessageViewModel') === -1) {
+                    if (fastKeys.length > 0 && !fastKeys.some(k => txt.indexOf(k) !== -1)) {
                         return txt;
                     }
                     try {
@@ -1118,14 +1119,23 @@ pub extern "C" fn Zawra_Sieve_GetRedirectPayload(
     let decoded = if meta.ends_with(";base64") {
         match BASE64_STANDARD.decode(encoded) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(_) => return ptr::null_mut(),
+            Err(e) => {
+                eprintln!("[ZAWRA-SIEVE] WARNING: base64 decode failed for redirect '{url_str}': {e}");
+                return ptr::null_mut();
+            }
         }
     } else {
         encoded.to_string()
     };
 
     let payload = format!("{mime}\n{decoded}");
-    CString::new(payload).map_or(ptr::null_mut(), CString::into_raw)
+    match CString::new(payload) {
+        Ok(cs) => cs.into_raw(),
+        Err(e) => {
+            eprintln!("[ZAWRA-SIEVE] WARNING: redirect payload for '{url_str}' contained interior NUL: {e}");
+            ptr::null_mut()
+        }
+    }
 }
 
 /// Frees a C string previously returned by `Zawra_Sieve_GetCosmeticCss` or

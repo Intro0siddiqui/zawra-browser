@@ -340,6 +340,13 @@ pub const ZuiBridge = struct {
                 prompt_msg = std.fmt.bufPrint(&msg_buf, "Untrusted certificate for {s}", .{host}) catch host;
             }
             _ = try modals_view.buildPromptModal(self.arena, theme_idx, prompt_title, prompt_msg);
+        } else if (state.web_process_crashed) {
+            _ = try modals_view.buildPromptModal(
+                self.arena,
+                theme_idx,
+                "Page Crashed",
+                "The web renderer process terminated unexpectedly. Press Ctrl+R to reload.",
+            );
         }
 
         const focus_target: zui.types.FocusTarget = switch (state.focus) {

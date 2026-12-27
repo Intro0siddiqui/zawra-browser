@@ -134,6 +134,7 @@ pub const ShellState = struct {
     tab_new_btn_hovered: bool = false,
 
     history_open: bool = false,
+    web_process_crashed: bool = false,
     history_btn_hovered: bool = false,
     history_close_hovered: bool = false,
     history_clear_hovered: bool = false,

@@ -17,7 +17,10 @@ pub fn installFatalSignalHandler() void {
         zrt.fs.createDirAll(d) catch |err| {
             std.debug.print("[ZAWRA-SHELL] zrt.fs.createDirAll failed for {s}: {}\n", .{ d, err });
         };
-        break :blk std.fmt.bufPrint(&path_buf, "{s}/crash.log", .{d}) catch return;
+        break :blk std.fmt.bufPrint(&path_buf, "{s}/crash.log", .{d}) catch |err| {
+            std.debug.print("[ZAWRA-SHELL] crash.log path formatting failed for '{s}': {}; falling back to /tmp/zawra-crash.log\n", .{ d, err });
+            break :blk "/tmp/zawra-crash.log";
+        };
     } else blk: {
         const tmp_owned = zrt.dirs.tempDir(alloc) catch null;
         defer if (tmp_owned) |t| alloc.free(t);
@@ -818,7 +821,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             ui_renderer.markZuiChromeDirty();
         }
         const is_internal = if (active_tab) |tab| state_mod.isNativeInternalPage(tab.getUrl()) else true;
-        const hide_subsurface = is_internal or shell_state.history_open or shell_state.context_menu.open or shell_state.hasPendingPrompt();
+        const hide_subsurface = is_internal or shell_state.history_open or shell_state.context_menu.open or shell_state.hasPendingPrompt() or shell_state.web_process_crashed;
         if (hide_subsurface != current_hide_subsurface) {
             pointer_captured_by_web = false;
             current_hide_subsurface = hide_subsurface;
@@ -837,6 +840,23 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             shell_state.is_loading = now_loading;
             shell_state.ui_dirty = true;
             ui_renderer.markZuiChromeDirty();
+        }
+        const now_crashed = wpe.hasWebProcessCrashed();
+        if (shell_state.web_process_crashed != now_crashed) {
+            shell_state.web_process_crashed = now_crashed;
+            shell_state.ui_dirty = true;
+            ui_renderer.markZuiChromeDirty();
+            if (now_crashed and !effective_headless) {
+                std.debug.print(
+                    "[ZAWRA-SHELL] WPEWebProcess crashed (count={d}, reason={d}, signal={d}, exit_code={d})\n",
+                    .{
+                        wpe.getWebProcessCrashCount(),
+                        wpe.getLastWebProcessTerminationReason() orelse -1,
+                        wpe.getLastSupervisorSignal() orelse -1,
+                        wpe.getLastSupervisorExitCode() orelse -1,
+                    },
+                );
+            }
         }
 
         // 4. Render Zawra UI Shell frame only when UI is dirty

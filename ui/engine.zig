@@ -517,14 +517,19 @@ pub fn isLoading() bool {
 }
 
 fn onSessionProcessTerminated(
-    _: u32,
+    tab_id: u32,
     reason: page.ProcessTerminationReason,
-    _: i32,
+    exit_code: i32,
     _: ?*anyopaque,
 ) void {
     g_crashed = true;
     g_crash_count +%= 1;
     g_last_term_reason = @backingInt(reason);
+    g_last_sup_exit_code = exit_code;
+    logEngineErr(
+        "WPEWebProcess terminated: tab={d} reason={s}({d}) exit_code={d} crash_count={d}",
+        .{ tab_id, @tagName(reason), @backingInt(reason), exit_code, g_crash_count },
+    );
 }
 
 fn onSessionFindResult(_: u32, match_count: u32, failed: bool, _: ?*anyopaque) void {

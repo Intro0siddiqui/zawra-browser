@@ -411,7 +411,12 @@ pub fn loadFromDir(allocator: std.mem.Allocator, dir_path: []const u8) ![]Loaded
             allocator,
             std.Io.Limit.limited(MAX_SCRIPT_BYTES),
         ) catch |err| switch (err) {
-            error.StreamTooLong, error.FileNotFound, error.AccessDenied => continue,
+            error.StreamTooLong, error.FileNotFound, error.AccessDenied => {
+                if (!builtin.is_test) {
+                    std.debug.print("[ZAWRA-USERSCRIPTS] skipping '{s}': {} (max={d} bytes)\n", .{ entry.name, err, MAX_SCRIPT_BYTES });
+                }
+                continue;
+            },
             else => return err,
         };
         errdefer allocator.free(source);

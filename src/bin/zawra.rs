@@ -78,6 +78,16 @@ unsafe fn init_early_process_env(
             if std::env::var_os("GST_VAAPI_ALL_DRIVERS").is_none() {
                 std::env::set_var("GST_VAAPI_ALL_DRIVERS", "1");
             }
+            if std::env::var_os("GST_VA_ALL_DRIVERS").is_none() {
+                std::env::set_var("GST_VA_ALL_DRIVERS", "1");
+            }
+        }
+
+        // Disable GIO proxy resolver probing (NetworkDataTaskZNet handles proxies directly
+        // and WPENetworkProcess Landlock intentionally omits /usr/lib, preventing
+        // libgiognomeproxy.so / libgiolibproxy.so Permission denied noise).
+        if std::env::var_os("GIO_USE_PROXY_RESOLVER").is_none() {
+            std::env::set_var("GIO_USE_PROXY_RESOLVER", "dummy");
         }
     }
 
@@ -305,7 +315,13 @@ fn main() {
     // Run the native Vulkan UI Shell on the main thread (Wayland requirement)
     let args: Vec<std::ffi::CString> = filtered_args
         .into_iter()
-        .map(|arg| std::ffi::CString::new(arg).unwrap_or_default())
+        .filter_map(|arg| match std::ffi::CString::new(arg) {
+            Ok(cs) => Some(cs),
+            Err(e) => {
+                eprintln!("[zawra] WARNING: dropping CLI arg containing interior NUL: {e}");
+                None
+            }
+        })
         .collect();
     let c_args: Vec<*const std::ffi::c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
     // SAFETY: `c_args` holds valid pointers into `args` (all NUL-terminated CStrings)

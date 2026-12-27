@@ -321,7 +321,7 @@ pub const UIRenderer = struct {
         const active_tab = state.getActiveTabConst();
         const active_url = if (active_tab) |tab| tab.getUrl() else "";
         const is_internal = state_mod.isInternalPage(active_url);
-        const show_wpe_quad = (active_tex != null and !is_internal and !state.history_open);
+        const show_wpe_quad = (active_tex != null and !is_internal and !state.history_open and !state.web_process_crashed);
         var wpe_vertex_count: u32 = 0;
 
         const active_verts = &self.zui_vertices;

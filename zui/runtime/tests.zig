@@ -288,8 +288,9 @@ test "reverse z-order hit-testing: modal shadows overlay shadows base, skips hid
     try testing.expectEqual(modal_btn, h_modal.hovered_id);
     try testing.expectEqual(types.ActionKind.toggle_theme, h_modal.action.kind);
 
-    // Point (20, 20) is outside modal, inside overlay -> hits overlay (skipping hidden/disabled).
-    const h_overlay = hit_mod.hitTest(&arena, 20, 20);
+    // Overlay (100x100) is horizontally centered at (50, 84) .. (150, 184).
+    // Point (60, 100) is outside modal, inside overlay -> hits overlay (skipping hidden/disabled).
+    const h_overlay = hit_mod.hitTest(&arena, 60, 100);
     try testing.expect(h_overlay.has_hit);
     try testing.expectEqual(overlay_btn, h_overlay.hovered_id);
     try testing.expectEqual(types.ActionKind.new_tab, h_overlay.action.kind);

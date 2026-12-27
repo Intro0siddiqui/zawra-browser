@@ -69,9 +69,6 @@ pub const Arena = struct {
         if (parent == NO_NODE or parent >= idx) return idx;
 
         self.layouts[idx].parent = parent;
-        if (self.layouts[idx].layer == .base and self.layouts[parent].layer != .base) {
-            self.layouts[idx].layer = self.layouts[parent].layer;
-        }
         if (self.layouts[parent].first_child == NO_NODE) {
             self.layouts[parent].first_child = idx;
             self.layouts[parent].last_child = idx;
@@ -103,14 +100,24 @@ pub const Arena = struct {
     pub fn setText(self: *Arena, idx: u16, text: []const u8) ZuiError!void {
         if (idx >= self.node_len) return error.ArenaFull;
         const ts = try self.pushText(text);
+        self.styles[idx].static_text = "";
         self.styles[idx].text_offset = ts.offset;
         self.styles[idx].text_len = ts.len;
+    }
+
+    /// Bind a static string literal directly to node `idx` without copying into scratch.
+    pub fn setStaticText(self: *Arena, idx: u16, text: []const u8) void {
+        if (idx >= self.node_len) return;
+        self.styles[idx].static_text = text;
+        self.styles[idx].text_offset = 0;
+        self.styles[idx].text_len = 0;
     }
 
     /// Retrieve the text slice attached to node `idx`.
     pub fn getText(self: *const Arena, idx: u16) []const u8 {
         if (idx >= self.node_len) return "";
         const style = self.styles[idx];
+        if (style.static_text.len > 0) return style.static_text;
         if (style.text_len == 0) return "";
         if (style.text_offset > self.text_len) return "";
         if (style.text_len > self.text_len - style.text_offset) return "";

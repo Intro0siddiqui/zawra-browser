@@ -233,6 +233,7 @@ pub const VisualStyle = struct {
     action: Action = Action.none,
     text_offset: u32 = 0,
     text_len: u32 = 0,
+    static_text: []const u8 = "",
     /// For `.scroll` nodes, stores total content height/width computed by layout.
     content_size: f32 = 0,
     /// Reference index into persistent `TextInputState` array for `.input` nodes.

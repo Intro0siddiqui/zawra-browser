@@ -8,30 +8,30 @@ pub const SourceFile = struct {
 pub const ThemeDef = struct {
     name: []const u8,
     entries: []const ThemeEntry,
-    line: u32,
-    col: u32,
+    line: u32 = 1,
+    col: u32 = 1,
 };
 
 pub const ThemeEntry = struct {
     name: []const u8,
     value: Expr,
-    line: u32,
-    col: u32,
+    line: u32 = 1,
+    col: u32 = 1,
 };
 
 pub const ComponentDef = struct {
     name: []const u8,
     params: []const Param,
     body: []const Stmt,
-    line: u32,
-    col: u32,
+    line: u32 = 1,
+    col: u32 = 1,
 };
 
 pub const Param = struct {
     name: []const u8,
     type_name: []const u8,
-    line: u32,
-    col: u32,
+    line: u32 = 1,
+    col: u32 = 1,
 };
 
 pub const NodeKindTag = enum {
@@ -71,15 +71,15 @@ pub const EventKind = enum {
 pub const EventHandler = struct {
     kind: EventKind,
     action: Expr,
-    line: u32,
-    col: u32,
+    line: u32 = 1,
+    col: u32 = 1,
 };
 
 pub const Prop = struct {
     name: []const u8,
     value: Expr,
-    line: u32,
-    col: u32,
+    line: u32 = 1,
+    col: u32 = 1,
 };
 
 pub const Stmt = union(enum) {
@@ -94,16 +94,16 @@ pub const NodeStmt = struct {
     props: []const Prop,
     events: []const EventHandler,
     children: []const Stmt,
-    line: u32,
-    col: u32,
+    line: u32 = 1,
+    col: u32 = 1,
 };
 
 pub const IfStmt = struct {
     cond: Expr,
     then_body: []const Stmt,
     else_body: []const Stmt,
-    line: u32,
-    col: u32,
+    line: u32 = 1,
+    col: u32 = 1,
 };
 
 pub const ForStmt = struct {
@@ -111,8 +111,8 @@ pub const ForStmt = struct {
     index_name: ?[]const u8 = null,
     iterable: Expr,
     body: []const Stmt,
-    line: u32,
-    col: u32,
+    line: u32 = 1,
+    col: u32 = 1,
 };
 
 pub const UnaryOp = enum {

@@ -4,23 +4,21 @@
 const std = @import("std");
 const lexer = @import("lexer.zig");
 const ast = @import("ast.zig");
+const diagnostics = @import("diagnostics.zig");
 
 pub const ParseError = error{
     SyntaxError,
     OutOfMemory,
 };
 
-pub const Diagnostic = struct {
-    line: u32,
-    col: u32,
-    message: []const u8,
-};
+pub const Diagnostic = diagnostics.Diagnostic;
 
 pub const Parser = struct {
     allocator: std.mem.Allocator,
     tokens: []const lexer.Token,
     pos: usize = 0,
     diagnostic: ?Diagnostic = null,
+    diagnostics: std.ArrayListUnmanaged(Diagnostic) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, source: []const u8) ParseError!Parser {
         const tokens = try lexer.Lexer.tokenizeAll(allocator, source);
@@ -30,16 +28,59 @@ pub const Parser = struct {
         };
     }
 
+    pub fn hasErrors(self: *const Parser) bool {
+        for (self.diagnostics.items) |d| {
+            if (d.severity == .err) return true;
+        }
+        return false;
+    }
+
     pub fn parseFile(self: *Parser) ParseError!ast.SourceFile {
         var themes: std.ArrayListUnmanaged(ast.ThemeDef) = .empty;
         var components: std.ArrayListUnmanaged(ast.ComponentDef) = .empty;
 
         while (self.peek().tag != .eof) {
             switch (self.peek().tag) {
-                .kw_theme => try themes.append(self.allocator, try self.parseThemeDef()),
-                .kw_component => try components.append(self.allocator, try self.parseComponentDef()),
-                else => return self.failAt(self.peek(), "expected 'theme' or 'component' declaration"),
+                .kw_theme => {
+                    const def = self.parseThemeDef() catch |err| switch (err) {
+                        error.SyntaxError => {
+                            self.synchronizeTopLevel();
+                            continue;
+                        },
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    try themes.append(self.allocator, def);
+                },
+                .kw_component => {
+                    const def = self.parseComponentDef() catch |err| switch (err) {
+                        error.SyntaxError => {
+                            self.synchronizeTopLevel();
+                            continue;
+                        },
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    try components.append(self.allocator, def);
+                },
+                .invalid => {
+                    const tok = self.peek();
+                    _ = self.recordAt(tok, tok.err_msg orelse "unexpected invalid token", null) catch |err| return err;
+                    self.synchronizeTopLevel();
+                },
+                else => {
+                    const tok = self.peek();
+                    const msg = try std.fmt.allocPrint(
+                        self.allocator,
+                        "expected 'theme' or 'component' declaration, got '{s}'",
+                        .{tok.lexeme},
+                    );
+                    try self.recordAt(tok, msg, null);
+                    self.synchronizeTopLevel();
+                },
             }
+        }
+
+        if (self.hasErrors()) {
+            return error.SyntaxError;
         }
 
         return .{
@@ -55,15 +96,15 @@ pub const Parser = struct {
 
         var entries: std.ArrayListUnmanaged(ast.ThemeEntry) = .empty;
         while (self.peek().tag != .r_brace and self.peek().tag != .eof) {
-            const key_tok = try self.expect(.ident, "expected theme color key");
-            _ = try self.expect(.colon, "expected ':' after theme color key");
-            const val = try self.parseExpr();
-            try entries.append(self.allocator, .{
-                .name = key_tok.lexeme,
-                .value = val,
-                .line = key_tok.line,
-                .col = key_tok.col,
-            });
+            const entry = self.parseThemeEntry() catch |err| switch (err) {
+                error.SyntaxError => {
+                    self.synchronize();
+                    _ = self.match(.comma);
+                    continue;
+                },
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            try entries.append(self.allocator, entry);
             _ = self.match(.comma);
         }
 
@@ -73,6 +114,18 @@ pub const Parser = struct {
             .entries = try entries.toOwnedSlice(self.allocator),
             .line = kw.line,
             .col = kw.col,
+        };
+    }
+
+    fn parseThemeEntry(self: *Parser) ParseError!ast.ThemeEntry {
+        const key_tok = try self.expect(.ident, "expected theme color key");
+        _ = try self.expect(.colon, "expected ':' after theme color key");
+        const val = try self.parseExpr();
+        return .{
+            .name = key_tok.lexeme,
+            .value = val,
+            .line = key_tok.line,
+            .col = key_tok.col,
         };
     }
 
@@ -119,13 +172,22 @@ pub const Parser = struct {
             _ = self.advance();
             return tok.lexeme;
         }
-        return self.failAt(tok, "expected parameter type name");
+        return self.failUnexpected(tok, "expected parameter type name");
     }
 
     fn parseStmtBlock(self: *Parser) ParseError![]const ast.Stmt {
         var stmts: std.ArrayListUnmanaged(ast.Stmt) = .empty;
         while (self.peek().tag != .r_brace and self.peek().tag != .eof) {
-            try stmts.append(self.allocator, try self.parseStmt());
+            const stmt = self.parseStmt() catch |err| switch (err) {
+                error.SyntaxError => {
+                    self.synchronize();
+                    if (self.peek().tag == .kw_component or self.peek().tag == .kw_theme) break;
+                    _ = self.match(.comma);
+                    continue;
+                },
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            try stmts.append(self.allocator, stmt);
             _ = self.match(.comma);
         }
         return stmts.toOwnedSlice(self.allocator);
@@ -136,7 +198,10 @@ pub const Parser = struct {
         if (tok.tag == .kw_if) return .{ .if_stmt = try self.parseIfStmt() };
         if (tok.tag == .kw_for) return .{ .for_stmt = try self.parseForStmt() };
         if (lexer.isNodeKeyword(tok.tag)) return .{ .node = try self.parseNodeStmt() };
-        return self.failAt(tok, "expected node statement, 'if', or 'for'");
+        if (tok.tag == .invalid) {
+            return self.failAt(tok, tok.err_msg orelse "unexpected invalid token");
+        }
+        return self.failUnexpected(tok, "expected node statement, 'if', or 'for'");
     }
 
     fn parseIfStmt(self: *Parser) ParseError!ast.IfStmt {
@@ -206,14 +271,50 @@ pub const Parser = struct {
             while (self.peek().tag != .r_paren and self.peek().tag != .eof) {
                 const cur = self.peek();
                 if (isEventTag(cur.tag)) {
-                    try events.append(self.allocator, try self.parseEventHandler());
+                    const ev = self.parseEventHandler() catch |err| switch (err) {
+                        error.SyntaxError => {
+                            self.synchronizeArgList();
+                            _ = self.match(.comma);
+                            continue;
+                        },
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    try events.append(self.allocator, ev);
+                } else if (isPropNameTag(cur.tag) and self.peekAt(1).tag == .eq) {
+                    const eq_tok = self.peekAt(1);
+                    try self.recordAt(eq_tok, "use ':' instead of '=' for property assignment", "replace '=' with ':'");
+                    _ = self.advance(); // name
+                    _ = self.advance(); // '='
+                    _ = self.parseExpr() catch |err| switch (err) {
+                        error.SyntaxError => self.synchronizeArgList(),
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
                 } else if (isPropNameTag(cur.tag) and self.peekAt(1).tag == .colon) {
-                    try props.append(self.allocator, try self.parseProp());
+                    const prop = self.parseProp() catch |err| switch (err) {
+                        error.SyntaxError => {
+                            self.synchronizeArgList();
+                            _ = self.match(.comma);
+                            continue;
+                        },
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    try props.append(self.allocator, prop);
+                } else if (cur.tag == .invalid) {
+                    try self.recordAt(cur, cur.err_msg orelse "unexpected invalid token", null);
+                    _ = self.advance();
                 } else if (arg == null) {
-                    const expr = try self.parseExpr();
+                    const expr = self.parseExpr() catch |err| switch (err) {
+                        error.SyntaxError => {
+                            self.synchronizeArgList();
+                            _ = self.match(.comma);
+                            continue;
+                        },
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
                     arg = try self.boxExpr(expr);
                 } else {
-                    return self.failAt(cur, "expected property 'name: value', event handler, or closing ')'");
+                    try self.recordUnexpected(cur, "expected property 'name: value', event handler, or closing ')'");
+                    self.synchronizeArgList();
                 }
                 if (!self.match(.comma)) break;
             }
@@ -224,11 +325,47 @@ pub const Parser = struct {
             while (self.peek().tag != .r_brace and self.peek().tag != .eof) {
                 const cur = self.peek();
                 if (isEventTag(cur.tag)) {
-                    try events.append(self.allocator, try self.parseEventHandler());
+                    const ev = self.parseEventHandler() catch |err| switch (err) {
+                        error.SyntaxError => {
+                            self.synchronize();
+                            if (self.peek().tag == .kw_component or self.peek().tag == .kw_theme) break;
+                            _ = self.match(.comma);
+                            continue;
+                        },
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    try events.append(self.allocator, ev);
+                } else if (isPropNameTag(cur.tag) and self.peekAt(1).tag == .eq) {
+                    const eq_tok = self.peekAt(1);
+                    try self.recordAt(eq_tok, "use ':' instead of '=' for property assignment", "replace '=' with ':'");
+                    _ = self.advance(); // name
+                    _ = self.advance(); // '='
+                    _ = self.parseExpr() catch |err| switch (err) {
+                        error.SyntaxError => self.synchronize(),
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
                 } else if (isPropNameTag(cur.tag) and self.peekAt(1).tag == .colon) {
-                    try props.append(self.allocator, try self.parseProp());
+                    const prop = self.parseProp() catch |err| switch (err) {
+                        error.SyntaxError => {
+                            self.synchronize();
+                            if (self.peek().tag == .kw_component or self.peek().tag == .kw_theme) break;
+                            _ = self.match(.comma);
+                            continue;
+                        },
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    try props.append(self.allocator, prop);
                 } else {
-                    try children.append(self.allocator, try self.parseStmt());
+                    const child = self.parseStmt() catch |err| switch (err) {
+                        error.SyntaxError => {
+                            self.synchronize();
+                            if (self.peek().tag == .kw_component or self.peek().tag == .kw_theme) break;
+                            _ = self.match(.comma);
+                            continue;
+                        },
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    try children.append(self.allocator, child);
                 }
                 _ = self.match(.comma);
             }
@@ -264,7 +401,7 @@ pub const Parser = struct {
             .ev_click => .click,
             .ev_change => .change,
             .ev_submit => .submit,
-            else => return self.failAt(ev_tok, "expected @click, @change, or @submit"),
+            else => return self.failAt(ev_tok, ev_tok.err_msg orelse "expected @click, @change, or @submit"),
         };
 
         var action: ast.Expr = undefined;
@@ -274,7 +411,7 @@ pub const Parser = struct {
             action = try self.parseExpr();
             _ = try self.expect(.r_paren, "expected ')' after event action");
         } else {
-            return self.failAt(self.peek(), "expected ':', '=', or '(' after event annotation");
+            return self.failUnexpected(self.peek(), "expected ':', '=', or '(' after event annotation");
         }
 
         return .{
@@ -510,8 +647,8 @@ pub const Parser = struct {
                 _ = try self.expect(.r_paren, "expected ')' after expression");
                 return inner;
             },
-            .invalid => return self.failAt(tok, "unexpected invalid token"),
-            else => return self.failAt(tok, "expected expression"),
+            .invalid => return self.failAt(tok, tok.err_msg orelse "unexpected invalid token"),
+            else => return self.failUnexpected(tok, "expected expression"),
         }
     }
 
@@ -551,12 +688,76 @@ pub const Parser = struct {
         if (self.peek().tag == tag) {
             return self.advance();
         }
-        return self.failAt(self.peek(), msg);
+        const tok = self.peek();
+        if (tok.tag == .invalid) {
+            return self.failAt(tok, tok.err_msg orelse "unexpected invalid token");
+        }
+        return self.failUnexpected(tok, msg);
+    }
+
+    fn recordAt(self: *Parser, tok: lexer.Token, msg: []const u8, hint: ?[]const u8) ParseError!void {
+        const len: u32 = if (tok.lexeme.len > 0) @intCast(tok.lexeme.len) else 1;
+        const diag: Diagnostic = .{
+            .severity = .err,
+            .line = tok.line,
+            .col = tok.col,
+            .len = len,
+            .message = msg,
+            .hint = hint,
+        };
+        try self.diagnostics.append(self.allocator, diag);
+        if (self.diagnostic == null) {
+            self.diagnostic = diag;
+        }
+    }
+
+    fn recordUnexpected(self: *Parser, tok: lexer.Token, expected_msg: []const u8) ParseError!void {
+        const got: []const u8 = if (tok.tag == .eof) "EOF" else tok.lexeme;
+        const full_msg = try std.fmt.allocPrint(self.allocator, "{s}, got '{s}'", .{ expected_msg, got });
+        try self.recordAt(tok, full_msg, null);
+    }
+
+    fn failUnexpected(self: *Parser, tok: lexer.Token, expected_msg: []const u8) ParseError {
+        try self.recordUnexpected(tok, expected_msg);
+        return error.SyntaxError;
     }
 
     fn failAt(self: *Parser, tok: lexer.Token, msg: []const u8) ParseError {
-        self.diagnostic = .{ .line = tok.line, .col = tok.col, .message = msg };
+        try self.recordAt(tok, msg, null);
         return error.SyntaxError;
+    }
+
+    /// Synchronize inside a theme, component, or node block.
+    fn synchronize(self: *Parser) void {
+        while (self.peek().tag != .eof) {
+            switch (self.peek().tag) {
+                .comma, .r_brace, .kw_component, .kw_theme => return,
+                else => _ = self.advance(),
+            }
+        }
+    }
+
+    /// Synchronize inside a parenthesized node argument list.
+    fn synchronizeArgList(self: *Parser) void {
+        while (self.peek().tag != .eof) {
+            switch (self.peek().tag) {
+                .comma, .r_paren, .r_brace, .kw_component, .kw_theme => return,
+                else => _ = self.advance(),
+            }
+        }
+    }
+
+    /// Synchronize at file top level to the next `theme` or `component` declaration.
+    fn synchronizeTopLevel(self: *Parser) void {
+        if (self.peek().tag != .eof and self.peek().tag != .kw_component and self.peek().tag != .kw_theme) {
+            _ = self.advance();
+        }
+        while (self.peek().tag != .eof) {
+            switch (self.peek().tag) {
+                .kw_component, .kw_theme => return,
+                else => _ = self.advance(),
+            }
+        }
     }
 };
 

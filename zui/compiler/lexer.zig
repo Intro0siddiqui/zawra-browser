@@ -2,6 +2,7 @@
 //! Tracks 1-based line and column numbers for clear diagnostics.
 
 const std = @import("std");
+const diagnostics = @import("diagnostics.zig");
 
 pub const Tag = enum {
     // Keywords
@@ -72,6 +73,7 @@ pub const Token = struct {
     lexeme: []const u8,
     line: u32,
     col: u32,
+    err_msg: ?[]const u8 = null,
 };
 
 pub const Lexer = struct {
@@ -139,13 +141,13 @@ pub const Lexer = struct {
                 if (self.match('&')) {
                     return self.makeToken(.amp_amp, start, start_line, start_col);
                 }
-                return self.makeToken(.invalid, start, start_line, start_col);
+                return self.makeInvalid(start, start_line, start_col, "unexpected character '&' (did you mean '&&'?)");
             },
             '|' => {
                 if (self.match('|')) {
                     return self.makeToken(.pipe_pipe, start, start_line, start_col);
                 }
-                return self.makeToken(.invalid, start, start_line, start_col);
+                return self.makeInvalid(start, start_line, start_col, "unexpected character '|' (did you mean '||'?)");
             },
             '"' => return self.lexString(start, start_line, start_col),
             '#' => return self.lexColor(start, start_line, start_col),
@@ -157,7 +159,7 @@ pub const Lexer = struct {
                 if (isDigit(c)) {
                     return self.lexNumber(start, start_line, start_col);
                 }
-                return self.makeToken(.invalid, start, start_line, start_col);
+                return self.makeInvalid(start, start_line, start_col, "unexpected character");
             },
         }
     }
@@ -166,6 +168,7 @@ pub const Lexer = struct {
         var lexer = Lexer.init(source);
         var list: std.ArrayListUnmanaged(Token) = .empty;
         errdefer list.deinit(allocator);
+        try list.ensureTotalCapacity(allocator, @max(64, source.len / 4));
         while (true) {
             const tok = lexer.next();
             try list.append(allocator, tok);
@@ -194,11 +197,11 @@ pub const Lexer = struct {
                 };
             }
             if (c == '\n') {
-                return self.makeToken(.invalid, start, line, col);
+                return self.makeInvalid(start, line, col, "newline in string literal");
             }
             _ = self.advance();
         }
-        return self.makeToken(.invalid, start, line, col);
+        return self.makeInvalid(start, line, col, "unterminated string literal");
     }
 
     fn lexColor(self: *Lexer, start: usize, line: u32, col: u32) Token {
@@ -209,7 +212,7 @@ pub const Lexer = struct {
         if (digits_len == 6 or digits_len == 8) {
             return self.makeToken(.color, start, line, col);
         }
-        return self.makeToken(.invalid, start, line, col);
+        return self.makeInvalid(start, line, col, "invalid hex color length (expected #RRGGBB or #RRGGBBAA)");
     }
 
     fn lexEvent(self: *Lexer, start: usize, line: u32, col: u32) Token {
@@ -217,15 +220,16 @@ pub const Lexer = struct {
             _ = self.advance();
         }
         const lexeme = self.source[start..self.pos];
-        const tag: Tag = if (std.mem.eql(u8, lexeme, "@click"))
-            .ev_click
-        else if (std.mem.eql(u8, lexeme, "@change"))
-            .ev_change
-        else if (std.mem.eql(u8, lexeme, "@submit"))
-            .ev_submit
-        else
-            .invalid;
-        return .{ .tag = tag, .lexeme = lexeme, .line = line, .col = col };
+        if (std.mem.eql(u8, lexeme, "@click")) {
+            return .{ .tag = .ev_click, .lexeme = lexeme, .line = line, .col = col };
+        } else if (std.mem.eql(u8, lexeme, "@change")) {
+            return .{ .tag = .ev_change, .lexeme = lexeme, .line = line, .col = col };
+        } else if (std.mem.eql(u8, lexeme, "@submit")) {
+            return .{ .tag = .ev_submit, .lexeme = lexeme, .line = line, .col = col };
+        }
+
+        const err_msg = suggestEventError(lexeme);
+        return .{ .tag = .invalid, .lexeme = lexeme, .line = line, .col = col, .err_msg = err_msg };
     }
 
     fn lexIdentOrKeyword(self: *Lexer, start: usize, line: u32, col: u32) Token {
@@ -303,28 +307,67 @@ pub const Lexer = struct {
             .col = col,
         };
     }
+
+    fn makeInvalid(self: *const Lexer, start: usize, line: u32, col: u32, err_msg: []const u8) Token {
+        return .{
+            .tag = .invalid,
+            .lexeme = self.source[start..self.pos],
+            .line = line,
+            .col = col,
+            .err_msg = err_msg,
+        };
+    }
 };
 
+const keyword_map = std.StaticStringMap(Tag).initComptime(.{
+    .{ "theme", .kw_theme },
+    .{ "component", .kw_component },
+    .{ "row", .kw_row },
+    .{ "col", .kw_col },
+    .{ "stack", .kw_stack },
+    .{ "scroll", .kw_scroll },
+    .{ "spacer", .kw_spacer },
+    .{ "rect", .kw_rect },
+    .{ "text", .kw_text },
+    .{ "icon", .kw_icon },
+    .{ "image", .kw_image },
+    .{ "input", .kw_input },
+    .{ "if", .kw_if },
+    .{ "else", .kw_else },
+    .{ "for", .kw_for },
+    .{ "in", .kw_in },
+    .{ "true", .kw_true },
+    .{ "false", .kw_false },
+});
+
+const known_events = [_][]const u8{ "@click", "@change", "@submit" };
+
+fn suggestEventError(lexeme: []const u8) []const u8 {
+    if (std.mem.eql(u8, lexeme, "@onclick")) {
+        return "unknown event '@onclick'; did you mean '@click'?";
+    }
+    if (std.mem.eql(u8, lexeme, "@onchange")) {
+        return "unknown event '@onchange'; did you mean '@change'?";
+    }
+    if (std.mem.eql(u8, lexeme, "@onsubmit")) {
+        return "unknown event '@onsubmit'; did you mean '@submit'?";
+    }
+    if (diagnostics.closestMatch(lexeme, &known_events, 3)) |match| {
+        if (std.mem.eql(u8, match, "@click")) {
+            return "unknown event annotation; did you mean '@click'?";
+        }
+        if (std.mem.eql(u8, match, "@change")) {
+            return "unknown event annotation; did you mean '@change'?";
+        }
+        if (std.mem.eql(u8, match, "@submit")) {
+            return "unknown event annotation; did you mean '@submit'?";
+        }
+    }
+    return "unknown event annotation (expected @click, @change, or @submit)";
+}
+
 pub fn keywordTag(s: []const u8) ?Tag {
-    if (std.mem.eql(u8, s, "theme")) return .kw_theme;
-    if (std.mem.eql(u8, s, "component")) return .kw_component;
-    if (std.mem.eql(u8, s, "row")) return .kw_row;
-    if (std.mem.eql(u8, s, "col")) return .kw_col;
-    if (std.mem.eql(u8, s, "stack")) return .kw_stack;
-    if (std.mem.eql(u8, s, "scroll")) return .kw_scroll;
-    if (std.mem.eql(u8, s, "spacer")) return .kw_spacer;
-    if (std.mem.eql(u8, s, "rect")) return .kw_rect;
-    if (std.mem.eql(u8, s, "text")) return .kw_text;
-    if (std.mem.eql(u8, s, "icon")) return .kw_icon;
-    if (std.mem.eql(u8, s, "image")) return .kw_image;
-    if (std.mem.eql(u8, s, "input")) return .kw_input;
-    if (std.mem.eql(u8, s, "if")) return .kw_if;
-    if (std.mem.eql(u8, s, "else")) return .kw_else;
-    if (std.mem.eql(u8, s, "for")) return .kw_for;
-    if (std.mem.eql(u8, s, "in")) return .kw_in;
-    if (std.mem.eql(u8, s, "true")) return .kw_true;
-    if (std.mem.eql(u8, s, "false")) return .kw_false;
-    return null;
+    return keyword_map.get(s);
 }
 
 pub fn isNodeKeyword(tag: Tag) bool {

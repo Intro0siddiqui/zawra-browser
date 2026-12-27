@@ -326,7 +326,7 @@ pub const Batcher = struct {
 
         switch (li.kind) {
             .text => {
-                const raw_text = sliceArenaText(arena, st.text_offset, st.text_len);
+                const raw_text = if (st.static_text.len > 0) st.static_text else sliceArenaText(arena, st.text_offset, st.text_len);
                 if (raw_text.len > 0) {
                     const max_w = @max(0.0, nr.w - li.pad_l - li.pad_r);
                     try self.emitText(
@@ -547,6 +547,7 @@ fn getInputText(arena: anytype, st: types.VisualStyle) []const u8 {
             if (inp.used) return inp.slice();
         }
     }
+    if (st.static_text.len > 0) return st.static_text;
     return sliceArenaText(arena, st.text_offset, st.text_len);
 }
 

@@ -62,6 +62,37 @@ test "arena fails loudly on ArenaFull and TextScratchFull" {
     try testing.expectError(error.TextScratchFull, arena.pushText("x"));
 }
 
+test "setStaticText returns exact string, uses zero text_scratch bytes, and lays out properly" {
+    const customMeasure = struct {
+        fn call(_: ?*anyopaque, text: []const u8, font_size: f32, _: types.FontWeight) f32 {
+            return @as(f32, @floatFromInt(text.len)) * (font_size * 0.5);
+        }
+    }.call;
+
+    var arena = Arena.init();
+    const t = try arena.push(.{ .kind = .text }, .{ .font_size = 10 });
+    arena.setStaticText(t, "Static Label");
+
+    try testing.expectEqualStrings("Static Label", arena.getText(t));
+    try testing.expectEqual(@as(u32, 0), arena.text_len);
+
+    layout_mod.computeLayout(&arena, null, .{
+        .viewport_w = 800,
+        .viewport_h = 600,
+        .measure_text = customMeasure,
+    });
+
+    // "Static Label" = 12 bytes * (10 * 0.5) = 60
+    try testing.expect(approxEq(arena.rects[t].w, 60));
+    try testing.expect(approxEq(arena.rects[t].h, 14));
+
+    // Overwriting dynamically with setText clears static_text
+    try arena.setText(t, "Dyn");
+    try testing.expectEqualStrings("Dyn", arena.getText(t));
+    try testing.expectEqual(@as(u32, 3), arena.text_len);
+    try testing.expectEqualStrings("", arena.styles[t].static_text);
+}
+
 // ---------------------------------------------------------------------------
 // Layout Engine Tests
 // ---------------------------------------------------------------------------

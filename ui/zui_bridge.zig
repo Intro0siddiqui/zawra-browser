@@ -515,7 +515,17 @@ pub const ZuiBridge = struct {
     }
 
     pub fn handlePointerDown(self: *ZuiBridge, x: f32, y: f32, shell: *state_mod.ShellState) bool {
+        const hit = zui.runtime.hit_test.hitTest(self.arena, x, y);
         const action = zui.runtime.hit_test.dispatchClick(self.arena, &self.rt_state, x, y);
+        if (hit.is_input and hit.input_slot == 0) {
+            shell.focus = .omnibar;
+            shell.ui_dirty = true;
+            return true;
+        } else if (hit.is_input and hit.input_slot == 1) {
+            shell.focus = if (shell.find_open) .find_bar else .search_hud;
+            shell.ui_dirty = true;
+            return true;
+        }
         if (action.kind == .none) return false;
         dispatchAction(action, shell);
         shell.ui_dirty = true;

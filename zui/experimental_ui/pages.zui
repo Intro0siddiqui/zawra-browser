@@ -26,9 +26,9 @@ theme light {
 component NewTabPage(shortcuts: anytype) {
   col(w: fill, h: fill, px: 36, py: 48, gap: 24, align_main: center, align_cross: center, bg: theme.bg_sidebar) {
     text("Zawra") { color: theme.text_primary, size: 28, weight: semibold }
-    row(w: 560, h: 44, px: 14, gap: 10, r: 10, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, align_cross: center, @click: Action.focusOmnibar()) {
+    row(w: 560, h: 44, px: 14, gap: 10, r: 10, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, align_cross: center) {
       icon { icon: search, w: 16, h: 16, color: theme.accent }
-      text("Search or enter address...") { w: fill, color: theme.text_muted, size: 14 }
+      input { w: fill, h: 34, slot: 1, color: theme.text_primary, size: 14 }
     }
     row(w: 560, h: hug, gap: 12, align_main: center) {
       for item, i in shortcuts {

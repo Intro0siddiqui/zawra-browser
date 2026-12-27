@@ -50,11 +50,25 @@ component ZawraShell(
         icon { icon: sidebar_toggle, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.toggleSidebar() }
       }
 
-      // Compact Omnibar pill (click or Ctrl+L opens wide floating overlay)
+      // Inline Omnibar pill (click or Ctrl+L edits directly inline)
       row(w: fill, h: 34, px: 10, gap: 8, r: 8, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, align_cross: center, @click: Action.focusOmnibar()) {
         icon { icon: search, w: 14, h: 14, color: theme.text_muted }
         if !sidebar_collapsed {
-          text(current_url) { w: fill, color: theme.text_primary, size: 12.5, ellipsis: true }
+          if show_omnibar {
+            input { w: fill, h: 28, slot: 0, color: theme.text_primary, size: 12.5, @submit: Action.submitOmnibar() }
+          } else {
+            text(current_url) { w: fill, color: theme.text_primary, size: 12.5, ellipsis: true }
+          }
+        }
+      }
+      if show_omnibar {
+        col(w: fill, h: hug, gap: 2) {
+          for sug, s in suggestions {
+            row(w: fill, h: 30, px: 8, gap: 6, r: 6, align_cross: center, bg: theme.bg_surface, @click: Action.selectSuggestion(s)) {
+              icon { icon: globe, w: 13, h: 13, color: theme.text_muted }
+              text(sug.title) { w: fill, color: theme.text_primary, size: 12, ellipsis: true }
+            }
+          }
         }
       }
 
@@ -105,25 +119,6 @@ component ZawraShell(
           icon { icon: settings, w: 28, h: 28, r: 6, color: theme.text_muted, @click: Action.openSettings() }
         }
       }
-      }
-    }
-
-    // Floating Command Bar + Autocomplete Overlay (Ctrl+L)
-    if show_omnibar {
-      col(layer: overlay, w: 560, h: hug, pad: 10, gap: 6, r: 12, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1) {
-        row(w: fill, h: 38, px: 10, gap: 10, r: 8, bg: theme.bg_sidebar, align_cross: center) {
-          icon { icon: search, w: 16, h: 16, color: theme.accent }
-          input { w: fill, h: 34, slot: 0, color: theme.text_primary, size: 15, @submit: Action.submitOmnibar() }
-        }
-        col(w: fill, h: hug, gap: 2) {
-          for sug, s in suggestions {
-            row(w: fill, h: 34, px: 10, gap: 10, r: 6, align_cross: center, bg: theme.bg_surface, @click: Action.selectSuggestion(s)) {
-              icon { icon: globe, w: 14, h: 14, color: theme.text_muted }
-              text(sug.title) { w: fill, color: theme.text_primary, size: 13, ellipsis: true }
-              text(sug.url) { w: 220, color: theme.text_muted, size: 11.5, ellipsis: true }
-            }
-          }
-        }
       }
     }
 

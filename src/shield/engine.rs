@@ -101,6 +101,7 @@ pub const DEFAULT_FILTER_RULES: &str = r#"
 ||static.doubleclick.net/instream/ad_status.js^$script,xhr,redirect=doubleclick_instream_ad_status.js
 ||pagead2.googlesyndication.com^
 ||googleadservices.com^
+||googleadservices.com/pagead/aclk^$document
 ||googlesyndication.com^
 ||adservice.google.com^
 ||s0.2mdn.net^

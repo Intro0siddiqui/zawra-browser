@@ -69,6 +69,9 @@ pub const Arena = struct {
         if (parent == NO_NODE or parent >= idx) return idx;
 
         self.layouts[idx].parent = parent;
+        if (self.layouts[idx].layer == .base and self.layouts[parent].layer != .base) {
+            self.layouts[idx].layer = self.layouts[parent].layer;
+        }
         if (self.layouts[parent].first_child == NO_NODE) {
             self.layouts[parent].first_child = idx;
             self.layouts[parent].last_child = idx;

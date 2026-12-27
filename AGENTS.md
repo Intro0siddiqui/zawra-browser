@@ -87,6 +87,7 @@ ninja -j8 -C webkit/build lib/libWPEWebKit-2.0.so
 
 ### 5. Code integrations
 *   Never write to `webkit/source/` directly. Put all WebKit patches in `patches/webkit/` matching the source structure.
+*   Never edit generated `zui/experimental_ui/*_gen.zig` files directly. Edit the `.zui` DSL sources (e.g. `zui/experimental_ui/zawra_shell.zui`, `zui/experimental_ui/pages.zui`) and regenerate with `(cd ui && zig build zui-gen)`.
 *   FFI functions returning `i32` must map to `nsresult` (`NS_OK = 0`, `NS_ERROR_FAILURE = -2147467259`).
 
 ### 6. Hajr Trace Ring & Global Sequence Index (GSI)

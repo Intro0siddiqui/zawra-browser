@@ -33,11 +33,11 @@ pub fn buildNewTabPage(arena: anytype, theme_idx: u1, shortcuts: anytype) types.
     const n_0 = try arena.push(.{ .kind = .col, .id = 0x1000, .flags = types.F_FILL_W | types.F_FILL_H, .pad_l = 36, .pad_r = 36, .pad_t = 48, .pad_b = 48, .gap = 24, .align_main = .center, .align_cross = .center }, .{ .bg = theme.bg_sidebar });
     const n_1 = try arena.pushChild(n_0, .{ .kind = .text, .id = 0x1100 }, .{ .text_color = theme.text_primary, .font_size = 28, .font_weight = .semibold });
     try arena.setText(n_1, "Zawra");
-    const n_2 = try arena.pushChild(n_0, .{ .kind = .row, .id = 0x1200, .flags = types.F_INTERACTIVE, .w = 560, .h = 44, .pad_l = 14, .pad_r = 14, .gap = 10, .align_cross = .center }, .{ .radius = 10, .bg = theme.bg_surface, .border_color = theme.border_subtle, .border_width = 1, .action = types.Action{ .kind = .focus_omnibar, .payload = 0 } });
+    const n_2 = try arena.pushChild(n_0, .{ .kind = .row, .id = 0x1200, .w = 560, .h = 44, .pad_l = 14, .pad_r = 14, .gap = 10, .align_cross = .center }, .{ .radius = 10, .bg = theme.bg_surface, .border_color = theme.border_subtle, .border_width = 1 });
     const n_3 = try arena.pushChild(n_2, .{ .kind = .icon, .id = 0x1300, .w = 16, .h = 16 }, .{ .icon_id = .search, .text_color = theme.accent });
     _ = n_3;
-    const n_4 = try arena.pushChild(n_2, .{ .kind = .text, .id = 0x1400, .flags = types.F_FILL_W }, .{ .text_color = theme.text_muted, .font_size = 14 });
-    try arena.setText(n_4, "Search or enter address...");
+    const n_4 = try arena.pushChild(n_2, .{ .kind = .input, .id = 0x1400, .flags = types.F_FILL_W, .h = 34 }, .{ .input_slot = 1, .text_color = theme.text_primary, .font_size = 14 });
+    _ = n_4;
     const n_5 = try arena.pushChild(n_0, .{ .kind = .row, .id = 0x1500, .flags = types.F_HUG_H, .w = 560, .gap = 12, .align_main = .center }, .{});
     for (shortcuts, 0..) |item, i| {
         const n_6 = try arena.pushChild(n_5, .{ .kind = .col, .id = 0x1600 | @as(u32, @intCast(i)), .flags = types.F_INTERACTIVE, .w = 100, .h = 80, .pad_l = 10, .pad_r = 10, .pad_t = 10, .pad_b = 10, .gap = 6, .align_main = .center, .align_cross = .center }, .{ .radius = 10, .bg = theme.bg_surface, .border_color = theme.border_subtle, .border_width = 1, .action = types.Action{ .kind = .open_shortcut, .payload = @intCast(i) } });

@@ -194,6 +194,9 @@ pub fn computeLayout(arena: *Arena, state: ?*RuntimeState, config: LayoutConfig)
             if (layer == .modal) {
                 rx = viewport.x + @max(0.0, (viewport.w - rw) * 0.5);
                 ry = viewport.y + @max(0.0, (viewport.h - rh) * 0.5);
+            } else if (layer == .overlay) {
+                rx = viewport.x + @max(0.0, (viewport.w - rw) * 0.5);
+                ry = viewport.y + 84.0;
             }
 
             const root_rect: Rect = .{

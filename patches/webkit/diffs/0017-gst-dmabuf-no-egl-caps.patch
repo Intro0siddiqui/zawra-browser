@@ -1,0 +1,185 @@
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.h
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.h
+@@ -369,7 +369,7 @@
+ String gstIdToString(GstId);
+ void gstStructureFilterAndMapInPlace(GstStructure*, Function<bool(GstId, GValue*)>&&);
+ 
+-#if USE(GBM)
++#if USE(GBM) || USE(LIBDRM)
+ [[nodiscard]] GRefPtr<GstCaps> buildDMABufCaps();
+ #endif
+ 
+--- a/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GStreamerCommon.cpp
+@@ -2175,7 +2175,7 @@
+ }
+ #endif // USE(GBM) && !GST_CHECK_VERSION(1, 24, 0)
+ 
+-#if USE(GBM)
++#if USE(GBM) || USE(LIBDRM)
+ GRefPtr<GstCaps> buildDMABufCaps()
+ {
+     GRefPtr<GstCaps> caps = adoptGRef(gst_caps_from_string("video/x-raw(memory:DMABuf), width = " GST_VIDEO_SIZE_RANGE ", height = " GST_VIDEO_SIZE_RANGE ", framerate = " GST_VIDEO_FPS_RANGE));
+@@ -2198,6 +2198,37 @@
+     }
+ #endif
+ 
++#if !USE(GBM)
++    // Pure-Vulkan / no-GBM Linux path: advertise vendor-neutral NV12, P010, and
++    // packed 8-bit DRM formats without querying EGL/GBM PlatformDisplay.
++    GValue supportedFormats = G_VALUE_INIT;
++    g_value_init(&supportedFormats, GST_TYPE_LIST);
++#if GST_CHECK_VERSION(1, 24, 0)
++    static constexpr std::array<const char*, 6> defaultDrmFormats = {
++        "NV12", "P010", "AR24", "XR24", "AB24", "XB24"
++    };
++    for (const char* fmt : defaultDrmFormats) {
++        GValue value = G_VALUE_INIT;
++        g_value_init(&value, G_TYPE_STRING);
++        g_value_set_string(&value, fmt);
++        gst_value_list_append_and_take_value(&supportedFormats, &value);
++    }
++    gst_caps_set_value(caps.get(), "drm-format", &supportedFormats);
++#else
++    static constexpr std::array<const char*, 6> defaultGstFormats = {
++        "NV12", "P010_10LE", "BGRA", "BGRx", "RGBA", "RGBx"
++    };
++    for (const char* fmt : defaultGstFormats) {
++        GValue value = G_VALUE_INIT;
++        g_value_init(&value, G_TYPE_STRING);
++        g_value_set_string(&value, fmt);
++        gst_value_list_append_and_take_value(&supportedFormats, &value);
++    }
++    gst_caps_set_value(caps.get(), "format", &supportedFormats);
++#endif
++    g_value_unset(&supportedFormats);
++    return caps;
++#else
+     GValue supportedFormats = G_VALUE_INIT;
+     g_value_init(&supportedFormats, GST_TYPE_LIST);
+     const auto& bufferFormats = PlatformDisplay::sharedDisplay().bufferFormatsForVideo();
+@@ -2232,8 +2263,9 @@
+     g_value_unset(&supportedFormats);
+ 
+     return caps;
+-}
+-#endif // USE(GBM)
++#endif // !USE(GBM)
++}
++#endif // USE(GBM) || USE(LIBDRM) // USE(GBM)
+ 
+ #if USE(GSTREAMER_GL)
+ static std::optional<GRefPtr<GstContext>> requestGLContext(ASCIILiteral contextType)
+--- a/Source/WebCore/platform/graphics/gstreamer/GLVideoSinkGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/GLVideoSinkGStreamer.cpp
+@@ -97,8 +97,14 @@
+ WEBKIT_DEFINE_TYPE_WITH_CODE(WebKitGLVideoSink, webkit_gl_video_sink, GST_TYPE_BIN,
+     GST_DEBUG_CATEGORY_INIT(webkit_gl_video_sink_debug, "webkitglvideosink", 0, "GL video sink element"))
+ 
+-#if USE(GBM)
++#if USE(GBM) || USE(LIBDRM)
+ static bool s_isDMABufDisabled;
++
++static bool isNoEGLDMABufModeEnabled()
++{
++    auto value = CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_DMABUF_SINK_NO_EGL"));
++    return !value.isEmpty() && (equalLettersIgnoringASCIICase(value.span(), "true"_s) || equalLettersIgnoringASCIICase(value.span(), "1"_s));
++}
+ 
+ static void initializeDMABufAvailability()
+ {
+@@ -109,8 +115,15 @@
+ 
+         auto value = CStringView::unsafeFromUTF8(g_getenv("WEBKIT_GST_DMABUF_SINK_DISABLED"));
+         s_isDMABufDisabled = !value.isEmpty() && (equalLettersIgnoringASCIICase(value.span(), "true"_s) || equalLettersIgnoringASCIICase(value.span(), "1"_s));
++#if USE(GBM)
+         if (!s_isDMABufDisabled && !DRMDeviceManager::singleton().mainGBMDevice(DRMDeviceManager::NodeType::Render))
+             s_isDMABufDisabled = true;
++#else
++        // Pure-Vulkan / no-GBM mode: require a vendor-neutral DRM render node.
++        auto renderNode = CStringView::unsafeFromUTF8(g_getenv("ZAWRA_DRM_RENDER_NODE"));
++        if (!s_isDMABufDisabled && renderNode.isEmpty())
++            s_isDMABufDisabled = true;
++#endif
+     });
+ }
+ #endif
+@@ -146,18 +159,23 @@
+     if (quirkGLCaps)
+         gst_caps_append(caps.get(), quirkGLCaps.ref());
+ 
+-#if USE(GBM)
++#if USE(GBM) || USE(LIBDRM)
++    const bool noEGLDMABuf = !PlatformDisplay::sharedDisplay().gstGLContext() && isNoEGLDMABufModeEnabled() && !s_isDMABufDisabled;
+     if (!s_isDMABufDisabled)
+         gst_caps_append(caps.get(), buildDMABufCaps().leakRef());
+-#endif
+-
+-    GRefPtr glCaps = adoptGRef(gst_caps_from_string("video/x-raw, format = (string) " GST_GL_CAPS_FORMAT));
+-    gst_caps_set_features(glCaps.get(), 0, gst_caps_features_new(GST_CAPS_FEATURE_MEMORY_GL_MEMORY, nullptr));
+-    gst_caps_append(caps.get(), glCaps.leakRef());
++#else
++    const bool noEGLDMABuf = false;
++#endif
++
++    if (!noEGLDMABuf) {
++        GRefPtr glCaps = adoptGRef(gst_caps_from_string("video/x-raw, format = (string) " GST_GL_CAPS_FORMAT));
++        gst_caps_set_features(glCaps.get(), 0, gst_caps_features_new(GST_CAPS_FEATURE_MEMORY_GL_MEMORY, nullptr));
++        gst_caps_append(caps.get(), glCaps.leakRef());
++    }
+ 
+     GRefPtr sinkPad = adoptGRef(gst_element_get_static_pad(sink->priv->queue.get(), "sink"));
+ 
+-    if (!quirkGLCaps) {
++    if (!quirkGLCaps && !noEGLDMABuf) {
+         auto upload = makeGStreamerElement("glupload"_s);
+         auto colorconvert = makeGStreamerElement("glcolorconvert"_s);
+         RELEASE_ASSERT(upload);
+@@ -246,11 +264,18 @@
+     case GST_STATE_CHANGE_NULL_TO_READY:
+     case GST_STATE_CHANGE_READY_TO_READY:
+     case GST_STATE_CHANGE_READY_TO_PAUSED: {
+-        static ASCIILiteral gstGlDisplayContextyType = ASCIILiteral::fromLiteralUnsafe(GST_GL_DISPLAY_CONTEXT_TYPE);
+-        if (!setGstElementGLContext(element, gstGlDisplayContextyType))
+-            return GST_STATE_CHANGE_FAILURE;
+-        if (!setGstElementGLContext(element, "gst.gl.app_context"_s))
+-            return GST_STATE_CHANGE_FAILURE;
++#if USE(GBM) || USE(LIBDRM)
++        const bool skipGLContext = !PlatformDisplay::sharedDisplay().gstGLContext() && isNoEGLDMABufModeEnabled() && !s_isDMABufDisabled;
++#else
++        const bool skipGLContext = false;
++#endif
++        if (!skipGLContext) {
++            static ASCIILiteral gstGlDisplayContextyType = ASCIILiteral::fromLiteralUnsafe(GST_GL_DISPLAY_CONTEXT_TYPE);
++            if (!setGstElementGLContext(element, gstGlDisplayContextyType))
++                return GST_STATE_CHANGE_FAILURE;
++            if (!setGstElementGLContext(element, "gst.gl.app_context"_s))
++                return GST_STATE_CHANGE_FAILURE;
++        }
+         break;
+     }
+     default:
+@@ -304,15 +329,19 @@
+ 
+ bool webKitGLVideoSinkProbePlatform()
+ {
++#if USE(GBM) || USE(LIBDRM)
++    initializeDMABufAvailability();
++#endif
++
+     if (!PlatformDisplay::sharedDisplay().gstGLContext()) {
++#if USE(GBM) || USE(LIBDRM)
++        if (isNoEGLDMABufModeEnabled() && !s_isDMABufDisabled)
++            return isGStreamerPluginAvailable("app"_s);
++#endif
+         GST_WARNING("WebKit shared GL context is not available.");
+         return false;
+     }
+ 
+-#if USE(GBM)
+-    initializeDMABufAvailability();
+-#endif
+-
+     return isGStreamerPluginAvailable("app"_s) && isGStreamerPluginAvailable("opengl"_s);
+ }
+ 

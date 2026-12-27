@@ -81,14 +81,14 @@ pub fn build(b: *std.Build) void {
 
     // ZUI (Zawra UI language + SoA runtime + R8_Unorm SDF batcher)
     const zui_mod = b.createModule(.{
-        .root_source_file = b.path("../zui/root.zig"),
+        .root_source_file = b.path("zui/root.zig"),
         .target = target,
         .optimize = optimize,
         .pic = true,
     });
-    zui_mod.addIncludePath(b.path("../zui/render"));
+    zui_mod.addIncludePath(b.path("zui/render"));
     zui_mod.addCSourceFile(.{
-        .file = b.path("../zui/render/stb_impl.c"),
+        .file = b.path("zui/render/stb_impl.c"),
         .flags = &.{"-O2"},
     });
     zui_mod.link_libc = true;
@@ -97,21 +97,21 @@ pub fn build(b: *std.Build) void {
     const zui_gen_exe = b.addExecutable(.{
         .name = "zui-gen",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("../zui/compiler/main.zig"),
+            .root_source_file = b.path("zui/compiler/main.zig"),
             .target = b.graph.host,
             .optimize = .ReleaseFast,
         }),
     });
     const zui_gen_pairs = [_][2][]const u8{
-        .{ "../zui/experimental_ui/zawra_shell.zui", "../zui/experimental_ui/zawra_shell_gen.zig" },
-        .{ "../zui/experimental_ui/pages.zui", "../zui/experimental_ui/pages_gen.zig" },
-        .{ "../zui/experimental_ui/modals.zui", "../zui/experimental_ui/modals_gen.zig" },
+        .{ "views/zawra_shell.zui", "views/zawra_shell_gen.zig" },
+        .{ "views/pages.zui", "views/pages_gen.zig" },
+        .{ "views/modals.zui", "views/modals_gen.zig" },
     };
 
     // Single-process batch invocation with proper Zig cache input/output tracking.
     const zui_gen_step = b.step("zui-gen", "Regenerate ZUI Zig sources from .zui files");
     const run_zui_gen = b.addRunArtifact(zui_gen_exe);
-    run_zui_gen.addArgs(&.{ "--types", "../types.zig" });
+    run_zui_gen.addArgs(&.{ "--types", "zui" });
     const update_zui_sources = b.addUpdateSourceFiles();
     for (zui_gen_pairs) |pair| {
         run_zui_gen.addArg("--pair");
@@ -124,7 +124,7 @@ pub fn build(b: *std.Build) void {
     // Syntax + semantic validation step (no file writes) for fast CI/editor checks.
     const zui_check_step = b.step("zui-check", "Validate all .zui files without writing outputs");
     const run_zui_check = b.addRunArtifact(zui_gen_exe);
-    run_zui_check.addArgs(&.{ "--check", "--types", "../types.zig" });
+    run_zui_check.addArgs(&.{ "--check", "--types", "zui" });
     for (zui_gen_pairs) |pair| {
         run_zui_check.addFileArg(b.path(pair[0]));
     }

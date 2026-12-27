@@ -2,6 +2,9 @@
 
 const std = @import("std");
 const zui = @import("zui");
+const shell_view = @import("views/zawra_shell_gen.zig");
+const pages_view = @import("views/pages_gen.zig");
+const modals_view = @import("views/modals_gen.zig");
 const vertex = @import("vertex.zig");
 const state_mod = @import("state.zig");
 const wpe = @import("engine.zig");
@@ -77,7 +80,7 @@ fn findInputWidgetId(arena: *const zui.runtime.arena.Arena, input_slot: u8) u32 
 }
 
 /// Reparent `child_idx` under `parent_idx` inside the SoA layout arena so a
-/// `zui.pages.build*Page` root participates directly in the shell's root row.
+/// `pages_view.build*Page` root participates directly in the shell's root row.
 fn attachChild(arena: *zui.runtime.arena.Arena, parent_idx: u16, child_idx: u16) void {
     if (parent_idx >= arena.node_len or child_idx >= arena.node_len or parent_idx == child_idx) return;
     var parent = &arena.layouts[parent_idx];
@@ -236,7 +239,7 @@ pub const ZuiBridge = struct {
         const show_omnibar = (state.focus == .omnibar);
         const show_find = (state.find_open or state.focus == .find_bar);
 
-        const root_idx = try zui.shell.buildZawraShell(
+        const root_idx = try shell_view.buildZawraShell(
             self.arena,
             theme_idx,
             tab_views[0..tab_count],
@@ -260,7 +263,7 @@ pub const ZuiBridge = struct {
                     .time = "",
                 };
             }
-            const page_idx = try zui.pages.buildHistoryPage(self.arena, theme_idx, hist_views[0..hist_count]);
+            const page_idx = try pages_view.buildHistoryPage(self.arena, theme_idx, hist_views[0..hist_count]);
             attachChild(self.arena, root_idx, page_idx);
         } else if (state_mod.url_nav.isStartPage(active_url) or std.mem.eql(u8, active_url, "about:blank") or active_url.len == 0) {
             var shortcut_views: [4]SuggestionView = undefined;
@@ -271,7 +274,7 @@ pub const ZuiBridge = struct {
                     .url = sc.url,
                 };
             }
-            const page_idx = try zui.pages.buildNewTabPage(self.arena, theme_idx, shortcut_views[0..sc_count]);
+            const page_idx = try pages_view.buildNewTabPage(self.arena, theme_idx, shortcut_views[0..sc_count]);
             attachChild(self.arena, root_idx, page_idx);
         } else if (state_mod.url_nav.isBookmarksPage(active_url)) {
             var bm_views: [64]BookmarkView = undefined;
@@ -282,7 +285,7 @@ pub const ZuiBridge = struct {
                     .url = itemSlice("getUrl", "url", entry),
                 };
             }
-            const page_idx = try zui.pages.buildBookmarksPage(self.arena, theme_idx, bm_views[0..bm_count]);
+            const page_idx = try pages_view.buildBookmarksPage(self.arena, theme_idx, bm_views[0..bm_count]);
             attachChild(self.arena, root_idx, page_idx);
         } else if (state_mod.url_nav.isDownloadsPage(active_url)) {
             var dl_views: [64]DownloadView = undefined;
@@ -294,17 +297,17 @@ pub const ZuiBridge = struct {
                     .progress = if (@hasField(@TypeOf(item.*), "progress")) @floatCast(item.progress) else 0.0,
                 };
             }
-            const page_idx = try zui.pages.buildDownloadsPage(self.arena, theme_idx, dl_views[0..dl_count]);
+            const page_idx = try pages_view.buildDownloadsPage(self.arena, theme_idx, dl_views[0..dl_count]);
             attachChild(self.arena, root_idx, page_idx);
         } else if (state_mod.url_nav.isSettingsPage(active_url)) {
-            const page_idx = try zui.pages.buildSettingsPage(self.arena, theme_idx, state.web_dark_mode, state.sidebar_collapsed);
+            const page_idx = try pages_view.buildSettingsPage(self.arena, theme_idx, state.web_dark_mode, state.sidebar_collapsed);
             attachChild(self.arena, root_idx, page_idx);
         }
 
         if (state.context_menu.open) {
             const items = state.context_menu.activeItems();
             if (items.len > 0) {
-                _ = try zui.modals.buildContextMenuModal(self.arena, theme_idx, items);
+                _ = try modals_view.buildContextMenuModal(self.arena, theme_idx, items);
             }
         }
 
@@ -336,7 +339,7 @@ pub const ZuiBridge = struct {
                 const host = state.pending_tls.hostSlice();
                 prompt_msg = std.fmt.bufPrint(&msg_buf, "Untrusted certificate for {s}", .{host}) catch host;
             }
-            _ = try zui.modals.buildPromptModal(self.arena, theme_idx, prompt_title, prompt_msg);
+            _ = try modals_view.buildPromptModal(self.arena, theme_idx, prompt_title, prompt_msg);
         }
 
         const focus_target: zui.types.FocusTarget = switch (state.focus) {

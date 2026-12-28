@@ -136,6 +136,60 @@ AcceleratedBackingStore::~AcceleratedBackingStore()
 #endif
 }
 
+void AcceleratedBackingStore::deliverVideoDMABufFrame(WebCore::DMABufBufferAttributes&& dmaBufAttributes, uint32_t colorModel, uint32_t colorRange)
+{
+    if (!hasZawraFrameSink()) {
+        std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverVideoDMABufFrame: no Zawra frame sink attached; dropping video frame\n");
+        return;
+    }
+
+    auto* pageClient = zawraPageClientForPage(m_webPage);
+    if (!pageClient) {
+        std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverVideoDMABufFrame: null ZawraPageClient; dropping video frame\n");
+        return;
+    }
+
+    const uint32_t width = dmaBufAttributes.size.width() > 0 ? static_cast<uint32_t>(dmaBufAttributes.size.width()) : 0;
+    const uint32_t height = dmaBufAttributes.size.height() > 0 ? static_cast<uint32_t>(dmaBufAttributes.size.height()) : 0;
+    const uint32_t count = static_cast<uint32_t>(dmaBufAttributes.fds.size());
+    if (width == 0 || height == 0 || count == 0 || count > 4
+        || dmaBufAttributes.offsets.size() != count || dmaBufAttributes.strides.size() != count) {
+        std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverVideoDMABufFrame: rejecting invalid video DMA-BUF %ux%u planes=%u\n",
+            width, height, count);
+        return;
+    }
+
+    int rawFds[4] = { -1, -1, -1, -1 };
+    uint32_t planeOffsets[4] = { 0, 0, 0, 0 };
+    uint32_t planeStrides[4] = { 0, 0, 0, 0 };
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!dmaBufAttributes.fds[i] || dmaBufAttributes.strides[i] == 0) {
+            std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverVideoDMABufFrame: invalid plane %u (fd=%d stride=%u)\n",
+                i, dmaBufAttributes.fds[i].value(), dmaBufAttributes.strides[i]);
+            for (uint32_t j = 0; j < i; ++j) {
+                if (rawFds[j] >= 0)
+                    ::close(rawFds[j]);
+            }
+            return;
+        }
+        rawFds[i] = dmaBufAttributes.fds[i].release();
+        planeOffsets[i] = dmaBufAttributes.offsets[i];
+        planeStrides[i] = dmaBufAttributes.strides[i];
+    }
+
+    pageClient->deliverZawraDmaBufMultiPlaneFrame(
+        width,
+        height,
+        dmaBufAttributes.fourcc,
+        count,
+        dmaBufAttributes.modifier,
+        colorModel,
+        colorRange,
+        rawFds,
+        planeOffsets,
+        planeStrides);
+}
+
 bool AcceleratedBackingStore::hasZawraFrameSink() const
 {
     if (!m_webPage)

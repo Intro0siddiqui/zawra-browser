@@ -1,0 +1,177 @@
+--- a/Source/WebCore/platform/graphics/DMABufBuffer.h
++++ b/Source/WebCore/platform/graphics/DMABufBuffer.h
+@@ -70,6 +70,12 @@
+     CoordinatedPlatformLayerBuffer* buffer() const LIFETIME_BOUND { return m_buffer.get(); }
+     void setBuffer(std::unique_ptr<CoordinatedPlatformLayerBuffer>&&);
+ 
++#if USE(LIBDRM) && !USE(GBM)
++    using VideoDMABufDeliveryCallback = void(*)(DMABufBuffer&, uint32_t colorModel, uint32_t colorRange);
++    WEBCORE_EXPORT static void setZawraVideoDMABufDeliveryCallback(VideoDMABufDeliveryCallback);
++    WEBCORE_EXPORT static bool deliverZawraVideoDMABuf(DMABufBuffer&, uint32_t colorModel, uint32_t colorRange);
++#endif
++
+ private:
+     explicit DMABufBuffer(Attributes&&);
+     DMABufBuffer(uint64_t id, Attributes&&);
+--- a/Source/WebCore/platform/graphics/DMABufBuffer.cpp
++++ b/Source/WebCore/platform/graphics/DMABufBuffer.cpp
+@@ -78,6 +78,24 @@
+     return DMABufBuffer::Attributes { WTF::move(m_attributes.size), std::exchange(m_attributes.fourcc, 0), WTF::move(m_attributes.fds), WTF::move(m_attributes.offsets), WTF::move(m_attributes.strides), std::exchange(m_attributes.modifier, 0) };
+ }
+ 
++#if USE(LIBDRM) && !USE(GBM)
++static std::atomic<DMABufBuffer::VideoDMABufDeliveryCallback> s_zawraVideoDMABufDeliveryCallback { nullptr };
++
++void DMABufBuffer::setZawraVideoDMABufDeliveryCallback(VideoDMABufDeliveryCallback callback)
++{
++    s_zawraVideoDMABufDeliveryCallback.store(callback, std::memory_order_release);
++}
++
++bool DMABufBuffer::deliverZawraVideoDMABuf(DMABufBuffer& buffer, uint32_t colorModel, uint32_t colorRange)
++{
++    auto cb = s_zawraVideoDMABufDeliveryCallback.load(std::memory_order_acquire);
++    if (!cb)
++        return false;
++    cb(buffer, colorModel, colorRange);
++    return true;
++}
++#endif
++
+ #if USE(GBM)
+ std::optional<DMABufBufferAttributes> DMABufBufferAttributes::fromGBMBufferObject(struct gbm_bo* bo, EnableModifiers enableModifiers)
+ {
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayerBufferVideo.cpp
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayerBufferVideo.cpp
+@@ -154,7 +154,7 @@
+             loggedExport = true;
+             if (dmabuf) {
+                 const auto& attrs = dmabuf->attributes();
+-                WTFLogAlways("[ZAWRA-GST-VA] Extracted zero-copy DMABufBuffer under USE_LIBDRM (id=%llu %dx%d fourcc=0x%08x modifier=0x%016llx planes=%zu); awaiting direct video-layer IPC bridge to AcceleratedBackingStore",
++                WTFLogAlways("[ZAWRA-GST-VA] Forwarding zero-copy DMABufBuffer via direct video-layer IPC (id=%llu %dx%d fourcc=0x%08x modifier=0x%016llx planes=%zu)",
+                     static_cast<unsigned long long>(dmabuf->id()),
+                     attrs.size.width(), attrs.size.height(),
+                     attrs.fourcc,
+@@ -177,6 +177,33 @@
+             g_free(capsStr);
+         }
+ #endif
++        if (dmabuf) {
++            const auto& videoInfo = m_videoFrame->info();
++            uint32_t colorModel = 0; // BT.709 default
++            if (auto cs = dmabuf->colorSpace()) {
++                switch (*cs) {
++                case DMABufBuffer::ColorSpace::Bt601:
++                case DMABufBuffer::ColorSpace::Smpte240M:
++                    colorModel = 1;
++                    break;
++                case DMABufBuffer::ColorSpace::Bt2020:
++                    colorModel = 2;
++                    break;
++                case DMABufBuffer::ColorSpace::Bt709:
++                default:
++                    colorModel = 0;
++                    break;
++                }
++            }
++            uint32_t colorRange = (GST_VIDEO_INFO_COLORIMETRY(&videoInfo).range == GST_VIDEO_COLOR_RANGE_0_255) ? 1 : 0;
++            if (!DMABufBuffer::deliverZawraVideoDMABuf(*dmabuf, colorModel, colorRange)) {
++                static bool loggedNoCallback = false;
++                if (!loggedNoCallback) {
++                    loggedNoCallback = true;
++                    WTFLogAlways("[ZAWRA-GST-VA] WARNING: AcceleratedSurface video DMA-BUF delivery callback not registered");
++                }
++            }
++        }
+         return nullptr;
+     }
+ #endif
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp
+@@ -58,6 +58,10 @@
+ #include "AcceleratedSurfaceMessages.h"
+ #include <WebCore/DMABufBuffer.h>
+ #include <epoxy/egl.h>
++#elif USE(LIBDRM)
++#include "AcceleratedBackingStoreMessages.h"
++#include <WebCore/DMABufBuffer.h>
++#include <atomic>
+ #endif
+ 
+ #if USE(LIBEPOXY)
+@@ -105,6 +109,57 @@
+     return ++identifier;
+ }
+ 
++#if USE(LIBDRM) && !USE(GBM)
++static std::atomic<uint64_t> s_activeZawraVideoSurfaceID { 0 };
++
++static void forwardZawraVideoDMABufToBackingStore(WebCore::DMABufBuffer& dmabuf, uint32_t colorModel, uint32_t colorRange)
++{
++    const uint64_t surfaceID = s_activeZawraVideoSurfaceID.load(std::memory_order_acquire);
++    if (!surfaceID)
++        return;
++
++    const auto& src = dmabuf.attributes();
++    const size_t planeCount = src.fds.size();
++    if (planeCount == 0 || planeCount > 4 || src.offsets.size() != planeCount || src.strides.size() != planeCount)
++        return;
++
++    Vector<UnixFileDescriptor> dupFds;
++    dupFds.reserveInitialCapacity(planeCount);
++    for (size_t i = 0; i < planeCount; ++i) {
++        if (!src.fds[i])
++            return;
++        auto dup = UnixFileDescriptor { src.fds[i].value(), UnixFileDescriptor::Duplicate };
++        if (!dup)
++            return;
++        dupFds.append(WTF::move(dup));
++    }
++
++    WebCore::DMABufBufferAttributes attrs {
++        src.size,
++        src.fourcc,
++        WTF::move(dupFds),
++        src.offsets,
++        src.strides,
++        src.modifier
++    };
++    WebProcess::singleton().parentProcessConnection()->send(
++        Messages::AcceleratedBackingStore::DeliverVideoDMABufFrame(WTF::move(attrs), colorModel, colorRange),
++        surfaceID);
++}
++
++static void registerZawraVideoDMABufSurface(uint64_t surfaceID)
++{
++    s_activeZawraVideoSurfaceID.store(surfaceID, std::memory_order_release);
++    WebCore::DMABufBuffer::setZawraVideoDMABufDeliveryCallback(&forwardZawraVideoDMABufToBackingStore);
++}
++
++static void unregisterZawraVideoDMABufSurface(uint64_t surfaceID)
++{
++    uint64_t expected = surfaceID;
++    s_activeZawraVideoSurfaceID.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
++}
++#endif
++
+ static bool useExplicitSync()
+ {
+     auto& display = PlatformDisplay::sharedDisplay();
+@@ -129,9 +184,17 @@
+     , m_damageTracker(m_swapChain, !usesGL())
+ #endif
+ {
++#if USE(LIBDRM) && !USE(GBM)
++    registerZawraVideoDMABufSurface(m_id);
++#endif
+ }
+ 
+-AcceleratedSurface::~AcceleratedSurface() = default;
++AcceleratedSurface::~AcceleratedSurface()
++{
++#if USE(LIBDRM) && !USE(GBM)
++    unregisterZawraVideoDMABufSurface(m_id);
++#endif
++}
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(AcceleratedSurface::RenderTarget);
+ 

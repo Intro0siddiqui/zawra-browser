@@ -1,4 +1,3 @@
-diff --git a/Source/WebCore/platform/graphics/PlatformDisplay.h b/Source/WebCore/platform/graphics/PlatformDisplay.h
 --- a/Source/WebCore/platform/graphics/PlatformDisplay.h
 +++ b/Source/WebCore/platform/graphics/PlatformDisplay.h
 @@ -26,6 +26,7 @@
@@ -34,7 +33,6 @@ diff --git a/Source/WebCore/platform/graphics/PlatformDisplay.h b/Source/WebCore
      std::unique_ptr<GLContext> m_sharingGLContext;
  
  #if ENABLE(WEBGL) && !PLATFORM(WIN)
-diff --git a/Source/WebCore/platform/graphics/PlatformDisplay.cpp b/Source/WebCore/platform/graphics/PlatformDisplay.cpp
 --- a/Source/WebCore/platform/graphics/PlatformDisplay.cpp
 +++ b/Source/WebCore/platform/graphics/PlatformDisplay.cpp
 @@ -28,6 +28,7 @@
@@ -85,7 +83,7 @@ diff --git a/Source/WebCore/platform/graphics/PlatformDisplay.cpp b/Source/WebCo
  PlatformDisplay::~PlatformDisplay() = default;
  
  void PlatformDisplay::terminateEGLDisplay()
-@@ -104,11 +129,14 @@
+@@ -104,11 +129,20 @@
  #if ENABLE(VIDEO) && USE(GSTREAMER_GL)
      m_gstGLDisplay = nullptr;
  #endif
@@ -96,12 +94,18 @@ diff --git a/Source/WebCore/platform/graphics/PlatformDisplay.cpp b/Source/WebCo
  
  GLContext* PlatformDisplay::sharingGLContext()
  {
-+    if (!m_eglDisplay)
++    if (!m_eglDisplay) {
++        static bool logged = false;
++        if (!logged) {
++            logged = true;
++            WTFLogAlways("[ZAWRA-GL] PlatformDisplay::sharingGLContext: no EGL display, returning nullptr");
++        }
 +        return nullptr;
++    }
      if (!m_sharingGLContext)
          m_sharingGLContext = GLContext::createSharing(*this);
      return m_sharingGLContext.get();
-@@ -127,32 +155,40 @@
+@@ -127,32 +161,40 @@
  
  EGLDisplay PlatformDisplay::eglDisplay() const
  {
@@ -146,7 +150,7 @@ diff --git a/Source/WebCore/platform/graphics/PlatformDisplay.cpp b/Source/WebCo
      return m_eglDisplay->bufferFormats();
  }
  #endif // USE(GBM) || OS(ANDROID)
-@@ -160,6 +196,10 @@
+@@ -160,6 +202,10 @@
  #if USE(GBM) && USE(GSTREAMER)
  const Vector<GLDisplay::BufferFormat>& PlatformDisplay::bufferFormatsForVideo()
  {
@@ -157,15 +161,20 @@ diff --git a/Source/WebCore/platform/graphics/PlatformDisplay.cpp b/Source/WebCo
      return m_eglDisplay->bufferFormatsForVideo();
  }
  #endif // USE(GBM) && USE(GSTREAMER)
-diff --git a/Source/WebCore/platform/graphics/skia/PlatformDisplaySkia.cpp b/Source/WebCore/platform/graphics/skia/PlatformDisplaySkia.cpp
 --- a/Source/WebCore/platform/graphics/skia/PlatformDisplaySkia.cpp
 +++ b/Source/WebCore/platform/graphics/skia/PlatformDisplaySkia.cpp
-@@ -369,6 +369,8 @@
+@@ -369,6 +369,14 @@
  
  GLContext* PlatformDisplay::skiaGLContext()
  {
-+    if (!m_eglDisplay)
++    if (!m_eglDisplay) {
++        static bool logged = false;
++        if (!logged) {
++            logged = true;
++            WTFLogAlways("[ZAWRA-GL] PlatformDisplay::skiaGLContext: no EGL display, returning nullptr");
++        }
 +        return nullptr;
++    }
  #if PLATFORM(GTK) || PLATFORM(WPE) || (PLATFORM(PLAYSTATION) && !USE(COORDINATED_GRAPHICS))
      if (!s_skiaGLContext) {
          s_skiaGLContext = SkiaGLContext::create(*this);

@@ -200,8 +200,11 @@ void ZSB::storeCookie(const URL& url, const String& cookieStr)
 
 void ZSB::storeCookie(const Cookie& cookie)
 {
-    if (cookie.name.isEmpty() || cookie.domain.isEmpty())
+    if (cookie.name.isEmpty() || cookie.domain.isEmpty()) {
+        fprintf(stderr, "[ZAWRA-STORAGE] storeCookie(Cookie) rejected: empty name=%d or domain=%d\n",
+            cookie.name.isEmpty() ? 1 : 0, cookie.domain.isEmpty() ? 1 : 0);
         return;
+    }
 
     uint64_t hi, lo;
     hashString(normalizeDomainForHash(cookie.domain), hi, lo);

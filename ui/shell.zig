@@ -575,6 +575,24 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         return error.SurfaceCreationFailed;
     };
     defer zgraphics.ZG_DestroySurface(surface);
+
+    if (@import("builtin").os.tag == .linux and std.c.getenv("WEBKIT_GST_DMABUF_FORMATS") == null) {
+        var dmabuf_fmt_buf: [1024]u8 = @splat(0);
+        const fmt_len = zgraphics.ZG_QuerySupportedDMABufFormats(surface, &dmabuf_fmt_buf, dmabuf_fmt_buf.len);
+        if (fmt_len > 0) {
+            const c_setenv = struct {
+                extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+            };
+            const rc = c_setenv.setenv("WEBKIT_GST_DMABUF_FORMATS", @ptrCast(&dmabuf_fmt_buf), 0);
+            if (rc == 0) {
+                std.debug.print("[ZAWRA-GST-VA] Auto-negotiated WEBKIT_GST_DMABUF_FORMATS={s}\n", .{dmabuf_fmt_buf[0..fmt_len]});
+            } else {
+                std.debug.print("[ZAWRA-GST-VA] WARNING: setenv(WEBKIT_GST_DMABUF_FORMATS) failed (rc={d})\n", .{rc});
+            }
+        } else {
+            std.debug.print("[ZAWRA-GST-VA] Vulkan DRM format modifier query returned no formats; using default DMA-BUF caps\n", .{});
+        }
+    }
     defer wpe.deinit();
 
     var shell_state = try state_mod.ShellState.init(allocator, width, height);

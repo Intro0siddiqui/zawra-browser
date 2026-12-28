@@ -103,6 +103,7 @@ private:
     void didChangeBufferConfiguration(uint32_t bufferCount);
     void didDestroyBuffer(RendererBufferIdentifier);
     void frame(RendererBufferIdentifier, Rects&&, WTF::UnixFileDescriptor&&);
+    void deliverVideoDMABufFrame(WebCore::DMABufBufferAttributes&&, uint32_t colorModel, uint32_t colorRange);
     void frameDone();
     void renderPendingBuffer();
 #if ENABLE(WPE_PLATFORM)

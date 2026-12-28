@@ -180,7 +180,7 @@ void AcceleratedBackingStore::deliverVideoDMABufFrame(WebCore::DMABufBufferAttri
     if (!pageClient->deliverZawraDmaBufMultiPlaneFrame(
         width,
         height,
-        dmaBufAttributes.fourcc,
+        dmaBufAttributes.fourcc.value,
         count,
         dmaBufAttributes.modifier,
         colorModel,
@@ -189,7 +189,7 @@ void AcceleratedBackingStore::deliverVideoDMABufFrame(WebCore::DMABufBufferAttri
         planeOffsets,
         planeStrides)) {
         std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverVideoDMABufFrame: pageClient rejected video DMA-BUF frame (%ux%u fourcc=0x%08x planes=%u)\n",
-            width, height, dmaBufAttributes.fourcc, count);
+            width, height, dmaBufAttributes.fourcc.value, count);
     }
 }
 

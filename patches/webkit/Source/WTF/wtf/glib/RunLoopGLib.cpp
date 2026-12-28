@@ -236,8 +236,13 @@ struct ZrtRunLoopState {
 
     uint64_t addFdWatch(int32_t fd, uint32_t events, ZawraFdWatchCallback callback, void* userdata)
     {
-        if (!loop || fd < 0)
+        if (!loop || fd < 0 || !callback || events == 0) {
+            char buf[192];
+            std::snprintf(buf, sizeof(buf), "addFdWatch rejected invalid args: loop=%d fd=%d events=0x%x hasCallback=%d",
+                loop ? 1 : 0, fd, events, callback ? 1 : 0);
+            zrtLog(ZRT_LOG_ERROR, buf);
             return 0;
+        }
 
         uint64_t watchId = allocateWatchToken();
         uint32_t desiredMask = events | combinedWatchMaskForFd(fd);
@@ -298,11 +303,12 @@ struct ZrtRunLoopState {
         } else {
             if (!zr_loop_remove_fd(loop.get(), fd)) {
                 char buf[160];
-                std::snprintf(buf, sizeof(buf), "zr_loop_remove_fd(fd=%d) returned false in removeFdWatch", fd);
+                std::snprintf(buf, sizeof(buf), "zr_loop_remove_fd(fd=%d) returned false in removeFdWatch; retaining tracking for retry", fd);
                 zrtLog(ZRT_LOG_WARN, buf);
+            } else {
+                fdTokens.remove(fd);
+                fdMasks.remove(fd);
             }
-            fdTokens.remove(fd);
-            fdMasks.remove(fd);
         }
         return true;
     }
@@ -323,6 +329,8 @@ struct ZrtRunLoopState {
                 addResult.iterator->value |= mask;
         }
         for (const auto& entry : fdWatches) {
+            if (!entry.value.callback || entry.value.events == 0)
+                continue;
             auto addResult = desiredFDs.add(entry.value.fd, entry.value.events);
             if (!addResult.isNewEntry)
                 addResult.iterator->value |= entry.value.events;
@@ -336,11 +344,12 @@ struct ZrtRunLoopState {
         for (int staleFd : staleFDs) {
             if (!zr_loop_remove_fd(loop.get(), staleFd)) {
                 char buf[160];
-                std::snprintf(buf, sizeof(buf), "zr_loop_remove_fd(fd=%d) returned false", staleFd);
+                std::snprintf(buf, sizeof(buf), "zr_loop_remove_fd(fd=%d) returned false; retaining tracking for retry", staleFd);
                 zrtLog(ZRT_LOG_WARN, buf);
+            } else {
+                fdTokens.remove(staleFd);
+                fdMasks.remove(staleFd);
             }
-            fdTokens.remove(staleFd);
-            fdMasks.remove(staleFd);
         }
 
         for (const auto& entry : desiredFDs) {
@@ -654,15 +663,15 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
                                 std::snprintf(buf, sizeof(buf), "zr_loop_poll returned orphan fd=%d events=0x%x; removing stale fd from epoll",
                                     ev.fd, ev.events);
                                 zrtLog(ZRT_LOG_WARN, buf);
-                                int removeRc = zr_loop_remove_fd(pollLoop.get(), ev.fd);
-                                if (removeRc < 0) {
+                                if (!zr_loop_remove_fd(pollLoop.get(), ev.fd)) {
                                     char errBuf[192];
-                                    std::snprintf(errBuf, sizeof(errBuf), "zr_loop_remove_fd(fd=%d) failed with rc=%d errno=%d (%s)",
-                                        ev.fd, removeRc, errno, safeStrerror(errno).data());
+                                    std::snprintf(errBuf, sizeof(errBuf), "zr_loop_remove_fd(fd=%d) returned false during orphan reap (errno=%d %s)",
+                                        ev.fd, errno, safeStrerror(errno).data());
                                     zrtLog(ZRT_LOG_ERROR, errBuf);
+                                } else {
+                                    zrtState->fdTokens.remove(ev.fd);
+                                    zrtState->fdMasks.remove(ev.fd);
                                 }
-                                zrtState->fdTokens.remove(ev.fd);
-                                zrtState->fdMasks.remove(ev.fd);
                             }
                         }
                     }

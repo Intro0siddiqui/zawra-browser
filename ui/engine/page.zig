@@ -288,6 +288,10 @@ pub const DmaBufMultiPlaneInfo = extern struct {
     color_model: u32 = 0,
     color_range: u32 = 0,
     planes: [4]DmaBufPlane = .{ .{}, .{}, .{}, .{} },
+    dest_x: f32 = 0,
+    dest_y: f32 = 0,
+    dest_w: f32 = 0,
+    dest_h: f32 = 0,
 };
 
 pub const UserScriptSpec = extern struct {
@@ -1104,10 +1108,14 @@ test "C-ABI struct sizes, alignments, and offsets match ZawraPageAPI.h" {
     try std.testing.expectEqual(@as(usize, 48), @offsetOf(UserScriptSpec, "exclude_pattern_count"));
     try std.testing.expectEqual(@as(usize, 56), @offsetOf(UserScriptSpec, "top_frame_only"));
 
-    // ZawraDmaBufPlane / ZawraDmaBufMultiPlaneInfo: size=16 and size=96 align=8
+    // ZawraDmaBufPlane / ZawraDmaBufMultiPlaneInfo: size=16 and size=112 align=8
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(DmaBufPlane));
-    try std.testing.expectEqual(@as(usize, 96), @sizeOf(DmaBufMultiPlaneInfo));
+    try std.testing.expectEqual(@as(usize, 112), @sizeOf(DmaBufMultiPlaneInfo));
     try std.testing.expectEqual(@as(usize, 8), @alignOf(DmaBufMultiPlaneInfo));
+    try std.testing.expectEqual(@as(usize, 96), @offsetOf(DmaBufMultiPlaneInfo, "dest_x"));
+    try std.testing.expectEqual(@as(usize, 100), @offsetOf(DmaBufMultiPlaneInfo, "dest_y"));
+    try std.testing.expectEqual(@as(usize, 104), @offsetOf(DmaBufMultiPlaneInfo, "dest_w"));
+    try std.testing.expectEqual(@as(usize, 108), @offsetOf(DmaBufMultiPlaneInfo, "dest_h"));
 
     // ZawraPageCallbacks: size=168 align=8
     try std.testing.expectEqual(@as(usize, 168), @sizeOf(PageCallbacks));

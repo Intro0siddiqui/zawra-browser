@@ -837,7 +837,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             current_active_tab_ptr = active_tab_ptr;
             pointer_captured_by_web = false;
             wpe.clearVideoOverlay();
-            ui_renderer.setVideoOverlay(null, 0, 0);
+            ui_renderer.setVideoOverlay(null, 0, 0, 0, 0, 0, 0);
             ui_renderer.markZuiChromeDirty();
         }
         const is_internal = if (active_tab) |tab| state_mod.isNativeInternalPage(tab.getUrl()) else true;
@@ -854,7 +854,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         if (wpe.consumeFrameDirty()) {
             ui_renderer.setWpeTexture(wpe.getFrameTexture());
             const vdims = wpe.getVideoDimensions();
-            ui_renderer.setVideoOverlay(wpe.getVideoTexture(), vdims.width, vdims.height);
+            ui_renderer.setVideoOverlay(wpe.getVideoTexture(), vdims.width, vdims.height, vdims.dest_x, vdims.dest_y, vdims.dest_w, vdims.dest_h);
             shell_state.ui_dirty = true;
         }
         const now_loading = wpe.isLoading();

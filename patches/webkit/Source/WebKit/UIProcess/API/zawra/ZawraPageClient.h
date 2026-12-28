@@ -61,6 +61,7 @@
 #include <wtf/unix/UnixFileDescriptor.h>
 #endif
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -404,8 +405,19 @@ public:
         uint32_t colorRange,
         const int32_t fds[4],
         const uint32_t offsets[4],
-        const uint32_t strides[4])
+        const uint32_t strides[4],
+        float destX,
+        float destY,
+        float destW,
+        float destH)
     {
+        if (!std::isfinite(destX) || !std::isfinite(destY) || !std::isfinite(destW) || !std::isfinite(destH) || destW < 0.0f || destH < 0.0f) {
+            std::fprintf(stderr,
+                "[ZAWRA-PAGE-CLIENT] deliverDmaBufMultiPlaneFrame: invalid dest rect (%.2f, %.2f %.2fx%.2f)\n",
+                destX, destY, destW, destH);
+            closeUniquePlaneFds(fds, planeCount);
+            return false;
+        }
         if (width == 0 || height == 0 || planeCount == 0 || planeCount > 4) {
             std::fprintf(stderr,
                 "[ZAWRA-PAGE-CLIENT] deliverDmaBufMultiPlaneFrame: invalid arguments %ux%u planes=%u\n",
@@ -444,6 +456,10 @@ public:
             info.planes[i].stride = i < planeCount ? strides[i] : 0;
             info.planes[i]._pad = 0;
         }
+        info.dest_x = destX;
+        info.dest_y = destY;
+        info.dest_w = destW;
+        info.dest_h = destH;
         m_callbacks->on_multiplane_frame_ready(m_handle, &info, m_callbacks->user_data);
         return true;
     }
@@ -458,10 +474,15 @@ public:
         uint32_t colorRange,
         const int32_t fds[4],
         const uint32_t offsets[4],
-        const uint32_t strides[4]) override
+        const uint32_t strides[4],
+        float destX,
+        float destY,
+        float destW,
+        float destH) override
     {
         const bool delivered = deliverDmaBufMultiPlaneFrame(
-            width, height, drmFormat, planeCount, drmModifier, colorModel, colorRange, fds, offsets, strides);
+            width, height, drmFormat, planeCount, drmModifier, colorModel, colorRange, fds, offsets, strides,
+            destX, destY, destW, destH);
         if (delivered)
             flushPresentationUpdateCallbacks();
         return delivered;

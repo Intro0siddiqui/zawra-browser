@@ -136,18 +136,18 @@ AcceleratedBackingStore::~AcceleratedBackingStore()
 #endif
 }
 
-void AcceleratedBackingStore::deliverVideoDMABufFrame(WebCore::DMABufBufferAttributes&& dmaBufAttributes, uint32_t colorModel, uint32_t colorRange)
+void AcceleratedBackingStore::deliverVideoDMABufFrame(WebCore::DMABufBufferAttributes&& dmaBufAttributes, uint32_t colorModel, uint32_t colorRange, float destX, float destY, float destW, float destH)
 {
     static bool loggedFirst = false;
     if (!loggedFirst) {
         loggedFirst = true;
-        std::fprintf(stderr, "[ZAWRA-BACKING-STORE] FIRST DeliverVideoDMABufFrame received: surfaceID=%llu %dx%d fourcc=0x%08x mod=0x%016llx planes=%zu colorModel=%u colorRange=%u\n",
+        std::fprintf(stderr, "[ZAWRA-BACKING-STORE] FIRST DeliverVideoDMABufFrame received: surfaceID=%llu %dx%d fourcc=0x%08x mod=0x%016llx planes=%zu colorModel=%u colorRange=%u rect=(%.1f,%.1f %.1fx%.1f)\n",
             static_cast<unsigned long long>(m_surfaceID),
             dmaBufAttributes.size.width(), dmaBufAttributes.size.height(),
             dmaBufAttributes.fourcc.value,
             static_cast<unsigned long long>(dmaBufAttributes.modifier),
             dmaBufAttributes.fds.size(),
-            colorModel, colorRange);
+            colorModel, colorRange, destX, destY, destW, destH);
     }
     if (!hasZawraFrameSink()) {
         std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverVideoDMABufFrame: no Zawra frame sink attached; dropping video frame\n");
@@ -198,7 +198,11 @@ void AcceleratedBackingStore::deliverVideoDMABufFrame(WebCore::DMABufBufferAttri
         colorRange,
         rawFds,
         planeOffsets,
-        planeStrides)) {
+        planeStrides,
+        destX,
+        destY,
+        destW,
+        destH)) {
         std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverVideoDMABufFrame: pageClient rejected video DMA-BUF frame (%ux%u fourcc=0x%08x planes=%u)\n",
             width, height, dmaBufAttributes.fourcc.value, count);
     }

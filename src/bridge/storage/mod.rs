@@ -498,6 +498,17 @@ pub unsafe extern "C" fn Z_Storage_Wipe() -> i32 {
 /// opens and processes that failed to acquire the lock are a no-op
 /// (logged once) returning `NS_OK`, so a second instance on the same
 /// profile cannot flush over the owner's WAL/SSTables on exit.
+/// Returns `1` when the current process owns the writable BrowserDB handle
+/// (`process_kind == 3` NetworkProcess or `0` default writer), `0` otherwise
+/// (e.g. UIProcess `1` or WebProcess `2`).
+#[unsafe(no_mangle)]
+pub extern "C" fn Z_Storage_IsWriterProcess() -> u8 {
+    match hajr_trace_get_process_kind() {
+        0 | 3 => 1,
+        _ => 0,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn Z_Storage_Flush() -> i32 {
     if !WRITER_OWNS_LOCK.load(Ordering::SeqCst) {

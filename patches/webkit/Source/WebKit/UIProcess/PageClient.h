@@ -804,7 +804,7 @@ public:
     virtual bool isPageClientImpl() const { return false; }
     virtual bool hasZawraFrameSink() const { return false; }
     virtual bool deliverZawraDmaBufFrame(uint32_t, uint32_t, uint32_t, uint32_t, int32_t, uint64_t) { return false; }
-    virtual bool deliverZawraDmaBufMultiPlaneFrame(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, const int32_t[4], const uint32_t[4], const uint32_t[4]) { return false; }
+    virtual bool deliverZawraDmaBufMultiPlaneFrame(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, const int32_t[4], const uint32_t[4], const uint32_t[4], float, float, float, float) { return false; }
     virtual bool deliverZawraShmFrame(uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t*, size_t) { return false; }
 
     virtual void didChangeWebPageID() const { }

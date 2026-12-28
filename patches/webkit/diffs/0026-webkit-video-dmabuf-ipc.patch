@@ -51,7 +51,7 @@
                      static_cast<unsigned long long>(dmabuf->id()),
                      attrs.size.width(), attrs.size.height(),
                      attrs.fourcc,
-@@ -167,6 +167,33 @@
+@@ -167,7 +167,34 @@
                  g_free(capsStr);
              }
          }
@@ -88,7 +88,7 @@
  #endif
 --- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp
 +++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp
-@@ -58,6 +58,13 @@
+@@ -58,6 +58,20 @@
  #include "AcceleratedSurfaceMessages.h"
  #include <WebCore/DMABufBuffer.h>
  #include <epoxy/egl.h>
@@ -97,36 +97,105 @@
 +#include <WebCore/DMABufBuffer.h>
  #endif
 +#if USE(LIBDRM) && !USE(GBM)
++#include <WebCore/Document.h>
++#include <WebCore/HTMLMediaElement.h>
++#include <WebCore/HTMLVideoElement.h>
++#include <WebCore/LocalFrameView.h>
++#include <WebCore/Page.h>
++#include <WebCore/RenderObject.h>
 +#include <atomic>
 +#include <wtf/Lock.h>
++#include <wtf/RunLoop.h>
 +#endif
  
  #if USE(LIBEPOXY)
-@@ -105,6 +109,86 @@
+@@ -105,6 +119,150 @@
      return ++identifier;
  }
  
 +#if USE(LIBDRM) && !USE(GBM)
++struct ZawraVideoSurfaceEntry {
++    uint64_t surfaceID { 0 };
++    WebCore::PageIdentifier pageID;
++};
++
 +static Lock s_zawraVideoSurfacesLock;
-+static Vector<uint64_t>& zawraVideoSurfaces()
++static Vector<ZawraVideoSurfaceEntry>& zawraVideoSurfaces()
 +{
-+    static NeverDestroyed<Vector<uint64_t>> surfaces;
++    static NeverDestroyed<Vector<ZawraVideoSurfaceEntry>> surfaces;
 +    return surfaces;
++}
++
++static std::atomic<float> s_zawraVideoDestX { 0.0f };
++static std::atomic<float> s_zawraVideoDestY { 0.0f };
++static std::atomic<float> s_zawraVideoDestW { 0.0f };
++static std::atomic<float> s_zawraVideoDestH { 0.0f };
++
++static void updateZawraVideoViewportRectOnMainThread(WebCore::PageIdentifier pageID)
++{
++    float bestX = 0.0f, bestY = 0.0f, bestW = 0.0f, bestH = 0.0f;
++    double bestArea = 0.0;
++    bool bestPlaying = false;
++
++    if (RefPtr webPage = WebProcess::singleton().webPage(pageID)) {
++        if (auto* corePage = webPage->corePage()) {
++            const float dpr = corePage->deviceScaleFactor();
++            corePage->forEachMediaElement([&](WebCore::HTMLMediaElement& media) {
++                if (!is<WebCore::HTMLVideoElement>(media))
++                    return;
++                auto* renderer = media.renderer();
++                if (!renderer)
++                    return;
++                auto* view = media.document().view();
++                if (!view)
++                    return;
++                auto rootRect = view->contentsToRootView(renderer->absoluteBoundingBoxRect());
++                if (rootRect.width() <= 0 || rootRect.height() <= 0)
++                    return;
++                const bool playing = !media.paused();
++                const double area = static_cast<double>(rootRect.width()) * static_cast<double>(rootRect.height());
++                if ((playing && !bestPlaying) || (playing == bestPlaying && area > bestArea)) {
++                    bestPlaying = playing;
++                    bestArea = area;
++                    bestX = static_cast<float>(rootRect.x()) * dpr;
++                    bestY = static_cast<float>(rootRect.y()) * dpr;
++                    bestW = static_cast<float>(rootRect.width()) * dpr;
++                    bestH = static_cast<float>(rootRect.height()) * dpr;
++                }
++            });
++        }
++    }
++
++    s_zawraVideoDestX.store(bestX, std::memory_order_relaxed);
++    s_zawraVideoDestY.store(bestY, std::memory_order_relaxed);
++    s_zawraVideoDestW.store(bestW, std::memory_order_relaxed);
++    s_zawraVideoDestH.store(bestH, std::memory_order_relaxed);
 +}
 +
 +static void forwardZawraVideoDMABufToBackingStore(WebCore::DMABufBuffer& dmabuf, uint32_t colorModel, uint32_t colorRange)
 +{
-+    uint64_t surfaceID = 0;
++    ZawraVideoSurfaceEntry target { };
 +    {
 +        Locker locker { s_zawraVideoSurfacesLock };
 +        auto& surfaces = zawraVideoSurfaces();
 +        if (!surfaces.isEmpty())
-+            surfaceID = surfaces.last();
++            target = surfaces.last();
 +    }
-+    if (!surfaceID) {
++    if (!target.surfaceID) {
 +        WTFLogAlways("[ZAWRA-GST-VA] forwardZawraVideoDMABufToBackingStore: no active AcceleratedSurface ID; dropping video frame");
 +        return;
 +    }
++
++    if (isMainRunLoop())
++        updateZawraVideoViewportRectOnMainThread(target.pageID);
++    else {
++        auto pageID = target.pageID;
++        callOnMainRunLoop([pageID] { updateZawraVideoViewportRectOnMainThread(pageID); });
++    }
++    const float destX = s_zawraVideoDestX.load(std::memory_order_relaxed);
++    const float destY = s_zawraVideoDestY.load(std::memory_order_relaxed);
++    const float destW = s_zawraVideoDestW.load(std::memory_order_relaxed);
++    const float destH = s_zawraVideoDestH.load(std::memory_order_relaxed);
 +
 +    const auto& src = dmabuf.attributes();
 +    const size_t planeCount = src.fds.size();
@@ -166,15 +235,15 @@
 +        src.modifier
 +    };
 +    connection->send(
-+        Messages::AcceleratedBackingStore::DeliverVideoDMABufFrame(WTF::move(attrs), colorModel, colorRange),
-+        surfaceID);
++        Messages::AcceleratedBackingStore::DeliverVideoDMABufFrame(WTF::move(attrs), colorModel, colorRange, destX, destY, destW, destH),
++        target.surfaceID);
 +}
 +
-+static void registerZawraVideoDMABufSurface(uint64_t surfaceID)
++static void registerZawraVideoDMABufSurface(uint64_t surfaceID, WebCore::PageIdentifier pageID)
 +{
 +    {
 +        Locker locker { s_zawraVideoSurfacesLock };
-+        zawraVideoSurfaces().append(surfaceID);
++        zawraVideoSurfaces().append(ZawraVideoSurfaceEntry { surfaceID, pageID });
 +    }
 +    WebCore::DMABufBuffer::setZawraVideoDMABufDeliveryCallback(&forwardZawraVideoDMABufToBackingStore);
 +}
@@ -182,19 +251,21 @@
 +static void unregisterZawraVideoDMABufSurface(uint64_t surfaceID)
 +{
 +    Locker locker { s_zawraVideoSurfacesLock };
-+    zawraVideoSurfaces().removeFirst(surfaceID);
++    zawraVideoSurfaces().removeFirstMatching([surfaceID](const ZawraVideoSurfaceEntry& entry) {
++        return entry.surfaceID == surfaceID;
++    });
 +}
 +#endif
 +
  static bool useExplicitSync()
  {
      auto& display = PlatformDisplay::sharedDisplay();
-@@ -129,9 +184,17 @@
+@@ -129,9 +287,17 @@
      , m_damageTracker(m_swapChain, !usesGL())
  #endif
  {
 +#if USE(LIBDRM) && !USE(GBM)
-+    registerZawraVideoDMABufSurface(m_id);
++    registerZawraVideoDMABufSurface(m_id, webPage.identifier());
 +#endif
  }
  

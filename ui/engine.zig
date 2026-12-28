@@ -680,11 +680,22 @@ pub fn getVideoTexture() ?*anyopaque {
 pub const VideoDimensions = struct {
     width: u32 = 0,
     height: u32 = 0,
+    dest_x: f32 = 0,
+    dest_y: f32 = 0,
+    dest_w: f32 = 0,
+    dest_h: f32 = 0,
 };
 
 pub fn getVideoDimensions() VideoDimensions {
     if (g_frame_sink) |*sink| {
-        return .{ .width = sink.video_width, .height = sink.video_height };
+        return .{
+            .width = sink.video_width,
+            .height = sink.video_height,
+            .dest_x = sink.video_dest_rect.x,
+            .dest_y = sink.video_dest_rect.y,
+            .dest_w = sink.video_dest_rect.w,
+            .dest_h = sink.video_dest_rect.h,
+        };
     }
     return .{};
 }

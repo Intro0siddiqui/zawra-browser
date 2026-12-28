@@ -34,6 +34,10 @@ pub const UIRenderer = struct {
     video_texture: ?zgraphics.ZawraGraphicsTexture = null,
     video_width: u32 = 0,
     video_height: u32 = 0,
+    video_dest_x: f32 = 0,
+    video_dest_y: f32 = 0,
+    video_dest_w: f32 = 0,
+    video_dest_h: f32 = 0,
     uploaded_favicon_gen: [16]u32 = @splat(0),
 
     zui_bridge: *zui_bridge_mod.ZuiBridge,
@@ -65,8 +69,8 @@ pub const UIRenderer = struct {
         const bindings = [_]zgraphics.ZawraGraphicsVertexBinding{
             .{ .binding = 0, .stride = @sizeOf(vertex.UIVertex), .input_rate = 0 },
         };
-        const r32g32_sfloat: u32 = 101; // VK_FORMAT_R32G32_SFLOAT
-        const r32g32b32a32_sfloat: u32 = 107; // VK_FORMAT_R32G32B32A32_SFLOAT
+        const r32g32_sfloat: u32 = 103; // VK_FORMAT_R32G32_SFLOAT
+        const r32g32b32a32_sfloat: u32 = 109; // VK_FORMAT_R32G32B32A32_SFLOAT
 
         const attributes = [_]zgraphics.ZawraGraphicsVertexAttribute{
             .{ .location = 0, .binding = 0, .format = r32g32_sfloat, .offset = @offsetOf(vertex.UIVertex, "position") },
@@ -190,10 +194,23 @@ pub const UIRenderer = struct {
         self.wpe_texture = texture;
     }
 
-    pub fn setVideoOverlay(self: *UIRenderer, texture: ?zgraphics.ZawraGraphicsTexture, width: u32, height: u32) void {
+    pub fn setVideoOverlay(
+        self: *UIRenderer,
+        texture: ?zgraphics.ZawraGraphicsTexture,
+        width: u32,
+        height: u32,
+        dest_x: f32,
+        dest_y: f32,
+        dest_w: f32,
+        dest_h: f32,
+    ) void {
         self.video_texture = texture;
         self.video_width = width;
         self.video_height = height;
+        self.video_dest_x = dest_x;
+        self.video_dest_y = dest_y;
+        self.video_dest_w = dest_w;
+        self.video_dest_h = dest_h;
     }
 
     pub fn bindWpeDMABuf(self: *UIRenderer, fd: i32, width: u32, height: u32) bool {
@@ -370,39 +387,53 @@ pub const UIRenderer = struct {
                 appended_fav = 0;
             };
         }
-        const show_video_quad = (self.video_texture != null and self.video_width > 0 and self.video_height > 0 and !is_internal and !state.history_open and !state.web_process_crashed);
+        const show_video_quad = (self.video_texture != null and self.video_width > 0 and self.video_height > 0 and self.video_dest_w > 0 and self.video_dest_h > 0 and !is_internal and !state.history_open and !state.web_process_crashed);
         var video_vertex_offset: u32 = 0;
         var video_vertex_count: u32 = 0;
         if (show_video_quad and state.layout.viewport_rect.w > 0 and state.layout.viewport_rect.h > 0 and active_verts.items.len + 6 <= max_verts) {
             const vp = state.layout.viewport_rect;
             const vw: f32 = @floatFromInt(self.video_width);
             const vh: f32 = @floatFromInt(self.video_height);
-            const scale = @min(vp.w / vw, vp.h / vh);
+            const box_x = vp.x + self.video_dest_x;
+            const box_y = vp.y + self.video_dest_y;
+            const scale = @min(self.video_dest_w / vw, self.video_dest_h / vh);
             const dst_w = vw * scale;
             const dst_h = vh * scale;
-            const vx0 = vp.x + (vp.w - dst_w) * 0.5;
-            const vy0 = vp.y + (vp.h - dst_h) * 0.5;
-            const vx1 = vx0 + dst_w;
-            const vy1 = vy0 + dst_h;
-            const vhalf_w = dst_w * 0.5;
-            const vhalf_h = dst_h * 0.5;
-            const vparams = [4]f32{ 0.0, 0.0, 2.0, 0.0 }; // mode = 2 (textured quad)
-            const vtint = [4]f32{ 1.0, 1.0, 1.0, 1.0 };
-            const vbcol = [4]f32{ 0.0, 0.0, 0.0, 0.0 };
-            const video_verts = [_]vertex.UIVertex{
-                .{ .position = .{ vx0, vy0 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ -vhalf_w, -vhalf_h }, .half_size = .{ vhalf_w, vhalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
-                .{ .position = .{ vx1, vy0 }, .tex_coord = .{ 1.0, 0.0 }, .local_pos = .{ vhalf_w, -vhalf_h }, .half_size = .{ vhalf_w, vhalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
-                .{ .position = .{ vx1, vy1 }, .tex_coord = .{ 1.0, 1.0 }, .local_pos = .{ vhalf_w, vhalf_h }, .half_size = .{ vhalf_w, vhalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
-                .{ .position = .{ vx0, vy0 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ -vhalf_w, -vhalf_h }, .half_size = .{ vhalf_w, vhalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
-                .{ .position = .{ vx1, vy1 }, .tex_coord = .{ 1.0, 1.0 }, .local_pos = .{ vhalf_w, vhalf_h }, .half_size = .{ vhalf_w, vhalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
-                .{ .position = .{ vx0, vy1 }, .tex_coord = .{ 0.0, 1.0 }, .local_pos = .{ -vhalf_w, vhalf_h }, .half_size = .{ vhalf_w, vhalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
-            };
-            video_vertex_offset = @intCast(active_verts.items.len);
-            if (active_verts.appendSlice(self.allocator, &video_verts)) |_| {
-                video_vertex_count = 6;
-            } else |err| {
-                std.debug.print("[ZAWRA-RENDERER] video overlay vertex append failed: {}\n", .{err});
-                video_vertex_offset = 0;
+            const qx0 = box_x + (self.video_dest_w - dst_w) * 0.5;
+            const qy0 = box_y + (self.video_dest_h - dst_h) * 0.5;
+            const qx1 = qx0 + dst_w;
+            const qy1 = qy0 + dst_h;
+            const vp_x1 = vp.x + vp.w;
+            const vp_y1 = vp.y + vp.h;
+            const cx0 = @max(qx0, vp.x);
+            const cy0 = @max(qy0, vp.y);
+            const cx1 = @min(qx1, vp_x1);
+            const cy1 = @min(qy1, vp_y1);
+            if (cx1 > cx0 and cy1 > cy0 and dst_w > 0 and dst_h > 0) {
+                const uv_x0 = (cx0 - qx0) / dst_w;
+                const uv_y0 = (cy0 - qy0) / dst_h;
+                const uv_x1 = (cx1 - qx0) / dst_w;
+                const uv_y1 = (cy1 - qy0) / dst_h;
+                const chalf_w = (cx1 - cx0) * 0.5;
+                const chalf_h = (cy1 - cy0) * 0.5;
+                const vparams = [4]f32{ 0.0, 0.0, 2.0, 0.0 }; // mode = 2 (textured quad)
+                const vtint = [4]f32{ 1.0, 1.0, 1.0, 1.0 };
+                const vbcol = [4]f32{ 0.0, 0.0, 0.0, 0.0 };
+                const video_verts = [_]vertex.UIVertex{
+                    .{ .position = .{ cx0, cy0 }, .tex_coord = .{ uv_x0, uv_y0 }, .local_pos = .{ -chalf_w, -chalf_h }, .half_size = .{ chalf_w, chalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
+                    .{ .position = .{ cx1, cy0 }, .tex_coord = .{ uv_x1, uv_y0 }, .local_pos = .{ chalf_w, -chalf_h }, .half_size = .{ chalf_w, chalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
+                    .{ .position = .{ cx1, cy1 }, .tex_coord = .{ uv_x1, uv_y1 }, .local_pos = .{ chalf_w, chalf_h }, .half_size = .{ chalf_w, chalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
+                    .{ .position = .{ cx0, cy0 }, .tex_coord = .{ uv_x0, uv_y0 }, .local_pos = .{ -chalf_w, -chalf_h }, .half_size = .{ chalf_w, chalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
+                    .{ .position = .{ cx1, cy1 }, .tex_coord = .{ uv_x1, uv_y1 }, .local_pos = .{ chalf_w, chalf_h }, .half_size = .{ chalf_w, chalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
+                    .{ .position = .{ cx0, cy1 }, .tex_coord = .{ uv_x0, uv_y1 }, .local_pos = .{ -chalf_w, chalf_h }, .half_size = .{ chalf_w, chalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
+                };
+                video_vertex_offset = @intCast(active_verts.items.len);
+                if (active_verts.appendSlice(self.allocator, &video_verts)) |_| {
+                    video_vertex_count = 6;
+                } else |err| {
+                    std.debug.print("[ZAWRA-RENDERER] video overlay vertex append failed: {}\n", .{err});
+                    video_vertex_offset = 0;
+                }
             }
         }
 

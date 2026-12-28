@@ -1,18 +1,16 @@
 --- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp
 +++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp
-@@ -171,9 +171,14 @@
+@@ -240,9 +240,12 @@
          src.strides,
          src.modifier
      };
 -    connection->send(
 +    auto sendErr = connection->send(
-         Messages::AcceleratedBackingStore::DeliverVideoDMABufFrame(WTF::move(attrs), colorModel, colorRange),
-         surfaceID);
-+    static bool loggedSend = false;
-+    if (!loggedSend || sendErr != IPC::Error::NoError) {
-+        loggedSend = true;
-+        WTFLogAlways("[ZAWRA-GST-VA] forwardZawraVideoDMABufToBackingStore: send err=%d (surfaceID=%llu)", static_cast<int>(sendErr), static_cast<unsigned long long>(surfaceID));
+         Messages::AcceleratedBackingStore::DeliverVideoDMABufFrame(WTF::move(attrs), colorModel, colorRange, destX, destY, destW, destH),
+         target.surfaceID);
++    if (sendErr != IPC::Error::NoError) {
++        WTFLogAlways("[ZAWRA-GST-VA] forwardZawraVideoDMABufToBackingStore: send err=%d (surfaceID=%llu)", static_cast<int>(sendErr), static_cast<unsigned long long>(target.surfaceID));
 +    }
  }
  
- static void registerZawraVideoDMABufSurface(uint64_t surfaceID)
+ static void registerZawraVideoDMABufSurface(uint64_t surfaceID, WebCore::PageIdentifier pageID)

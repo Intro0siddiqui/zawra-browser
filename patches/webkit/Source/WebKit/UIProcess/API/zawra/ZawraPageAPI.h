@@ -251,6 +251,10 @@ typedef struct ZawraDmaBufMultiPlaneInfo {
     uint32_t color_model;
     uint32_t color_range;
     ZawraDmaBufPlane planes[4];
+    float dest_x;
+    float dest_y;
+    float dest_w;
+    float dest_h;
 } ZawraDmaBufMultiPlaneInfo;
 
 typedef struct ZawraUserScriptSpec {

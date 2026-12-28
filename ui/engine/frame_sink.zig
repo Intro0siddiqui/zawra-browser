@@ -88,8 +88,17 @@ comptime {
 }
 
 /// Errors produced while validating or ingesting a frame.
+/// Viewport-relative DOM bounding rect (in physical pixels) for the active `<video>` overlay.
+pub const VideoDestRect = struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    w: f32 = 0,
+    h: f32 = 0,
+};
+
 pub const FrameError = error{
     InvalidDimensions,
+    InvalidDestRect,
     InvalidStride,
     InvalidPlaneCount,
     UnsupportedFormat,
@@ -241,6 +250,7 @@ pub const FrameSink = struct {
     video_width: u32 = 0,
     video_height: u32 = 0,
     video_format: u32 = 0,
+    video_dest_rect: VideoDestRect = .{},
     video_frame_count: u64 = 0,
     dirty: bool = false,
     frame_count: u64 = 0,
@@ -266,6 +276,7 @@ pub const FrameSink = struct {
         self.video_width = 0;
         self.video_height = 0;
         self.video_format = 0;
+        self.video_dest_rect = .{};
     }
 
     fn resetActiveFrame(self: *FrameSink) void {
@@ -284,6 +295,7 @@ pub const FrameSink = struct {
         self.video_width = 0;
         self.video_height = 0;
         self.video_format = 0;
+        self.video_dest_rect = .{};
     }
 
     /// Clears the active texture/frame state for reuse (e.g. tab switch) and marks dirty.
@@ -453,8 +465,18 @@ pub const FrameSink = struct {
         self.frame_count += 1;
     }
 
-    /// Ingests a multi-plane Linux DMA-BUF frame (e.g. NV12 or P010 hardware video).
+    /// Ingests a multi-plane Linux DMA-BUF frame (e.g. NV12 or P010 hardware video) with default empty dest rect.
     pub fn ingestDmaBufMultiPlane(self: *FrameSink, info: *const DmaBufMultiPlaneInfo) FrameError!void {
+        return self.ingestDmaBufMultiPlaneWithRect(info, .{});
+    }
+
+    /// Ingests a multi-plane Linux DMA-BUF frame alongside its viewport-relative DOM rect.
+    pub fn ingestDmaBufMultiPlaneWithRect(self: *FrameSink, info: *const DmaBufMultiPlaneInfo, dest_rect: VideoDestRect) FrameError!void {
+        if (!std.math.isFinite(dest_rect.x) or !std.math.isFinite(dest_rect.y) or !std.math.isFinite(dest_rect.w) or !std.math.isFinite(dest_rect.h) or dest_rect.w < 0 or dest_rect.h < 0) {
+            self.dropped_frames += 1;
+            logErr("[ZAWRA-FRAME] multi-plane invalid dest_rect ({d},{d} {d}x{d})", .{ dest_rect.x, dest_rect.y, dest_rect.w, dest_rect.h });
+            return FrameError.InvalidDestRect;
+        }
         if (info.width == 0 or info.height == 0) {
             self.dropped_frames += 1;
             logErr("[ZAWRA-FRAME] multi-plane invalid dimensions: {d}x{d}", .{ info.width, info.height });
@@ -511,6 +533,7 @@ pub const FrameSink = struct {
             self.video_width = info.width;
             self.video_height = info.height;
             self.video_format = info.drm_format;
+            self.video_dest_rect = dest_rect;
             self.video_frame_count += 1;
             if (self.video_frame_count == 1) {
                 std.debug.print("[ZAWRA-FRAME] FIRST video_texture imported: {d}x{d} fmt=0x{x} mod=0x{x} tex={*}\n", .{ info.width, info.height, info.drm_format, info.drm_modifier, new_tex });
@@ -585,7 +608,13 @@ pub const FrameSink = struct {
                 .{ .fd = info.planes[3].fd, .offset = info.planes[3].offset, .stride = info.planes[3].stride, ._pad = info.planes[3]._pad },
             },
         };
-        sink.ingestDmaBufMultiPlane(&mp) catch |err| {
+        const dest_rect = VideoDestRect{
+            .x = info.dest_x,
+            .y = info.dest_y,
+            .w = info.dest_w,
+            .h = info.dest_h,
+        };
+        sink.ingestDmaBufMultiPlaneWithRect(&mp, dest_rect) catch |err| {
             logErr("[ZAWRA-FRAME] onMultiPlaneFrameReadyCallback dropped frame: {s}", .{@errorName(err)});
         };
     }
@@ -1110,4 +1139,33 @@ test "ingestDmaBufMultiPlane validation and failure paths" {
     var sink2 = FrameSink.init(no_mp_backend);
     defer sink2.deinit();
     try std.testing.expectError(FrameError.MultiPlaneUnsupported, sink2.ingestDmaBufMultiPlane(&valid));
+}
+
+test "ingestDmaBufMultiPlaneWithRect stores DOM rect, rejects invalid rects, and clears on clearVideoOverlay" {
+    var mock = MultiPlaneMock{};
+    var sink = FrameSink.init(mock.backend());
+    defer sink.deinit();
+
+    const nv12 = sampleNv12Info();
+    const rect = VideoDestRect{ .x = 24.5, .y = 96.0, .w = 854.0, .h = 480.0 };
+    try sink.ingestDmaBufMultiPlaneWithRect(&nv12, rect);
+    try std.testing.expectEqual(@as(f32, 24.5), sink.video_dest_rect.x);
+    try std.testing.expectEqual(@as(f32, 96.0), sink.video_dest_rect.y);
+    try std.testing.expectEqual(@as(f32, 854.0), sink.video_dest_rect.w);
+    try std.testing.expectEqual(@as(f32, 480.0), sink.video_dest_rect.h);
+
+    try std.testing.expectError(
+        FrameError.InvalidDestRect,
+        sink.ingestDmaBufMultiPlaneWithRect(&nv12, .{ .x = 0, .y = 0, .w = -10.0, .h = 100.0 }),
+    );
+    try std.testing.expectError(
+        FrameError.InvalidDestRect,
+        sink.ingestDmaBufMultiPlaneWithRect(&nv12, .{ .x = std.math.nan(f32), .y = 0, .w = 100.0, .h = 100.0 }),
+    );
+    // Previous valid rect remains intact on failed ingest
+    try std.testing.expectEqual(@as(f32, 854.0), sink.video_dest_rect.w);
+
+    sink.clearVideoOverlay();
+    try std.testing.expectEqual(@as(f32, 0.0), sink.video_dest_rect.w);
+    try std.testing.expectEqual(@as(f32, 0.0), sink.video_dest_rect.h);
 }

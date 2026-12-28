@@ -32,6 +32,7 @@ extern "C" {
     int32_t Z_LocalStorage_Delete(uint64_t hi, uint64_t lo, const char* key, size_t key_len);
     int32_t Z_LocalStorage_Clear(uint64_t hi, uint64_t lo);
     int32_t Z_Storage_Flush();
+    uint8_t Z_Storage_IsWriterProcess();
 
     void Z_Hash_String(const char* input, uint64_t* out_hi, uint64_t* out_lo);
     int32_t Z_Cookie_Put(uint64_t hi, uint64_t lo, const char* name, const char* value, const char* path, const char* domain, uint64_t expiry, uint8_t flags);
@@ -51,6 +52,18 @@ extern "C" {
 namespace {
 
 constexpr size_t kFixedStorageBufSize = 131072;
+
+static bool isStorageWriterProcess(const char* op)
+{
+    if (Z_Storage_IsWriterProcess() != 0)
+        return true;
+    static bool loggedNonWriter = false;
+    if (!loggedNonWriter) {
+        loggedNonWriter = true;
+        fprintf(stderr, "[ZAWRA-STORAGE] skipping write '%s' in non-writer process (writes belong to NetworkProcess)\n", op);
+    }
+    return false;
+}
 
 static bool hasEmbeddedNul(const CString& s)
 {
@@ -96,6 +109,8 @@ static String normalizeDomainForHash(const String& domain)
 
 void ZSB::storeCookie(const URL& url, const String& cookieStr)
 {
+    if (!isStorageWriterProcess("storeCookie"))
+        return;
     auto parts = cookieStr.split(';');
     if (parts.isEmpty())
         return;
@@ -200,6 +215,8 @@ void ZSB::storeCookie(const URL& url, const String& cookieStr)
 
 void ZSB::storeCookie(const Cookie& cookie)
 {
+    if (!isStorageWriterProcess("storeCookie(Cookie)"))
+        return;
     if (cookie.name.isEmpty() || cookie.domain.isEmpty()) {
         fprintf(stderr, "[ZAWRA-STORAGE] storeCookie(Cookie) rejected: empty name=%d or domain=%d\n",
             cookie.name.isEmpty() ? 1 : 0, cookie.domain.isEmpty() ? 1 : 0);
@@ -405,6 +422,8 @@ Vector<Cookie> ZSB::loadAllCookies()
 
 void ZSB::recordHistory(const URL& url, const String& title)
 {
+    if (!isStorageWriterProcess("recordHistory"))
+        return;
     // Strip RFC 3986 userinfo before persisting to BrowserDB history/WAL.
     String safeUrl = Zawra::stripUrlUserinfo(url.string());
     uint64_t hi, lo;
@@ -421,6 +440,8 @@ void ZSB::recordHistory(const URL& url, const String& title)
 
 void ZSB::addBookmark(const URL& url, const String& title, const String& folder)
 {
+    if (!isStorageWriterProcess("addBookmark"))
+        return;
     uint64_t hi, lo;
     CString urlUtf8 = url.string().utf8();
     CString titleUtf8 = title.utf8();
@@ -435,6 +456,8 @@ void ZSB::addBookmark(const URL& url, const String& title, const String& folder)
 
 void ZSB::removeBookmark(const URL& url)
 {
+    if (!isStorageWriterProcess("removeBookmark"))
+        return;
     uint64_t hi, lo;
     hashString(url.string(), hi, lo);
     checkZsbResult("Z_Bookmark_Delete", Z_Bookmark_Delete(hi, lo));
@@ -455,6 +478,8 @@ String ZSB::getBookmarks()
 
 void ZSB::deleteCookiesForDomain(const String& domain)
 {
+    if (!isStorageWriterProcess("deleteCookiesForDomain"))
+        return;
     uint64_t hi, lo;
     hashString(normalizeDomainForHash(domain), hi, lo);
     checkZsbResult("Z_Cookie_DeleteForDomain", Z_Cookie_DeleteForDomain(hi, lo));
@@ -462,6 +487,8 @@ void ZSB::deleteCookiesForDomain(const String& domain)
 
 void ZSB::deleteCookie(const URL& url, const String& name)
 {
+    if (!isStorageWriterProcess("deleteCookie"))
+        return;
     uint64_t hi, lo;
     CString nameUtf8 = name.utf8();
     if (hasEmbeddedNul(nameUtf8)) {
@@ -474,11 +501,15 @@ void ZSB::deleteCookie(const URL& url, const String& name)
 
 void ZSB::deleteAllCookies()
 {
+    if (!isStorageWriterProcess("deleteAllCookies"))
+        return;
     checkZsbResult("Z_Cookie_DeleteAll", Z_Cookie_DeleteAll());
 }
 
 void ZSB::incrementHistoryVisit(const URL& url)
 {
+    if (!isStorageWriterProcess("incrementHistoryVisit"))
+        return;
     uint64_t hi, lo;
     hashString(url.string(), hi, lo);
     checkZsbResult("Z_History_Increment", Z_History_Increment(hi, lo, 1));
@@ -486,6 +517,8 @@ void ZSB::incrementHistoryVisit(const URL& url)
 
 void ZSB::storeDataWithTTL(uint64_t originHashHi, uint64_t originHashLo, const String& key, const String& value, uint64_t ttl)
 {
+    if (!isStorageWriterProcess("storeDataWithTTL"))
+        return;
     (void)ttl;
     auto keyUtf8 = key.utf8();
     auto valueUtf8 = value.utf8();
@@ -544,17 +577,23 @@ HashMap<String, String> ZSB::getAllData(uint64_t originHashHi, uint64_t originHa
 
 void ZSB::removeData(uint64_t originHashHi, uint64_t originHashLo, const String& key)
 {
+    if (!isStorageWriterProcess("removeData"))
+        return;
     auto keyUtf8 = key.utf8();
     checkZsbResult("Z_LocalStorage_Delete", Z_LocalStorage_Delete(originHashHi, originHashLo, keyUtf8.data(), keyUtf8.length()));
 }
 
 void ZSB::clearData(uint64_t originHashHi, uint64_t originHashLo)
 {
+    if (!isStorageWriterProcess("clearData"))
+        return;
     checkZsbResult("Z_LocalStorage_Clear", Z_LocalStorage_Clear(originHashHi, originHashLo));
 }
 
 void ZSB::flushStorage()
 {
+    if (!isStorageWriterProcess("flushStorage"))
+        return;
     checkZsbResult("Z_Storage_Flush", Z_Storage_Flush());
 }
 

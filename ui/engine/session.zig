@@ -1242,9 +1242,18 @@ fn onDownloadTrampoline(
     event: ?*const page.DownloadEvent,
     user_data: ?*anyopaque,
 ) callconv(.c) void {
-    const slot = slotFromUserData(user_data) orelse return;
-    const sess = slot.session orelse return;
-    const ev = event orelse return;
+    const slot = slotFromUserData(user_data) orelse {
+        logTrampolineDrop("onDownloadTrampoline", "null user_data/slot");
+        return;
+    };
+    const sess = slot.session orelse {
+        logTrampolineDrop("onDownloadTrampoline", "null slot.session");
+        return;
+    };
+    const ev = event orelse {
+        logTrampolineDrop("onDownloadTrampoline", "null download event payload");
+        return;
+    };
     if (sess.callbacks.on_download) |cb| {
         cb(slot.tab_id, ev, sess.callbacks.user_data);
     }
@@ -1257,8 +1266,14 @@ fn onPermissionRequestTrampoline(
     request_handle: ?*anyopaque,
     user_data: ?*anyopaque,
 ) callconv(.c) page.PermissionDecision {
-    const slot = slotFromUserData(user_data) orelse return .deny;
-    const sess = slot.session orelse return .deny;
+    const slot = slotFromUserData(user_data) orelse {
+        logTrampolineDrop("onPermissionRequestTrampoline", "null user_data/slot; denying");
+        return .deny;
+    };
+    const sess = slot.session orelse {
+        logTrampolineDrop("onPermissionRequestTrampoline", "null slot.session; denying");
+        return .deny;
+    };
     if (sess.callbacks.on_permission) |cb| {
         return cb(slot.tab_id, kind, cStrSlice(origin) orelse "", request_handle, sess.callbacks.user_data);
     }
@@ -1270,9 +1285,18 @@ fn onAuthChallengeTrampoline(
     challenge: ?*const page.AuthChallenge,
     user_data: ?*anyopaque,
 ) callconv(.c) bool {
-    const slot = slotFromUserData(user_data) orelse return false;
-    const sess = slot.session orelse return false;
-    const ch = challenge orelse return false;
+    const slot = slotFromUserData(user_data) orelse {
+        logTrampolineDrop("onAuthChallengeTrampoline", "null user_data/slot");
+        return false;
+    };
+    const sess = slot.session orelse {
+        logTrampolineDrop("onAuthChallengeTrampoline", "null slot.session");
+        return false;
+    };
+    const ch = challenge orelse {
+        logTrampolineDrop("onAuthChallengeTrampoline", "null challenge payload");
+        return false;
+    };
     if (sess.callbacks.on_auth_prompt) |cb| {
         return cb(slot.tab_id, ch, sess.callbacks.user_data);
     }
@@ -1293,16 +1317,28 @@ fn onContextMenuTrampoline(
     return false;
 }
 
+fn logTrampolineDrop(comptime name: []const u8, comptime reason: []const u8) void {
+    if (!@import("builtin").is_test) {
+        std.debug.print("[ZAWRA-SESSION] {s}: dropped callback ({s})\n", .{ name, reason });
+    }
+}
+
 fn onProcessTerminatedTrampoline(
     _: ?*page.ZawraPageHandle,
     reason: page.ProcessTerminationReason,
     exit_code: i32,
     user_data: ?*anyopaque,
 ) callconv(.c) void {
-    const slot = slotFromUserData(user_data) orelse return;
+    const slot = slotFromUserData(user_data) orelse {
+        logTrampolineDrop("onProcessTerminatedTrampoline", "null user_data/slot");
+        return;
+    };
     slot.crashed = true;
     slot.loaded = false;
-    const sess = slot.session orelse return;
+    const sess = slot.session orelse {
+        logTrampolineDrop("onProcessTerminatedTrampoline", "null slot.session");
+        return;
+    };
     if (sess.callbacks.on_process_terminated) |cb| {
         cb(slot.tab_id, reason, exit_code, sess.callbacks.user_data);
     }
@@ -1314,9 +1350,18 @@ fn onTlsInfoTrampoline(
     is_error: bool,
     user_data: ?*anyopaque,
 ) callconv(.c) bool {
-    const slot = slotFromUserData(user_data) orelse return false;
-    const sess = slot.session orelse return false;
-    const tls = info orelse return false;
+    const slot = slotFromUserData(user_data) orelse {
+        logTrampolineDrop("onTlsInfoTrampoline", "null user_data/slot");
+        return false;
+    };
+    const sess = slot.session orelse {
+        logTrampolineDrop("onTlsInfoTrampoline", "null slot.session");
+        return false;
+    };
+    const tls = info orelse {
+        logTrampolineDrop("onTlsInfoTrampoline", "null tls payload");
+        return false;
+    };
     if (sess.callbacks.on_tls_error) |cb| {
         return cb(slot.tab_id, tls, is_error, sess.callbacks.user_data);
     }

@@ -286,12 +286,19 @@ pub unsafe extern "C" fn Z_IDB_ListDatabases(
 pub unsafe extern "C" fn Z_IDBStore_Clear() -> i32 {
     // Clear all entries by iterating and deleting each one
     match db!().binarystore().all_entries() {
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_IDB_ClearAll scan failed: {}", e);
+            NS_ERROR_FAILURE
+        }
         Ok(entries) => {
+            let mut failed = false;
             for (key, _) in &entries {
-                let _ = db!().binarystore().delete(key);
+                if let Err(e) = db!().binarystore().delete(key) {
+                    eprintln!("[ZAWRA-RUST] Z_IDB_ClearAll delete failed for key len={}: {}", key.len(), e);
+                    failed = true;
+                }
             }
-            NS_OK
+            if failed { NS_ERROR_FAILURE } else { NS_OK }
         }
     }
 }

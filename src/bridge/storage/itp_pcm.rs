@@ -169,9 +169,16 @@ pub unsafe extern "C" fn Z_PCM_DeleteMeasurement(
     let key_unattributed = format!("pcm:unattributed:{}", id_hash);
     let key_attributed = format!("pcm:attributed:{}", id_hash);
     let origin_hash: u128 = 0;
-    let _ = db!().localstore().remove(origin_hash, &key_unattributed);
-    let _ = db!().localstore().remove(origin_hash, &key_attributed);
-    NS_OK
+    let mut failed = false;
+    if let Err(e) = db!().localstore().remove(origin_hash, &key_unattributed) {
+        eprintln!("[ZAWRA-RUST] Z_PCM_RemovePendingClick failed for '{}': {}", key_unattributed, e);
+        failed = true;
+    }
+    if let Err(e) = db!().localstore().remove(origin_hash, &key_attributed) {
+        eprintln!("[ZAWRA-RUST] Z_PCM_RemovePendingClick failed for '{}': {}", key_attributed, e);
+        failed = true;
+    }
+    if failed { NS_ERROR_FAILURE } else { NS_OK }
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -272,12 +279,19 @@ pub unsafe extern "C" fn Z_ITP_DeleteAll() -> i32 {
     match db!().localstore().query()
         .filter(|e| e.key.starts_with("itp:stats:"))
         .execute() {
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_ITP_ClearAll scan failed: {}", e);
+            NS_ERROR_FAILURE
+        }
         Ok(entries) => {
+            let mut failed = false;
             for entry in &entries {
-                let _ = db!().localstore().remove(entry.origin_hash, &entry.key);
+                if let Err(e) = db!().localstore().remove(entry.origin_hash, &entry.key) {
+                    eprintln!("[ZAWRA-RUST] Z_ITP_ClearAll remove failed for '{}': {}", entry.key, e);
+                    failed = true;
+                }
             }
-            NS_OK
+            if failed { NS_ERROR_FAILURE } else { NS_OK }
         }
     }
 }

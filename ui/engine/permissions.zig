@@ -229,21 +229,46 @@ pub const PermissionStore = struct {
         self.evict_cursor = 0;
 
         var loaded: usize = 0;
+        var skipped: usize = 0;
         var lines = std.mem.splitScalar(u8, data, '\n');
         while (lines.next()) |raw_line| {
             const line = std.mem.trimEnd(u8, raw_line, "\r");
             if (line.len == 0) continue;
 
             var fields = std.mem.splitScalar(u8, line, '\t');
-            const origin = fields.next() orelse continue;
-            const kind_s = fields.next() orelse continue;
-            const dec_s = fields.next() orelse continue;
-            if (fields.next() != null) continue;
+            const origin = fields.next() orelse {
+                skipped += 1;
+                continue;
+            };
+            const kind_s = fields.next() orelse {
+                skipped += 1;
+                continue;
+            };
+            const dec_s = fields.next() orelse {
+                skipped += 1;
+                continue;
+            };
+            if (fields.next() != null) {
+                skipped += 1;
+                continue;
+            }
 
-            if (origin.len == 0 or origin.len > MAX_ORIGIN_LEN or hasControlOrTab(origin)) continue;
-            const kind = PermissionKind.fromString(kind_s) orelse continue;
-            const decision = PermissionDecision.fromString(dec_s) orelse continue;
-            if (decision == .prompt) continue;
+            if (origin.len == 0 or origin.len > MAX_ORIGIN_LEN or hasControlOrTab(origin)) {
+                skipped += 1;
+                continue;
+            }
+            const kind = PermissionKind.fromString(kind_s) orelse {
+                skipped += 1;
+                continue;
+            };
+            const decision = PermissionDecision.fromString(dec_s) orelse {
+                skipped += 1;
+                continue;
+            };
+            if (decision == .prompt) {
+                skipped += 1;
+                continue;
+            }
 
             var updated = false;
             for (&self.entries) |*entry| {
@@ -267,6 +292,9 @@ pub const PermissionStore = struct {
                     break;
                 }
             }
+        }
+        if (skipped > 0 and !@import("builtin").is_test) {
+            std.debug.print("[ZAWRA-PERMS] Skipped {d} malformed/invalid line(s) while loading permissions\n", .{skipped});
         }
         return loaded;
     }

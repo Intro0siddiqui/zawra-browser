@@ -171,7 +171,9 @@ pub unsafe extern "C" fn Z_Storage_Init(profile_path: *const c_char) -> i32 {
             }
             match BrowserDB::open_without_locking(path_str) {
                 Ok(db_instance) => {
-                    let _ = GLOBAL_DB.set(db_instance);
+                    if GLOBAL_DB.set(db_instance).is_err() {
+                        eprintln!("[ZAWRA-RUST] Warning: GLOBAL_DB already initialized; ignoring duplicate init at '{}'", path_str);
+                    }
                     NS_OK
                 }
                 Err(e) => {
@@ -316,7 +318,9 @@ pub unsafe extern "C" fn Z_Storage_Init_Reader(profile_path: *const c_char) -> i
     }
     match BrowserDB::open_without_locking(path_str) {
         Ok(db_instance) => {
-            let _ = GLOBAL_DB.set(db_instance);
+            if GLOBAL_DB.set(db_instance).is_err() {
+                        eprintln!("[ZAWRA-RUST] Warning: GLOBAL_DB already initialized; ignoring duplicate init at '{}'", path_str);
+                    }
             NS_OK
         }
         Err(e) => {

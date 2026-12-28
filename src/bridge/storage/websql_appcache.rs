@@ -146,10 +146,18 @@ pub unsafe extern "C" fn Z_WebSQL_GetVersion(
     };
     let key = format!("ws:meta:{}:{}", origin_hash, name);
     match db!().localstore().get(origin_hash, &key) {
-        Ok(Some(entry)) => {
-            entry.value.parse::<i32>().unwrap_or(-1)
+        Ok(Some(entry)) => match entry.value.parse::<i32>() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[ZAWRA-RUST] Z_WebSQL_GetVersion invalid version '{}' for '{}': {}", entry.value, key, e);
+                -1
+            }
+        },
+        Ok(None) => -1,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_WebSQL_GetVersion DB error for '{}': {}", key, e);
+            -1
         }
-        _ => -1,
     }
 }
 
@@ -412,12 +420,16 @@ pub unsafe extern "C" fn Z_AppCache_DeleteOrigin(
     match db!().localstore().get_by_origin(origin_hash) {
         Err(_) => NS_ERROR_FAILURE,
         Ok(entries) => {
+            let mut failed = false;
             for entry in entries {
                 if entry.key.starts_with("ac:manifest:") || entry.key.starts_with("ac:resource:") {
-                    let _ = db!().localstore().remove(origin_hash, &entry.key);
+                    if let Err(e) = db!().localstore().remove(origin_hash, &entry.key) {
+                        eprintln!("[ZAWRA-RUST] Z_AppCache_Clear remove failed for '{}': {}", entry.key, e);
+                        failed = true;
+                    }
                 }
             }
-            NS_OK
+            if failed { NS_ERROR_FAILURE } else { NS_OK }
         }
     }
 }

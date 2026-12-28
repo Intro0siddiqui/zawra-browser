@@ -483,17 +483,37 @@ impl ZNetChannel {
 
         let engine = global_engine();
         if engine.is_null() {
+            eprintln!("[ZAWRA-NET] NetChannel::connect failed: global_engine is null (host={}:{})", host, port);
             return None;
         }
-        let host_c = CString::new(host).ok()?;
-        let url_c = CString::new(url).ok()?;
+        let host_c = match CString::new(host) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[ZAWRA-NET] NetChannel::connect rejected host with interior NUL: {}", e);
+                return None;
+            }
+        };
+        let url_c = match CString::new(url) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[ZAWRA-NET] NetChannel::connect rejected URL with interior NUL: {}", e);
+                return None;
+            }
+        };
         let conn = net_connect(engine, host_c.as_ptr(), port);
         if conn.is_null() {
+            eprintln!("[ZAWRA-NET] net_connect returned null for {}:{}", host, port);
             return None;
         }
 
         {
-            let ring_guard = ring.lock().ok()?;
+            let ring_guard = match ring.lock() {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("[ZAWRA-NET] body ring mutex poisoned during connect ({}:{}): {}", host, port, e);
+                    return None;
+                }
+            };
             net_conn_bind_body_ring(engine, conn, ring_guard.id);
         }
         on_net_channel_connected();
@@ -648,16 +668,20 @@ impl ZNetChannel {
 
         let method = self.get_method();
         let host_str = self.host.to_string_lossy();
-        let custom_headers = self
-            .request_headers
-            .lock()
-            .map(|h| h.clone())
-            .unwrap_or_default();
-        let body_opt = self
-            .request_body
-            .lock()
-            .map(|b| b.clone())
-            .unwrap_or(None);
+        let custom_headers = match self.request_headers.lock() {
+            Ok(h) => h.clone(),
+            Err(e) => {
+                eprintln!("[ZAWRA-NET] request_headers mutex poisoned for {}: {}", host_str, e);
+                Vec::new()
+            }
+        };
+        let body_opt = match self.request_body.lock() {
+            Ok(b) => b.clone(),
+            Err(e) => {
+                eprintln!("[ZAWRA-NET] request_body mutex poisoned for {}: {}", host_str, e);
+                None
+            }
+        };
         let body_len = body_opt.as_ref().map(|b| b.len());
 
         let request = build_http_request(&method, path, &host_str, &custom_headers, body_len);

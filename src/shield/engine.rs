@@ -13,7 +13,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use adblock::cosmetic_filter_cache::UrlSpecificResources;
 use adblock::lists::{FilterSet, ParseOptions};
@@ -170,6 +171,8 @@ youtube.com##+js(set-constant, ytInitialPlayerResponse.playerAds, undefined)
 youtube.com##+js(set-constant, ytInitialPlayerResponse.adSlots, undefined)
 youtube.com##+js(set-constant, playerResponse.adPlacements, undefined)
 youtube.com##+js(set-constant, ytInitialPlayerResponse.auxiliaryUi.messageRenderers.enforcementMessageViewModel, undefined)
+youtube.com##+js(set-constant, yt.config_.EXPERIMENT_FLAGS.web_player_enable_ad_abnormality_detection, false)
+youtube.com##+js(prevent-dom-bypass)
 
 ! --- YouTube Cosmetic Ad Containers ---
 youtube.com##ytd-enforcement-message-view-model
@@ -417,6 +420,46 @@ const SCRIPTLET_ABORT_ON_PROPERTY_READ: &str = r#"function abortOnPropertyRead(c
 /// Built-in `noopjs` redirect and scriptlet resource.
 const SCRIPTLET_NOOPJS: &str = "/* noopjs */\n(function() {})();";
 
+/// Built-in `prevent-dom-bypass` / `trusted-prevent-dom-bypass` scriptlet:
+/// neutralizes YouTube `onAbnormalityDetected` callbacks and DOM-bypass enforcement
+/// without installing `Object.prototype` traps.
+const SCRIPTLET_PREVENT_DOM_BYPASS: &str = r#"function preventDomBypass() {
+    try {
+        const noop = function() {};
+        const guardAbnormality = (obj) => {
+            if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return;
+            try {
+                const desc = Object.getOwnPropertyDescriptor(obj, 'onAbnormalityDetected');
+                if (desc && desc.configurable === false) return;
+                Object.defineProperty(obj, 'onAbnormalityDetected', {
+                    configurable: true,
+                    enumerable: false,
+                    get() { return noop; },
+                    set() {}
+                });
+            } catch (_) {}
+        };
+        guardAbnormality(window);
+        if (window.ytplayer && window.ytplayer.config) {
+            guardAbnormality(window.ytplayer.config);
+        }
+        const origAppendChild = Node.prototype.appendChild;
+        if (typeof origAppendChild === 'function') {
+            Node.prototype.appendChild = function(child) {
+                try {
+                    if (child && child.nodeType === 1) {
+                        const tag = (child.tagName || '').toUpperCase();
+                        if (tag === 'YTD-ENFORCEMENT-MESSAGE-VIEW-MODEL') {
+                            return child;
+                        }
+                    }
+                } catch (_) {}
+                return origAppendChild.call(this, child);
+            };
+        }
+    } catch (_) {}
+}"#;
+
 /// Built-in `doubleclick_instream_ad_status.js` redirect resource (prevents YouTube anti-adblock error).
 const REDIRECT_DOUBLECLICK_AD_STATUS: &str = "window.google_ad_status = 1;\n";
 
@@ -471,6 +514,18 @@ pub fn builtin_resources() -> Vec<Resource> {
             aliases: vec!["noopjs".to_string(), "noop.js".to_string()],
             kind: ResourceType::Mime(MimeType::ApplicationJavascript),
             content: BASE64_STANDARD.encode(SCRIPTLET_NOOPJS),
+            dependencies: vec![],
+            permission: PermissionMask::default(),
+        },
+        Resource {
+            name: "prevent-dom-bypass.js".to_string(),
+            aliases: vec![
+                "prevent-dom-bypass".to_string(),
+                "trusted-prevent-dom-bypass".to_string(),
+                "trusted-prevent-dom-bypass.js".to_string(),
+            ],
+            kind: ResourceType::Mime(MimeType::ApplicationJavascript),
+            content: BASE64_STANDARD.encode(SCRIPTLET_PREVENT_DOM_BYPASS),
             dependencies: vec![],
             permission: PermissionMask::default(),
         },
@@ -636,6 +691,26 @@ pub fn normalize_domain(input: &str) -> String {
 }
 
 /// The core Zawra Sieve protection engine (exported as both `ZawraShield` and `ZawraSieve`).
+const SIEVE_DOMAINS_FILE: &str = "sieve_disabled_domains.txt";
+const SIEVE_STATS_FILE: &str = "sieve_stats.bin";
+const SIEVE_SYNC_INTERVAL: Duration = Duration::from_millis(250);
+
+struct SieveSyncState {
+    last_domain_poll: Option<Instant>,
+    last_domain_mtime: Option<SystemTime>,
+    last_stats_flush: Option<Instant>,
+}
+
+impl SieveSyncState {
+    fn new() -> Self {
+        Self {
+            last_domain_poll: None,
+            last_domain_mtime: None,
+            last_stats_flush: None,
+        }
+    }
+}
+
 pub struct ZawraShield {
     engine: Engine,
     /// Class/id tokens from generic cosmetic rules, fed to
@@ -646,12 +721,25 @@ pub struct ZawraShield {
     pub blocked_count: AtomicU64,
     pub total_requests: AtomicU64,
     pub bytes_saved_estimate: AtomicU64,
+    sync_dir: Option<PathBuf>,
+    sync_state: Mutex<SieveSyncState>,
 }
 
 impl ZawraShield {
-    /// Returns the process-wide singleton `ZawraSieve` / `ZawraShield` instance.
+    /// Returns the process-wide singleton `ZawraSieve` / `ZawraShield` instance,
+    /// backed by cross-process profile-dir sync when `ZAWRA_PROFILE_DIR` is configured.
     pub fn global() -> &'static ZawraShield {
-        GLOBAL_SHIELD.get_or_init(Self::new)
+        GLOBAL_SHIELD.get_or_init(|| {
+            let mut shield = Self::new();
+            if std::env::var_os("ZAWRA_PROFILE_DIR").is_some() || std::env::var_os("ZAWRA_PROFILE").is_some() {
+                let dir = crate::zrt::resolve_zawra_profile_dir();
+                if dir.is_dir() {
+                    shield.sync_dir = Some(dir);
+                    shield.refresh_disabled_domains_from_disk(true);
+                }
+            }
+            shield
+        })
     }
 
     /// Initializes a new `ZawraSieve` instance using the built-in default rules & scriptlets,
@@ -680,6 +768,8 @@ impl ZawraShield {
             blocked_count: AtomicU64::new(0),
             total_requests: AtomicU64::new(0),
             bytes_saved_estimate: AtomicU64::new(0),
+            sync_dir: None,
+            sync_state: Mutex::new(SieveSyncState::new()),
         }
     }
 
@@ -706,6 +796,8 @@ impl ZawraShield {
             blocked_count: AtomicU64::new(0),
             total_requests: AtomicU64::new(0),
             bytes_saved_estimate: AtomicU64::new(0),
+            sync_dir: None,
+            sync_state: Mutex::new(SieveSyncState::new()),
         }
     }
 
@@ -727,6 +819,8 @@ impl ZawraShield {
             blocked_count: AtomicU64::new(0),
             total_requests: AtomicU64::new(0),
             bytes_saved_estimate: AtomicU64::new(0),
+            sync_dir: None,
+            sync_state: Mutex::new(SieveSyncState::new()),
         }
     }
 
@@ -762,6 +856,7 @@ impl ZawraShield {
     ) -> ShieldDecision {
         if record_stats {
             self.total_requests.fetch_add(1, Ordering::Relaxed);
+            self.flush_stats_to_disk(false);
         }
 
         // Check if sieve is disabled for the source domain or target URL
@@ -809,6 +904,7 @@ impl ZawraShield {
                 self.blocked_count.fetch_add(1, Ordering::Relaxed);
                 self.bytes_saved_estimate
                     .fetch_add(ESTIMATED_BYTES_PER_BLOCKED_REQUEST, Ordering::Relaxed);
+                self.flush_stats_to_disk(true);
             }
 
             if let Some(redirect) = blocker_result.redirect {
@@ -834,11 +930,13 @@ impl ZawraShield {
         let norm = normalize_domain(domain);
         if !norm.is_empty() {
             self.domain_toggles.insert(norm, enabled);
+            self.persist_disabled_domains_to_disk();
         }
     }
 
     /// Query whether Zawra Sieve is active for a domain. Defaults to `true`.
     pub fn is_enabled_for_domain(&self, domain: &str) -> bool {
+        self.refresh_disabled_domains_from_disk(false);
         let norm = normalize_domain(domain);
         if norm.is_empty() {
             return true;
@@ -942,19 +1040,135 @@ impl ZawraShield {
         }
     }
 
-    /// Number of blocked network requests.
-    pub fn blocked_count(&self) -> u64 {
-        self.blocked_count.load(Ordering::Relaxed)
+    /// Attach a shared profile directory for cross-process UIProcess <-> NetworkProcess sync.
+    #[cfg(test)]
+    pub fn with_sync_dir(mut self, dir: PathBuf) -> Self {
+        self.sync_dir = Some(dir);
+        self.refresh_disabled_domains_from_disk(true);
+        self
     }
 
-    /// Total number of network requests checked.
+    fn persist_disabled_domains_to_disk(&self) {
+        let Some(ref dir) = self.sync_dir else { return; };
+        let path = dir.join(SIEVE_DOMAINS_FILE);
+        let tmp = dir.join(format!("{}.tmp.{}", SIEVE_DOMAINS_FILE, std::process::id()));
+        let mut lines: Vec<String> = self
+            .domain_toggles
+            .iter()
+            .filter(|e| !*e.value())
+            .map(|e| e.key().clone())
+            .collect();
+        lines.sort();
+        let payload = lines.join("\n");
+        if let Err(e) = fs::write(&tmp, payload.as_bytes()) {
+            eprintln!("[ZAWRA-SIEVE] Failed writing disabled domains temp file '{}': {}", tmp.display(), e);
+            return;
+        }
+        if let Err(e) = fs::rename(&tmp, &path) {
+            eprintln!("[ZAWRA-SIEVE] Failed renaming '{}' -> '{}': {}", tmp.display(), path.display(), e);
+            let _ = fs::remove_file(&tmp);
+            return;
+        }
+        if let Ok(mut st) = self.sync_state.lock() {
+            st.last_domain_mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+            st.last_domain_poll = Some(Instant::now());
+        }
+    }
+
+    fn refresh_disabled_domains_from_disk(&self, force: bool) {
+        let Some(ref dir) = self.sync_dir else { return; };
+        let now = Instant::now();
+        let path = dir.join(SIEVE_DOMAINS_FILE);
+        {
+            let Ok(mut st) = self.sync_state.lock() else { return; };
+            if !force {
+                if let Some(last) = st.last_domain_poll {
+                    if now.duration_since(last) < SIEVE_SYNC_INTERVAL {
+                        return;
+                    }
+                }
+            }
+            st.last_domain_poll = Some(now);
+            let mtime = match fs::metadata(&path).and_then(|m| m.modified()) {
+                Ok(t) => t,
+                Err(_) => return,
+            };
+            if !force && st.last_domain_mtime == Some(mtime) {
+                return;
+            }
+            st.last_domain_mtime = Some(mtime);
+        }
+        let Ok(contents) = fs::read_to_string(&path) else { return; };
+        self.domain_toggles.clear();
+        for line in contents.lines() {
+            let norm = normalize_domain(line);
+            if !norm.is_empty() {
+                self.domain_toggles.insert(norm, false);
+            }
+        }
+    }
+
+    fn flush_stats_to_disk(&self, force: bool) {
+        let Some(ref dir) = self.sync_dir else { return; };
+        let now = Instant::now();
+        {
+            let Ok(mut st) = self.sync_state.lock() else { return; };
+            if !force {
+                if let Some(last) = st.last_stats_flush {
+                    if now.duration_since(last) < SIEVE_SYNC_INTERVAL {
+                        return;
+                    }
+                }
+            }
+            st.last_stats_flush = Some(now);
+        }
+        let mut buf = [0u8; 24];
+        buf[0..8].copy_from_slice(&self.blocked_count.load(Ordering::Relaxed).to_le_bytes());
+        buf[8..16].copy_from_slice(&self.total_requests.load(Ordering::Relaxed).to_le_bytes());
+        buf[16..24].copy_from_slice(&self.bytes_saved_estimate.load(Ordering::Relaxed).to_le_bytes());
+        let path = dir.join(SIEVE_STATS_FILE);
+        let tmp = dir.join(format!("{}.tmp.{}", SIEVE_STATS_FILE, std::process::id()));
+        if fs::write(&tmp, &buf).is_ok() {
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    fn read_synced_stats_from_disk(&self) -> Option<(u64, u64, u64)> {
+        let dir = self.sync_dir.as_ref()?;
+        let bytes = fs::read(dir.join(SIEVE_STATS_FILE)).ok()?;
+        if bytes.len() != 24 {
+            return None;
+        }
+        let blocked = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+        let total = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+        let saved = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+        Some((blocked, total, saved))
+    }
+
+    /// Number of blocked network requests (merging cross-process NetworkProcess stats when present).
+    pub fn blocked_count(&self) -> u64 {
+        let local = self.blocked_count.load(Ordering::Relaxed);
+        self.read_synced_stats_from_disk()
+            .map(|(b, _, _)| local.max(b))
+            .unwrap_or(local)
+    }
+
+    /// Total number of network requests checked (merging cross-process NetworkProcess stats when present).
     pub fn total_requests(&self) -> u64 {
-        self.total_requests.load(Ordering::Relaxed)
+        let local = self.total_requests.load(Ordering::Relaxed);
+        self.read_synced_stats_from_disk()
+            .map(|(_, t, _)| local.max(t))
+            .unwrap_or(local)
     }
 
     /// Estimated network bandwidth saved (bytes).
     pub fn bytes_saved_estimate(&self) -> u64 {
-        self.bytes_saved_estimate.load(Ordering::Relaxed)
+        let local = self.bytes_saved_estimate.load(Ordering::Relaxed);
+        self.read_synced_stats_from_disk()
+            .map(|(_, _, s)| local.max(s))
+            .unwrap_or(local)
     }
 
     /// Reset all live counters back to zero.
@@ -1594,6 +1808,45 @@ example.com###ad-banner
 
         assert!(Zawra_Sieve_GetTotalRequests() > total_before);
         assert!(Zawra_Sieve_GetBlockedCount() > blocked_before);
+    }
+
+    #[test]
+    fn test_youtube_prevent_dom_bypass_and_cross_process_sync() {
+        let sieve = ZawraSieve::new();
+        let js = sieve
+            .get_injected_script("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            .expect("Expected injected script for YouTube");
+        assert!(
+            js.contains("onAbnormalityDetected"),
+            "Expected YouTube scriptlet bundle to neutralize onAbnormalityDetected"
+        );
+        assert!(
+            !js.contains("Object.prototype.adBlocksFound"),
+            "Must keep Object.prototype traps disabled"
+        );
+
+        let sync_dir = std::env::temp_dir().join(format!(
+            "zawra_sieve_sync_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&sync_dir);
+
+        let ui_proc = ZawraSieve::new().with_sync_dir(sync_dir.clone());
+        let net_proc = ZawraSieve::new().with_sync_dir(sync_dir.clone());
+
+        ui_proc.set_enabled_for_domain("sync-test.example.org", false);
+        net_proc.refresh_disabled_domains_from_disk(true);
+        assert!(!net_proc.is_enabled_for_domain("https://sub.sync-test.example.org/"));
+
+        let _ = net_proc.check_network_request(
+            "https://googleads.g.doubleclick.net/pagead/ads",
+            "https://other.example.org/",
+            "script",
+        );
+        assert!(ui_proc.blocked_count() >= 1);
+        assert!(ui_proc.total_requests() >= 1);
+
+        let _ = fs::remove_dir_all(&sync_dir);
     }
 
     #[test]

@@ -117,7 +117,26 @@ pub unsafe extern "C" fn Zawra_Setting_Get(
         )
     };
 
-    if rc != 0 || out_ptr.is_null() {
+    if rc != 0 {
+        if rc != 0x80520012u32 as i32 {
+            eprintln!("[ZAWRA-SETTINGS] Zawra_Setting_Get('{}') failed with rc={}", key_str, rc);
+        }
+        return null_mut();
+    }
+
+    if out_ptr.is_null() {
+        if len == 0 {
+            // export_boxed_slice returns NULL for stored 0-byte values ("");
+            // return a non-null empty boxed slice so callers can distinguish
+            // stored "" from a missing key (NS_ERROR_NOT_FOUND -> NULL).
+            let empty_raw: *mut [u8] = Box::into_raw(Vec::<u8>::new().into_boxed_slice());
+            // SAFETY: `out_len` was checked non-null above and caller guarantees it is writable.
+            unsafe {
+                *out_len = 0;
+            }
+            return empty_raw as *mut c_char;
+        }
+        eprintln!("[ZAWRA-SETTINGS] Zawra_Setting_Get('{}') returned null ptr with len={}", key_str, len);
         return null_mut();
     }
 

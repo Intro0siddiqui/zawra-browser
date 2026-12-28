@@ -443,18 +443,29 @@ const SCRIPTLET_PREVENT_DOM_BYPASS: &str = r#"function preventDomBypass() {
         if (window.ytplayer && window.ytplayer.config) {
             guardAbnormality(window.ytplayer.config);
         }
+        const isBlockedNode = (node) => {
+            if (!node || node.nodeType !== 1) return false;
+            return (node.tagName || '').toUpperCase() === 'YTD-ENFORCEMENT-MESSAGE-VIEW-MODEL';
+        };
         const origAppendChild = Node.prototype.appendChild;
         if (typeof origAppendChild === 'function') {
             Node.prototype.appendChild = function(child) {
-                try {
-                    if (child && child.nodeType === 1) {
-                        const tag = (child.tagName || '').toUpperCase();
-                        if (tag === 'YTD-ENFORCEMENT-MESSAGE-VIEW-MODEL') {
-                            return child;
-                        }
-                    }
-                } catch (_) {}
+                if (isBlockedNode(child)) return child;
                 return origAppendChild.call(this, child);
+            };
+        }
+        const origInsertBefore = Node.prototype.insertBefore;
+        if (typeof origInsertBefore === 'function') {
+            Node.prototype.insertBefore = function(child, ref) {
+                if (isBlockedNode(child)) return child;
+                return origInsertBefore.call(this, child, ref);
+            };
+        }
+        const origReplaceChild = Node.prototype.replaceChild;
+        if (typeof origReplaceChild === 'function') {
+            Node.prototype.replaceChild = function(child, oldChild) {
+                if (isBlockedNode(child)) return oldChild;
+                return origReplaceChild.call(this, child, oldChild);
             };
         }
     } catch (_) {}
@@ -694,6 +705,7 @@ pub fn normalize_domain(input: &str) -> String {
 const SIEVE_DOMAINS_FILE: &str = "sieve_disabled_domains.txt";
 const SIEVE_STATS_FILE: &str = "sieve_stats.bin";
 const SIEVE_SYNC_INTERVAL: Duration = Duration::from_millis(250);
+static SIEVE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct SieveSyncState {
     last_domain_poll: Option<Instant>,
@@ -736,6 +748,8 @@ impl ZawraShield {
                 if dir.is_dir() {
                     shield.sync_dir = Some(dir);
                     shield.refresh_disabled_domains_from_disk(true);
+                } else {
+                    eprintln!("[ZAWRA-SIEVE] Configured profile dir '{}' is not a directory; cross-process sync disabled", dir.display());
                 }
             }
             shield
@@ -960,6 +974,7 @@ impl ZawraShield {
     /// Clear all domain toggles and whitelist entries.
     pub fn clear_domain_toggles(&self) {
         self.domain_toggles.clear();
+        self.persist_disabled_domains_to_disk();
     }
 
     /// Returns raw `adblock::cosmetic_filter_cache::UrlSpecificResources` for a page URL,
@@ -1031,12 +1046,20 @@ impl ZawraShield {
         self.get_cosmetic_resources(url).injected_script
     }
 
-    /// Returns a snapshot of the live shielding metrics.
+    /// Returns a snapshot of the live shielding metrics (merging cross-process stats when available).
     pub fn stats(&self) -> ShieldStats {
-        ShieldStats {
-            blocked_count: self.blocked_count.load(Ordering::Relaxed),
-            total_requests: self.total_requests.load(Ordering::Relaxed),
-            bytes_saved_estimate: self.bytes_saved_estimate.load(Ordering::Relaxed),
+        if let Some((b, t, s)) = self.read_synced_stats_from_disk() {
+            ShieldStats {
+                blocked_count: self.blocked_count.load(Ordering::Relaxed).max(b),
+                total_requests: self.total_requests.load(Ordering::Relaxed).max(t),
+                bytes_saved_estimate: self.bytes_saved_estimate.load(Ordering::Relaxed).max(s),
+            }
+        } else {
+            ShieldStats {
+                blocked_count: self.blocked_count.load(Ordering::Relaxed),
+                total_requests: self.total_requests.load(Ordering::Relaxed),
+                bytes_saved_estimate: self.bytes_saved_estimate.load(Ordering::Relaxed),
+            }
         }
     }
 
@@ -1051,7 +1074,8 @@ impl ZawraShield {
     fn persist_disabled_domains_to_disk(&self) {
         let Some(ref dir) = self.sync_dir else { return; };
         let path = dir.join(SIEVE_DOMAINS_FILE);
-        let tmp = dir.join(format!("{}.tmp.{}", SIEVE_DOMAINS_FILE, std::process::id()));
+        let seq = SIEVE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("{}.tmp.{}.{}", SIEVE_DOMAINS_FILE, std::process::id(), seq));
         let mut lines: Vec<String> = self
             .domain_toggles
             .iter()
@@ -1066,12 +1090,19 @@ impl ZawraShield {
         }
         if let Err(e) = fs::rename(&tmp, &path) {
             eprintln!("[ZAWRA-SIEVE] Failed renaming '{}' -> '{}': {}", tmp.display(), path.display(), e);
-            let _ = fs::remove_file(&tmp);
+            if let Err(rm_err) = fs::remove_file(&tmp) {
+                eprintln!("[ZAWRA-SIEVE] Failed removing temp file '{}': {}", tmp.display(), rm_err);
+            }
             return;
         }
-        if let Ok(mut st) = self.sync_state.lock() {
-            st.last_domain_mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
-            st.last_domain_poll = Some(Instant::now());
+        match self.sync_state.lock() {
+            Ok(mut st) => {
+                st.last_domain_mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+                st.last_domain_poll = Some(Instant::now());
+            }
+            Err(e) => {
+                eprintln!("[ZAWRA-SIEVE] sync_state mutex poisoned in persist_disabled_domains_to_disk: {}", e);
+            }
         }
     }
 
@@ -1079,8 +1110,14 @@ impl ZawraShield {
         let Some(ref dir) = self.sync_dir else { return; };
         let now = Instant::now();
         let path = dir.join(SIEVE_DOMAINS_FILE);
-        {
-            let Ok(mut st) = self.sync_state.lock() else { return; };
+        let mtime = {
+            let mut st = match self.sync_state.lock() {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("[ZAWRA-SIEVE] sync_state mutex poisoned in refresh_disabled_domains_from_disk: {}", e);
+                    return;
+                }
+            };
             if !force {
                 if let Some(last) = st.last_domain_poll {
                     if now.duration_since(last) < SIEVE_SYNC_INTERVAL {
@@ -1091,20 +1128,32 @@ impl ZawraShield {
             st.last_domain_poll = Some(now);
             let mtime = match fs::metadata(&path).and_then(|m| m.modified()) {
                 Ok(t) => t,
-                Err(_) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(e) => {
+                    eprintln!("[ZAWRA-SIEVE] Failed reading metadata for '{}': {}", path.display(), e);
+                    return;
+                }
             };
             if !force && st.last_domain_mtime == Some(mtime) {
                 return;
             }
-            st.last_domain_mtime = Some(mtime);
-        }
-        let Ok(contents) = fs::read_to_string(&path) else { return; };
-        self.domain_toggles.clear();
+            mtime
+        };
+        let contents = match fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[ZAWRA-SIEVE] Failed reading disabled domains file '{}': {}", path.display(), e);
+                return;
+            }
+        };
         for line in contents.lines() {
             let norm = normalize_domain(line);
             if !norm.is_empty() {
-                self.domain_toggles.insert(norm, false);
+                self.domain_toggles.entry(norm).or_insert(false);
             }
+        }
+        if let Ok(mut st) = self.sync_state.lock() {
+            st.last_domain_mtime = Some(mtime);
         }
     }
 
@@ -1112,7 +1161,13 @@ impl ZawraShield {
         let Some(ref dir) = self.sync_dir else { return; };
         let now = Instant::now();
         {
-            let Ok(mut st) = self.sync_state.lock() else { return; };
+            let mut st = match self.sync_state.lock() {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("[ZAWRA-SIEVE] sync_state mutex poisoned in flush_stats_to_disk: {}", e);
+                    return;
+                }
+            };
             if !force {
                 if let Some(last) = st.last_stats_flush {
                     if now.duration_since(last) < SIEVE_SYNC_INTERVAL {
@@ -1120,25 +1175,44 @@ impl ZawraShield {
                     }
                 }
             }
-            st.last_stats_flush = Some(now);
         }
+        let disk = self.read_synced_stats_from_disk().unwrap_or((0, 0, 0));
         let mut buf = [0u8; 24];
-        buf[0..8].copy_from_slice(&self.blocked_count.load(Ordering::Relaxed).to_le_bytes());
-        buf[8..16].copy_from_slice(&self.total_requests.load(Ordering::Relaxed).to_le_bytes());
-        buf[16..24].copy_from_slice(&self.bytes_saved_estimate.load(Ordering::Relaxed).to_le_bytes());
+        buf[0..8].copy_from_slice(&self.blocked_count.load(Ordering::Relaxed).max(disk.0).to_le_bytes());
+        buf[8..16].copy_from_slice(&self.total_requests.load(Ordering::Relaxed).max(disk.1).to_le_bytes());
+        buf[16..24].copy_from_slice(&self.bytes_saved_estimate.load(Ordering::Relaxed).max(disk.2).to_le_bytes());
         let path = dir.join(SIEVE_STATS_FILE);
-        let tmp = dir.join(format!("{}.tmp.{}", SIEVE_STATS_FILE, std::process::id()));
-        if fs::write(&tmp, &buf).is_ok() {
-            if fs::rename(&tmp, &path).is_err() {
-                let _ = fs::remove_file(&tmp);
+        let seq = SIEVE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("{}.tmp.{}.{}", SIEVE_STATS_FILE, std::process::id(), seq));
+        if let Err(e) = fs::write(&tmp, &buf) {
+            eprintln!("[ZAWRA-SIEVE] Failed writing stats temp file '{}': {}", tmp.display(), e);
+            return;
+        }
+        if let Err(e) = fs::rename(&tmp, &path) {
+            eprintln!("[ZAWRA-SIEVE] Failed renaming stats '{}' -> '{}': {}", tmp.display(), path.display(), e);
+            if let Err(rm_err) = fs::remove_file(&tmp) {
+                eprintln!("[ZAWRA-SIEVE] Failed removing stats temp file '{}': {}", tmp.display(), rm_err);
             }
+            return;
+        }
+        if let Ok(mut st) = self.sync_state.lock() {
+            st.last_stats_flush = Some(now);
         }
     }
 
     fn read_synced_stats_from_disk(&self) -> Option<(u64, u64, u64)> {
         let dir = self.sync_dir.as_ref()?;
-        let bytes = fs::read(dir.join(SIEVE_STATS_FILE)).ok()?;
+        let path = dir.join(SIEVE_STATS_FILE);
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                eprintln!("[ZAWRA-SIEVE] Failed reading stats file '{}': {}", path.display(), e);
+                return None;
+            }
+        };
         if bytes.len() != 24 {
+            eprintln!("[ZAWRA-SIEVE] Ignoring malformed stats file '{}' (len={}, expected 24)", path.display(), bytes.len());
             return None;
         }
         let blocked = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
@@ -1171,11 +1245,19 @@ impl ZawraShield {
             .unwrap_or(local)
     }
 
-    /// Reset all live counters back to zero.
+    /// Reset all live counters back to zero (and remove cross-process stats file when present).
     pub fn reset_stats(&self) {
         self.blocked_count.store(0, Ordering::Relaxed);
         self.total_requests.store(0, Ordering::Relaxed);
         self.bytes_saved_estimate.store(0, Ordering::Relaxed);
+        if let Some(ref dir) = self.sync_dir {
+            let path = dir.join(SIEVE_STATS_FILE);
+            if let Err(e) = fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("[ZAWRA-SIEVE] Failed removing stats file '{}': {}", path.display(), e);
+                }
+            }
+        }
     }
 }
 

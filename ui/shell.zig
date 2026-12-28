@@ -836,6 +836,8 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         if (active_tab_ptr != current_active_tab_ptr) {
             current_active_tab_ptr = active_tab_ptr;
             pointer_captured_by_web = false;
+            wpe.clearVideoOverlay();
+            ui_renderer.setVideoOverlay(null, 0, 0);
             ui_renderer.markZuiChromeDirty();
         }
         const is_internal = if (active_tab) |tab| state_mod.isNativeInternalPage(tab.getUrl()) else true;

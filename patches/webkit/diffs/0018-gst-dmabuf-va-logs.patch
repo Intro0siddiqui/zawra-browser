@@ -32,8 +32,8 @@
          gst_caps_append(caps.get(), buildDMABufCaps().leakRef());
 +    {
 +        if (isNoEGLDMABufModeEnabled() && !noEGLDMABuf) {
-+            fprintf(stderr, "[ZAWRA-GST-VA] WARNING: WEBKIT_GST_DMABUF_SINK_NO_EGL=1 overridden (dmabufDisabled=%d hasGLCtx=%d)\n",
-+                s_isDMABufDisabled ? 1 : 0, PlatformDisplay::sharedDisplay().gstGLContext() ? 1 : 0);
++            fprintf(stderr, "[ZAWRA-GST-VA] WARNING: WEBKIT_GST_DMABUF_SINK_NO_EGL=1 overridden (dmabufDisabled=%d)\n",
++                s_isDMABufDisabled ? 1 : 0);
 +        }
 +        char* capsStr = gst_caps_to_string(caps.get());
 +        fprintf(stderr, "[ZAWRA-GST-VA] GLVideoSink constructed: noEGL=%d dmabufDisabled=%d hasGLCtx=%d renderNode=%s caps=%s\n",

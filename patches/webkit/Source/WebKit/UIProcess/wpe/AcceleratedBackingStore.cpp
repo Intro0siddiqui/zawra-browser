@@ -143,7 +143,7 @@ void AcceleratedBackingStore::deliverVideoDMABufFrame(WebCore::DMABufBufferAttri
         return;
     }
 
-    auto* pageClient = zawraPageClientForPage(m_webPage);
+    auto* pageClient = m_webPage ? m_webPage->pageClient() : nullptr;
     if (!pageClient) {
         std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverVideoDMABufFrame: null ZawraPageClient; dropping video frame\n");
         return;
@@ -177,7 +177,7 @@ void AcceleratedBackingStore::deliverVideoDMABufFrame(WebCore::DMABufBufferAttri
         planeStrides[i] = dmaBufAttributes.strides[i];
     }
 
-    pageClient->deliverZawraDmaBufMultiPlaneFrame(
+    if (!pageClient->deliverZawraDmaBufMultiPlaneFrame(
         width,
         height,
         dmaBufAttributes.fourcc,
@@ -187,7 +187,10 @@ void AcceleratedBackingStore::deliverVideoDMABufFrame(WebCore::DMABufBufferAttri
         colorRange,
         rawFds,
         planeOffsets,
-        planeStrides);
+        planeStrides)) {
+        std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverVideoDMABufFrame: pageClient rejected video DMA-BUF frame (%ux%u fourcc=0x%08x planes=%u)\n",
+            width, height, dmaBufAttributes.fourcc, count);
+    }
 }
 
 bool AcceleratedBackingStore::hasZawraFrameSink() const

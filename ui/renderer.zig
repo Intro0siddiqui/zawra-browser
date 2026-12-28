@@ -373,7 +373,7 @@ pub const UIRenderer = struct {
         const show_video_quad = (self.video_texture != null and self.video_width > 0 and self.video_height > 0 and !is_internal and !state.history_open and !state.web_process_crashed);
         var video_vertex_offset: u32 = 0;
         var video_vertex_count: u32 = 0;
-        if (show_video_quad and active_verts.items.len + 6 <= max_verts) {
+        if (show_video_quad and state.layout.viewport_rect.w > 0 and state.layout.viewport_rect.h > 0 and active_verts.items.len + 6 <= max_verts) {
             const vp = state.layout.viewport_rect;
             const vw: f32 = @floatFromInt(self.video_width);
             const vh: f32 = @floatFromInt(self.video_height);
@@ -398,12 +398,11 @@ pub const UIRenderer = struct {
                 .{ .position = .{ vx0, vy1 }, .tex_coord = .{ 0.0, 1.0 }, .local_pos = .{ -vhalf_w, vhalf_h }, .half_size = .{ vhalf_w, vhalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
             };
             video_vertex_offset = @intCast(active_verts.items.len);
-            active_verts.appendSlice(self.allocator, &video_verts) catch |err| {
+            if (active_verts.appendSlice(self.allocator, &video_verts)) |_| {
+                video_vertex_count = 6;
+            } else |err| {
                 std.debug.print("[ZAWRA-RENDERER] video overlay vertex append failed: {}\n", .{err});
                 video_vertex_offset = 0;
-            };
-            if (active_verts.items.len >= video_vertex_offset + 6) {
-                video_vertex_count = 6;
             }
         }
 

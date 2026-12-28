@@ -620,7 +620,7 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
                     numFDs, timeoutInMilliseconds, readyCount, errno, safeStrerror(errno).data());
                 zrtLog(ZRT_LOG_ERROR, buf);
             } else {
-                Vector<bool> matchedEvents(static_cast<size_t>(readyCount), false);
+                Vector<bool> matchedEvents(static_cast<size_t>(readyCount));
                 for (int32_t r = 0; r < readyCount; ++r) {
                     const auto& ev = readyEvents[r];
                     for (gint i = 0; i < numFDs; ++i) {
@@ -654,7 +654,13 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
                                 std::snprintf(buf, sizeof(buf), "zr_loop_poll returned orphan fd=%d events=0x%x; removing stale fd from epoll",
                                     ev.fd, ev.events);
                                 zrtLog(ZRT_LOG_WARN, buf);
-                                zr_loop_remove_fd(pollLoop.get(), ev.fd);
+                                int removeRc = zr_loop_remove_fd(pollLoop.get(), ev.fd);
+                                if (removeRc < 0) {
+                                    char errBuf[192];
+                                    std::snprintf(errBuf, sizeof(errBuf), "zr_loop_remove_fd(fd=%d) failed with rc=%d errno=%d (%s)",
+                                        ev.fd, removeRc, errno, safeStrerror(errno).data());
+                                    zrtLog(ZRT_LOG_ERROR, errBuf);
+                                }
                                 zrtState->fdTokens.remove(ev.fd);
                                 zrtState->fdMasks.remove(ev.fd);
                             }

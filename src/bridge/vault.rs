@@ -124,9 +124,10 @@ fn load_or_create_keyfile(vault_dir: &Path) -> Result<Vec<u8>, String> {
                 key.len()
             ));
         }
-        if let Err(e) = set_file_mode_0600(&key_path) {
-        eprintln!("[ZAWRA-VAULT] WARNING: failed to set 0600 on {key_path:?}: {e}");
-    }
+        set_file_mode_0600(&key_path).map_err(|e| {
+            zeroize_bytes(&mut key);
+            format!("set 0600 on keyfile {:?}: {}", key_path, e)
+        })?;
         return Ok(key);
     }
 
@@ -150,9 +151,10 @@ fn load_or_create_keyfile(vault_dir: &Path) -> Result<Vec<u8>, String> {
         zeroize_bytes(&mut key);
         return Err(format!("write keyfile {:?}: {}", key_path, e));
     }
-    if let Err(e) = set_file_mode_0600(&key_path) {
-        eprintln!("[ZAWRA-VAULT] WARNING: failed to set 0600 on {key_path:?}: {e}");
-    }
+    set_file_mode_0600(&key_path).map_err(|e| {
+        zeroize_bytes(&mut key);
+        format!("set 0600 on keyfile {:?}: {}", key_path, e)
+    })?;
     Ok(key)
 }
 

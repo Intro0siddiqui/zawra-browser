@@ -74,14 +74,13 @@
      const GstVideoInfo& info() const LIFETIME_BOUND { return m_info.info; }
 --- a/Source/WebCore/platform/graphics/gstreamer/VideoFrameGStreamer.cpp
 +++ b/Source/WebCore/platform/graphics/gstreamer/VideoFrameGStreamer.cpp
-@@ -41,12 +41,13 @@
+@@ -41,12 +41,12 @@
  #include <skia/core/SkImage.h>
  #include <wtf/glib/GMallocString.h>
  
 -#if USE(GBM)
 +#if USE(GBM) || USE(LIBDRM)
  #include <drm_fourcc.h>
-+#include <gst/allocators/gstdmabuf.h>
  #if GST_CHECK_VERSION(1, 24, 0)
  #include <gst/video/video-info-dma.h>
  #endif // GST_CHECK_VERSION(1, 24, 0)

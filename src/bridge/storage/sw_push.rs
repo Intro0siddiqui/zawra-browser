@@ -128,14 +128,14 @@ pub unsafe extern "C" fn Z_Push_DeleteAll() -> i32 {
         .filter(|e| e.key.starts_with("push:sub:"))
         .execute() {
         Err(e) => {
-            eprintln!("[ZAWRA-RUST] Z_SW_ClearAll scan failed: {}", e);
+            eprintln!("[ZAWRA-RUST] Z_Push_DeleteAll scan failed: {}", e);
             NS_ERROR_FAILURE
         }
         Ok(entries) => {
             let mut failed = false;
             for entry in &entries {
                 if let Err(e) = db!().localstore().remove(entry.origin_hash, &entry.key) {
-                    eprintln!("[ZAWRA-RUST] Z_SW_ClearAll remove failed for '{}': {}", entry.key, e);
+                    eprintln!("[ZAWRA-RUST] Z_Push_DeleteAll remove failed for '{}': {}", entry.key, e);
                     failed = true;
                 }
             }
@@ -390,14 +390,14 @@ pub unsafe extern "C" fn Z_SWReg_DeleteAll() -> i32 {
         .filter(|e| e.key.starts_with("swreg:"))
         .execute() {
         Err(e) => {
-            eprintln!("[ZAWRA-RUST] Z_Push_ClearAll scan failed: {}", e);
+            eprintln!("[ZAWRA-RUST] Z_SWReg_DeleteAll scan failed: {}", e);
             NS_ERROR_FAILURE
         }
         Ok(entries) => {
             let mut failed = false;
             for entry in &entries {
                 if let Err(e) = db!().localstore().remove(entry.origin_hash, &entry.key) {
-                    eprintln!("[ZAWRA-RUST] Z_Push_ClearAll remove failed for '{}': {}", entry.key, e);
+                    eprintln!("[ZAWRA-RUST] Z_SWReg_DeleteAll remove failed for '{}': {}", entry.key, e);
                     failed = true;
                 }
             }

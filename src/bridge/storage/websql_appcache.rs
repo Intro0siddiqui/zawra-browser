@@ -418,13 +418,16 @@ pub unsafe extern "C" fn Z_AppCache_DeleteOrigin(
 ) -> i32 {
     let origin_hash = ((origin_hi as u128) << 64) | (origin_lo as u128);
     match db!().localstore().get_by_origin(origin_hash) {
-        Err(_) => NS_ERROR_FAILURE,
+        Err(e) => {
+            eprintln!("[ZAWRA-RUST] Z_AppCache_DeleteOrigin scan failed: {}", e);
+            NS_ERROR_FAILURE
+        },
         Ok(entries) => {
             let mut failed = false;
             for entry in entries {
                 if entry.key.starts_with("ac:manifest:") || entry.key.starts_with("ac:resource:") {
                     if let Err(e) = db!().localstore().remove(origin_hash, &entry.key) {
-                        eprintln!("[ZAWRA-RUST] Z_AppCache_Clear remove failed for '{}': {}", entry.key, e);
+                        eprintln!("[ZAWRA-RUST] Z_AppCache_DeleteOrigin remove failed for '{}': {}", entry.key, e);
                         failed = true;
                     }
                 }

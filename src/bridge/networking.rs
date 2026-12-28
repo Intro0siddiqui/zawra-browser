@@ -511,6 +511,7 @@ impl ZNetChannel {
                 Ok(g) => g,
                 Err(e) => {
                     eprintln!("[ZAWRA-NET] body ring mutex poisoned during connect ({}:{}): {}", host, port, e);
+                    net_close(engine, conn);
                     return None;
                 }
             };
@@ -671,15 +672,17 @@ impl ZNetChannel {
         let custom_headers = match self.request_headers.lock() {
             Ok(h) => h.clone(),
             Err(e) => {
-                eprintln!("[ZAWRA-NET] request_headers mutex poisoned for {}: {}", host_str, e);
-                Vec::new()
+                eprintln!("[ZAWRA-NET] request_headers mutex poisoned for {}: {}; aborting request", host_str, e);
+                self.is_pending.store(false, Ordering::SeqCst);
+                return false;
             }
         };
         let body_opt = match self.request_body.lock() {
             Ok(b) => b.clone(),
             Err(e) => {
-                eprintln!("[ZAWRA-NET] request_body mutex poisoned for {}: {}", host_str, e);
-                None
+                eprintln!("[ZAWRA-NET] request_body mutex poisoned for {}: {}; aborting request", host_str, e);
+                self.is_pending.store(false, Ordering::SeqCst);
+                return false;
             }
         };
         let body_len = body_opt.as_ref().map(|b| b.len());

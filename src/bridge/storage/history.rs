@@ -1,5 +1,5 @@
 use std::ffi::{c_char, CStr};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use browserdb::HistoryEntry;
 
@@ -70,53 +70,71 @@ enum HistoryMsg {
     Flush(std::sync::mpsc::SyncSender<()>),
 }
 
-static HISTORY_TX: OnceLock<std::sync::mpsc::SyncSender<HistoryMsg>> = OnceLock::new();
+static HISTORY_TX: Mutex<Option<std::sync::mpsc::SyncSender<HistoryMsg>>> = Mutex::new(None);
 
-fn get_history_tx() -> &'static std::sync::mpsc::SyncSender<HistoryMsg> {
-    HISTORY_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<HistoryMsg>(HISTORY_CHANNEL_CAPACITY);
-        if let Err(e) = std::thread::Builder::new()
-            .name("zawra-history-writer".to_string())
-            .spawn(move || {
-                while let Ok(msg) = rx.recv() {
-                    match msg {
-                        HistoryMsg::Record(entry) => {
-                            if let Some(db) = GLOBAL_DB.get() {
-                                match db.history().insert(&entry) {
-                                    Ok(_) => {
-                                        eprintln!(
-                                            "[ZAWRA-HISTORY] Recorded visit: {} - {}",
-                                            strip_url_userinfo(&entry.url), entry.title
-                                        );
-                                    }
-                                    Err(e) => {
-                                        eprintln!(
-                                            "[ZAWRA-HISTORY] Failed to record visit {}: {}",
-                                            strip_url_userinfo(&entry.url), e
-                                        );
-                                    }
+fn get_history_tx() -> Option<std::sync::mpsc::SyncSender<HistoryMsg>> {
+    let mut guard = match HISTORY_TX.lock() {
+        Ok(g) => g,
+        Err(poisoned) => {
+            eprintln!("[ZAWRA-HISTORY] WARN: HISTORY_TX mutex poisoned; recovering");
+            poisoned.into_inner()
+        }
+    };
+    if let Some(tx) = guard.as_ref() {
+        return Some(tx.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<HistoryMsg>(HISTORY_CHANNEL_CAPACITY);
+    match std::thread::Builder::new()
+        .name("zawra-history-writer".to_string())
+        .spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    HistoryMsg::Record(entry) => {
+                        if let Some(db) = GLOBAL_DB.get() {
+                            match db.history().insert(&entry) {
+                                Ok(_) => {
+                                    eprintln!(
+                                        "[ZAWRA-HISTORY] Recorded visit: {} - {}",
+                                        strip_url_userinfo(&entry.url), entry.title
+                                    );
                                 }
-                            } else {
-                                eprintln!(
-                                    "[ZAWRA-HISTORY] Global DB not initialized, ignoring visit: {}",
-                                    strip_url_userinfo(&entry.url)
-                                );
+                                Err(e) => {
+                                    eprintln!(
+                                        "[ZAWRA-HISTORY] Failed to record visit {}: {}",
+                                        strip_url_userinfo(&entry.url), e
+                                    );
+                                }
                             }
-                        }
-                        HistoryMsg::Flush(ack) => {
-                            let _ = ack.send(());
+                        } else {
+                            eprintln!(
+                                "[ZAWRA-HISTORY] Global DB not initialized, ignoring visit: {}",
+                                strip_url_userinfo(&entry.url)
+                            );
                         }
                     }
+                    HistoryMsg::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
                 }
-            }) {
-            eprintln!("[ZAWRA-HISTORY] ERROR: failed to spawn zawra-history-writer thread: {e}");
+            }
+        }) {
+        Ok(_) => {
+            *guard = Some(tx.clone());
+            Some(tx)
         }
-        tx
-    })
+        Err(e) => {
+            eprintln!("[ZAWRA-HISTORY] ERROR: failed to spawn zawra-history-writer thread: {e}");
+            None
+        }
+    }
 }
 
 fn flush_history_worker() {
-    if let Some(tx) = HISTORY_TX.get() {
+    let tx_opt = match HISTORY_TX.lock() {
+        Ok(g) => g.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    if let Some(tx) = tx_opt {
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
         if tx.send(HistoryMsg::Flush(ack_tx)).is_ok() {
             let _ = ack_rx.recv();
@@ -184,7 +202,14 @@ pub unsafe extern "C" fn Zawra_History_Record(
         visit_count: 1,
     };
 
-    match get_history_tx().try_send(HistoryMsg::Record(entry)) {
+    let Some(tx) = get_history_tx() else {
+        eprintln!(
+            "[ZAWRA-HISTORY] ERROR: history writer unavailable, dropping visit: {}",
+            strip_url_userinfo(url_str)
+        );
+        return NS_ERROR_FAILURE;
+    };
+    match tx.try_send(HistoryMsg::Record(entry)) {
         Ok(()) => NS_OK,
         Err(std::sync::mpsc::TrySendError::Full(_)) => {
             eprintln!(

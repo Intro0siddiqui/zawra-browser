@@ -468,6 +468,22 @@ const SCRIPTLET_PREVENT_DOM_BYPASS: &str = r#"function preventDomBypass() {
                 return origReplaceChild.call(this, child, oldChild);
             };
         }
+        const origAppend = Element.prototype.append;
+        if (typeof origAppend === 'function') {
+            Element.prototype.append = function(...nodes) {
+                const kept = nodes.filter(n => !isBlockedNode(n));
+                if (kept.length === 0) return;
+                return origAppend.apply(this, kept);
+            };
+        }
+        const origPrepend = Element.prototype.prepend;
+        if (typeof origPrepend === 'function') {
+            Element.prototype.prepend = function(...nodes) {
+                const kept = nodes.filter(n => !isBlockedNode(n));
+                if (kept.length === 0) return;
+                return origPrepend.apply(this, kept);
+            };
+        }
     } catch (_) {}
 }"#;
 

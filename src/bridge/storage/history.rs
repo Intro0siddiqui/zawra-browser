@@ -205,7 +205,7 @@ pub unsafe extern "C" fn Zawra_History_Record(
     let Some(tx) = get_history_tx() else {
         eprintln!(
             "[ZAWRA-HISTORY] ERROR: history writer unavailable, dropping visit: {}",
-            strip_url_userinfo(url_str)
+            strip_url_userinfo(&url_str)
         );
         return NS_ERROR_FAILURE;
     };

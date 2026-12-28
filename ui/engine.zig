@@ -508,6 +508,9 @@ fn onSessionLoadChanged(
     if (g_session) |*sess| {
         if (tab_id == sess.activeTabId()) {
             g_active_loading = loading;
+            if (event == .started) {
+                clearVideoOverlay();
+            }
         }
     }
 }
@@ -524,6 +527,7 @@ fn onSessionProcessTerminated(
 ) void {
     g_crashed = true;
     g_crash_count +%= 1;
+    clearVideoOverlay();
     g_last_term_reason = @backingInt(reason);
     g_last_sup_exit_code = exit_code;
     logEngineErr(
@@ -666,6 +670,29 @@ pub fn getFrameSink() ?*frame_sink.FrameSink {
 pub fn getFrameTexture() ?*anyopaque {
     if (g_frame_sink) |*sink| return sink.texture;
     return null;
+}
+
+pub fn getVideoTexture() ?*anyopaque {
+    if (g_frame_sink) |*sink| return sink.video_texture;
+    return null;
+}
+
+pub const VideoDimensions = struct {
+    width: u32 = 0,
+    height: u32 = 0,
+};
+
+pub fn getVideoDimensions() VideoDimensions {
+    if (g_frame_sink) |*sink| {
+        return .{ .width = sink.video_width, .height = sink.video_height };
+    }
+    return .{};
+}
+
+pub fn clearVideoOverlay() void {
+    if (g_frame_sink) |*sink| {
+        sink.clearVideoOverlay();
+    }
 }
 
 pub fn consumeFrameDirty() bool {

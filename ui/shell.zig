@@ -848,9 +848,11 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             ui_renderer.markZuiChromeDirty();
         }
 
-        // 3b. Push newly ingested web page frame texture into renderer and force redraw
+        // 3b. Push newly ingested web page + video overlay textures into renderer and force redraw
         if (wpe.consumeFrameDirty()) {
             ui_renderer.setWpeTexture(wpe.getFrameTexture());
+            const vdims = wpe.getVideoDimensions();
+            ui_renderer.setVideoOverlay(wpe.getVideoTexture(), vdims.width, vdims.height);
             shell_state.ui_dirty = true;
         }
         const now_loading = wpe.isLoading();

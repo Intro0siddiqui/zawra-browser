@@ -31,6 +31,9 @@ pub const UIRenderer = struct {
     favicon_texture: zgraphics.ZawraGraphicsTexture,
     vertex_buffer: zgraphics.ZawraGraphicsBuffer,
     wpe_texture: ?zgraphics.ZawraGraphicsTexture = null,
+    video_texture: ?zgraphics.ZawraGraphicsTexture = null,
+    video_width: u32 = 0,
+    video_height: u32 = 0,
     uploaded_favicon_gen: [16]u32 = @splat(0),
 
     zui_bridge: *zui_bridge_mod.ZuiBridge,
@@ -185,6 +188,12 @@ pub const UIRenderer = struct {
 
     pub fn setWpeTexture(self: *UIRenderer, texture: ?zgraphics.ZawraGraphicsTexture) void {
         self.wpe_texture = texture;
+    }
+
+    pub fn setVideoOverlay(self: *UIRenderer, texture: ?zgraphics.ZawraGraphicsTexture, width: u32, height: u32) void {
+        self.video_texture = texture;
+        self.video_width = width;
+        self.video_height = height;
     }
 
     pub fn bindWpeDMABuf(self: *UIRenderer, fd: i32, width: u32, height: u32) bool {
@@ -361,6 +370,43 @@ pub const UIRenderer = struct {
                 appended_fav = 0;
             };
         }
+        const show_video_quad = (self.video_texture != null and self.video_width > 0 and self.video_height > 0 and !is_internal and !state.history_open and !state.web_process_crashed);
+        var video_vertex_offset: u32 = 0;
+        var video_vertex_count: u32 = 0;
+        if (show_video_quad and active_verts.items.len + 6 <= max_verts) {
+            const vp = state.layout.viewport_rect;
+            const vw: f32 = @floatFromInt(self.video_width);
+            const vh: f32 = @floatFromInt(self.video_height);
+            const scale = @min(vp.w / vw, vp.h / vh);
+            const dst_w = vw * scale;
+            const dst_h = vh * scale;
+            const vx0 = vp.x + (vp.w - dst_w) * 0.5;
+            const vy0 = vp.y + (vp.h - dst_h) * 0.5;
+            const vx1 = vx0 + dst_w;
+            const vy1 = vy0 + dst_h;
+            const vhalf_w = dst_w * 0.5;
+            const vhalf_h = dst_h * 0.5;
+            const vparams = [4]f32{ 0.0, 0.0, 2.0, 0.0 }; // mode = 2 (textured quad)
+            const vtint = [4]f32{ 1.0, 1.0, 1.0, 1.0 };
+            const vbcol = [4]f32{ 0.0, 0.0, 0.0, 0.0 };
+            const video_verts = [_]vertex.UIVertex{
+                .{ .position = .{ vx0, vy0 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ -vhalf_w, -vhalf_h }, .half_size = .{ vhalf_w, vhalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
+                .{ .position = .{ vx1, vy0 }, .tex_coord = .{ 1.0, 0.0 }, .local_pos = .{ vhalf_w, -vhalf_h }, .half_size = .{ vhalf_w, vhalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
+                .{ .position = .{ vx1, vy1 }, .tex_coord = .{ 1.0, 1.0 }, .local_pos = .{ vhalf_w, vhalf_h }, .half_size = .{ vhalf_w, vhalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
+                .{ .position = .{ vx0, vy0 }, .tex_coord = .{ 0.0, 0.0 }, .local_pos = .{ -vhalf_w, -vhalf_h }, .half_size = .{ vhalf_w, vhalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
+                .{ .position = .{ vx1, vy1 }, .tex_coord = .{ 1.0, 1.0 }, .local_pos = .{ vhalf_w, vhalf_h }, .half_size = .{ vhalf_w, vhalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
+                .{ .position = .{ vx0, vy1 }, .tex_coord = .{ 0.0, 1.0 }, .local_pos = .{ -vhalf_w, vhalf_h }, .half_size = .{ vhalf_w, vhalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
+            };
+            video_vertex_offset = @intCast(active_verts.items.len);
+            active_verts.appendSlice(self.allocator, &video_verts) catch |err| {
+                std.debug.print("[ZAWRA-RENDERER] video overlay vertex append failed: {}\n", .{err});
+                video_vertex_offset = 0;
+            };
+            if (active_verts.items.len >= video_vertex_offset + 6) {
+                video_vertex_count = 6;
+            }
+        }
+
         const total_vertices: usize = @min(active_verts.items.len, max_verts);
         if (total_vertices == 0) return;
 
@@ -411,14 +457,25 @@ pub const UIRenderer = struct {
             zgraphics.ZG_BindTexture(cmd, active_tex.?, 0);
             zgraphics.ZG_CmdDraw(cmd, wpe_vertex_count, 1, 0, 0);
 
+            if (video_vertex_count > 0) {
+                zgraphics.ZG_BindTexture(cmd, self.video_texture.?, 0);
+                zgraphics.ZG_CmdDraw(cmd, video_vertex_count, 1, video_vertex_offset, 0);
+            }
+
             const ui_pass_count: u32 = ui_draw_count - wpe_vertex_count;
             if (ui_pass_count > 0) {
                 zgraphics.ZG_BindTexture(cmd, ui_font_tex, 0);
                 zgraphics.ZG_CmdDraw(cmd, ui_pass_count, 1, wpe_vertex_count, 0);
             }
-        } else if (ui_draw_count > 0) {
-            zgraphics.ZG_BindTexture(cmd, ui_font_tex, 0);
-            zgraphics.ZG_CmdDraw(cmd, ui_draw_count, 1, 0, 0);
+        } else {
+            if (video_vertex_count > 0) {
+                zgraphics.ZG_BindTexture(cmd, self.video_texture.?, 0);
+                zgraphics.ZG_CmdDraw(cmd, video_vertex_count, 1, video_vertex_offset, 0);
+            }
+            if (ui_draw_count > 0) {
+                zgraphics.ZG_BindTexture(cmd, ui_font_tex, 0);
+                zgraphics.ZG_CmdDraw(cmd, ui_draw_count, 1, 0, 0);
+            }
         }
 
         if (fav_draw_count > 0) {

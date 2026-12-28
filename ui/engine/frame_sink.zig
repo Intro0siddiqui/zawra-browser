@@ -235,6 +235,13 @@ pub const FrameSink = struct {
     height: u32 = 0,
     format: u32 = 0,
     is_dmabuf: bool = false,
+    /// Dedicated zero-copy hardware video overlay texture (NV12/P010) composited
+    /// above the main web page surface so inline videos never clobber `texture`.
+    video_texture: ?*anyopaque = null,
+    video_width: u32 = 0,
+    video_height: u32 = 0,
+    video_format: u32 = 0,
+    video_frame_count: u64 = 0,
     dirty: bool = false,
     frame_count: u64 = 0,
     dropped_frames: u64 = 0,
@@ -250,15 +257,33 @@ pub const FrameSink = struct {
         return true;
     }
 
+    pub fn clearVideoOverlay(self: *FrameSink) void {
+        if (self.video_texture) |vtex| {
+            self.backend.destroyTexture(self.backend.ctx, vtex);
+            self.video_texture = null;
+            self.dirty = true;
+        }
+        self.video_width = 0;
+        self.video_height = 0;
+        self.video_format = 0;
+    }
+
     fn resetActiveFrame(self: *FrameSink) void {
         if (self.texture) |tex| {
             self.backend.destroyTexture(self.backend.ctx, tex);
             self.texture = null;
         }
+        if (self.video_texture) |vtex| {
+            self.backend.destroyTexture(self.backend.ctx, vtex);
+            self.video_texture = null;
+        }
         self.width = 0;
         self.height = 0;
         self.format = 0;
         self.is_dmabuf = false;
+        self.video_width = 0;
+        self.video_height = 0;
+        self.video_format = 0;
     }
 
     /// Clears the active texture/frame state for reuse (e.g. tab switch) and marks dirty.
@@ -477,14 +502,26 @@ pub const FrameSink = struct {
             return FrameError.ImportFailed;
         };
 
-        if (self.texture) |old_tex| {
-            self.backend.destroyTexture(self.backend.ctx, old_tex);
+        const is_video_overlay = (tex_format == .NV12_2Plane or tex_format == .P010_10bit);
+        if (is_video_overlay) {
+            if (self.video_texture) |old_vtex| {
+                self.backend.destroyTexture(self.backend.ctx, old_vtex);
+            }
+            self.video_texture = new_tex;
+            self.video_width = info.width;
+            self.video_height = info.height;
+            self.video_format = info.drm_format;
+            self.video_frame_count += 1;
+        } else {
+            if (self.texture) |old_tex| {
+                self.backend.destroyTexture(self.backend.ctx, old_tex);
+            }
+            self.texture = new_tex;
+            self.width = info.width;
+            self.height = info.height;
+            self.format = info.drm_format;
+            self.is_dmabuf = true;
         }
-        self.texture = new_tex;
-        self.width = info.width;
-        self.height = info.height;
-        self.format = info.drm_format;
-        self.is_dmabuf = true;
         self.dirty = true;
         self.frame_count += 1;
     }
@@ -979,18 +1016,20 @@ test "multi-plane ABI layout and FourCC mapping" {
     try std.testing.expectEqual(TextureFormat.P010_10bit, try drmFormatToTextureFormat(DRM_FORMAT_P010));
 }
 
-test "ingestDmaBufMultiPlane NV12 and P010 replace texture cleanly" {
+test "ingestDmaBufMultiPlane NV12 and P010 populate video overlay without clobbering page texture" {
     var mock = MultiPlaneMock{};
     var sink = FrameSink.init(mock.backend());
     defer sink.deinit();
 
+    // Verify NV12 populates video_texture while leaving main page texture untouched
     const nv12 = sampleNv12Info();
     try sink.ingestDmaBufMultiPlane(&nv12);
-    try std.testing.expect(sink.texture != null);
-    try std.testing.expect(sink.is_dmabuf);
+    try std.testing.expect(sink.texture == null);
+    try std.testing.expect(sink.video_texture != null);
     try std.testing.expect(sink.dirty);
     try std.testing.expectEqual(@as(u64, 1), sink.frame_count);
-    try std.testing.expectEqual(@as(u32, DRM_FORMAT_NV12), sink.format);
+    try std.testing.expectEqual(@as(u64, 1), sink.video_frame_count);
+    try std.testing.expectEqual(@as(u32, DRM_FORMAT_NV12), sink.video_format);
     try std.testing.expectEqual(@as(usize, 0), mock.destroy_calls);
 
     var p010 = sampleNv12Info();
@@ -1000,8 +1039,14 @@ test "ingestDmaBufMultiPlane NV12 and P010 replace texture cleanly" {
     p010.planes[1].stride = 2560;
     try sink.ingestDmaBufMultiPlane(&p010);
     try std.testing.expectEqual(@as(u64, 2), sink.frame_count);
-    try std.testing.expectEqual(@as(u32, DRM_FORMAT_P010), sink.format);
+    try std.testing.expectEqual(@as(u64, 2), sink.video_frame_count);
+    try std.testing.expectEqual(@as(u32, DRM_FORMAT_P010), sink.video_format);
     try std.testing.expectEqual(@as(usize, 1), mock.destroy_calls);
+
+    sink.clearVideoOverlay();
+    try std.testing.expect(sink.video_texture == null);
+    try std.testing.expectEqual(@as(u32, 0), sink.video_width);
+    try std.testing.expectEqual(@as(usize, 2), mock.destroy_calls);
 }
 
 test "ingestDmaBufMultiPlane validation and failure paths" {

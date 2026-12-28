@@ -615,16 +615,19 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
             readyEvents.resize(eventCapacity);
             int32_t readyCount = zr_loop_poll(pollLoop.get(), readyEvents.mutableSpan().data(), readyEvents.size(), timeoutInMilliseconds);
             if (readyCount < 0) {
-                char buf[192];
-                std::snprintf(buf, sizeof(buf), "zr_loop_poll(numFDs=%d, timeoutMs=%d) failed with rc=%d; falling back to GLib poll",
-                    numFDs, timeoutInMilliseconds, readyCount);
+                char buf[256];
+                std::snprintf(buf, sizeof(buf), "zr_loop_poll(numFDs=%d, timeoutMs=%d) failed with rc=%d errno=%d (%s); falling back to GLib poll",
+                    numFDs, timeoutInMilliseconds, readyCount, errno, safeStrerror(errno).data());
                 zrtLog(ZRT_LOG_ERROR, buf);
             } else {
+                Vector<bool> matchedEvents(static_cast<size_t>(readyCount), false);
                 for (int32_t r = 0; r < readyCount; ++r) {
                     const auto& ev = readyEvents[r];
                     for (gint i = 0; i < numFDs; ++i) {
-                        if (m_pollFDs[i].fd == ev.fd)
+                        if (m_pollFDs[i].fd == ev.fd) {
                             m_pollFDs[i].revents |= zrMaskToPollRevents(ev.events, m_pollFDs[i].events);
+                            matchedEvents[static_cast<size_t>(r)] = true;
+                        }
                     }
                 }
                 {
@@ -635,6 +638,7 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
                             for (const auto& entry : zrtState->fdWatches) {
                                 if (entry.value.fd != ev.fd || !entry.value.callback)
                                     continue;
+                                matchedEvents[static_cast<size_t>(r)] = true;
                                 if (((entry.value.events | ZR_EVENT_ERROR | ZR_EVENT_HANGUP) & ev.events) == 0)
                                     continue;
                                 pendingWatchCallbacks.append(ZrtRunLoopState::PendingFdWatchCallback {
@@ -644,6 +648,15 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
                                     entry.value.callback,
                                     entry.value.userdata,
                                 });
+                            }
+                            if (!matchedEvents[static_cast<size_t>(r)]) {
+                                char buf[192];
+                                std::snprintf(buf, sizeof(buf), "zr_loop_poll returned orphan fd=%d events=0x%x; removing stale fd from epoll",
+                                    ev.fd, ev.events);
+                                zrtLog(ZRT_LOG_WARN, buf);
+                                zr_loop_remove_fd(pollLoop.get(), ev.fd);
+                                zrtState->fdTokens.remove(ev.fd);
+                                zrtState->fdMasks.remove(ev.fd);
                             }
                         }
                     }

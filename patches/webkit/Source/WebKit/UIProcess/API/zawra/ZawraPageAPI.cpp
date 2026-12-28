@@ -639,25 +639,39 @@ private:
     bool processDidTerminate(WebKit::WebPageProxy&, WebKit::ProcessTerminationReason reason) override
     {
         auto* h = liveHandle();
-        if (!h || !h->callbacks.on_process_terminated)
-            return false;
-
-        ZawraProcessTerminationReason mapped = ZAWRA_PROCESS_CRASHED;
-        switch (reason) {
-        case WebKit::ProcessTerminationReason::Crash:
-        case WebKit::ProcessTerminationReason::NonMainFrameWebContentProcessCrash:
-            mapped = ZAWRA_PROCESS_CRASHED;
-            break;
-        case WebKit::ProcessTerminationReason::ExceededMemoryLimit:
-            mapped = ZAWRA_PROCESS_EXCEEDED_MEMORY_LIMIT;
-            break;
-        case WebKit::ProcessTerminationReason::RequestedByClient:
-            mapped = ZAWRA_PROCESS_TERMINATED_BY_API;
-            break;
-        default:
+        if (!h || !h->callbacks.on_process_terminated) {
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] processDidTerminate(reason=%d): no live handle or on_process_terminated callback\n",
+                static_cast<int>(reason));
             return false;
         }
 
+        ZawraProcessTerminationReason mapped = ZAWRA_PROCESS_CRASHED;
+        const char* reasonName = "Crash";
+        switch (reason) {
+        case WebKit::ProcessTerminationReason::Crash:
+            mapped = ZAWRA_PROCESS_CRASHED;
+            reasonName = "Crash";
+            break;
+        case WebKit::ProcessTerminationReason::NonMainFrameWebContentProcessCrash:
+            mapped = ZAWRA_PROCESS_CRASHED;
+            reasonName = "NonMainFrameWebContentProcessCrash";
+            break;
+        case WebKit::ProcessTerminationReason::ExceededMemoryLimit:
+            mapped = ZAWRA_PROCESS_EXCEEDED_MEMORY_LIMIT;
+            reasonName = "ExceededMemoryLimit";
+            break;
+        case WebKit::ProcessTerminationReason::RequestedByClient:
+            mapped = ZAWRA_PROCESS_TERMINATED_BY_API;
+            reasonName = "RequestedByClient";
+            break;
+        default:
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] processDidTerminate: unhandled ProcessTerminationReason=%d\n",
+                static_cast<int>(reason));
+            return false;
+        }
+
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] WPEWebProcess terminated: reason=%s (%d) mapped=%d\n",
+            reasonName, static_cast<int>(reason), static_cast<int>(mapped));
         h->callbacks.on_process_terminated(h, mapped, 0, h->callbacks.user_data);
         return true;
     }
@@ -925,8 +939,11 @@ private:
         WebKit::WebOpenPanelResultListenerProxy* listener) override
     {
         auto* h = liveHandle();
-        if (!h || !h->callbacks.on_run_file_chooser || !listener)
+        if (!h || !h->callbacks.on_run_file_chooser || !listener) {
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] runOpenPanel: missing handle=%d callback=%d listener=%d\n",
+                h ? 1 : 0, (h && h->callbacks.on_run_file_chooser) ? 1 : 0, listener ? 1 : 0);
             return false;
+        }
 
         bool multiple = parameters ? parameters->allowMultipleFiles() : false;
         auto* req = new ZawraFileChooserRequest(Ref(*listener), multiple);
@@ -1697,15 +1714,19 @@ ZAWRA_API int32_t zawra_page_go_forward(ZawraPageHandle* page)
 
 ZAWRA_API bool zawra_page_can_go_back(const ZawraPageHandle* page)
 {
-    if (!page || !page->page)
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_can_go_back called with null page handle\n");
         return false;
+    }
     return page->page->backForwardList().backItem() != nullptr;
 }
 
 ZAWRA_API bool zawra_page_can_go_forward(const ZawraPageHandle* page)
 {
-    if (!page || !page->page)
+    if (!page || !page->page) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_can_go_forward called with null page handle\n");
         return false;
+    }
     return page->page->backForwardList().forwardItem() != nullptr;
 }
 

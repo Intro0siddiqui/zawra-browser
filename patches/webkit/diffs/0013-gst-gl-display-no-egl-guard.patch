@@ -1,6 +1,6 @@
 --- a/Source/WebCore/platform/graphics/gstreamer/PlatformDisplayGStreamer.cpp
 +++ b/Source/WebCore/platform/graphics/gstreamer/PlatformDisplayGStreamer.cpp
-@@ -48,8 +48,18 @@
+@@ -48,8 +48,19 @@
  GstGLDisplay* PlatformDisplay::gstGLDisplay() const
  {
      ensureDebugCategoryInitialized();
@@ -9,10 +9,11 @@
 +    if (!m_gstGLDisplay) {
 +        EGLDisplay eglDisplay = this->eglDisplay();
 +        if (!eglDisplay) {
-+            // Headless/CPU-only mode has no EGL display. Passing EGL_NO_DISPLAY
-+            // to gst_gl_display_egl_new_with_egl_display() trips a GLib critical
-+            // assertion ('display != NULL'); report no GL display instead so
-+            // callers degrade to CPU video rendering cleanly.
++            static bool logged = false;
++            if (!logged) {
++                logged = true;
++                WTFLogAlways("[ZAWRA-GST-VA] PlatformDisplay::gstGLDisplay: no EGL display; skipping GStreamer GL display creation");
++            }
 +            GST_DEBUG("No EGL display; not creating a GStreamer GL display");
 +            return nullptr;
 +        }
@@ -21,7 +22,7 @@
      GST_TRACE("Using GL display %" GST_PTR_FORMAT, m_gstGLDisplay.get());
      return m_gstGLDisplay.get();
  }
-@@ -63,7 +73,7 @@
+@@ -63,7 +74,7 @@
  
      auto* gstDisplay = gstGLDisplay();
      if (!gstDisplay) {

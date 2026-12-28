@@ -1,6 +1,6 @@
 --- a/Source/WebCore/platform/graphics/gstreamer/GLVideoSinkGStreamer.cpp
 +++ b/Source/WebCore/platform/graphics/gstreamer/GLVideoSinkGStreamer.cpp
-@@ -277,7 +277,7 @@
+@@ -214,9 +214,10 @@
              gst_element_link(imxVideoConvert, upload);
              sinkPad = adoptGRef(gst_element_get_static_pad(imxVideoConvert, "sink"));
          }
@@ -8,4 +8,7 @@
 +    } else if (!noEGLDMABuf) {
          sink->priv->sinkPadProbeData = GLSinkHolder::create(GThreadSafeWeakPtr(GST_ELEMENT_CAST(sink)));
          sink->priv->sinkPadProbe = PadProbeHandle<GLSinkHolder>::create(*sink->priv->sinkPadProbeData, GRefPtr(sinkPad), GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM, [](const auto& holder, const auto&, auto info) -> GstPadProbeReturn {
++            ASSERT(!(isNoEGLDMABufModeEnabled() && !s_isDMABufDisabled));
              auto query = GST_PAD_PROBE_INFO_QUERY(info);
+             if (GST_QUERY_TYPE(query) != GST_QUERY_ACCEPT_CAPS)
+                 return GST_PAD_PROBE_OK;

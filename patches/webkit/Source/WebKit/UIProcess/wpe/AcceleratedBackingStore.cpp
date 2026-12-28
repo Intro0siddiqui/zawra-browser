@@ -138,6 +138,17 @@ AcceleratedBackingStore::~AcceleratedBackingStore()
 
 void AcceleratedBackingStore::deliverVideoDMABufFrame(WebCore::DMABufBufferAttributes&& dmaBufAttributes, uint32_t colorModel, uint32_t colorRange)
 {
+    static bool loggedFirst = false;
+    if (!loggedFirst) {
+        loggedFirst = true;
+        std::fprintf(stderr, "[ZAWRA-BACKING-STORE] FIRST DeliverVideoDMABufFrame received: surfaceID=%llu %dx%d fourcc=0x%08x mod=0x%016llx planes=%zu colorModel=%u colorRange=%u\n",
+            static_cast<unsigned long long>(m_surfaceID),
+            dmaBufAttributes.size.width(), dmaBufAttributes.size.height(),
+            dmaBufAttributes.fourcc.value,
+            static_cast<unsigned long long>(dmaBufAttributes.modifier),
+            dmaBufAttributes.fds.size(),
+            colorModel, colorRange);
+    }
     if (!hasZawraFrameSink()) {
         std::fprintf(stderr, "[ZAWRA-BACKING-STORE] deliverVideoDMABufFrame: no Zawra frame sink attached; dropping video frame\n");
         return;
@@ -233,6 +244,8 @@ void AcceleratedBackingStore::updateSurfaceID(uint64_t surfaceID)
     if (m_surfaceID && m_webPage) {
         m_legacyMainFrameProcess = m_webPage->legacyMainFrameProcess();
         if (RefPtr legacyMainFrameProcess = m_legacyMainFrameProcess.get()) {
+            std::fprintf(stderr, "[ZAWRA-BACKING-STORE] updateSurfaceID(%llu): registered message receiver\n",
+                static_cast<unsigned long long>(m_surfaceID));
             legacyMainFrameProcess->addMessageReceiver(Messages::AcceleratedBackingStore::messageReceiverName(), m_surfaceID, *this);
         } else {
             std::fprintf(stderr,

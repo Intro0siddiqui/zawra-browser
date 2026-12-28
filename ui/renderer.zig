@@ -457,6 +457,13 @@ pub const UIRenderer = struct {
             zgraphics.ZG_CmdDraw(cmd, wpe_vertex_count, 1, 0, 0);
 
             if (video_vertex_count > 0) {
+                const S = struct {
+                    var logged: bool = false;
+                };
+                if (!S.logged) {
+                    S.logged = true;
+                    std.debug.print("[ZAWRA-RENDERER] FIRST video overlay draw: {d}x{d} tex={*} wpe_verts={d} video_off={d} video_cnt={d}\n", .{ self.video_width, self.video_height, self.video_texture, wpe_vertex_count, video_vertex_offset, video_vertex_count });
+                }
                 zgraphics.ZG_BindTexture(cmd, self.video_texture.?, 0);
                 zgraphics.ZG_CmdDraw(cmd, video_vertex_count, 1, video_vertex_offset, 0);
             }
@@ -468,6 +475,13 @@ pub const UIRenderer = struct {
             }
         } else {
             if (video_vertex_count > 0) {
+                const S = struct {
+                    var logged: bool = false;
+                };
+                if (!S.logged) {
+                    S.logged = true;
+                    std.debug.print("[ZAWRA-RENDERER] FIRST video overlay draw: {d}x{d} tex={*} wpe_verts={d} video_off={d} video_cnt={d}\n", .{ self.video_width, self.video_height, self.video_texture, wpe_vertex_count, video_vertex_offset, video_vertex_count });
+                }
                 zgraphics.ZG_BindTexture(cmd, self.video_texture.?, 0);
                 zgraphics.ZG_CmdDraw(cmd, video_vertex_count, 1, video_vertex_offset, 0);
             }

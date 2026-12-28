@@ -51,8 +51,9 @@
                      static_cast<unsigned long long>(dmabuf->id()),
                      attrs.size.width(), attrs.size.height(),
                      attrs.fourcc,
-@@ -176,6 +176,33 @@
-             g_free(capsStr);
+@@ -167,6 +167,33 @@
+                 g_free(capsStr);
+             }
          }
 +        if (dmabuf) {
 +            const auto& videoInfo = m_videoFrame->info();
@@ -81,9 +82,9 @@
 +                }
 +            }
 +        }
- #endif
-         return nullptr;
-     }
+ #else
+         static bool warned = false;
+         if (!warned) {
  #endif
 --- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp
 +++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp

@@ -512,6 +512,9 @@ pub const FrameSink = struct {
             self.video_height = info.height;
             self.video_format = info.drm_format;
             self.video_frame_count += 1;
+            if (self.video_frame_count == 1) {
+                std.debug.print("[ZAWRA-FRAME] FIRST video_texture imported: {d}x{d} fmt=0x{x} mod=0x{x} tex={*}\n", .{ info.width, info.height, info.drm_format, info.drm_modifier, new_tex });
+            }
         } else {
             if (self.texture) |old_tex| {
                 self.backend.destroyTexture(self.backend.ctx, old_tex);

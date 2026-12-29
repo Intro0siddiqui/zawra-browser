@@ -93,11 +93,6 @@ unsafe fn init_early_process_env(
                 std::env::set_var("GIO_USE_PROXY_RESOLVER", "dummy");
             }
 
-            // Cap glibc per-thread malloc arenas so 80–260+ threads across
-            // WPEWebProcess / WPENetworkProcess don't bloat anonymous PSS.
-            if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-                std::env::set_var("MALLOC_ARENA_MAX", "2");
-            }
         }
     }
 

@@ -942,7 +942,12 @@ static bool zawraNetDebugEnabled()
 {
     static const bool enabled = [] {
         const char* val = std::getenv("ZAWRA_NET_DEBUG");
-        return val && val[0] != '\0' && std::strcmp(val, "0") != 0;
+        if (val && val[0] != '\0' && std::strcmp(val, "0") != 0)
+            return true;
+        const char* logs = std::getenv("ZAWRA_DEBUG_LOGS");
+        if (!logs || logs[0] == '\0')
+            return false;
+        return std::strstr(logs, "net") || std::strstr(logs, "all") || std::strcmp(logs, "1") == 0;
     }();
     return enabled;
 }

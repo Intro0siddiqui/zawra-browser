@@ -33,6 +33,34 @@ pub fn installFatalSignalHandler() void {
     };
 }
 
+var cached_shell_debug_logs: i8 = -1;
+
+/// Cached runtime check for shell informational logs (`ZAWRA_DEBUG_LOGS=shell|all`
+/// or `ZAWRA_DEBUG=1`). Errors, warnings, and crash diagnostics stay always-on.
+fn shellDebugLogsEnabled() bool {
+    if (cached_shell_debug_logs >= 0) return cached_shell_debug_logs == 1;
+    var enabled = false;
+    if (std.c.getenv("ZAWRA_DEBUG")) |raw| {
+        const val = std.mem.span(raw);
+        if (val.len > 0 and !std.mem.eql(u8, val, "0")) enabled = true;
+    }
+    if (!enabled) {
+        if (std.c.getenv("ZAWRA_DEBUG_LOGS")) |raw| {
+            const val = std.mem.span(raw);
+            var it = std.mem.splitScalar(u8, val, ',');
+            while (it.next()) |tok| {
+                const t = std.mem.trim(u8, tok, " \t");
+                if (std.mem.eql(u8, t, "shell") or std.mem.eql(u8, t, "all") or std.mem.eql(u8, t, "1")) {
+                    enabled = true;
+                    break;
+                }
+            }
+        }
+    }
+    cached_shell_debug_logs = if (enabled) 1 else 0;
+    return enabled;
+}
+
 fn getMonotonicNs() i64 {
     return @intCast(zrt.time.monotonicNs());
 }
@@ -546,7 +574,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     }
     installFatalSignalHandler();
     const allocator = std.heap.c_allocator;
-    std.debug.print("[ZAWRA-SHELL] Initializing native Zig UI Shell ({}x{})...\n", .{ width, height });
+    if (shellDebugLogsEnabled()) std.debug.print("[ZAWRA-SHELL] Initializing native Zig UI Shell ({}x{})...\n", .{ width, height });
 
     if (!zgraphics.ZG_Initialize()) {
         std.debug.print("[ZAWRA-SHELL] ERROR: Failed to initialize z-graphics\n", .{});
@@ -585,12 +613,12 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             };
             const rc = c_setenv.setenv("WEBKIT_GST_DMABUF_FORMATS", @ptrCast(&dmabuf_fmt_buf), 0);
             if (rc == 0) {
-                std.debug.print("[ZAWRA-GST-VA] Auto-negotiated WEBKIT_GST_DMABUF_FORMATS={s}\n", .{dmabuf_fmt_buf[0..fmt_len]});
+                if (shellDebugLogsEnabled()) std.debug.print("[ZAWRA-GST-VA] Auto-negotiated WEBKIT_GST_DMABUF_FORMATS={s}\n", .{dmabuf_fmt_buf[0..fmt_len]});
             } else {
                 std.debug.print("[ZAWRA-GST-VA] WARNING: setenv(WEBKIT_GST_DMABUF_FORMATS) failed (rc={d})\n", .{rc});
             }
         } else {
-            std.debug.print("[ZAWRA-GST-VA] Vulkan DRM format modifier query returned no formats; using default DMA-BUF caps\n", .{});
+            if (shellDebugLogsEnabled()) std.debug.print("[ZAWRA-GST-VA] Vulkan DRM format modifier query returned no formats; using default DMA-BUF caps\n", .{});
         }
     }
     defer wpe.deinit();
@@ -650,7 +678,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     const init_vp_w: u32 = if (shell_state.layout.viewport_rect.w > 0) @intFromFloat(shell_state.layout.viewport_rect.w) else 1;
     const init_vp_h: u32 = if (shell_state.layout.viewport_rect.h > 0) @intFromFloat(shell_state.layout.viewport_rect.h) else 1;
 
-    std.debug.print("[ZAWRA-SHELL] Initializing OS-agnostic Engine ({}x{}, headless={})...\n", .{ init_vp_w, init_vp_h, effective_headless });
+    if (shellDebugLogsEnabled()) std.debug.print("[ZAWRA-SHELL] Initializing OS-agnostic Engine ({}x{}, headless={})...\n", .{ init_vp_w, init_vp_h, effective_headless });
     wpe.init(surface, init_vp_w, init_vp_h, effective_headless) catch |err| {
         if (effective_headless) {
             std.debug.print("[ZAWRA-SHELL] FATAL: Headless engine init failed ({}) — exiting.\n", .{err});
@@ -683,7 +711,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             std.debug.print("[ZAWRA-SHELL] WARNING: Failed to open control socket '{s}': {}\n", .{ p, err });
             break :blk null;
         };
-        std.debug.print("[ZAWRA-SHELL] Control socket listening on {s}\n", .{cs.getPath()});
+        if (shellDebugLogsEnabled()) std.debug.print("[ZAWRA-SHELL] Control socket listening on {s}\n", .{cs.getPath()});
         break :blk cs;
     } else null;
     defer if (ctrl_sock) |*cs| cs.deinit();
@@ -714,7 +742,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         }
     }
 
-    std.debug.print("[ZAWRA-SHELL] UI Shell initialized successfully! Entering frame loop...\n", .{});
+    if (shellDebugLogsEnabled()) std.debug.print("[ZAWRA-SHELL] UI Shell initialized successfully! Entering frame loop...\n", .{});
 
     var frame_count: usize = 0;
     var pending_find: ?[]const u8 = initial_find;
@@ -812,7 +840,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
                         current_vp_h = 0;
                         shell_state.ui_dirty = true;
                         ui_renderer.markZuiChromeDirty();
-                        std.debug.print("[ZAWRA-SHELL] Window resized to {}x{}\n", .{ new_w, new_h });
+                        if (shellDebugLogsEnabled()) std.debug.print("[ZAWRA-SHELL] Window resized to {}x{}\n", .{ new_w, new_h });
                     }
                 }
             }
@@ -987,7 +1015,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     }
 
     shell_state.saveSession();
-    std.debug.print("[ZAWRA-SHELL] Frame loop finished after {} frames.\n", .{frame_count});
+    if (shellDebugLogsEnabled()) std.debug.print("[ZAWRA-SHELL] Frame loop finished after {} frames.\n", .{frame_count});
     if (effective_headless and wpe.hasWebProcessCrashed()) {
         const reason_code: i64 = if (wpe.getLastWebProcessTerminationReason()) |r| r else -1;
         const sig_code: i64 = if (wpe.getLastSupervisorSignal()) |s| s else -1;

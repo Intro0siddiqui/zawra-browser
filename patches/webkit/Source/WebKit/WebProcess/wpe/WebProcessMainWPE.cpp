@@ -31,6 +31,7 @@
 #include "WebProcess.h"
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <glib.h>
 #include <skia/core/SkGraphics.h>
 
@@ -68,6 +69,22 @@ public:
 #endif
 
         SkGraphics::Init();
+
+        // Bound Skia CPU-side caches directly (default Skia limits retain large
+        // glyph/bitmap/surface caches inside WPEWebProcess). Runtime-tunable
+        // via ZAWRA_SKIA_CACHE_MB (clamped 4..256 MB; default 16 MB).
+        size_t resourceCacheBytes = 16u * 1024u * 1024u;
+        if (const char* envCacheMb = std::getenv("ZAWRA_SKIA_CACHE_MB"); envCacheMb && envCacheMb[0] != '\0') {
+            char* endPtr = nullptr;
+            long parsedMb = std::strtol(envCacheMb, &endPtr, 10);
+            if (endPtr != envCacheMb && parsedMb >= 4 && parsedMb <= 256)
+                resourceCacheBytes = static_cast<size_t>(parsedMb) * 1024u * 1024u;
+            else
+                fprintf(stderr, "[ZAWRA] WARNING: ignoring invalid ZAWRA_SKIA_CACHE_MB='%s' (expected 4..256)\n", envCacheMb);
+        }
+        SkGraphics::SetResourceCacheTotalByteLimit(resourceCacheBytes);
+        SkGraphics::SetResourceCacheSingleAllocationByteLimit(4u * 1024u * 1024u);
+        SkGraphics::SetFontCacheLimit(8u * 1024u * 1024u);
 #if USE(SKIA_OPENTYPE_SVG)
         SkGraphics::SetOpenTypeSVGDecoderFactory(SkSVGOpenTypeSVGDecoder::Make);
 #endif

@@ -8,6 +8,33 @@ const std = @import("std");
 const builtin = @import("builtin");
 const page = @import("page.zig");
 
+var cached_frame_debug_logs: i8 = -1;
+
+fn frameDebugLogsEnabled() bool {
+    if (builtin.is_test) return false;
+    if (cached_frame_debug_logs >= 0) return cached_frame_debug_logs == 1;
+    var enabled = false;
+    if (std.c.getenv("ZAWRA_DEBUG")) |raw| {
+        const val = std.mem.span(raw);
+        if (val.len > 0 and !std.mem.eql(u8, val, "0")) enabled = true;
+    }
+    if (!enabled) {
+        if (std.c.getenv("ZAWRA_DEBUG_LOGS")) |raw| {
+            const val = std.mem.span(raw);
+            var it = std.mem.splitScalar(u8, val, ',');
+            while (it.next()) |tok| {
+                const t = std.mem.trim(u8, tok, " \t");
+                if (std.mem.eql(u8, t, "frame") or std.mem.eql(u8, t, "shell") or std.mem.eql(u8, t, "all") or std.mem.eql(u8, t, "1")) {
+                    enabled = true;
+                    break;
+                }
+            }
+        }
+    }
+    cached_frame_debug_logs = if (enabled) 1 else 0;
+    return enabled;
+}
+
 fn logErr(comptime fmt: []const u8, args: anytype) void {
     if (!builtin.is_test) {
         std.log.err(fmt, args);
@@ -573,7 +600,7 @@ pub const FrameSink = struct {
             self.video_dest_rect = dest_rect;
             self.video_frame_count += 1;
             if (self.video_frame_count == 1) {
-                std.debug.print("[ZAWRA-FRAME] FIRST video_texture imported: {d}x{d} fmt=0x{x} mod=0x{x} tex={*} rect=({d:.1},{d:.1} {d:.1}x{d:.1})\n", .{ info.width, info.height, info.drm_format, info.drm_modifier, new_tex, dest_rect.x, dest_rect.y, dest_rect.w, dest_rect.h });
+                if (frameDebugLogsEnabled()) std.debug.print("[ZAWRA-FRAME] FIRST video_texture imported: {d}x{d} fmt=0x{x} mod=0x{x} tex={*} rect=({d:.1},{d:.1} {d:.1}x{d:.1})\n", .{ info.width, info.height, info.drm_format, info.drm_modifier, new_tex, dest_rect.x, dest_rect.y, dest_rect.w, dest_rect.h });
             }
         } else {
             if (self.texture) |old_tex| {

@@ -37,6 +37,30 @@ var cached_shell_debug_logs: i8 = -1;
 
 /// Cached runtime check for shell informational logs (`ZAWRA_DEBUG_LOGS=shell|all`
 /// or `ZAWRA_DEBUG=1`). Errors, warnings, and crash diagnostics stay always-on.
+var cached_target_frame_ns: i64 = 0;
+
+/// Cached runtime frame-pacing interval (`ZAWRA_TARGET_FPS`, clamped 24..240 Hz; default 60 Hz).
+fn targetFrameIntervalNs() i64 {
+    if (cached_target_frame_ns > 0) return cached_target_frame_ns;
+    var fps: i64 = 60;
+    if (std.c.getenv("ZAWRA_TARGET_FPS")) |raw| {
+        const val = std.mem.span(raw);
+        if (val.len > 0) {
+            if (std.fmt.parseInt(i64, std.mem.trim(u8, val, " \t"), 10)) |parsed| {
+                if (parsed >= 24 and parsed <= 240) {
+                    fps = parsed;
+                } else {
+                    std.debug.print("[ZAWRA-SHELL] WARNING: ignoring out-of-range ZAWRA_TARGET_FPS='{s}' (expected 24..240); using 60\n", .{val});
+                }
+            } else |_| {
+                std.debug.print("[ZAWRA-SHELL] WARNING: ignoring invalid ZAWRA_TARGET_FPS='{s}' (expected integer 24..240); using 60\n", .{val});
+            }
+        }
+    }
+    cached_target_frame_ns = @divTrunc(1_000_000_000, fps);
+    return cached_target_frame_ns;
+}
+
 fn shellDebugLogsEnabled() bool {
     if (cached_shell_debug_logs >= 0) return cached_shell_debug_logs == 1;
     var enabled = false;
@@ -943,7 +967,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         // spinning above display refresh rate (~120–224 FPS / 72% UI CPU).
         // Idle iterations (`!shell_state.ui_dirty`) still block event-driven below.
         if (shell_state.ui_dirty and rendered_this_iter and !is_limited) {
-            const target_frame_ns: i64 = 16_666_667; // 60 Hz pacing floor
+            const target_frame_ns: i64 = targetFrameIntervalNs();
             const elapsed_ns = getMonotonicNs() - frame_start_ns;
             const remaining_ns = target_frame_ns - elapsed_ns;
             if (remaining_ns >= 1_000_000) {

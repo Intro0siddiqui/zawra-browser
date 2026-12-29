@@ -1,4 +1,32 @@
 const std = @import("std");
+
+var cached_renderer_debug_logs: i8 = -1;
+
+fn rendererDebugLogsEnabled() bool {
+    if (cached_renderer_debug_logs >= 0) return cached_renderer_debug_logs == 1;
+    var enabled = false;
+    if (std.c.getenv("ZAWRA_DEBUG")) |raw| {
+        const val = std.mem.span(raw);
+        if (val.len > 0 and !std.mem.eql(u8, val, "0")) enabled = true;
+    }
+    if (!enabled) {
+        if (std.c.getenv("ZAWRA_DEBUG_LOGS")) |raw| {
+            const val = std.mem.span(raw);
+            var it = std.mem.splitScalar(u8, val, ',');
+            while (it.next()) |tok| {
+                const t = std.mem.trim(u8, tok, " \t");
+                if (std.mem.eql(u8, t, "render") or std.mem.eql(u8, t, "shell") or std.mem.eql(u8, t, "all") or std.mem.eql(u8, t, "1")) {
+                    enabled = true;
+                    break;
+                }
+            }
+        }
+    }
+    cached_renderer_debug_logs = if (enabled) 1 else 0;
+    return enabled;
+}
+
+
 const zgraphics = @import("lib");
 const shaders = @import("shaders");
 const vertex = @import("vertex.zig");
@@ -155,7 +183,7 @@ pub const UIRenderer = struct {
         _ = zgraphics.ZG_UploadTexture(surface, zui_font_texture, zero_buf.ptr, zero_buf.len);
         _ = zgraphics.ZG_SetTextureParams(surface, zui_font_texture, 1, 1, 1, 1); // LINEAR, CLAMP_TO_EDGE
 
-        std.debug.print("[ZAWRA-ZUI] initialized (r8_unorm={})\n", .{use_r8_unorm});
+        if (rendererDebugLogsEnabled()) std.debug.print("[ZAWRA-ZUI] initialized (r8_unorm={})\n", .{use_r8_unorm});
 
         return UIRenderer{
             .surface = surface,
@@ -505,7 +533,7 @@ pub const UIRenderer = struct {
                 };
                 if (!S.logged) {
                     S.logged = true;
-                    std.debug.print("[ZAWRA-RENDERER] FIRST video underlay draw: {d}x{d} tex={*} wpe_verts={d} video_off={d} video_cnt={d}\n", .{ self.video_width, self.video_height, self.video_texture, wpe_vertex_count, video_vertex_offset, video_vertex_count });
+                    if (rendererDebugLogsEnabled()) std.debug.print("[ZAWRA-RENDERER] FIRST video underlay draw: {d}x{d} tex={*} wpe_verts={d} video_off={d} video_cnt={d}\n", .{ self.video_width, self.video_height, self.video_texture, wpe_vertex_count, video_vertex_offset, video_vertex_count });
                 }
                 zgraphics.ZG_BindTexture(cmd, self.video_texture.?, 0);
                 zgraphics.ZG_CmdDraw(cmd, video_vertex_count, 1, video_vertex_offset, 0);
@@ -526,7 +554,7 @@ pub const UIRenderer = struct {
                 };
                 if (!S.logged) {
                     S.logged = true;
-                    std.debug.print("[ZAWRA-RENDERER] FIRST video underlay draw: {d}x{d} tex={*} wpe_verts={d} video_off={d} video_cnt={d}\n", .{ self.video_width, self.video_height, self.video_texture, wpe_vertex_count, video_vertex_offset, video_vertex_count });
+                    if (rendererDebugLogsEnabled()) std.debug.print("[ZAWRA-RENDERER] FIRST video underlay draw: {d}x{d} tex={*} wpe_verts={d} video_off={d} video_cnt={d}\n", .{ self.video_width, self.video_height, self.video_texture, wpe_vertex_count, video_vertex_offset, video_vertex_count });
                 }
                 zgraphics.ZG_BindTexture(cmd, self.video_texture.?, 0);
                 zgraphics.ZG_CmdDraw(cmd, video_vertex_count, 1, video_vertex_offset, 0);

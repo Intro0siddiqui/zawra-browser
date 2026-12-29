@@ -1,0 +1,31 @@
+--- a/Source/WebCore/platform/graphics/skia/SkiaCompositingLayer.cpp
++++ b/Source/WebCore/platform/graphics/skia/SkiaCompositingLayer.cpp
+@@ -785,6 +785,10 @@
+ #if ENABLE(VIDEO)
+             if (is<CoordinatedPlatformLayerBufferHolePunch>(m_contentsBuffer))
+                 return true;
++#if USE(GSTREAMER) && USE(LIBDRM) && !USE(GBM)
++            if (m_contentsBuffer && m_contentsBuffer->type() == CoordinatedPlatformLayerBuffer::Type::Video)
++                return true;
++#endif
+ #endif
+ 
+             // FIXME: clip is not correctly applied with batched painting.
+@@ -817,8 +821,17 @@
+                 paint.setBlendMode(SkBlendMode::kClear);
+                 drawRectRestricted(canvas, context.damageRegionOrNull(), SkRect(m_contentsRect), paint);
+             } else
+ #endif // ENABLE(VIDEO)
++            {
+                 image = m_contentsBuffer->skiaImage();
++#if ENABLE(VIDEO) && USE(GSTREAMER) && USE(LIBDRM) && !USE(GBM)
++                if (!image && m_contentsBuffer->type() == CoordinatedPlatformLayerBuffer::Type::Video) {
++                    SkPaint paint = setupPaint();
++                    paint.setBlendMode(SkBlendMode::kClear);
++                    drawRectRestricted(canvas, context.damageRegionOrNull(), SkRect(m_contentsRect), paint);
++                }
++#endif
++            }
+ 
+             auto flags = m_contentsBuffer->flags();
+             rotationMatrix = rotateContentsIfNeeded(flags, m_contentsRect);

@@ -475,7 +475,13 @@ fn onSessionMultiPlaneFrameReady(tab_id: u32, frame: *const page.DmaBufMultiPlan
                 .{ .fd = frame.planes[3].fd, .offset = frame.planes[3].offset, .stride = frame.planes[3].stride, ._pad = frame.planes[3]._pad },
             },
         };
-        sink.ingestDmaBufMultiPlane(&mp) catch |err| {
+        const dest_rect = frame_sink.VideoDestRect{
+            .x = frame.dest_x,
+            .y = frame.dest_y,
+            .w = frame.dest_w,
+            .h = frame.dest_h,
+        };
+        sink.ingestDmaBufMultiPlaneWithRect(&mp, dest_rect) catch |err| {
             logEngineErr("FrameSink multi-plane ingest failed: {}", .{err});
         };
     } else {

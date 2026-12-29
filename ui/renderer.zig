@@ -387,6 +387,18 @@ pub const UIRenderer = struct {
                 appended_fav = 0;
             };
         }
+        const has_empty_video_rect = (self.video_texture != null and self.video_width > 0 and self.video_height > 0 and (self.video_dest_w <= 0 or self.video_dest_h <= 0) and !is_internal and !state.history_open and !state.web_process_crashed);
+        {
+            const S = struct {
+                var logged_empty_rect: bool = false;
+            };
+            if (has_empty_video_rect and !S.logged_empty_rect) {
+                S.logged_empty_rect = true;
+                std.debug.print("[ZAWRA-RENDERER] WARN: skipping video overlay draw due to empty dest rect ({d:.1},{d:.1} {d:.1}x{d:.1}) for {d}x{d} texture\n", .{ self.video_dest_x, self.video_dest_y, self.video_dest_w, self.video_dest_h, self.video_width, self.video_height });
+            } else if (!has_empty_video_rect and self.video_dest_w > 0 and self.video_dest_h > 0) {
+                S.logged_empty_rect = false;
+            }
+        }
         const show_video_quad = (self.video_texture != null and self.video_width > 0 and self.video_height > 0 and self.video_dest_w > 0 and self.video_dest_h > 0 and !is_internal and !state.history_open and !state.web_process_crashed);
         var video_vertex_offset: u32 = 0;
         var video_vertex_count: u32 = 0;

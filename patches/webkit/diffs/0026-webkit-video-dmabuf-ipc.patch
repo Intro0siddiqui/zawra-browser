@@ -98,10 +98,13 @@
  #endif
 +#if USE(LIBDRM) && !USE(GBM)
 +#include <WebCore/Document.h>
++#include <WebCore/DocumentView.h>
 +#include <WebCore/HTMLMediaElement.h>
 +#include <WebCore/HTMLVideoElement.h>
 +#include <WebCore/LocalFrameView.h>
 +#include <WebCore/Page.h>
++#include <WebCore/RenderMedia.h>
++#include <WebCore/RenderMediaInlines.h>
 +#include <WebCore/RenderObject.h>
 +#include <atomic>
 +#include <wtf/Lock.h>
@@ -116,7 +119,7 @@
 +#if USE(LIBDRM) && !USE(GBM)
 +struct ZawraVideoSurfaceEntry {
 +    uint64_t surfaceID { 0 };
-+    WebCore::PageIdentifier pageID;
++    std::optional<WebCore::PageIdentifier> pageID;
 +};
 +
 +static Lock s_zawraVideoSurfacesLock;
@@ -186,11 +189,13 @@
 +        return;
 +    }
 +
-+    if (isMainRunLoop())
-+        updateZawraVideoViewportRectOnMainThread(target.pageID);
-+    else {
-+        auto pageID = target.pageID;
-+        callOnMainRunLoop([pageID] { updateZawraVideoViewportRectOnMainThread(pageID); });
++    if (target.pageID) {
++        if (isMainRunLoop())
++            updateZawraVideoViewportRectOnMainThread(*target.pageID);
++        else {
++            auto pageID = *target.pageID;
++            callOnMainRunLoop([pageID] { updateZawraVideoViewportRectOnMainThread(pageID); });
++        }
 +    }
 +    const float destX = s_zawraVideoDestX.load(std::memory_order_relaxed);
 +    const float destY = s_zawraVideoDestY.load(std::memory_order_relaxed);

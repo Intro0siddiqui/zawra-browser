@@ -683,7 +683,11 @@ bool AcceleratedBackingStore::deliverZawraFrame(RendererBufferIdentifier bufferI
                 0, // color_range: 0 = default ITU narrow
                 dupFds,
                 planeOffsets,
-                planeStrides);
+                planeStrides,
+                0.0f,
+                0.0f,
+                0.0f,
+                0.0f);
         }
 
         const int dupFd = ::fcntl(buffer.dmabufFDs[0].value(), F_DUPFD_CLOEXEC, 0);

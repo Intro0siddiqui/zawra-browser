@@ -40,6 +40,8 @@ if [ "$MODE" = "--dev" ]; then
 
     echo "=== Building zawra (Cargo dev) ==="
     # Build both lib and bin targets so target/debug/libzawra_browser.a stays fresh for WebKit.
+    # Also build standalone z-net-engine so target/debug/libz_net_engine.a stays fresh for libWPEWebKit.
+    (cd "$ROOT_DIR" && cargo build -p z-net-engine)
     (cd "$ROOT_DIR" && cargo build)
 else
     echo "=== Building dependencies/z-runtime/ (Zig ReleaseSafe) ==="
@@ -61,6 +63,9 @@ else
     echo "=== Building zawra (Cargo release) ==="
     # NOTE: must build the lib target too — libWPEWebKit links
     # target/release/libzawra_browser.a, which --bin-only builds don't refresh.
+    # NOTE: cargo build --release does NOT refresh standalone target/release/libz_net_engine.a;
+    # build z-net-engine explicitly before relinking libWPEWebKit-2.0.so.
+    (cd "$ROOT_DIR" && cargo build --release -p z-net-engine)
     (cd "$ROOT_DIR" && cargo build --release)
 fi
 

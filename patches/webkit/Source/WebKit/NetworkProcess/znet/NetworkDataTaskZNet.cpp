@@ -243,6 +243,13 @@ struct StreamContext : std::enable_shared_from_this<StreamContext> {
     // Download, read by the fetch thread after the policy semaphore.
     std::atomic<bool> downloadStarted { false };
     std::atomic<bool> downloadFailed { false };
+
+    // Streaming body coalescing: batch small wire chunks into a single in-flight
+    // main-thread dispatch per stream instead of waking WPENetworkProcess main
+    // thread and sending a separate Hajr IPC message for every 1-8 KB packet.
+    std::mutex pendingDataMutex;
+    Vector<uint8_t> pendingData;
+    std::atomic<bool> drainScheduled { false };
 };
 
 struct ZHttpAuthBufferGuard {
@@ -1285,13 +1292,39 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
             if (action != WebCore::PolicyAction::Use)
                 return;
 
-            auto bodyData = SharedBuffer::create(std::span<const uint8_t>(chunk, chunkLen));
-            RunLoop::mainSingleton().dispatch([protectedTask = Ref { ctx->task.get() }, bodyData = WTF::move(bodyData)]() mutable {
-                if (protectedTask->m_isCancelled.load())
-                    return;
-                if (RefPtr client = protectedTask->client())
-                    client->didReceiveData(bodyData.get());
-            });
+            {
+                std::lock_guard<std::mutex> lock(ctx->pendingDataMutex);
+                ctx->pendingData.append(std::span<const uint8_t>(chunk, chunkLen));
+            }
+            if (!ctx->drainScheduled.exchange(true, std::memory_order_acq_rel)) {
+                auto sharedCtx = ctx->shared_from_this();
+                RunLoop::mainSingleton().dispatch([sharedCtx = WTF::move(sharedCtx)]() mutable {
+                    while (true) {
+                        Vector<uint8_t> batch;
+                        {
+                            std::lock_guard<std::mutex> lock(sharedCtx->pendingDataMutex);
+                            batch = WTF::move(sharedCtx->pendingData);
+                        }
+                        if (!batch.isEmpty()) {
+                            if (sharedCtx->cancelled.load() || sharedCtx->task->m_isCancelled.load()) {
+                                sharedCtx->drainScheduled.store(false, std::memory_order_release);
+                                return;
+                            }
+                            auto bodyData = SharedBuffer::create(WTF::move(batch));
+                            if (RefPtr client = sharedCtx->task->client())
+                                client->didReceiveData(bodyData.get());
+                        }
+                        sharedCtx->drainScheduled.store(false, std::memory_order_release);
+                        bool hasMore = false;
+                        {
+                            std::lock_guard<std::mutex> lock(sharedCtx->pendingDataMutex);
+                            hasMore = !sharedCtx->pendingData.isEmpty();
+                        }
+                        if (!hasMore || sharedCtx->drainScheduled.exchange(true, std::memory_order_acq_rel))
+                            break;
+                    }
+                });
+            }
         };
 
         auto onCompleteCallback = [](bool /*keepAlive*/, void* userData) {
@@ -1318,11 +1351,22 @@ void NetworkDataTaskZNet::startFetch(uint64_t sessionId)
                 return;
             }
 
-            RunLoop::mainSingleton().dispatch([protectedTask = Ref { ctx->task.get() }]() mutable {
-                if (protectedTask->m_isCancelled.load())
+            auto sharedCtx = ctx->shared_from_this();
+            RunLoop::mainSingleton().dispatch([sharedCtx = WTF::move(sharedCtx)]() mutable {
+                if (sharedCtx->task->m_isCancelled.load())
                     return;
-                protectedTask->setCompleted();
-                if (RefPtr client = protectedTask->client())
+                Vector<uint8_t> tail;
+                {
+                    std::lock_guard<std::mutex> lock(sharedCtx->pendingDataMutex);
+                    tail = WTF::move(sharedCtx->pendingData);
+                }
+                if (!tail.isEmpty()) {
+                    auto bodyData = SharedBuffer::create(WTF::move(tail));
+                    if (RefPtr client = sharedCtx->task->client())
+                        client->didReceiveData(bodyData.get());
+                }
+                sharedCtx->task->setCompleted();
+                if (RefPtr client = sharedCtx->task->client())
                     client->didCompleteWithError(ResourceError());
             });
         };

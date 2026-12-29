@@ -1177,7 +1177,7 @@ impl ZawraShield {
         let Some(ref dir) = self.sync_dir else { return; };
         let now = Instant::now();
         {
-            let mut st = match self.sync_state.lock() {
+            let st = match self.sync_state.lock() {
                 Ok(g) => g,
                 Err(e) => {
                     eprintln!("[ZAWRA-SIEVE] sync_state mutex poisoned in flush_stats_to_disk: {}", e);

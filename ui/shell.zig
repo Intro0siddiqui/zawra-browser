@@ -154,16 +154,18 @@ const LoopTelemetry = struct {
         if (elapsed_ns < 1_000_000_000) return;
 
         const elapsed_s = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000_000.0;
-        const fps: usize = @intFromFloat(@round(@as(f64, @floatFromInt(self.loop_frames)) / elapsed_s));
+        const loop_hz: usize = @intFromFloat(@round(@as(f64, @floatFromInt(self.loop_frames)) / elapsed_s));
+        const render_fps: usize = @intFromFloat(@round(@as(f64, @floatFromInt(self.rendered_frames)) / elapsed_s));
 
         const pump_stats = computeMetricStats(self.pump_samples[0..@min(self.pump_count, self.pump_samples.len)]);
         const wl_stats = computeMetricStats(self.wl_samples[0..@min(self.wl_count, self.wl_samples.len)]);
         const render_stats = computeMetricStats(self.render_samples[0..@min(self.render_count, self.render_samples.len)]);
 
         std.debug.print(
-            "[PERF-LOOP] {d} fps | pump: avg {d:.2}ms max {d:.2}ms p99 {d:.2}ms | wl: avg {d:.2}ms max {d:.2}ms | render: avg {d:.2}ms max {d:.2}ms (rendered={d})\n",
+            "[PERF-LOOP] {d} render_fps ({d} loop/s) | pump: avg {d:.2}ms max {d:.2}ms p99 {d:.2}ms | wl: avg {d:.2}ms max {d:.2}ms | render: avg {d:.2}ms max {d:.2}ms\n",
             .{
-                fps,
+                render_fps,
+                loop_hz,
                 pump_stats.avg_ms,
                 pump_stats.max_ms,
                 pump_stats.p99_ms,
@@ -171,7 +173,6 @@ const LoopTelemetry = struct {
                 wl_stats.max_ms,
                 render_stats.avg_ms,
                 render_stats.max_ms,
-                self.rendered_frames,
             },
         );
 

@@ -179,6 +179,8 @@ struct ZrtRunLoopState {
     HashMap<int, uint64_t> fdTokens;
     HashMap<int, uint32_t> fdMasks;
     HashMap<uint64_t, FdWatch> fdWatches;
+    Vector<std::pair<int, gushort>> lastPollFDs;
+    bool pollSyncDirty { true };
 
     ZrtRunLoopState()
         : loop(zr_loop_create(), [](ZrLoop* raw) {
@@ -272,6 +274,7 @@ struct ZrtRunLoopState {
         fdTokens.set(fd, watchId);
         fdMasks.set(fd, desiredMask);
         fdWatches.set(watchId, FdWatch { watchId, fd, events, callback, userdata });
+        pollSyncDirty = true;
         return watchId;
     }
 
@@ -283,6 +286,7 @@ struct ZrtRunLoopState {
 
         int32_t fd = it->value.fd;
         fdWatches.remove(it);
+        pollSyncDirty = true;
 
         if (!loop)
             return true;
@@ -317,6 +321,21 @@ struct ZrtRunLoopState {
     {
         if (!loop)
             return false;
+
+        // Fast path: skip HashMap/Vector heap allocations when the GLib GPollFD set
+        // and registered fdWatches are unchanged since the previous loop iteration.
+        if (!pollSyncDirty && numFDs >= 0 && static_cast<size_t>(numFDs) == lastPollFDs.size()) {
+            bool unchanged = true;
+            for (gint i = 0; i < numFDs; ++i) {
+                if (lastPollFDs[static_cast<size_t>(i)].first != pollFDs[i].fd
+                    || lastPollFDs[static_cast<size_t>(i)].second != pollFDs[i].events) {
+                    unchanged = false;
+                    break;
+                }
+            }
+            if (unchanged)
+                return true;
+        }
 
         HashMap<int, uint32_t> desiredFDs;
         for (gint i = 0; i < numFDs; ++i) {
@@ -386,6 +405,13 @@ struct ZrtRunLoopState {
             }
         }
 
+        lastPollFDs.clear();
+        if (numFDs > 0) {
+            lastPollFDs.reserveCapacity(static_cast<size_t>(numFDs));
+            for (gint i = 0; i < numFDs; ++i)
+                lastPollFDs.append({ pollFDs[i].fd, pollFDs[i].events });
+        }
+        pollSyncDirty = false;
         return true;
     }
 };
@@ -671,6 +697,7 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
                                 } else {
                                     zrtState->fdTokens.remove(ev.fd);
                                     zrtState->fdMasks.remove(ev.fd);
+                                    zrtState->pollSyncDirty = true;
                                 }
                             }
                         }

@@ -727,6 +727,7 @@ fi
 for _dri_node in /dev/dri/renderD*; do
     if [[ -e "${_dri_node}" ]]; then
         export ZAWRA_DRM_RENDER_NODE="${ZAWRA_DRM_RENDER_NODE:-${_dri_node}}"
+        export GST_VA_ALL_DRIVERS="${GST_VA_ALL_DRIVERS:-1}"
         export GST_VAAPI_ALL_DRIVERS="${GST_VAAPI_ALL_DRIVERS:-1}"
         break
     fi

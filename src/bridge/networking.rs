@@ -81,7 +81,7 @@ fn ensure_net_poll_thread() {
                         Ok(g) => g,
                         Err(poisoned) => {
                             eprintln!("[ZAWRA-NET] poll state mutex poisoned; exiting zawra-net-poll");
-                            let _ = poisoned.into_inner();
+                            drop(poisoned.into_inner());
                             break;
                         }
                     };

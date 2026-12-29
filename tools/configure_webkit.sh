@@ -80,8 +80,8 @@ UNIFIED="${ENABLE_UNIFIED_BUILDS:-OFF}"
 USE_VULKAN="${USE_VULKAN:-OFF}"
 
 # Build-safe non-EGL / non-GBM WPE WebKit 2.54.4 configuration:
-# - USE_GBM=OFF, USE_LIBDRM=OFF, ENABLE_GPU_PROCESS=OFF, ENABLE_WPE_PLATFORM_DRM=OFF:
-#   Removes libgbm and libdrm linkage and disables the GBM-dependent GPU/DRM paths.
+# - USE_GBM=OFF, USE_LIBDRM=ON, ENABLE_GPU_PROCESS=OFF, ENABLE_WPE_PLATFORM_DRM=OFF:
+#   Removes libgbm linkage and disables the GBM-dependent GPU/DRM paths while keeping libdrm for zero-copy video DMA-BUF IPC.
 # - ENABLE_WPE_LEGACY_API=OFF, ENABLE_WPE_QT_API=OFF:
 #   Removes libwpe / wpebackend-fdo (libwayland-egl) and qtwpe (Epoxy) linkage.
 # - ENABLE_WEBGL=OFF, ENABLE_WEBXR=OFF:

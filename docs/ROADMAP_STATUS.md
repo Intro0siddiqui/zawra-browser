@@ -57,7 +57,7 @@ Zawra Browser has verified **71 completed items (74.0%)**, **9 partial/in-progre
 ### 3.1 Subsystem 1: Graphics (`z-graphics` & WebKit RHI Integration) — 69.6%
 - **Status:** 16 Completed, 4 Partial, 3 Remaining.
 - **Completed Capabilities:**
-  - **WebKit 2.54.3 Native Skia/Vulkan Modernization:** Verified on WPE WebKit 2.54.3. Upstream completely removed Cairo and legacy `TextureMapperGL` in favor of Google Skia (`USE_SKIA=ON`) and native Vulkan (`USE_VULKAN=ON` via `volk::volk`). The legacy pre-2.54 "5-phase EGL replacement" plan has been retired.
+  - **WebKit 2.54.4 Native Skia/Vulkan Modernization:** Verified on WPE WebKit 2.54.4. Upstream completely removed Cairo and legacy `TextureMapperGL` in favor of Google Skia (`USE_SKIA=ON`) and native Vulkan (`USE_VULKAN=ON` via `volk::volk`). The legacy pre-2.54 "5-phase EGL replacement" plan has been retired.
   - Linux Vulkan RHI P0–P3: DMA-BUF import, CPU readback, multi-layer compositing, push constants, YUV conversions (YUV420, NV12, P010), command buffer/descriptor reuse, swapchain resize, 4x MSAA, compute shader dispatch (`vkCreateComputePipelines`), Multiple Render Targets (MRT), stencil buffers, timer queries.
   - Phase 1 DMA-BUF handle type alignment (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT`).
   - All 8 Phase 2 RHI Exports in `src/lib.zig` and `src/vulkan.zig` (`ZG_CreateFramebuffer`, `ZG_CreateRenderbuffer`, `ZG_UploadTextureRegion`, `ZG_SetTextureParams`, `ZG_GetDeviceProperty`, `ZG_CreateShaderModule`, `ZG_CmdClearAttachments`, `ZG_CmdCopyTexture`).
@@ -72,7 +72,7 @@ Zawra Browser has verified **71 completed items (74.0%)**, **9 partial/in-progre
   - 100% SQLite elimination across WebKit; `find_package(SQLite3)` disabled in `OptionsWPE.cmake`.
   - All 11 storage consumers decoupled and routed to ZawraDB: LocalStorage (`ls:`), Cookies (`cookie:`), History/Bookmarks (`hist:`), Cache API / NetworkCache (`0xCA`), IndexedDB blobs and cursors (`idb:`), WebSQL (`websql:`), AppCache (`ac:`), ITP (`itp:stats:`), PCM (`pcm:`), Push subscriptions (`push:sub:`), and SW registrations (`swreg:`).
   - Double-Buffered Memtable in `dependencies/Browser-db/bindings/src/core/lsm_tree.rs`: 16 frozen buffer shards (`[Mutex<Option<MemTable>>; 16]`), lock-free swap, dedicated background flush worker, deferred WAL truncation, and Option A durability (`file.sync_all()?`).
-- **Partial Items:** Zero-copy JSC external ArrayBuffer bridge (`src/wpe_glue/zero_copy_bridge.rs` implemented; `src/zero_copy.rs` mock pending).
+- **Completed Items:** Zero-copy JSC external ArrayBuffer bridge (`src/bridge/` + `src/zero_copy.rs` via `JSObjectMakeArrayBufferWithBytesNoCopy`).
 - **Remaining Items:** Automated online hot snapshotting and engine recovery.
 - **Detailed Doc:** [BROWSERDB_ROADMAP.md](BROWSERDB_ROADMAP.md).
 
@@ -80,7 +80,7 @@ Zawra Browser has verified **71 completed items (74.0%)**, **9 partial/in-progre
 - **Status:** 12 Completed, 3 Partial, 2 Remaining.
 - **Completed Capabilities:**
   - Brave `adblock-rust` engine integration with regex rules and domain resolution; drops ad/tracking requests before socket/ring allocation.
-  - z-net refactor Phases 1–6 complete: crate renamed to `z-net-engine`, migrated to Zig 0.16.0 `std.Io.net`, rustls WebPKI FFI verification (`net_tls_verify_result`), honest error propagation, and zero compiler warnings with 63 passing tests.
+  - z-net refactor Phases 1–6 complete: crate renamed to `z-net-engine`, migrated to Zig 0.17.1 `std.Io.net`, rustls WebPKI FFI verification (`net_tls_verify_result`), honest error propagation, and zero compiler warnings with 214 passing tests.
   - HTTP dynamic methods: `GET`, `POST`, `PUT`, `DELETE`, `HEAD` request head serialization in `networking.rs:467-515`.
   - Zero-copy `ZNetInputStream` backed by `Arc<Mutex<OwnedBodyRing>>`.
   - Dynamic `Content-Type` and charset parsing; atomic `is_pending` channel state tracking.
@@ -93,7 +93,7 @@ Zawra Browser has verified **71 completed items (74.0%)**, **9 partial/in-progre
 - **Completed Capabilities:**
   - 1MB lock-free SPSC IPC rings in shared memory (`hajr/src/core/sandbox.zig:101`).
   - Native Zig `IpcRing` message framing + out-of-line (OOL) `memfd` spillover wired in `ConnectionUnix.cpp` with aligned Hajr IPC headers and hardened `SCM_RIGHTS` handling.
-  - Replaced `libc::malloc` in `src/wpe_glue/init.rs` with Hajr's mmap-guarded memory protection allocator (`Zawra_Hajr_MemAlloc`).
+  - Replaced `libc::malloc` in `src/bridge/init.rs` with Hajr's mmap-guarded memory protection allocator (`Zawra_Hajr_MemAlloc`).
   - Child process environment variable cleanup (`unsetenv("ZAWRA_HAJR_*")` in `ConnectionUnix.cpp:172-183`).
   - Intel MPK PKRU (`wrpkru`/`rdpkru`) on x86_64; ARM MTE tagging on AArch64.
   - 1024-slot lock-free `TraceRing` with Perfetto JSON export.
@@ -102,7 +102,7 @@ Zawra Browser has verified **71 completed items (74.0%)**, **9 partial/in-progre
 - **Remaining Items:** None.
 - **Detailed Docs:** [IPC_ROUTING_INVESTIGATION.md](IPC_ROUTING_INVESTIGATION.md), [FRAMING_IN_ZIG.md](FRAMING_IN_ZIG.md).
 
-### 3.5 Subsystem 5: Native UI Shell (`z-graphics/src/ui` & Rust UI) — 70.0%
+### 3.5 Subsystem 5: Native UI Shell (`ui/` Zig Shell) — 70.0%
 - **Status:** 7 Completed, 0 Partial, 3 Remaining.
 - **Completed Capabilities:**
   - Native Zig UI shell executable (`zawra-shell`) supporting `--headless`, `--smoke`, `--width`, and `--height` options, backed by WPEPlatform headless mode (`wpe_display_headless_new`) and full-viewport headless layout (`sidebar_w = 0`).
@@ -120,11 +120,11 @@ Zawra Browser has verified **71 completed items (74.0%)**, **9 partial/in-progre
 - **Completed Capabilities:**
   - Debug statement cleanup: all 12 `[ZAWRA-DEBUG]` `fprintf` calls removed.
   - Panic vulnerability fixes: `CString::new` on NUL (`launcher.rs:305`), `duration_since(UNIX_EPOCH)` (`storage.rs:414`), `GLOBAL_DB.get()` (`storage.rs:33, 99`), `global_engine()` safe initialization (`networking.rs:124-140`), thread creation panic fixed (`threading.rs:25-35`).
-  - 138 `// SAFETY:` annotations added across `wpe_glue`.
+  - 138 `// SAFETY:` annotations added across `src/bridge/`.
   - Subsystem teardown: `Zawra_Shutdown_Subsystems()` flushes ZawraDB and terminates poll threads (`init.rs:154-170`).
   - Dynamic WPE library candidate search across system paths (`launcher.rs:121-215`).
   - Hardware-accelerated cryptographic primitives via `ring` (AES-GCM, SHA-256/512).
-  - `NetworkStorageSessionSoup.cpp` upstream release asserts reconciled (removed from active tree).
+  - `NetworkStorageSessionSoup.cpp`: 2 `RELEASE_ASSERT_NOT_REACHED()` paths remain at lines 408 and 436.
   - Portable Linux x86_64 release packager (`tools/package_release.sh`) producing self-contained glibc + WPE WebKit tarballs with isolated dynamic loader trampolines.
 - **Remaining Items:** Fullscreen API in `PageClientImpl.cpp`, `JavaScriptCore_INSTALLED_HEADERS` CMake empty expansion, `webkitwpe-fake-api-headers` target, legacy crypto fallback, `wpe_main` 0 fallback, diagnostic HTTP test server.
 - **Detailed Doc:** [missing-features.md](missing-features.md).

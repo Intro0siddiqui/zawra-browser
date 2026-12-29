@@ -125,10 +125,10 @@ python3 tools/check_zig_rules.py
 
 ---
 
-### RULE-09: Wayland Subsurface Occlusion Principle
+### RULE-09: Overlay Visibility & Underlay Compositing Principle
 - **Severity**: ARCHITECTURAL
-- **Reason**: Wayland `wl_subsurface` planes sit as separate hardware compositor layers over the Vulkan base window. Internal browser pages (`zawra://start`, `zawra://history`) and overlay drawers will be occluded by WebKit unless the subsurface is explicitly detached.
-- **Rule**: Never resize subsurface to `0×0`. Maintain position `(260, 0)` and invoke `wpe.detachSubsurfaceBuffer()` (attaching a null `wl_buffer`) to make internal pages visible.
+- **Reason**: Wayland subsurface embedding is retired; the browser renders the WPE page texture and zero-copy video underlay inside the unified Vulkan shell (`ui/renderer.zig`). Internal browser pages (`zawra://start`, `zawra://history`) and overlay drawers must explicitly hide the web layer so they are never occluded.
+- **Rule**: Do not resize the web surface to `0×0`. Toggle visibility with `wpe.setVisible(!hide_subsurface)` in `ui/shell.zig` and draw the video quad as an underlay beneath the hole-punched WPE page texture.
 
 ---
 

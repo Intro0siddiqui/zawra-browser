@@ -1,5 +1,7 @@
 # JSC Zero-Copy FFI
 
+> **Status:** Not adopted (deferred — high JSC complexity/risk vs. ROI compared to current priorities).
+
 ## Current Data Flow (Per IPC Message)
 
 ```

@@ -32,14 +32,15 @@ cargo run --release -p zawra-setup
 # Configure (uses sccache + mold; see unified-build rule below)
 ./tools/configure_webkit.sh
 ninja -j8 -C webkit/build lib/libWPEWebKit-2.0.so
-./thermal_build_control.sh
 ```
+
+> **Note:** `cargo build --release` does **not** rebuild standalone `target/release/libz_net_engine.a`. Run `cargo build --release -p z-net-engine` explicitly before relinking `libWPEWebKit-2.0.so` whenever `dependencies/z-net` changes.
 
 **Unified-build mode rule (bundle vs incremental):**
 - **Full/huge WebKit compiles** (clean build, or header/config changes invalidating most TUs): build in **bundle mode** — configure with `ENABLE_UNIFIED_BUILDS=ON` (export it before `./tools/configure_webkit.sh`, or pass `-DENABLE_UNIFIED_BUILDS=ON` to CMake). Grouped TUs parse headers once per group, so total CPU work is much lower. Use a lower compile pool (8) in this mode: unified jobs are several GiB each on a 15 GiB + zram machine.
 - **Incremental/day-to-day C++ edits**: switch **back to incremental mode** — `ENABLE_UNIFIED_BUILDS=OFF` (the `tools/configure_webkit.sh` default). Touching one file then only recompiles that file (plus cache hits elsewhere); unified mode would recompile its whole group per edit.
 - Switching modes invalidates sccache for everything, so flip modes only at build boundaries — never mid-build — and decide the mode *before* starting a huge compile based on whether it is a full rebuild or incremental work.
-- Parallelism: this machine has 14 cores / 15 GiB RAM + 8 GiB zram. Compile pool `WEBKIT_NINJA_COMPILE_MAX=12` with `-j12` is the current default for non-unified builds (per-job RSS ~0.3–1.1 GiB); drop the pool if jobs OOM. `WEBKIT_NINJA_LINK_MAX=1` always (mold links are RAM-heavy).
+- Parallelism: this machine has 14 cores / 15 GiB RAM + 8 GiB zram. Compile pool `WEBKIT_NINJA_COMPILE_MAX=8` with `-j8` is the current default in `tools/configure_webkit.sh` (per-job RSS ~0.3–1.1 GiB); drop the pool if jobs OOM. `WEBKIT_NINJA_LINK_MAX=1` always (mold links are RAM-heavy).
 - CPU governor (Void Linux): `powersave` drops all-core clocks to ~1.7–2.3 GHz during builds; on Void Linux, switch all `scaling_governor` files to `performance` before compiling large things (like WebKit) and restore `powersave` afterwards (prefer an `EXIT` trap).
 
 ### 4. Git PR-Based Workflow (Proactively ask user before pushing changes)
@@ -54,6 +55,13 @@ ninja -j8 -C webkit/build lib/libWPEWebKit-2.0.so
 
 *   **Display**: Runs on **River (Wayland)** with **kwm**.
 *   **GUI / WM Testing (Void Linux Only)**: Only if working locally in Void Linux, read [tools/VOID_GUI_TESTING.md](tools/VOID_GUI_TESTING.md).
+*   **Runtime & Video Env Vars**:
+    *   `WEBKIT_GST_DMABUF_SINK_NO_EGL=1`: opt-in no-EGL DMA-BUF video sink (`vavp9dec` → direct IPC → pure-Vulkan YCbCr underlay).
+    *   `WEBKIT_GST_DMABUF_FORMATS`: auto-negotiated by `ui/shell.zig` from Vulkan modifier queries (override only for debugging).
+    *   `ZAWRA_DEBUG_LOGS=net|shell|all|1`: enables gated verbose logging (silent by default).
+    *   `ZAWRA_TARGET_FPS`: render pacing cap in Hz, clamped `24..240` (default `60`).
+    *   `ZAWRA_SKIA_CACHE_MB`: Skia cache limit in MB, clamped `4..256` (default `16`).
+*   **Zero-Copy Video Pipeline (`0026`–`0029`)**: `0026-webkit-video-dmabuf-ipc.patch` (DOM-rect + DMA-BUF IPC), `0027-gst-video-ipc-diag.patch` (error-only IPC logging), `0028-webkit-video-hole-punch.patch` (TextureMapper hole-punch), `0029-skia-video-hole-punch.patch` (Skia `kClear` hole-punch), plus 3-slot deferred texture retire ring (`VIDEO_RETIRE_RING_LEN = 3`) in `ui/engine/frame_sink.zig`.
 *   **Hajr IPC Tracing**: Activated via `HAJR_TRACE_FILE` env var.
     ```bash
     # Trace to Perfetto JSON
@@ -84,10 +92,11 @@ ninja -j8 -C webkit/build lib/libWPEWebKit-2.0.so
 *   Always map addresses using `llvm-symbolizer` instead of slow legacy GNU `addr2line`.
 *   **Compilation Database (`compile_commands.json`)**: Configure CMake with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`. The root `.clangd` skips background indexing but provides diagnostics for open files.
 *   **clang-scan-deps**: Used by CMake and Ninja for high-speed dependency analysis.
+*   **C/C++ Memory Issues**: If debugging C/C++ memory corruption, UAF, or `SIGSEGV`, see [docs/MEMORY_SAFETY_NOTES.md](docs/MEMORY_SAFETY_NOTES.md) (Fil-C).
 
 ### 5. Code integrations
 *   Never write to `webkit/source/` directly. Put all WebKit patches in `patches/webkit/` matching the source structure.
-*   Never edit generated `zui/experimental_ui/*_gen.zig` files directly. Edit the `.zui` DSL sources (e.g. `zui/experimental_ui/zawra_shell.zui`, `zui/experimental_ui/pages.zui`) and regenerate with `(cd ui && zig build zui-gen)`.
+*   Never edit generated `ui/views/*_gen.zig` files directly. Edit the `.zui` DSL sources (e.g. `ui/views/zawra_shell.zui`, `ui/views/pages.zui`, `ui/views/modals.zui`) and regenerate with `(cd ui && zig build zui-gen)`.
 *   FFI functions returning `i32` must map to `nsresult` (`NS_OK = 0`, `NS_ERROR_FAILURE = -2147467259`).
 
 ### 6. Hajr Trace Ring & Global Sequence Index (GSI)
@@ -95,7 +104,6 @@ The trace system lives in `dependencies/hajr/src/trace/`.
 *   **`trace.zig`**: `TraceRecord` (64-byte) and `TraceRing` (1024-slot lock-free SPSC). Stamped with wall time, IPC sequence, PID, and **GSI** (Global Sequence Index).
 *   **`gsi.zig`**: Shared `memfd`-backed atomic counter giving a causal order across sandbox PIDs via atomic fetchAdd.
 *   **`consumer.zig`**: Writes plain **Trace Event Format JSON** to `HAJR_TRACE_FILE`. Load in `ui.perfetto.dev`.
-*   **`tools/log_stitcher.py`**: Offline correlator that merges GSI JSON events with `dmesg` kernel logs.
 
 ### 7. z-graphics Window & Display Mapping
 *   **Display Preservation**: In `z-graphics` (Vulkan/X11), the X11 Display connection must be preserved and reused across `createWindow` and `createSurface` rather than being opened as a temporary local and immediately orphaned.
@@ -112,7 +120,7 @@ The trace system lives in `dependencies/hajr/src/trace/`.
 *   **SQLiteFileSystem Pure Abstraction**: `SQLiteFileSystem` is backed purely by `WebCore::FileSystem` primitives in `Source/WebCore/platform/sql/SQLiteFileSystem.cpp` without any `sqlite3_*` engine calls.
 
 ### 10. Subsystem Bootstrap & Process Role Tagging
-The startup sequence across `WebProcessMainWPE`, `NetworkProcessMainSoup`, `GPUProcessMainGLib`, and `MiniBrowser`:
+The startup sequence across `WebProcessMainWPE`, `NetworkProcessMainSoup`, and the `zawra` UI process (`ENABLE_MINIBROWSER=OFF` and `ENABLE_GPU_PROCESS=OFF` in `tools/configure_webkit.sh`):
 1.  **Tag Process Role**: Call `hajr_trace_set_process_kind(kind)`:
     *   `1`: UI Process
     *   `2`: Web Process
@@ -133,7 +141,7 @@ The startup sequence across `WebProcessMainWPE`, `NetworkProcessMainSoup`, `GPUP
 
 ### 13. Kernel & Sudo Diagnostic Playbook (Process Hangs, Seccomp & EventFD)
 *   **Sudo & Root Capabilities**: Sudo access is available for kernel and process diagnosis (`sudo` commands). Read `SUDO_PASS` from the local `.env` file at the repo root (e.g., `set -a && source .env && set +a && echo "$SUDO_PASS" | sudo -S dmesg ...`); never commit `.env` or hardcode passwords in `AGENTS.md`.
-*   **Inspecting Blocked/Stalled Threads**: When any WebKit process (`WPENetworkProcess`, `WPEWebProcess`, `WPEGPUProcess`, `MiniBrowser`) appears hung, stalls, or fails to respond to IPC:
+*   **Inspecting Blocked/Stalled Threads**: When any WebKit process (`WPENetworkProcess`, `WPEWebProcess`, `zawra`) appears hung, stalls, or fails to respond to IPC:
     *   **Do NOT guess.** Read the exact kernel syscall and FD state directly:
         ```bash
         sudo cat /proc/<pid>/task/<tid>/syscall

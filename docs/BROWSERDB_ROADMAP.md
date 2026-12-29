@@ -46,7 +46,7 @@ The double-buffered memtable architecture in [`dependencies/Browser-db/bindings/
 
 ## 3. 100% SQLite Elimination Across WebKit
 
-All 11 SQLite consumers in WebKit have been decoupled and routed through ZawraDB. `find_package(SQLite3)` is disabled in [`patches/webkit/Source/cmake/OptionsWPE.cmake:23`](file:///home/intro/spectre-enviroment/browser/zawra-browser/patches/webkit/Source/cmake/OptionsWPE.cmake#L23), ensuring zero SQLite symbols exist in WebCore.
+All 11 SQLite consumers in WebKit have been decoupled and routed through ZawraDB. `find_package(SQLite3)` is disabled in [`patches/webkit/Source/cmake/OptionsWPE.cmake:35`](file:///home/intro/spectre-enviroment/browser/zawra-browser/patches/webkit/Source/cmake/OptionsWPE.cmake#L35), ensuring zero SQLite symbols exist in WebCore.
 
 | Consumer | Bridge Class / FFI Interface | Key Prefix | Status | Reference |
 |---|---|---|:---:|---|

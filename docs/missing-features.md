@@ -1,15 +1,14 @@
 # Zawra Browser — Issue & Feature Tracking
 
-> **Last Updated:** 2026-11-23  
-> **Audit Status:** Verified against [Roadmap & Implementation Verification Audit](../../../.gemini/antigravity-cli/brain/896af5e1-60f6-445c-966d-f342787935df/roadmap_completion_audit.md)  
-> **Summary:** **65 items resolved (67.7%)**, **10 partial / in-progress (10.4%)**, **21 remaining issues (21.9%)** across all subsystems.
+> **Last Updated:** 2026-12-29  
+> **Summary:** **65 items resolved (67.7%)**, **10 partial / in-progress (10.4%)**, **21 remaining issues (21.9%)** across all subsystems. *(Paths updated: legacy `src/wpe_glue/` → `src/bridge/`, legacy `src/ui/` → `ui/`.)*
 
 ---
 
 ## RESOLVED ISSUES & COMPLETED FEATURES
 
 ### 1. Storage & Database Subsystem (100% SQLite Elimination)
-- **100% SQLite Elimination Across WebKit**: `find_package(SQLite3)` disabled in [OptionsWPE.cmake](file:///home/intro/spectre-enviroment/browser/zawra-browser/patches/webkit/Source/cmake/OptionsWPE.cmake#L23). Zero SQLite symbols remain in WebCore.
+- **100% SQLite Elimination Across WebKit**: `find_package(SQLite3)` disabled in [OptionsWPE.cmake](file:///home/intro/spectre-enviroment/browser/zawra-browser/patches/webkit/Source/cmake/OptionsWPE.cmake#L35). Zero SQLite symbols remain in WebCore.
 - **LocalStorage Replacement**: `SQLiteStorageArea` replaced with `BrowserDBStorageArea` using `ls:` key prefix in [storage.rs:602-690](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L602-L690).
 - **Cookies Subsystem**: Intercepted in `NetworkStorageSessionSoup.cpp`; 6 cookie paths routed to ZawraDB (`cookie:` prefix) in [storage.rs:434-585](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L434-L585).
 - **Navigation History & Bookmarks**: `recordHistory()` wired in `PageClientImpl`; keyboard shortcuts Ctrl+D, Ctrl+Shift+D, and Ctrl+B wired in [storage.rs:374-433, 772-840](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/storage.rs#L374-L433).
@@ -30,7 +29,7 @@
 - **Zero-Copy Streaming InputStream**: Replaced NULL stream with `ZNetInputStream` backed by `Arc<Mutex<OwnedBodyRing>>` in [networking.rs:220-250](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/networking.rs#L220-L250).
 - **Dynamic Content-Type & Charset Parsing**: Implemented via `parse_content_type_header()` in [networking.rs:445-465](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/networking.rs#L445-L465).
 - **Dynamic `is_pending` State Tracking**: Replaced static `true` with atomic `c.is_pending.load(Ordering::SeqCst)` in [networking.rs:902-912](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/networking.rs#L902-L912).
-- **z-net Refactor (Phases 1–6)**: Crate renamed to `z-net-engine`, migrated to Zig 0.16 `std.Io.net`, rustls WebPKI FFI verification wired via `net_tls_verify_result`, honest errors propagated, and all 63 engine tests + 21 Zig tests passing.
+- **z-net Refactor (Phases 1–6)**: Crate renamed to `z-net-engine`, migrated to Zig 0.17.1 `std.Io.net`, rustls WebPKI FFI verification wired via `net_tls_verify_result`, honest errors propagated, and 214 engine tests passing.
 
 ### 3. Rust Glue & Runtime Hardening
 - **Panic Fix — `CString::new`**: Eliminated panic on NUL in `profile_path` via safe `match CString::new(profile_path)` in [launcher.rs:305](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/launcher.rs#L305).
@@ -65,9 +64,9 @@
 6. **`webkitwpe-fake-api-headers` Target** (Remaining)
    - *Issue:* Fake API headers target in `PlatformWPE.cmake:308`.
 7. **`NetworkStorageSessionSoup.cpp` Release Asserts** (Remaining)
-   - *Issue:* Three `RELEASE_ASSERT_NOT_REACHED()` paths remain ([lines 198, 226, 380](file:///home/intro/spectre-enviroment/browser/zawra-browser/patches/webkit/Source/WebCore/platform/network/soup/NetworkStorageSessionSoup.cpp#L198)).
+   - *Issue:* Two `RELEASE_ASSERT_NOT_REACHED()` paths remain ([lines 408, 436](file:///home/intro/spectre-enviroment/browser/zawra-browser/patches/webkit/Source/WebCore/platform/network/soup/NetworkStorageSessionSoup.cpp#L408)).
 
-### 2. Rust Glue Layer (`src/wpe_glue/`)
+### 2. Rust Glue Layer (`src/bridge/`)
 11. **Protocol Factory Placeholders** (Remaining)
     - *Issue:* `proto_new_uri` returns `NS_ERROR_NOT_IMPLEMENTED`; `proto_new_channel` assigns placeholder pointer in [factory.rs:117, 131](file:///home/intro/spectre-enviroment/browser/zawra-browser/src/wpe_glue/factory.rs#L117).
 12. **Channel VTable NOP Stubs** (Partial / In-Progress)

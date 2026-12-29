@@ -50,6 +50,16 @@ pub const TextureDesc = extern struct {
     external_handle: ?*anyopaque = null,
 };
 
+/// Platform-agnostic external GPU surface handle union (non-breaking wrapper
+/// around Linux DMA-BUF, macOS IOSurface, and Windows DXGI shared handles).
+pub const ExternalSurface = union(enum) {
+    dma_buf: DmaBufInfo,
+    dma_buf_multi_plane: DmaBufMultiPlaneInfo,
+    iosurface_id: u32,
+    dxgi_shared_handle: ?*anyopaque,
+    shm_pixels: []const u8,
+};
+
 /// Mirror of `zgraphics.ZawraGraphicsDMABufInfo`.
 pub const DmaBufInfo = extern struct {
     fd: i32,
@@ -536,7 +546,7 @@ pub const FrameSink = struct {
             self.video_dest_rect = dest_rect;
             self.video_frame_count += 1;
             if (self.video_frame_count == 1) {
-                std.debug.print("[ZAWRA-FRAME] FIRST video_texture imported: {d}x{d} fmt=0x{x} mod=0x{x} tex={*} rect=({d:.1},{d:.1} {d:.1}x{d:.1})\n", .{ info.width, info.height, info.drm_format, info.drm_modifier, new_tex, dest_rect.x, dest_rect.y, dest_rect.w, dest_rect.h });
+                std.debug.print("[ZAWRA-FRAME] FIRST video_texture imported: {d}x{d} fmt=0x{x} mod=0x{x} tex={*}\n", .{ info.width, info.height, info.drm_format, info.drm_modifier, new_tex });
             }
         } else {
             if (self.texture) |old_tex| {

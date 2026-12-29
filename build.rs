@@ -198,6 +198,9 @@ fn main() {
         if target_os == "linux" {
             println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib");
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", hajr_lib.display());
+        } else if target_os == "macos" {
+            println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../lib");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", hajr_lib.display());
         }
     }
 
@@ -243,9 +246,14 @@ fn main() {
     }
     webkit_candidates.push(manifest_dir.join("webkit/build/lib"));
 
+    let webkit_lib_names: &[&str] = match target_os.as_str() {
+        "macos" => &["libWPEWebKit-2.0.dylib"],
+        "windows" => &["WPEWebKit-2.0.lib", "WPEWebKit-2.0.dll", "libWPEWebKit-2.0.dll.a"],
+        _ => &["libWPEWebKit-2.0.so"],
+    };
     let found_webkit_dir = webkit_candidates
         .iter()
-        .find(|dir| dir.join("libWPEWebKit-2.0.so").exists())
+        .find(|dir| webkit_lib_names.iter().any(|name| dir.join(name).exists()))
         .cloned();
     let explicit_webkit_dir = env::var("ZAWRA_WEBKIT_LIB_DIR")
         .ok()
@@ -267,7 +275,7 @@ fn main() {
 
     if let Some(ref lib_dir) = found_webkit_dir.clone().or(explicit_webkit_dir) {
         println!("cargo:rustc-link-search=native={}", lib_dir.display());
-        if target_os == "linux" {
+        if target_os == "linux" || target_os == "macos" {
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
         }
     }

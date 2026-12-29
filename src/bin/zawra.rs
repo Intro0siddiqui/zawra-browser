@@ -29,6 +29,7 @@ fn print_usage() {
 /// Must only be called once at the start of `main()` while the process is
 /// strictly single-threaded.
 /// Probe `/dev/dri` generically for the first available `renderD*` node (vendor-neutral).
+#[cfg(target_os = "linux")]
 fn discover_drm_render_node() -> Option<std::path::PathBuf> {
     let entries = std::fs::read_dir("/dev/dri").ok()?;
     let mut nodes: Vec<std::path::PathBuf> = entries
@@ -56,38 +57,41 @@ unsafe fn init_early_process_env(
         std::env::set_var("ZAWRA_PROFILE_DIR", profile);
         std::env::set_var("ZAWRA_PROFILE", profile);
 
-        // Default WPE WebKit runtime to Skia CPU rendering without EGL/DMA-BUF unless overridden.
-        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-        }
-        if std::env::var_os("WEBKIT_SKIA_ENABLE_CPU_RENDERING").is_none() {
-            std::env::set_var("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1");
-        }
-
-        // Prevent GStreamer from spawning gst-plugin-scanner (fork/execve blocked by Hajr seccomp).
-        if std::env::var_os("GST_REGISTRY_FORK").is_none() {
-            std::env::set_var("GST_REGISTRY_FORK", "no");
-        }
-
-        // Vendor-neutral DRM render node probe for VA-API / GStreamer hardware decode.
-        // Never hardcode LIBVA_DRIVER_NAME or a specific renderD128 path; preserve host LIBVA_* env vars.
-        if let Some(render_node) = discover_drm_render_node() {
-            if std::env::var_os("ZAWRA_DRM_RENDER_NODE").is_none() {
-                std::env::set_var("ZAWRA_DRM_RENDER_NODE", &render_node);
+        #[cfg(target_os = "linux")]
+        {
+            // Default WPE WebKit runtime to Skia CPU rendering without EGL/DMA-BUF unless overridden.
+            if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+                std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
             }
-            if std::env::var_os("GST_VAAPI_ALL_DRIVERS").is_none() {
-                std::env::set_var("GST_VAAPI_ALL_DRIVERS", "1");
+            if std::env::var_os("WEBKIT_SKIA_ENABLE_CPU_RENDERING").is_none() {
+                std::env::set_var("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1");
             }
-            if std::env::var_os("GST_VA_ALL_DRIVERS").is_none() {
-                std::env::set_var("GST_VA_ALL_DRIVERS", "1");
-            }
-        }
 
-        // Disable GIO proxy resolver probing (NetworkDataTaskZNet handles proxies directly
-        // and WPENetworkProcess Landlock intentionally omits /usr/lib, preventing
-        // libgiognomeproxy.so / libgiolibproxy.so Permission denied noise).
-        if std::env::var_os("GIO_USE_PROXY_RESOLVER").is_none() {
-            std::env::set_var("GIO_USE_PROXY_RESOLVER", "dummy");
+            // Prevent GStreamer from spawning gst-plugin-scanner (fork/execve blocked by Hajr seccomp).
+            if std::env::var_os("GST_REGISTRY_FORK").is_none() {
+                std::env::set_var("GST_REGISTRY_FORK", "no");
+            }
+
+            // Vendor-neutral DRM render node probe for VA-API / GStreamer hardware decode.
+            // Never hardcode LIBVA_DRIVER_NAME or a specific renderD128 path; preserve host LIBVA_* env vars.
+            if let Some(render_node) = discover_drm_render_node() {
+                if std::env::var_os("ZAWRA_DRM_RENDER_NODE").is_none() {
+                    std::env::set_var("ZAWRA_DRM_RENDER_NODE", &render_node);
+                }
+                if std::env::var_os("GST_VAAPI_ALL_DRIVERS").is_none() {
+                    std::env::set_var("GST_VAAPI_ALL_DRIVERS", "1");
+                }
+                if std::env::var_os("GST_VA_ALL_DRIVERS").is_none() {
+                    std::env::set_var("GST_VA_ALL_DRIVERS", "1");
+                }
+            }
+
+            // Disable GIO proxy resolver probing (NetworkDataTaskZNet handles proxies directly
+            // and WPENetworkProcess Landlock intentionally omits /usr/lib, preventing
+            // libgiognomeproxy.so / libgiolibproxy.so Permission denied noise).
+            if std::env::var_os("GIO_USE_PROXY_RESOLVER").is_none() {
+                std::env::set_var("GIO_USE_PROXY_RESOLVER", "dummy");
+            }
         }
     }
 

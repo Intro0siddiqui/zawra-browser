@@ -206,11 +206,40 @@ const PosixTransport = struct {
 };
 
 const WindowsTransport = struct {
-    pub const Handle = i32;
-    pub const invalid_handle: Handle = -1;
+    pub const Handle = ?*anyopaque;
+    pub const invalid_handle: Handle = null;
 
-    pub fn isValid(_: Handle) bool {
-        return false;
+    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_NOWAIT: u32 = 0x0000_0001;
+    const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+    const ERROR_NO_DATA: u32 = 232;
+    const ERROR_PIPE_LISTENING: u32 = 536;
+    const ERROR_BROKEN_PIPE: u32 = 109;
+
+    extern "kernel32" fn CreateNamedPipeA(
+        lpName: [*:0]const u8,
+        dwOpenMode: u32,
+        dwPipeMode: u32,
+        nMaxInstances: u32,
+        nOutBufferSize: u32,
+        nInBufferSize: u32,
+        nDefaultTimeOut: u32,
+        lpSecurityAttributes: ?*anyopaque,
+    ) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn ConnectNamedPipe(hNamedPipe: *anyopaque, lpOverlapped: ?*anyopaque) callconv(.winapi) c_int;
+    extern "kernel32" fn ReadFile(hFile: *anyopaque, lpBuffer: [*]u8, nNumberOfBytesToRead: u32, lpNumberOfBytesRead: *u32, lpOverlapped: ?*anyopaque) callconv(.winapi) c_int;
+    extern "kernel32" fn WriteFile(hFile: *anyopaque, lpBuffer: [*]const u8, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *u32, lpOverlapped: ?*anyopaque) callconv(.winapi) c_int;
+    extern "kernel32" fn CloseHandle(hObject: *anyopaque) callconv(.winapi) c_int;
+    extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+
+    const INVALID_HANDLE_VAL: usize = std.math.maxInt(usize);
+
+    pub fn isValid(h: Handle) bool {
+        const ptr = h orelse return false;
+        return @intFromPtr(ptr) != INVALID_HANDLE_VAL;
     }
 
     pub fn rawFd(_: Handle) RawFd {
@@ -218,28 +247,74 @@ const WindowsTransport = struct {
     }
 
     pub fn listen(path: []const u8, _: [*:0]const u8) !Handle {
-        std.debug.print(
-            "[ZAWRA-CTRL] ERROR: local control socket transport is not implemented on Windows (requested path: {s})\n",
-            .{path},
+        const leaf = if (std.mem.lastIndexOfAny(u8, path, "/\\")) |idx| path[idx + 1 ..] else path;
+        var pipe_buf: [256:0]u8 = undefined;
+        const pipe_name = std.fmt.bufPrintZ(&pipe_buf, "\\\\.\\pipe\\{s}", .{leaf}) catch return error.PathTooLong;
+        const h = CreateNamedPipeA(
+            pipe_name.ptr,
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT,
+            PIPE_UNLIMITED_INSTANCES,
+            4096,
+            4096,
+            0,
+            null,
         );
-        return error.UnsupportedPlatform;
+        if (!isValid(h)) {
+            std.debug.print("[ZAWRA-CTRL] CreateNamedPipeA({s}) failed (err={d})\n", .{ pipe_name, GetLastError() });
+            return error.SocketCreateFailed;
+        }
+        return h;
     }
 
-    pub fn close(_: Handle) void {}
+    pub fn close(h: Handle) void {
+        if (isValid(h)) {
+            _ = CloseHandle(h.?);
+        }
+    }
 
     pub fn unlink(_: [*:0]const u8) void {}
 
-    pub fn accept(_: Handle) AcceptResult {
-        return .would_block;
+    pub fn accept(listen_h: Handle) AcceptResult {
+        if (!isValid(listen_h)) return .would_block;
+        if (ConnectNamedPipe(listen_h.?, null) != 0) {
+            return .{ .client = listen_h };
+        }
+        const err = GetLastError();
+        if (err == ERROR_PIPE_CONNECTED) {
+            return .{ .client = listen_h };
+        }
+        if (err == ERROR_PIPE_LISTENING or err == ERROR_NO_DATA) {
+            return .would_block;
+        }
+        return .err;
     }
 
-    pub fn read(_: Handle, _: []u8) ReadResult {
-        return .eof;
+    pub fn read(h: Handle, buf: []u8) ReadResult {
+        if (!isValid(h)) return .eof;
+        var n_read: u32 = 0;
+        if (ReadFile(h.?, buf.ptr, @intCast(buf.len), &n_read, null) != 0) {
+            return if (n_read == 0) .eof else .{ .bytes = n_read };
+        }
+        const err = GetLastError();
+        if (err == ERROR_NO_DATA or err == ERROR_PIPE_LISTENING) return .would_block;
+        if (err == ERROR_BROKEN_PIPE) return .eof;
+        return .err;
     }
 
-    pub fn writeAllNonBlocking(_: Handle, _: []const u8) bool {
-        std.debug.print("[ZAWRA-CTRL] ERROR: writeAllNonBlocking called on unsupported Windows transport\n", .{});
-        return false;
+    pub fn writeAllNonBlocking(h: Handle, data: []const u8) bool {
+        if (!isValid(h)) return false;
+        var offset: usize = 0;
+        while (offset < data.len) {
+            var n_written: u32 = 0;
+            if (WriteFile(h.?, data[offset..].ptr, @intCast(data.len - offset), &n_written, null) != 0) {
+                if (n_written == 0) return false;
+                offset += n_written;
+                continue;
+            }
+            return false;
+        }
+        return true;
     }
 };
 

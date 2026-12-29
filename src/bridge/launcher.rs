@@ -95,6 +95,8 @@ pub fn discover_wpe_environment() -> Option<WpeEnvironment> {
         }
     }
 
+    let web_process_name = if cfg!(target_os = "windows") { "WPEWebProcess.exe" } else { "WPEWebProcess" };
+
     // 2. Discover relative to current executable
     if let Ok(exe_path) = std::env::current_exe() {
         let mut curr = exe_path.parent();
@@ -102,7 +104,7 @@ pub fn discover_wpe_environment() -> Option<WpeEnvironment> {
             let candidate_lib = dir.join("webkit/build/lib").join(&wpe_lib_name);
             if candidate_lib.is_file() {
                 let candidate_bin = dir.join("webkit/build/bin");
-                if candidate_bin.join("WPEWebProcess").is_file() {
+                if candidate_bin.join(web_process_name).is_file() {
                     env_vars.push((
                         "WEBKIT_EXEC_PATH",
                         candidate_bin.to_string_lossy().into_owned(),
@@ -131,7 +133,7 @@ pub fn discover_wpe_environment() -> Option<WpeEnvironment> {
             let candidate_lib2 = dir.join("lib").join(&wpe_lib_name);
             if candidate_lib2.is_file() {
                 let candidate_bin2 = dir.join("bin");
-                if candidate_bin2.join("WPEWebProcess").is_file() {
+                if candidate_bin2.join(web_process_name).is_file() {
                     env_vars.push((
                         "WEBKIT_EXEC_PATH",
                         candidate_bin2.to_string_lossy().into_owned(),
@@ -176,7 +178,7 @@ pub fn discover_wpe_environment() -> Option<WpeEnvironment> {
             if let Some(parent) = p.parent() {
                 let bin_dir = parent.parent().map(|p| p.join("bin"));
                 if let Some(b) = bin_dir {
-                    if b.join("WPEWebProcess").is_file() {
+                    if b.join(web_process_name).is_file() {
                         if std::env::var_os("WEBKIT_EXEC_PATH").is_none() {
                             env_vars.push((
                                 "WEBKIT_EXEC_PATH",

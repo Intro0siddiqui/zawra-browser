@@ -187,6 +187,26 @@ static bool znetDebugEnabled()
         const int32_t rcNet = zrt_env_get_non_empty("ZAWRA_NET_DEBUG", sizeof("ZAWRA_NET_DEBUG") - 1, buf, sizeof(buf), &len);
         if (rcNet == ZRT_ERR_BUFFER_TOO_SMALL || (rcNet == ZRT_OK && std::strcmp(buf, "0") != 0))
             return true;
+        const int32_t rcLogs = zrt_env_get_non_empty("ZAWRA_DEBUG_LOGS", sizeof("ZAWRA_DEBUG_LOGS") - 1, buf, sizeof(buf), &len);
+        if (rcLogs == ZRT_OK && len > 0) {
+            const char* p = buf;
+            const char* bufEnd = buf + len;
+            while (p < bufEnd && *p != '\0') {
+                while (p < bufEnd && (*p == ' ' || *p == '\t' || *p == ','))
+                    ++p;
+                const char* start = p;
+                while (p < bufEnd && *p != '\0' && *p != ',')
+                    ++p;
+                const char* end = p;
+                while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+                    --end;
+                const size_t tokLen = static_cast<size_t>(end - start);
+                if ((tokLen == 3 && std::memcmp(start, "net", 3) == 0)
+                    || (tokLen == 3 && std::memcmp(start, "all", 3) == 0)
+                    || (tokLen == 1 && start[0] == '1'))
+                    return true;
+            }
+        }
         const int32_t rc = zrt_env_get_non_empty("ZAWRA_DEBUG", sizeof("ZAWRA_DEBUG") - 1, buf, sizeof(buf), &len);
         return rc == ZRT_ERR_BUFFER_TOO_SMALL || (rc == ZRT_OK && std::strcmp(buf, "0") != 0);
     }();
@@ -370,7 +390,8 @@ void NetworkDataTaskZNet::cancel()
 {
     if (znetDebugEnabled()) {
         std::lock_guard<std::mutex> lock(m_firstRequestMutex);
-        WTFLogAlways("NetworkDataTaskZNet::cancel() called for %s", m_firstRequest.url().string().utf8().data());
+        if (znetDebugEnabled())
+            WTFLogAlways("NetworkDataTaskZNet::cancel() called for %s", m_firstRequest.url().string().utf8().data());
     }
     m_isCancelled.store(true);
     State expectedState = m_state.load();

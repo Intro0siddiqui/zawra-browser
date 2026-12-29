@@ -778,6 +778,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     var current_vp_w: u32 = @intFromFloat(@max(0.0, shell_state.layout.viewport_rect.w));
     var current_vp_h: u32 = @intFromFloat(@max(0.0, shell_state.layout.viewport_rect.h));
     var telemetry = LoopTelemetry.init(getMonotonicNs());
+    var last_render_ns: i64 = 0;
 
     while (!is_limited or frame_count < limit) {
         const frame_start_ns = getMonotonicNs();
@@ -933,13 +934,23 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             }
         }
 
-        // 4. Render Zawra UI Shell frame only when UI is dirty
-        const rendered_this_iter = shell_state.ui_dirty;
-        if (rendered_this_iter) {
-            shell_state.ui_dirty = false;
+        // 4. Render Zawra UI Shell frame only when UI is dirty AND frame interval elapsed.
+        // Without this gate, continuous video/Wayland events trigger 194–224 FPS Vulkan
+        // presents (~79% UI CPU). Deferred dirty frames stay pending until the next tick.
+        var deferred_render_ms: i32 = 0;
+        if (shell_state.ui_dirty) {
             const render_start_ns = getMonotonicNs();
-            ui_renderer.render(&shell_state);
-            telemetry.recordRender(getMonotonicNs() - render_start_ns);
+            const target_frame_ns: i64 = targetFrameIntervalNs();
+            const since_last_render_ns = render_start_ns - last_render_ns;
+            if (is_limited or last_render_ns == 0 or since_last_render_ns >= target_frame_ns) {
+                shell_state.ui_dirty = false;
+                last_render_ns = render_start_ns;
+                ui_renderer.render(&shell_state);
+                telemetry.recordRender(getMonotonicNs() - render_start_ns);
+            } else {
+                const remaining_ns = target_frame_ns - since_last_render_ns;
+                deferred_render_ms = @max(@as(i32, 1), @as(i32, @intCast(@divTrunc(remaining_ns + 999_999, 1_000_000))));
+            }
         }
 
         // Internal pages (zawra://*, about:blank) bypass WebKit load-changed,
@@ -966,17 +977,11 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         // Pace continuous dirty rendering (e.g. 60 Hz video playback) to avoid
         // spinning above display refresh rate (~120–224 FPS / 72% UI CPU).
         // Idle iterations (`!shell_state.ui_dirty`) still block event-driven below.
-        if (shell_state.ui_dirty and rendered_this_iter and !is_limited) {
-            const target_frame_ns: i64 = targetFrameIntervalNs();
-            const elapsed_ns = getMonotonicNs() - frame_start_ns;
-            const remaining_ns = target_frame_ns - elapsed_ns;
-            if (remaining_ns >= 1_000_000) {
-                const remaining_ms: i32 = @intCast(@divTrunc(remaining_ns, 1_000_000));
-                if (!effective_headless) {
-                    if (window) |win| zgraphics.ZG_Flush(win);
-                }
-                wpe.pumpEventsTimeout(remaining_ms);
+        if (deferred_render_ms > 0 and !is_limited) {
+            if (!effective_headless) {
+                if (window) |win| zgraphics.ZG_Flush(win);
             }
+            wpe.pumpEventsTimeout(deferred_render_ms);
         } else if (!shell_state.ui_dirty) {
             if (!is_limited) {
                 if (!effective_headless) {

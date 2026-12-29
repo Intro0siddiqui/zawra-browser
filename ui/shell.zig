@@ -35,8 +35,6 @@ pub fn installFatalSignalHandler() void {
 
 var cached_shell_debug_logs: i8 = -1;
 
-/// Cached runtime check for shell informational logs (`ZAWRA_DEBUG_LOGS=shell|all`
-/// or `ZAWRA_DEBUG=1`). Errors, warnings, and crash diagnostics stay always-on.
 var cached_target_frame_ns: i64 = 0;
 
 /// Cached runtime frame-pacing interval (`ZAWRA_TARGET_FPS`, clamped 24..240 Hz; default 60 Hz).
@@ -61,6 +59,8 @@ fn targetFrameIntervalNs() i64 {
     return cached_target_frame_ns;
 }
 
+/// Cached runtime check for shell informational logs (`ZAWRA_DEBUG_LOGS=shell|all`
+/// or `ZAWRA_DEBUG=1`). Errors, warnings, and crash diagnostics stay always-on.
 fn shellDebugLogsEnabled() bool {
     if (cached_shell_debug_logs >= 0) return cached_shell_debug_logs == 1;
     var enabled = false;

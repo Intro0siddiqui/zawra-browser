@@ -947,7 +947,23 @@ static bool zawraNetDebugEnabled()
         const char* logs = std::getenv("ZAWRA_DEBUG_LOGS");
         if (!logs || logs[0] == '\0')
             return false;
-        return std::strstr(logs, "net") || std::strstr(logs, "all") || std::strcmp(logs, "1") == 0;
+        const char* p = logs;
+        while (*p != '\0') {
+            while (*p == ' ' || *p == '\t' || *p == ',')
+                ++p;
+            const char* start = p;
+            while (*p != '\0' && *p != ',')
+                ++p;
+            const char* end = p;
+            while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+                --end;
+            const size_t len = static_cast<size_t>(end - start);
+            if ((len == 3 && std::memcmp(start, "net", 3) == 0)
+                || (len == 3 && std::memcmp(start, "all", 3) == 0)
+                || (len == 1 && start[0] == '1'))
+                return true;
+        }
+        return false;
     }();
     return enabled;
 }

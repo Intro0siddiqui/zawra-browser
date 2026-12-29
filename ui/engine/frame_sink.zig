@@ -262,9 +262,16 @@ pub const FrameSink = struct {
     video_format: u32 = 0,
     video_dest_rect: VideoDestRect = .{},
     video_frame_count: u64 = 0,
+    /// Bounded deferred-retire ring so replaced zero-copy video DMA-BUF textures
+    /// stay alive across in-flight GPU frames instead of calling vkDestroyImage
+    /// synchronously on every incoming video frame.
+    retired_video_textures: [VIDEO_RETIRE_RING_LEN]?*anyopaque = .{ null, null, null },
+    retired_video_head: usize = 0,
     dirty: bool = false,
     frame_count: u64 = 0,
     dropped_frames: u64 = 0,
+
+    pub const VIDEO_RETIRE_RING_LEN: usize = 3;
 
     pub fn init(backend: Backend) FrameSink {
         return .{ .backend = backend };
@@ -277,12 +284,31 @@ pub const FrameSink = struct {
         return true;
     }
 
+    fn retireVideoTexture(self: *FrameSink, old_vtex: *anyopaque) void {
+        if (self.retired_video_textures[self.retired_video_head]) |evicted| {
+            self.backend.destroyTexture(self.backend.ctx, evicted);
+        }
+        self.retired_video_textures[self.retired_video_head] = old_vtex;
+        self.retired_video_head = (self.retired_video_head + 1) % VIDEO_RETIRE_RING_LEN;
+    }
+
+    fn drainRetiredVideoTextures(self: *FrameSink) void {
+        for (&self.retired_video_textures) |*slot| {
+            if (slot.*) |tex| {
+                self.backend.destroyTexture(self.backend.ctx, tex);
+                slot.* = null;
+            }
+        }
+        self.retired_video_head = 0;
+    }
+
     pub fn clearVideoOverlay(self: *FrameSink) void {
         if (self.video_texture) |vtex| {
             self.backend.destroyTexture(self.backend.ctx, vtex);
             self.video_texture = null;
             self.dirty = true;
         }
+        self.drainRetiredVideoTextures();
         self.video_width = 0;
         self.video_height = 0;
         self.video_format = 0;
@@ -298,6 +324,7 @@ pub const FrameSink = struct {
             self.backend.destroyTexture(self.backend.ctx, vtex);
             self.video_texture = null;
         }
+        self.drainRetiredVideoTextures();
         self.width = 0;
         self.height = 0;
         self.format = 0;
@@ -537,7 +564,7 @@ pub const FrameSink = struct {
         const is_video_overlay = (tex_format == .NV12_2Plane or tex_format == .P010_10bit);
         if (is_video_overlay) {
             if (self.video_texture) |old_vtex| {
-                self.backend.destroyTexture(self.backend.ctx, old_vtex);
+                self.retireVideoTexture(old_vtex);
             }
             self.video_texture = new_tex;
             self.video_width = info.width;
@@ -1083,12 +1110,20 @@ test "ingestDmaBufMultiPlane NV12 and P010 populate video overlay without clobbe
     try std.testing.expectEqual(@as(u64, 2), sink.frame_count);
     try std.testing.expectEqual(@as(u64, 2), sink.video_frame_count);
     try std.testing.expectEqual(@as(u32, DRM_FORMAT_P010), sink.video_format);
+    // Deferred-retire ring holds replaced textures for VIDEO_RETIRE_RING_LEN frames.
+    try std.testing.expectEqual(@as(usize, 0), mock.destroy_calls);
+
+    // Push 3 more frames so the oldest retired texture is evicted from the ring.
+    try sink.ingestDmaBufMultiPlane(&nv12);
+    try sink.ingestDmaBufMultiPlane(&nv12);
+    try std.testing.expectEqual(@as(usize, 0), mock.destroy_calls);
+    try sink.ingestDmaBufMultiPlane(&nv12);
     try std.testing.expectEqual(@as(usize, 1), mock.destroy_calls);
 
     sink.clearVideoOverlay();
     try std.testing.expect(sink.video_texture == null);
     try std.testing.expectEqual(@as(u32, 0), sink.video_width);
-    try std.testing.expectEqual(@as(usize, 2), mock.destroy_calls);
+    try std.testing.expectEqual(@as(usize, 5), mock.destroy_calls);
 }
 
 test "ingestDmaBufMultiPlane validation and failure paths" {

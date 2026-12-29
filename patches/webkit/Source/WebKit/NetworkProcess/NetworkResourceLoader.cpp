@@ -25,6 +25,8 @@
 
 #include "config.h"
 #include "NetworkResourceLoader.h"
+#include <cstdlib>
+#include <cstring>
 
 #include "ArgumentCoders.h"
 #include "EarlyHintsResourceLoader.h"
@@ -936,10 +938,20 @@ void NetworkResourceLoader::didReceiveInformationalResponse(ResourceResponse&& r
     m_earlyHintsResourceLoader->handleEarlyHintsResponse(WTF::move(response));
 }
 
+static bool zawraNetDebugEnabled()
+{
+    static const bool enabled = [] {
+        const char* val = std::getenv("ZAWRA_NET_DEBUG");
+        return val && val[0] != '\0' && std::strcmp(val, "0") != 0;
+    }();
+    return enabled;
+}
+
 void NetworkResourceLoader::didReceiveResponse(ResourceResponse&& receivedResponse, PrivateRelayed privateRelayed, ResponseCompletionHandler&& completionHandler)
 {
-    WTFLogAlways("NetworkResourceLoader::didReceiveResponse ENTER: url=%s httpStatusCode=%d isMainResource=%d mimeType=%s",
-        receivedResponse.url().string().utf8().data(), receivedResponse.httpStatusCode(), isMainResource(), receivedResponse.mimeType().utf8().data());
+    if (zawraNetDebugEnabled())
+        WTFLogAlways("NetworkResourceLoader::didReceiveResponse ENTER: url=%s httpStatusCode=%d isMainResource=%d mimeType=%s",
+            receivedResponse.url().string().utf8().data(), receivedResponse.httpStatusCode(), isMainResource(), receivedResponse.mimeType().utf8().data());
     LOADER_RELEASE_LOG("didReceiveResponse: (httpStatusCode=%d, MIMEType=%" PUBLIC_LOG_STRING ", expectedContentLength=%lld, hasCachedEntryForValidation=%d, hasNetworkLoadChecker=%d)", receivedResponse.httpStatusCode(), receivedResponse.mimeType().utf8().data(), receivedResponse.expectedContentLength(), !!m_cacheEntryForValidation, !!m_networkLoadChecker);
 
 #if ENABLE(CONTENT_FILTERING)
@@ -1101,7 +1113,8 @@ void NetworkResourceLoader::didReceiveResponse(ResourceResponse&& receivedRespon
         // We wait to receive message NetworkResourceLoader::ContinueDidReceiveResponse before continuing a load for
         // a main resource because the embedding client must decide whether to allow the load.
         bool willWaitForContinueDidReceiveResponse = isMainResource();
-        WTFLogAlways("NetworkResourceLoader::didReceiveResponse: willWaitForContinueDidReceiveResponse=%d, sending IPC to WebProcess for %s", willWaitForContinueDidReceiveResponse, response.url().string().utf8().data());
+        if (zawraNetDebugEnabled())
+            WTFLogAlways("NetworkResourceLoader::didReceiveResponse: willWaitForContinueDidReceiveResponse=%d, sending IPC to WebProcess for %s", willWaitForContinueDidReceiveResponse, response.url().string().utf8().data());
         LOADER_RELEASE_LOG("didReceiveResponse: Sending WebResourceLoader::DidReceiveResponse IPC (willWaitForContinueDidReceiveResponse=%d)", willWaitForContinueDidReceiveResponse);
         sendDidReceiveResponseWithPotentialProcessSwap(response, privateRelayed, willWaitForContinueDidReceiveResponse);
 
@@ -1109,7 +1122,8 @@ void NetworkResourceLoader::didReceiveResponse(ResourceResponse&& receivedRespon
             connectionToWebProcess().networkProcess().parentProcessConnection()->send(Messages::NetworkProcessProxy::ResourceLoadDidReceiveResponse(webPageProxyID(), resourceLoadInfo, response), 0);
 
         if (willWaitForContinueDidReceiveResponse) {
-            WTFLogAlways("NetworkResourceLoader::didReceiveResponse: PENDING continueDidReceiveResponse from WebProcess, storing completionHandler (handlers=%zu)", m_responseCompletionHandlers.size() + 1);
+            if (zawraNetDebugEnabled())
+                WTFLogAlways("NetworkResourceLoader::didReceiveResponse: PENDING continueDidReceiveResponse from WebProcess, storing completionHandler (handlers=%zu)", m_responseCompletionHandlers.size() + 1);
             m_responseCompletionHandlers.append(WTF::move(completionHandler));
             return;
         }
@@ -1694,7 +1708,8 @@ void NetworkResourceLoader::continueWillSendRequest(ResourceRequest&& newRequest
 
 void NetworkResourceLoader::continueDidReceiveResponse()
 {
-    WTFLogAlways("NetworkResourceLoader::continueDidReceiveResponse called! handlers=%zu", m_responseCompletionHandlers.size());
+    if (zawraNetDebugEnabled())
+        WTFLogAlways("NetworkResourceLoader::continueDidReceiveResponse called! handlers=%zu", m_responseCompletionHandlers.size());
     LOADER_RELEASE_LOG("continueDidReceiveResponse: (hasCacheEntryWaitingForContinueDidReceiveResponse=%d, pendingResponseCompletionHandlers=%zu)", !!m_cacheEntryWaitingForContinueDidReceiveResponse, m_responseCompletionHandlers.size());
     if (m_serviceWorkerFetchTask) {
         LOADER_RELEASE_LOG("continueDidReceiveResponse: continuing with ServiceWorkerFetchTask (fetchIdentifier=%" PRIu64 ")", m_serviceWorkerFetchTask->fetchIdentifier().toUInt64());

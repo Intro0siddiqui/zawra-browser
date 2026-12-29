@@ -882,7 +882,8 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         }
 
         // 4. Render Zawra UI Shell frame only when UI is dirty
-        if (shell_state.ui_dirty) {
+        const rendered_this_iter = shell_state.ui_dirty;
+        if (rendered_this_iter) {
             shell_state.ui_dirty = false;
             const render_start_ns = getMonotonicNs();
             ui_renderer.render(&shell_state);
@@ -910,7 +911,21 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         //   timer/IPC, or active key-repeat timeout fires (`-1` = infinite sleep).
         // - Headless limited (`--frames`) runs: sleep for the remaining ms of the
         //   16 ms frame budget (at least 1 ms) so smoke runs still pace and exit cleanly.
-        if (!shell_state.ui_dirty) {
+        // Pace continuous dirty rendering (e.g. 60 Hz video playback) to avoid
+        // spinning above display refresh rate (~120–224 FPS / 72% UI CPU).
+        // Idle iterations (`!shell_state.ui_dirty`) still block event-driven below.
+        if (shell_state.ui_dirty and rendered_this_iter and !is_limited) {
+            const target_frame_ns: i64 = 16_666_667; // 60 Hz pacing floor
+            const elapsed_ns = getMonotonicNs() - frame_start_ns;
+            const remaining_ns = target_frame_ns - elapsed_ns;
+            if (remaining_ns >= 1_000_000) {
+                const remaining_ms: i32 = @intCast(@divTrunc(remaining_ns, 1_000_000));
+                if (!effective_headless) {
+                    if (window) |win| zgraphics.ZG_Flush(win);
+                }
+                wpe.pumpEventsTimeout(remaining_ms);
+            }
+        } else if (!shell_state.ui_dirty) {
             if (!is_limited) {
                 if (!effective_headless) {
                     if (window) |win| {

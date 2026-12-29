@@ -209,6 +209,18 @@ void Connection::hajrWatchCallback(int32_t fd, uint32_t revents, void* userdata)
             return;
         }
     }
+    if (!protectedThis->m_isHajrEnabled) {
+        if (revents & (kZrEventHangup | kZrEventError)) {
+            if (protectedThis->m_hajrWatchId)
+                unwatchHajrFd(&protectedThis->m_connectionQueue->runLoop(), protectedThis->m_hajrWatchId);
+            protectedThis->connectionDidClose();
+            return;
+        }
+        if (revents & kZrEventReadable)
+            protectedThis->readyReadHandler();
+        return;
+    }
+
     if (revents & kZrEventReadable) {
 #if OS(LINUX)
         uint64_t val = 0;
@@ -966,7 +978,39 @@ void Connection::platformOpen()
     GSocket* monitorSocket = m_isHajrEnabled ? nullptr : m_socket.get();
     if (monitorSocket) {
 #if defined(ZAWRA_USE_PURE_ZRUNTIME_LOOP)
-        fprintf(stderr, "[ZAWRA-ERROR] Connection::platformOpen: pure z-runtime mode forbids GLib GSocketMonitor fallback (!m_isHajrEnabled, this=%p)\n", static_cast<void*>(this));
+        int socketFd = g_socket_get_fd(monitorSocket);
+        if (socketFd < 0) {
+            fprintf(stderr, "[ZAWRA-ERROR] Connection::platformOpen: g_socket_get_fd failed for non-Hajr socket (this=%p)\n", static_cast<void*>(this));
+            m_connectionQueue->dispatch([protectedThis] {
+                protectedThis->connectionDidClose();
+            });
+        } else {
+            uintptr_t socketToken = 0;
+            {
+                Locker locker { hajrWatchLock() };
+                socketToken = allocateHajrWatchTokenLocked();
+                hajrWatchesByToken().set(socketToken, ThreadSafeWeakPtr<Connection> { *this });
+            }
+            m_hajrWatchId = zawra_wtf_run_loop_watch_fd(
+                &m_connectionQueue->runLoop(),
+                socketFd,
+                kZrEventReadable | kZrEventHangup | kZrEventError,
+                Connection::hajrWatchCallback,
+                reinterpret_cast<void*>(socketToken));
+            if (!m_hajrWatchId) {
+                {
+                    Locker locker { hajrWatchLock() };
+                    hajrWatchesByToken().remove(socketToken);
+                }
+                fprintf(stderr, "[ZAWRA-ERROR] Connection::platformOpen: zawra_wtf_run_loop_watch_fd failed for non-Hajr socketFd=%d; closing connection\n", socketFd);
+                m_connectionQueue->dispatch([protectedThis] {
+                    protectedThis->connectionDidClose();
+                });
+            } else {
+                Locker locker { hajrWatchLock() };
+                hajrWatchTokensById().set(m_hajrWatchId, socketToken);
+            }
+        }
 #else
         m_readSocketMonitor.start(monitorSocket, static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR), m_connectionQueue->runLoop(), nullptr, [protectedThis](GIOCondition condition) -> gboolean {
             if (condition & (G_IO_HUP | G_IO_ERR)) {

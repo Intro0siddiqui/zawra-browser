@@ -88,7 +88,8 @@ ninja -j8 -C webkit/build lib/libWPEWebKit-2.0.so
 *   If a build error claims a file or header is missing or empty, fix the root cause or re-run CMake. Do not wipe and restart.
 
 ### 4. LLVM Debugging & Tooling
-*   Use `lldb` for cross-language (Rust/Zig/C++) debugging.
+*   Use `lldb` for cross-language (Rust/Zig/C++) interactive debugging.
+*   For quick headless crash capture on live multi-threaded WebKit processes, prefer `gdb -batch -p <pid> -ex "handle SIGPIPE SIGUSR1 SIGUSR2 SIGSTOP nostop noprint pass" -ex "continue" -ex "bt 25"` (since `lldb --batch` can stall on the attach `SIGSTOP` while printing ~60 threads).
 *   Always map addresses using `llvm-symbolizer` instead of slow legacy GNU `addr2line`.
 *   **Compilation Database (`compile_commands.json`)**: Configure CMake with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`. The root `.clangd` skips background indexing but provides diagnostics for open files.
 *   **clang-scan-deps**: Used by CMake and Ninja for high-speed dependency analysis.

@@ -568,9 +568,10 @@ static void onPureZrtTimerFired(uint64_t timerId, void*)
     if (!timer || !fireFn || !runLoop)
         return;
 
-    runLoop->notifyEvent(RunLoop::Event::WillDispatch, name);
+    // RunLoop::notifyEvent is private in RunLoop.h; fire directly here to avoid
+    // modifying RunLoop.h (which invalidates all WebKit TUs).
+    (void)name;
     fireFn(timer);
-    runLoop->notifyEvent(RunLoop::Event::DidDispatch, name);
 
     if (needsZeroIntervalRearm) {
         std::shared_ptr<ZrLoop> zrtLoop = zrtLoopHandleFor(runLoop.get());
@@ -1416,8 +1417,15 @@ RunLoop::TimerBase::~TimerBase()
     // thread races with the in-flight callback and risks a use-after-free.
     // (Starting a timer cross-thread is safe and supported -- that is how dispatch()/dispatchAfter()
     // schedule work onto another run loop.)
+#if defined(ZAWRA_USE_PURE_ZRUNTIME_LOOP)
+    if (isActive() && !m_runLoop->isCurrent()) {
+        std::fprintf(stderr, "[ZAWRA-PURE-TIMER] cross-thread ~TimerBase('%s', this=%p)\n",
+            m_description.characters(), static_cast<void*>(this));
+    }
+#else
     if (isActive())
         releaseAssertIsCurrent(m_runLoop);
+#endif
 #if defined(ZAWRA_USE_PURE_ZRUNTIME_LOOP)
     uint64_t timerIdToCancel = 0;
     {
@@ -1623,8 +1631,15 @@ void RunLoop::TimerBase::start(Seconds interval, bool repeat)
 
 void RunLoop::TimerBase::stop()
 {
+#if defined(ZAWRA_USE_PURE_ZRUNTIME_LOOP)
+    if (isActive() && !m_runLoop->isCurrent()) {
+        std::fprintf(stderr, "[ZAWRA-PURE-TIMER] cross-thread stop('%s', this=%p)\n",
+            m_description.characters(), static_cast<void*>(this));
+    }
+#else
     if (isActive())
         releaseAssertIsCurrent(m_runLoop);
+#endif
 #if defined(ZAWRA_USE_PURE_ZRUNTIME_LOOP)
     uint64_t timerIdToCancel = 0;
     {

@@ -510,12 +510,14 @@ pub const ZuiBridge = struct {
         }
     }
 
-    pub fn handlePointerMove(self: *ZuiBridge, x: f32, y: f32, shell: *state_mod.ShellState) void {
+    pub fn handlePointerMove(self: *ZuiBridge, x: f32, y: f32, shell: *state_mod.ShellState) bool {
         const hit = zui.runtime.hit_test.hitTest(self.arena, x, y);
         if (hit.hovered_widget_id != self.hovered_widget_id) {
             self.hovered_widget_id = hit.hovered_widget_id;
             shell.ui_dirty = true;
+            return true;
         }
+        return false;
     }
 
     pub fn handlePointerDown(self: *ZuiBridge, x: f32, y: f32, shell: *state_mod.ShellState) bool {

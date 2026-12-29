@@ -75,6 +75,13 @@ pub const UIRenderer = struct {
     zui_chrome_dirty: bool = true,
     zui_has_cached_verts: bool = false,
     zui_cached_ui_vert_count: usize = 0,
+    chrome_vb_dirty: bool = true,
+    last_chrome_vert_count: usize = 0,
+    last_total_vert_count: usize = 0,
+    last_wpe_quad_valid: bool = false,
+    last_wpe_vp: [4]f32 = .{ 0, 0, 0, 0 },
+    last_video_quad_valid: bool = false,
+    last_video_verts: [6]vertex.UIVertex = std.mem.zeroes([6]vertex.UIVertex),
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator, surface: zgraphics.ZawraGraphicsHandle) !UIRenderer {
@@ -214,8 +221,13 @@ pub const UIRenderer = struct {
         zgraphics.ZG_DestroyShaderModule(self.surface, self.frag_module);
     }
 
+    pub fn markChromeDirty(self: *UIRenderer) void {
+        self.chrome_vb_dirty = true;
+    }
+
     pub fn markZuiChromeDirty(self: *UIRenderer) void {
         self.zui_chrome_dirty = true;
+        self.chrome_vb_dirty = true;
     }
 
     pub fn setWpeTexture(self: *UIRenderer, texture: ?zgraphics.ZawraGraphicsTexture) void {
@@ -341,6 +353,7 @@ pub const UIRenderer = struct {
         self.zui_cached_ui_vert_count = self.zui_vertices.items.len;
         self.zui_has_cached_verts = true;
         self.zui_chrome_dirty = false;
+        self.chrome_vb_dirty = true;
 
         self.submitFrame(state);
     }
@@ -377,12 +390,14 @@ pub const UIRenderer = struct {
         const is_internal = state_mod.isInternalPage(active_url);
         const show_wpe_quad = (active_tex != null and !is_internal and !state.history_open and !state.web_process_crashed);
         var wpe_vertex_count: u32 = 0;
+        var wpe_vp: [4]f32 = .{ 0, 0, 0, 0 };
 
         const active_verts = &self.zui_vertices;
         const active_fav_verts = &self.zui_favicon_vertices;
 
         if (show_wpe_quad and active_verts.items.len >= 6) {
             const vp = state.layout.viewport_rect;
+            wpe_vp = .{ vp.x, vp.y, vp.w, vp.h };
             const half_w = vp.w * 0.5;
             const half_h = vp.h * 0.5;
             const x0 = vp.x;
@@ -430,6 +445,7 @@ pub const UIRenderer = struct {
         const show_video_quad = (self.video_texture != null and self.video_width > 0 and self.video_height > 0 and self.video_dest_w > 0 and self.video_dest_h > 0 and !is_internal and !state.history_open and !state.web_process_crashed);
         var video_vertex_offset: u32 = 0;
         var video_vertex_count: u32 = 0;
+        var current_video_verts: [6]vertex.UIVertex = std.mem.zeroes([6]vertex.UIVertex);
         if (show_video_quad and state.layout.viewport_rect.w > 0 and state.layout.viewport_rect.h > 0 and active_verts.items.len + 6 <= max_verts) {
             const vp = state.layout.viewport_rect;
             const vw: f32 = @floatFromInt(self.video_width);
@@ -459,7 +475,7 @@ pub const UIRenderer = struct {
                 const vparams = [4]f32{ 0.0, 0.0, 2.0, 0.0 }; // mode = 2 (textured quad)
                 const vtint = [4]f32{ 1.0, 1.0, 1.0, 1.0 };
                 const vbcol = [4]f32{ 0.0, 0.0, 0.0, 0.0 };
-                const video_verts = [_]vertex.UIVertex{
+                current_video_verts = [_]vertex.UIVertex{
                     .{ .position = .{ cx0, cy0 }, .tex_coord = .{ uv_x0, uv_y0 }, .local_pos = .{ -chalf_w, -chalf_h }, .half_size = .{ chalf_w, chalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
                     .{ .position = .{ cx1, cy0 }, .tex_coord = .{ uv_x1, uv_y0 }, .local_pos = .{ chalf_w, -chalf_h }, .half_size = .{ chalf_w, chalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
                     .{ .position = .{ cx1, cy1 }, .tex_coord = .{ uv_x1, uv_y1 }, .local_pos = .{ chalf_w, chalf_h }, .half_size = .{ chalf_w, chalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
@@ -468,7 +484,7 @@ pub const UIRenderer = struct {
                     .{ .position = .{ cx0, cy1 }, .tex_coord = .{ uv_x0, uv_y1 }, .local_pos = .{ -chalf_w, chalf_h }, .half_size = .{ chalf_w, chalf_h }, .color = vtint, .border_color = vbcol, .params = vparams },
                 };
                 video_vertex_offset = @intCast(active_verts.items.len);
-                if (active_verts.appendSlice(self.allocator, &video_verts)) |_| {
+                if (active_verts.appendSlice(self.allocator, &current_video_verts)) |_| {
                     video_vertex_count = 6;
                 } else |err| {
                     std.debug.print("[ZAWRA-RENDERER] video overlay vertex append failed: {}\n", .{err});
@@ -480,15 +496,44 @@ pub const UIRenderer = struct {
         const total_vertices: usize = @min(active_verts.items.len, max_verts);
         if (total_vertices == 0) return;
 
-        const upload_bytes: usize = total_vertices * @sizeOf(vertex.UIVertex);
-        if (!zgraphics.ZG_UploadBuffer(
-            self.surface,
-            self.vertex_buffer,
-            active_verts.items.ptr,
-            upload_bytes,
-        )) {
-            std.debug.print("[ZAWRA-RENDERER] ZG_UploadBuffer failed ({d} bytes, {d} verts); skipping frame\n", .{ upload_bytes, total_vertices });
-            return;
+        // `ZG_UploadBuffer` writes from byte 0 with no offset parameter, and the single
+        // `self.vertex_buffer` holds:
+        //   [0..6)                                  WPE page quad (`wpe_verts`)
+        //   [6..ui_vertex_count_usize)              static ZUI chrome vertices
+        //   [ui_vertex_count_usize..+appended_fav)  favicon atlas quads
+        //   [video_vertex_offset..+video_count)     dynamic video overlay quad
+        // Only skip uploading when chrome is clean AND every count and dynamic quad matches.
+        const chrome_vert_count: usize = ui_vertex_count_usize + appended_fav;
+        const wpe_valid: bool = wpe_vertex_count > 0;
+        const video_valid: bool = video_vertex_count > 0;
+        const wpe_quad_changed: bool = (wpe_valid != self.last_wpe_quad_valid) or
+            (wpe_valid and !std.mem.eql(u8, std.mem.asBytes(&wpe_vp), std.mem.asBytes(&self.last_wpe_vp)));
+        const video_quad_changed: bool = (video_valid != self.last_video_quad_valid) or
+            (video_valid and !std.mem.eql(u8, std.mem.asBytes(&current_video_verts), std.mem.asBytes(&self.last_video_verts)));
+        const need_vb_upload: bool = self.chrome_vb_dirty or
+            chrome_vert_count != self.last_chrome_vert_count or
+            total_vertices != self.last_total_vert_count or
+            wpe_quad_changed or
+            video_quad_changed;
+
+        if (need_vb_upload) {
+            const upload_bytes: usize = total_vertices * @sizeOf(vertex.UIVertex);
+            if (!zgraphics.ZG_UploadBuffer(
+                self.surface,
+                self.vertex_buffer,
+                active_verts.items.ptr,
+                upload_bytes,
+            )) {
+                std.debug.print("[ZAWRA-RENDERER] ZG_UploadBuffer failed ({d} bytes, {d} verts); skipping frame\n", .{ upload_bytes, total_vertices });
+                return;
+            }
+            self.chrome_vb_dirty = false;
+            self.last_chrome_vert_count = chrome_vert_count;
+            self.last_total_vert_count = total_vertices;
+            self.last_wpe_quad_valid = wpe_valid;
+            if (wpe_valid) self.last_wpe_vp = wpe_vp;
+            self.last_video_quad_valid = video_valid;
+            if (video_valid) self.last_video_verts = current_video_verts;
         }
 
         const cmd = zgraphics.ZG_BeginCommandBuffer(self.surface) orelse {

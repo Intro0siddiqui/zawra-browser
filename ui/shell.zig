@@ -33,30 +33,41 @@ pub fn installFatalSignalHandler() void {
     };
 }
 
+// Track A (z-graphics C ABI): compositor-driven Wayland frame callback & suspension state.
+extern "c" fn ZG_RequestFrameCallback(win: ?*anyopaque) bool;
+extern "c" fn ZG_HasFrameCallbackPending(win: ?*anyopaque) bool;
+extern "c" fn ZG_ConsumeFrameReady(win: ?*anyopaque) bool;
+extern "c" fn ZG_IsWindowSuspended(win: ?*anyopaque) bool;
+
 var cached_shell_debug_logs: i8 = -1;
 
-var cached_target_frame_ns: i64 = 0;
+var cached_target_frame_ns_initialized: bool = false;
+var cached_target_frame_ns: ?i64 = null;
 
-/// Cached runtime frame-pacing interval (`ZAWRA_TARGET_FPS`, clamped 24..240 Hz; default 60 Hz).
-fn targetFrameIntervalNs() i64 {
-    if (cached_target_frame_ns > 0) return cached_target_frame_ns;
-    var fps: i64 = 60;
+/// Optional user FPS cap (`ZAWRA_TARGET_FPS`, integer 24..240 Hz).
+/// Default is `null` (compositor/content-driven via `wl_surface.frame`, adapts
+/// automatically to 60/120/144/240 Hz).
+fn targetFrameIntervalNs() ?i64 {
+    if (cached_target_frame_ns_initialized) return cached_target_frame_ns;
+    cached_target_frame_ns_initialized = true;
+    var result: ?i64 = null;
     if (std.c.getenv("ZAWRA_TARGET_FPS")) |raw| {
         const val = std.mem.span(raw);
-        if (val.len > 0) {
-            if (std.fmt.parseInt(i64, std.mem.trim(u8, val, " \t"), 10)) |parsed| {
+        const trimmed = std.mem.trim(u8, val, " \t");
+        if (trimmed.len > 0) {
+            if (std.fmt.parseInt(i64, trimmed, 10)) |parsed| {
                 if (parsed >= 24 and parsed <= 240) {
-                    fps = parsed;
+                    result = @divTrunc(1_000_000_000, parsed);
                 } else {
-                    std.debug.print("[ZAWRA-SHELL] WARNING: ignoring out-of-range ZAWRA_TARGET_FPS='{s}' (expected 24..240); using 60\n", .{val});
+                    std.debug.print("[ZAWRA-SHELL] WARNING: ignoring out-of-range ZAWRA_TARGET_FPS='{s}' (expected 24..240); using compositor-driven pacing\n", .{val});
                 }
             } else |_| {
-                std.debug.print("[ZAWRA-SHELL] WARNING: ignoring invalid ZAWRA_TARGET_FPS='{s}' (expected integer 24..240); using 60\n", .{val});
+                std.debug.print("[ZAWRA-SHELL] WARNING: ignoring invalid ZAWRA_TARGET_FPS='{s}' (expected integer 24..240); using compositor-driven pacing\n", .{val});
             }
         }
     }
-    cached_target_frame_ns = @divTrunc(1_000_000_000, fps);
-    return cached_target_frame_ns;
+    cached_target_frame_ns = result;
+    return result;
 }
 
 /// Cached runtime check for shell informational logs (`ZAWRA_DEBUG_LOGS=shell|all`
@@ -124,6 +135,10 @@ const LoopTelemetry = struct {
     render_count: usize = 0,
     loop_frames: usize = 0,
     rendered_frames: usize = 0,
+    vid_frames: usize = 0,
+    page_frames: usize = 0,
+    chrome_frames: usize = 0,
+    wl_cb_frames: usize = 0,
     window_start_ns: i64,
 
     fn init(now_ns: i64) LoopTelemetry {
@@ -144,9 +159,13 @@ const LoopTelemetry = struct {
         recordSample(&self.wl_samples, &self.wl_count, duration_ns);
     }
 
-    fn recordRender(self: *LoopTelemetry, duration_ns: i64) void {
+    fn recordRender(self: *LoopTelemetry, duration_ns: i64, video_dirty: bool, page_dirty: bool, chrome_dirty: bool, wl_cb: bool) void {
         recordSample(&self.render_samples, &self.render_count, duration_ns);
         self.rendered_frames += 1;
+        if (video_dirty) self.vid_frames += 1;
+        if (page_dirty) self.page_frames += 1;
+        if (chrome_dirty) self.chrome_frames += 1;
+        if (wl_cb) self.wl_cb_frames += 1;
     }
 
     fn maybeReport(self: *LoopTelemetry, now_ns: i64) void {
@@ -162,10 +181,14 @@ const LoopTelemetry = struct {
         const render_stats = computeMetricStats(self.render_samples[0..@min(self.render_count, self.render_samples.len)]);
 
         std.debug.print(
-            "[PERF-LOOP] {d} render_fps ({d} loop/s) | pump: avg {d:.2}ms max {d:.2}ms p99 {d:.2}ms | wl: avg {d:.2}ms max {d:.2}ms | render: avg {d:.2}ms max {d:.2}ms\n",
+            "[PERF-LOOP] {d} render_fps ({d} loop/s) | vid={d} page={d} chrome={d} wl_cb={d} | pump: avg {d:.2}ms max {d:.2}ms p99 {d:.2}ms | wl: avg {d:.2}ms max {d:.2}ms | render: avg {d:.2}ms max {d:.2}ms\n",
             .{
                 render_fps,
                 loop_hz,
+                self.vid_frames,
+                self.page_frames,
+                self.chrome_frames,
+                self.wl_cb_frames,
                 pump_stats.avg_ms,
                 pump_stats.max_ms,
                 pump_stats.p99_ms,
@@ -181,6 +204,10 @@ const LoopTelemetry = struct {
         self.render_count = 0;
         self.loop_frames = 0;
         self.rendered_frames = 0;
+        self.vid_frames = 0;
+        self.page_frames = 0;
+        self.chrome_frames = 0;
+        self.wl_cb_frames = 0;
         self.window_start_ns = now_ns;
     }
 };
@@ -189,9 +216,13 @@ var global_shell_state: ?*state_mod.ShellState = null;
 var pointer_captured_by_web: bool = false;
 var global_zui_bridge: ?*zui_bridge_mod.ZuiBridge = null;
 
+var pending_chrome_dirty: bool = true;
+
 fn markZuiChromeDirty() void {
+    pending_chrome_dirty = true;
     if (renderer_mod.global_ui_renderer) |r| {
         r.markZuiChromeDirty();
+        r.markChromeDirty();
     }
 }
 
@@ -239,11 +270,16 @@ fn onPointerEvent(event_type: u32, x: f32, y: f32, button: u32, state: u32) call
                 const local_y: f64 = @floatCast(y - vp.y);
                 wpe.sendPointer(event_type, local_x, local_y, button, state);
             } else if (global_zui_bridge) |zb| {
-                zb.handlePointerMove(x, y, shell);
-                if (shell.ui_dirty) markZuiChromeDirty();
+                if (zb.handlePointerMove(x, y, shell)) markZuiChromeDirty();
             } else {
+                const was_dirty = shell.ui_dirty;
+                shell.ui_dirty = false;
                 shell.handleMouseMove(x, y);
-                markZuiChromeDirty();
+                if (shell.ui_dirty) {
+                    markZuiChromeDirty();
+                } else {
+                    shell.ui_dirty = was_dirty;
+                }
             }
         } else if (event_type == 2) {
             if (pointer_captured_by_web) {
@@ -367,8 +403,22 @@ fn onKeyboardEvent(key: u32, state: u32, modifiers: u32) callconv(.c) void {
 
         shell.shift_pressed = shift;
         shell.alt_pressed = alt;
+        const focus_before = shell.focus;
+        const overlay_before = shell.history_open or shell.context_menu.open or shell.find_open or shell.hasPendingPrompt();
+        const ui_dirty_before = shell.ui_dirty;
+        shell.ui_dirty = false;
         shell.handleKey(key, is_down, ctrl);
-        markZuiChromeDirty();
+        const key_mutated_chrome = shell.ui_dirty;
+        if (key_mutated_chrome) {
+            markZuiChromeDirty();
+        } else {
+            shell.ui_dirty = ui_dirty_before;
+            if (focus_before != .none or shell.focus != .none or overlay_before or
+                shell.history_open or shell.context_menu.open or shell.find_open or shell.hasPendingPrompt())
+            {
+                markZuiChromeDirty();
+            }
+        }
 
         // Forward keystrokes to WPE only when neither omnibar nor search_hud is focused and history drawer is closed
         if (shell.focus == .none and !shell.history_open) {
@@ -780,14 +830,24 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     var current_vp_h: u32 = @intFromFloat(@max(0.0, shell_state.layout.viewport_rect.h));
     var telemetry = LoopTelemetry.init(getMonotonicNs());
     var last_render_ns: i64 = 0;
+    const OCCLUDED_FALLBACK_NS: i64 = 250_000_000;
+    var occluded_fallback_logged: bool = false;
+    var wl_cb_armed: bool = false;
+    var video_dirty: bool = false;
+    var page_dirty: bool = false;
+    var chrome_dirty: bool = true;
+    var already_pumped: bool = false;
 
     while (!is_limited or frame_count < limit) {
         const frame_start_ns = getMonotonicNs();
 
-        // 1. Pump WebKit (z-runtime) event loop directly on Thread 1
+        // 1. Pump WebKit (z-runtime) event loop on Thread 1 only when the previous
+        //    iteration did not already pump via wpe.pumpEventsTimeout(...).
         const pump_start_ns = getMonotonicNs();
-        wpe.pumpEvents();
-        stepScrollInertia(pump_start_ns);
+        if (!already_pumped) {
+            wpe.pumpEvents();
+        }
+        already_pumped = false;
         telemetry.recordPump(getMonotonicNs() - pump_start_ns);
 
         // 1b. Poll opt-in non-blocking control socket (if enabled)
@@ -843,12 +903,12 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             break;
         }
 
-        // 2. Poll window events unconditionally (engine no longer owns a custom Wayland display)
+        // 2. Poll window events unconditionally (engine no longer owns a custom Wayland display).
+        //    ZG_Flush is issued once right before sleeping in poll() (56a7136b invariant).
         if (!effective_headless) {
             if (window) |win| {
                 const wl_start_ns = getMonotonicNs();
                 zgraphics.ZG_PollEvents(win);
-                zgraphics.ZG_Flush(win);
                 if (zgraphics.ZG_ShouldClose(win)) {
                     std.debug.print("[ZAWRA-SHELL] Close requested by compositor (xdg_toplevel::close); exiting cleanly.\n", .{});
                     break;
@@ -865,7 +925,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
                         current_vp_w = 0;
                         current_vp_h = 0;
                         shell_state.ui_dirty = true;
-                        ui_renderer.markZuiChromeDirty();
+                        markZuiChromeDirty();
                         if (shellDebugLogsEnabled()) std.debug.print("[ZAWRA-SHELL] Window resized to {}x{}\n", .{ new_w, new_h });
                     }
                 }
@@ -892,7 +952,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             pointer_captured_by_web = false;
             wpe.clearVideoOverlay();
             ui_renderer.setVideoOverlay(null, 0, 0, 0, 0, 0, 0);
-            ui_renderer.markZuiChromeDirty();
+            markZuiChromeDirty();
         }
         const is_internal = if (active_tab) |tab| state_mod.isNativeInternalPage(tab.getUrl()) else true;
         const hide_subsurface = is_internal or shell_state.history_open or shell_state.context_menu.open or shell_state.hasPendingPrompt() or shell_state.web_process_crashed;
@@ -901,27 +961,29 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             current_hide_subsurface = hide_subsurface;
             wpe.setVisible(!hide_subsurface);
             shell_state.ui_dirty = true;
-            ui_renderer.markZuiChromeDirty();
+            markZuiChromeDirty();
         }
 
-        // 3b. Push newly ingested web page + video overlay textures into renderer and force redraw
-        if (wpe.consumeFrameDirty()) {
+        // 3b. Consume split engine dirty flags (video vs page) without tainting chrome_dirty.
+        const df = wpe.consumeDirtyFlags();
+        if (df.any()) {
+            if (df.video) video_dirty = true;
+            if (df.page) page_dirty = true;
             ui_renderer.setWpeTexture(wpe.getFrameTexture());
             const vdims = wpe.getVideoDimensions();
             ui_renderer.setVideoOverlay(wpe.getVideoTexture(), vdims.width, vdims.height, vdims.dest_x, vdims.dest_y, vdims.dest_w, vdims.dest_h);
-            shell_state.ui_dirty = true;
         }
         const now_loading = wpe.isLoading();
         if (shell_state.is_loading != now_loading) {
             shell_state.is_loading = now_loading;
             shell_state.ui_dirty = true;
-            ui_renderer.markZuiChromeDirty();
+            markZuiChromeDirty();
         }
         const now_crashed = wpe.hasWebProcessCrashed();
         if (shell_state.web_process_crashed != now_crashed) {
             shell_state.web_process_crashed = now_crashed;
             shell_state.ui_dirty = true;
-            ui_renderer.markZuiChromeDirty();
+            markZuiChromeDirty();
             if (now_crashed and !effective_headless) {
                 std.debug.print(
                     "[ZAWRA-SHELL] WPEWebProcess crashed (count={d}, reason={d}, signal={d}, exit_code={d})\n",
@@ -935,22 +997,85 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             }
         }
 
-        // 4. Render Zawra UI Shell frame only when UI is dirty AND frame interval elapsed.
-        // Without this gate, continuous video/Wayland events trigger 194–224 FPS Vulkan
-        // presents (~79% UI CPU). Deferred dirty frames stay pending until the next tick.
-        var deferred_render_ms: i32 = 0;
-        if (shell_state.ui_dirty) {
+        // Fold state.zig / callback chrome mutations into chrome_dirty and tell renderer.
+        if (shell_state.ui_dirty or pending_chrome_dirty) {
+            chrome_dirty = true;
+            shell_state.ui_dirty = false;
+            pending_chrome_dirty = false;
+            ui_renderer.markZuiChromeDirty();
+            ui_renderer.markChromeDirty();
+        }
+
+        const any_dirty = video_dirty or page_dirty or chrome_dirty;
+
+        // 4. Compositor-driven pacing (wl_surface.frame) + optional ZAWRA_TARGET_FPS cap
+        //    + hidden-workspace suspension safety (0 FPS while suspended).
+        var wait_for_cap_ms: i32 = 0;
+        var waiting_for_frame_cb: bool = false;
+        var win_suspended: bool = false;
+
+        if (any_dirty or scroll_mode != .none) {
             const render_start_ns = getMonotonicNs();
-            const target_frame_ns: i64 = targetFrameIntervalNs();
-            const since_last_render_ns = render_start_ns - last_render_ns;
-            if (is_limited or last_render_ns == 0 or since_last_render_ns >= target_frame_ns) {
-                shell_state.ui_dirty = false;
-                last_render_ns = render_start_ns;
-                ui_renderer.render(&shell_state);
-                telemetry.recordRender(getMonotonicNs() - render_start_ns);
+            const target_frame_ns: ?i64 = targetFrameIntervalNs();
+            const since_last_render_ns: i64 = if (last_render_ns > 0) render_start_ns - last_render_ns else std.math.maxInt(i64);
+            const cap_ok = is_limited or last_render_ns == 0 or target_frame_ns == null or since_last_render_ns >= target_frame_ns.?;
+
+            var can_render = false;
+            var used_wl_cb = false;
+
+            if (!cap_ok) {
+                const remaining_ns = target_frame_ns.? - since_last_render_ns;
+                wait_for_cap_ms = @max(@as(i32, 1), @as(i32, @intCast(@divTrunc(remaining_ns + 999_999, 1_000_000))));
+            } else if (is_limited or effective_headless or window == null) {
+                can_render = true;
             } else {
-                const remaining_ns = target_frame_ns - since_last_render_ns;
-                deferred_render_ms = @max(@as(i32, 1), @as(i32, @intCast(@divTrunc(remaining_ns + 999_999, 1_000_000))));
+                const win = window.?;
+                win_suspended = ZG_IsWindowSuspended(win);
+                const cb_pending = ZG_HasFrameCallbackPending(win);
+                if (!cb_pending) {
+                    _ = ZG_ConsumeFrameReady(win);
+                    if (wl_cb_armed) {
+                        used_wl_cb = true;
+                        wl_cb_armed = false;
+                        occluded_fallback_logged = false;
+                    }
+                    can_render = !win_suspended;
+                } else if (!win_suspended and since_last_render_ns >= OCCLUDED_FALLBACK_NS) {
+                    can_render = true;
+                    if (!occluded_fallback_logged) {
+                        occluded_fallback_logged = true;
+                        std.debug.print("[ZAWRA-SHELL] Compositor frame callback stalled >=250ms while active; using occluded safety fallback\n", .{});
+                    }
+                } else {
+                    waiting_for_frame_cb = true;
+                }
+            }
+
+            if (can_render) {
+                // Pace scroll inertia to the frame-ready / render tick instead of 125 Hz.
+                if (scroll_mode != .none) {
+                    stepScrollInertia(render_start_ns);
+                }
+
+                if (any_dirty) {
+                    const render_vid = video_dirty;
+                    const render_page = page_dirty;
+                    const render_chrome = chrome_dirty;
+                    video_dirty = false;
+                    page_dirty = false;
+                    chrome_dirty = false;
+                    last_render_ns = render_start_ns;
+
+                    // Critical Wayland + Vulkan rule: attach wl_surface.frame BEFORE
+                    // renderer.render(...) / ZG_SwapBuffers / vkQueuePresentKHR commits.
+                    if (!effective_headless) {
+                        if (window) |win| {
+                            wl_cb_armed = ZG_RequestFrameCallback(win);
+                        }
+                    }
+                    ui_renderer.render(&shell_state);
+                    telemetry.recordRender(getMonotonicNs() - render_start_ns, render_vid, render_page, render_chrome, used_wl_cb);
+                }
             }
         }
 
@@ -970,24 +1095,21 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
 
         if (is_limited and frame_count >= limit) break;
 
-        // Event-driven kernel sleep when UI is idle (zero busy-spin):
-        // - Interactive mode: flush Wayland and sleep until any watched fd, WebKit
-        //   timer/IPC, or active key-repeat timeout fires (`-1` = infinite sleep).
-        // - Headless limited (`--frames`) runs: sleep for the remaining ms of the
-        //   16 ms frame budget (at least 1 ms) so smoke runs still pace and exit cleanly.
-        // Pace continuous dirty rendering (e.g. 60 Hz video playback) to avoid
-        // spinning above display refresh rate (~120–224 FPS / 72% UI CPU).
-        // Idle iterations (`!shell_state.ui_dirty`) still block event-driven below.
-        if (deferred_render_ms > 0 and !is_limited) {
-            if (!effective_headless) {
-                if (window) |win| zgraphics.ZG_Flush(win);
-            }
-            wpe.pumpEventsTimeout(deferred_render_ms);
-        } else if (!shell_state.ui_dirty) {
+        // Event-driven kernel sleep (zero busy-spin, single ZG_Flush right before poll()):
+        // - Optional ZAWRA_TARGET_FPS cap waiting -> sleep wait_for_cap_ms.
+        // - Waiting on compositor wl_surface.frame:
+        //     - suspended/hidden window -> sleep -1 (0 FPS; poll still serves events/audio/network).
+        //     - active window -> sleep until the 250ms occluded safety fallback (no 1ms/16ms polling).
+        // - Idle (nothing dirty) -> sleep indefinitely (-1) or until key-repeat timeout.
+        // - Headless limited (--frames) runs -> pace at 16ms budget so smoke runs exit cleanly.
+        const still_dirty = video_dirty or page_dirty or chrome_dirty or shell_state.ui_dirty or pending_chrome_dirty;
+        const need_sleep = (wait_for_cap_ms > 0) or waiting_for_frame_cb or win_suspended or (!still_dirty);
+        if (need_sleep) {
             if (!is_limited) {
                 if (!effective_headless) {
                     if (window) |win| {
                         zgraphics.ZG_Flush(win);
+                        // 56a7136b invariant: re-check close, resize, and dirty state before blocking.
                         if (zgraphics.ZG_ShouldClose(win)) {
                             std.debug.print("[ZAWRA-SHELL] Close requested by compositor (xdg_toplevel::close); exiting cleanly.\n", .{});
                             break;
@@ -1000,23 +1122,43 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
                                 if (!zgraphics.ZG_RecreateSwapchain(surface, pending_w, pending_h)) {
                                     std.debug.print("[ZAWRA-SHELL] WARNING: ZG_RecreateSwapchain failed for {}x{}\n", .{ pending_w, pending_h });
                                 }
-                                ui_renderer.markZuiChromeDirty();
+                                current_vp_w = 0;
+                                current_vp_h = 0;
+                                shell_state.ui_dirty = true;
+                                markZuiChromeDirty();
                                 continue;
                             }
                         }
-                        if (shell_state.ui_dirty) continue;
+                        if (!waiting_for_frame_cb and !win_suspended and wait_for_cap_ms == 0 and (shell_state.ui_dirty or pending_chrome_dirty)) {
+                            continue;
+                        }
+
                         const raw_timeout_ms: i32 = zgraphics.ZG_GetNextRepeatTimeoutMs(win);
                         const base_timeout_ms: i32 = if (raw_timeout_ms == 0) 1 else raw_timeout_ms;
-                        const next_timeout_ms: i32 = if ((scroll_mode != .none))
-                            if (base_timeout_ms < 0) 8 else @min(base_timeout_ms, 8)
-                        else
-                            base_timeout_ms;
+                        var next_timeout_ms: i32 = base_timeout_ms;
+
+                        if (wait_for_cap_ms > 0) {
+                            next_timeout_ms = if (next_timeout_ms < 0) wait_for_cap_ms else @min(next_timeout_ms, wait_for_cap_ms);
+                        } else if (waiting_for_frame_cb and !win_suspended) {
+                            const now_ns = getMonotonicNs();
+                            const elapsed_ns: i64 = if (last_render_ns > 0) now_ns - last_render_ns else 0;
+                            const fallback_rem_ns = OCCLUDED_FALLBACK_NS - elapsed_ns;
+                            const fallback_ms: i32 = if (fallback_rem_ns > 0)
+                                @max(@as(i32, 1), @as(i32, @intCast(@divTrunc(fallback_rem_ns + 999_999, 1_000_000))))
+                            else
+                                1;
+                            next_timeout_ms = if (next_timeout_ms < 0) fallback_ms else @min(next_timeout_ms, fallback_ms);
+                        }
+
                         wpe.pumpEventsTimeout(next_timeout_ms);
+                        already_pumped = true;
                     } else {
                         wpe.pumpEventsTimeout(-1);
+                        already_pumped = true;
                     }
                 } else {
                     wpe.pumpEventsTimeout(-1);
+                    already_pumped = true;
                 }
             } else if (effective_headless) {
                 const frame_budget_ns: i64 = 16 * 1000 * 1000;
@@ -1027,6 +1169,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
                 else
                     1;
                 wpe.pumpEventsTimeout(remaining_ms);
+                already_pumped = true;
             }
         }
     }

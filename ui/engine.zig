@@ -31,6 +31,7 @@ pub const sieveGetTotalRequests = sieve_ffi.sieveGetTotalRequests;
 pub const resetMockSieveState = sieve_ffi.resetMockSieveState;
 pub const sanitizeDbusUniqueName = portal.sanitizeDbusUniqueName;
 pub const percentDecodeFileUri = portal.percentDecodeFileUri;
+pub const DirtyFlags = frame_sink.DirtyFlags;
 
 // ============================================================================
 // Public UI-facing event & callback types
@@ -712,9 +713,13 @@ pub fn clearVideoOverlay() void {
     }
 }
 
+pub fn consumeDirtyFlags() DirtyFlags {
+    if (g_frame_sink) |*sink| return sink.consumeDirtyFlags();
+    return .{};
+}
+
 pub fn consumeFrameDirty() bool {
-    if (g_frame_sink) |*sink| return sink.consumeFrameDirty();
-    return false;
+    return consumeDirtyFlags().any();
 }
 
 pub fn pumpEvents() void {

@@ -273,6 +273,16 @@ pub fn zGraphicsBackend(surface: *anyopaque) Backend {
 // FrameSink
 // ============================================================================
 
+/// Tracks whether the latest frame mutation affected the video overlay or the main page surface.
+pub const DirtyFlags = struct {
+    video: bool = false,
+    page: bool = false,
+
+    pub fn any(self: DirtyFlags) bool {
+        return self.video or self.page;
+    }
+};
+
 /// Owns the active `z-graphics` texture representing the latest rendered web page frame.
 pub const FrameSink = struct {
     backend: Backend,
@@ -294,7 +304,8 @@ pub const FrameSink = struct {
     /// synchronously on every incoming video frame.
     retired_video_textures: [VIDEO_RETIRE_RING_LEN]?*anyopaque = .{ null, null, null },
     retired_video_head: usize = 0,
-    dirty: bool = false,
+    video_dirty: bool = false,
+    page_dirty: bool = false,
     frame_count: u64 = 0,
     dropped_frames: u64 = 0,
 
@@ -304,11 +315,25 @@ pub const FrameSink = struct {
         return .{ .backend = backend };
     }
 
-    /// Returns true once per newly ingested frame and resets the dirty flag.
+    /// Reads and clears both `video_dirty` and `page_dirty` flags.
+    pub fn consumeDirtyFlags(self: *FrameSink) DirtyFlags {
+        const flags = DirtyFlags{
+            .video = self.video_dirty,
+            .page = self.page_dirty,
+        };
+        self.video_dirty = false;
+        self.page_dirty = false;
+        return flags;
+    }
+
+    /// Returns true once per newly ingested frame (video or page) and resets both dirty flags.
+    pub fn consumeDirty(self: *FrameSink) bool {
+        return self.consumeDirtyFlags().any();
+    }
+
+    /// Returns true once per newly ingested frame and resets the dirty flags.
     pub fn consumeFrameDirty(self: *FrameSink) bool {
-        if (!self.dirty) return false;
-        self.dirty = false;
-        return true;
+        return self.consumeDirtyFlags().any();
     }
 
     fn retireVideoTexture(self: *FrameSink, old_vtex: *anyopaque) void {
@@ -333,7 +358,7 @@ pub const FrameSink = struct {
         if (self.video_texture) |vtex| {
             self.backend.destroyTexture(self.backend.ctx, vtex);
             self.video_texture = null;
-            self.dirty = true;
+            self.video_dirty = true;
         }
         self.drainRetiredVideoTextures();
         self.video_width = 0;
@@ -362,16 +387,17 @@ pub const FrameSink = struct {
         self.video_dest_rect = .{};
     }
 
-    /// Clears the active texture/frame state for reuse (e.g. tab switch) and marks dirty.
+    /// Clears the active texture/frame state for reuse (e.g. tab switch) and marks page dirty.
     pub fn clear(self: *FrameSink) void {
         self.resetActiveFrame();
-        self.dirty = true;
+        self.page_dirty = true;
     }
 
     /// Destroys the active texture (if any) and resets all frame state. Safe to call repeatedly.
     pub fn deinit(self: *FrameSink) void {
         self.resetActiveFrame();
-        self.dirty = false;
+        self.video_dirty = false;
+        self.page_dirty = false;
     }
 
     /// Validates and ingests a `FrameReadyInfo` from `ZawraPageAPI` into a texture.
@@ -440,7 +466,7 @@ pub const FrameSink = struct {
             self.height = info.height;
             self.format = info.format;
             self.is_dmabuf = true;
-            self.dirty = true;
+            self.page_dirty = true;
             self.frame_count += 1;
             return;
         }
@@ -487,7 +513,7 @@ pub const FrameSink = struct {
                 );
                 return FrameError.UploadFailed;
             }
-            self.dirty = true;
+            self.page_dirty = true;
             self.frame_count += 1;
             return;
         }
@@ -525,7 +551,7 @@ pub const FrameSink = struct {
         self.height = info.height;
         self.format = info.format;
         self.is_dmabuf = false;
-        self.dirty = true;
+        self.page_dirty = true;
         self.frame_count += 1;
     }
 
@@ -599,6 +625,7 @@ pub const FrameSink = struct {
             self.video_format = info.drm_format;
             self.video_dest_rect = dest_rect;
             self.video_frame_count += 1;
+            self.video_dirty = true;
             if (self.video_frame_count == 1) {
                 if (frameDebugLogsEnabled()) std.debug.print("[ZAWRA-FRAME] FIRST video_texture imported: {d}x{d} fmt=0x{x} mod=0x{x} tex={*} rect=({d:.1},{d:.1} {d:.1}x{d:.1})\n", .{ info.width, info.height, info.drm_format, info.drm_modifier, new_tex, dest_rect.x, dest_rect.y, dest_rect.w, dest_rect.h });
             }
@@ -611,8 +638,8 @@ pub const FrameSink = struct {
             self.height = info.height;
             self.format = info.drm_format;
             self.is_dmabuf = true;
+            self.page_dirty = true;
         }
-        self.dirty = true;
         self.frame_count += 1;
     }
 
@@ -1122,7 +1149,8 @@ test "ingestDmaBufMultiPlane NV12 and P010 populate video overlay without clobbe
     try sink.ingestDmaBufMultiPlane(&nv12);
     try std.testing.expect(sink.texture == null);
     try std.testing.expect(sink.video_texture != null);
-    try std.testing.expect(sink.dirty);
+    try std.testing.expect(sink.video_dirty);
+    try std.testing.expect(!sink.page_dirty);
     try std.testing.expectEqual(@as(u64, 1), sink.frame_count);
     try std.testing.expectEqual(@as(u64, 1), sink.video_frame_count);
     try std.testing.expectEqual(@as(u32, DRM_FORMAT_NV12), sink.video_format);
@@ -1241,3 +1269,96 @@ test "ingestDmaBufMultiPlaneWithRect stores DOM rect, rejects invalid rects, and
     try std.testing.expectEqual(@as(f32, 0.0), sink.video_dest_rect.w);
     try std.testing.expectEqual(@as(f32, 0.0), sink.video_dest_rect.h);
 }
+
+test "DirtyFlags: video-only, page-only, both, and consume-clears-both" {
+    var mp_mock = MultiPlaneMock{};
+    var sink = FrameSink.init(.{
+        .ctx = &mp_mock,
+        .importDmaBuf = struct {
+            fn f(ctx: ?*anyopaque, _: *const DmaBufInfo) ?*anyopaque {
+                const self: *MultiPlaneMock = @ptrCast(@alignCast(ctx.?));
+                self.next_id += 1;
+                return @ptrFromInt(self.next_id);
+            }
+        }.f,
+        .importDmaBufMultiPlane = MultiPlaneMock.importMulti,
+        .createTexture = MultiPlaneMock.createTex,
+        .uploadTexture = MultiPlaneMock.uploadTex,
+        .destroyTexture = MultiPlaneMock.destroyTex,
+    });
+    defer sink.deinit();
+
+    // Initially clean.
+    const empty = sink.consumeDirtyFlags();
+    try std.testing.expect(!empty.video);
+    try std.testing.expect(!empty.page);
+    try std.testing.expect(!empty.any());
+
+    // Video-only (NV12 multi-plane).
+    const nv12 = sampleNv12Info();
+    try sink.ingestDmaBufMultiPlane(&nv12);
+    const v_only = sink.consumeDirtyFlags();
+    try std.testing.expect(v_only.video);
+    try std.testing.expect(!v_only.page);
+    try std.testing.expect(v_only.any());
+    // Consuming again is clean.
+    try std.testing.expect(!sink.consumeDirtyFlags().any());
+
+    // clearVideoOverlay marks video-only.
+    sink.clearVideoOverlay();
+    const v_clear = sink.consumeDirtyFlags();
+    try std.testing.expect(v_clear.video);
+    try std.testing.expect(!v_clear.page);
+    // Calling clearVideoOverlay when already null does not mark dirty.
+    sink.clearVideoOverlay();
+    try std.testing.expect(!sink.consumeDirtyFlags().any());
+
+    // Page-only (single-plane DMA-BUF via ingestFrame).
+    const page_frame = page.FrameReadyInfo{
+        .width = 64,
+        .height = 64,
+        .stride = 64 * 4,
+        .format = DRM_FORMAT_ARGB8888,
+        .dmabuf_fd = 5,
+    };
+    try sink.ingestFrame(&page_frame);
+    const p_only = sink.consumeDirtyFlags();
+    try std.testing.expect(!p_only.video);
+    try std.testing.expect(p_only.page);
+    try std.testing.expect(p_only.any());
+    try std.testing.expect(!sink.consumeDirty());
+
+    // Multi-plane non-video format (ARGB8888) marks page-only.
+    var argb_mp = sampleNv12Info();
+    argb_mp.drm_format = DRM_FORMAT_ARGB8888;
+    argb_mp.plane_count = 1;
+    try sink.ingestDmaBufMultiPlane(&argb_mp);
+    const mp_page = sink.consumeDirtyFlags();
+    try std.testing.expect(!mp_page.video);
+    try std.testing.expect(mp_page.page);
+
+    // Both video and page dirty -> consumeDirtyFlags returns both and clears both.
+    try sink.ingestDmaBufMultiPlane(&nv12);
+    try sink.ingestFrame(&page_frame);
+    const both = sink.consumeDirtyFlags();
+    try std.testing.expect(both.video);
+    try std.testing.expect(both.page);
+    try std.testing.expect(both.any());
+    try std.testing.expect(!sink.video_dirty);
+    try std.testing.expect(!sink.page_dirty);
+    try std.testing.expect(!sink.consumeFrameDirty());
+
+    // clear() marks page dirty.
+    sink.clear();
+    const cleared = sink.consumeDirtyFlags();
+    try std.testing.expect(!cleared.video);
+    try std.testing.expect(cleared.page);
+
+    // deinit() clears both flags.
+    try sink.ingestDmaBufMultiPlane(&nv12);
+    try sink.ingestFrame(&page_frame);
+    sink.deinit();
+    try std.testing.expect(!sink.video_dirty);
+    try std.testing.expect(!sink.page_dirty);
+}
+

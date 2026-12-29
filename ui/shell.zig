@@ -784,7 +784,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     while (!is_limited or frame_count < limit) {
         const frame_start_ns = getMonotonicNs();
 
-        // 1. Pump GLib & WebKit event loop directly on Thread 1
+        // 1. Pump WebKit (z-runtime) event loop directly on Thread 1
         const pump_start_ns = getMonotonicNs();
         wpe.pumpEvents();
         stepScrollInertia(pump_start_ns);

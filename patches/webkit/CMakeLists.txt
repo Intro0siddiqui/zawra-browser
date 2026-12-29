@@ -43,6 +43,7 @@ endif ()
 # --- Zawra z-runtime event loop integration for WTF ---
 # Declare before add_subdirectory(Source) so Source/cmake/OptionsWPE.cmake sees the default ON.
 option(ZAWRA_USE_ZRUNTIME_LOOP "Drive WTF GLib RunLoop/GSocketMonitor polling and timers through z-runtime C ABI" ON)
+option(ZAWRA_USE_PURE_ZRUNTIME_LOOP "Use pure z-runtime RunLoop without GLib GMainContext polling" OFF)
 set(ZAWRA_ZRUNTIME_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/../../dependencies/z-runtime/include" CACHE PATH "Path to z-runtime include directory")
 set(ZAWRA_ZRUNTIME_LIBRARY "${CMAKE_SOURCE_DIR}/../../dependencies/z-runtime/zig-out/lib/libz_runtime.a" CACHE FILEPATH "Path to libz_runtime.a")
 
@@ -51,11 +52,19 @@ set(ZAWRA_ZRUNTIME_LIBRARY "${CMAKE_SOURCE_DIR}/../../dependencies/z-runtime/zig
 # -----------------------------------------------------------------------------
 add_subdirectory(Source)
 
+if (ZAWRA_USE_PURE_ZRUNTIME_LOOP AND NOT ZAWRA_USE_ZRUNTIME_LOOP)
+    message(FATAL_ERROR "Zawra: ZAWRA_USE_PURE_ZRUNTIME_LOOP requires ZAWRA_USE_ZRUNTIME_LOOP=ON.")
+endif ()
+
 if (ZAWRA_USE_ZRUNTIME_LOOP AND TARGET WTF)
     if (EXISTS "${ZAWRA_ZRUNTIME_INCLUDE_DIR}/z_runtime.h" AND EXISTS "${ZAWRA_ZRUNTIME_LIBRARY}")
         target_include_directories(WTF PRIVATE "${ZAWRA_ZRUNTIME_INCLUDE_DIR}")
         target_link_libraries(WTF PRIVATE "${ZAWRA_ZRUNTIME_LIBRARY}")
         target_compile_definitions(WTF PRIVATE ZAWRA_USE_ZRUNTIME_LOOP=1)
+        if (ZAWRA_USE_PURE_ZRUNTIME_LOOP)
+            target_compile_definitions(WTF PUBLIC ZAWRA_USE_PURE_ZRUNTIME_LOOP=1)
+            message(STATUS "Zawra: enabled ZAWRA_USE_PURE_ZRUNTIME_LOOP for WTF and dependents")
+        endif ()
         message(STATUS "Zawra: enabled ZAWRA_USE_ZRUNTIME_LOOP for WTF (${ZAWRA_ZRUNTIME_LIBRARY})")
     else ()
         message(FATAL_ERROR "Zawra: ZAWRA_USE_ZRUNTIME_LOOP is ON, but z-runtime header/library was not found "

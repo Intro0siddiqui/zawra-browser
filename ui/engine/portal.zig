@@ -238,7 +238,7 @@ pub fn onRunFileChooser(
 
     const allocator = std.heap.c_allocator;
 
-    // Run native file dialog on a background thread so the main Wayland/GLib loop
+    // Run native file dialog on a background thread so the main Wayland/z-runtime loop
     // stays responsive, then enqueue completion for `drainCompleted()` on the main thread.
     if (allocator.create(FileChooserContext)) |ctx| {
         ctx.* = .{

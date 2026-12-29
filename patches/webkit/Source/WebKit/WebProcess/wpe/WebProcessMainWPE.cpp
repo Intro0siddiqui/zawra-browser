@@ -41,6 +41,12 @@
 
 #if USE(GSTREAMER)
 #include <WebCore/GStreamerCommon.h>
+#if defined(ZAWRA_USE_PURE_ZRUNTIME_LOOP) && OS(LINUX)
+#include <condition_variable>
+#include <mutex>
+#include <pthread.h>
+#include <thread>
+#endif
 #endif
 
 #if USE(SYSPROF_CAPTURE)
@@ -98,15 +104,100 @@ public:
         // FIXME: This should be probably called in other processes as well.
         g_set_prgname("WPEWebProcess");
 
+#if defined(ZAWRA_USE_PURE_ZRUNTIME_LOOP) && USE(GSTREAMER) && OS(LINUX)
+        startGStreamerGLibThread();
+#endif
+
         return true;
     }
 
     void platformFinalize() override
     {
+#if defined(ZAWRA_USE_PURE_ZRUNTIME_LOOP) && USE(GSTREAMER) && OS(LINUX)
+        stopGStreamerGLibThread();
+#endif
 #if USE(GSTREAMER)
         deinitializeGStreamer();
 #endif
     }
+
+private:
+#if defined(ZAWRA_USE_PURE_ZRUNTIME_LOOP) && USE(GSTREAMER) && OS(LINUX)
+    void startGStreamerGLibThread()
+    {
+        if (m_gstThread.joinable())
+            return;
+
+        m_gstStopRequested = false;
+        m_gstReady = false;
+        m_gstThread = std::thread([this]() {
+            pthread_setname_np(pthread_self(), "ZawraGstGLib");
+            GMainContext* defaultContext = g_main_context_default();
+            g_main_context_push_thread_default(defaultContext);
+            GMainLoop* loop = g_main_loop_new(defaultContext, FALSE);
+            if (!loop) {
+                fprintf(stderr, "[ZAWRA-ERROR] ZawraGstGLib: g_main_loop_new() returned nullptr\n");
+                {
+                    std::lock_guard<std::mutex> lock(m_gstMutex);
+                    m_gstReady = true;
+                }
+                m_gstCv.notify_all();
+                g_main_context_pop_thread_default(defaultContext);
+                return;
+            }
+
+            bool stopImmediately = false;
+            {
+                std::lock_guard<std::mutex> lock(m_gstMutex);
+                m_gstMainLoop = loop;
+                m_gstReady = true;
+                stopImmediately = m_gstStopRequested;
+            }
+            m_gstCv.notify_all();
+
+            if (!stopImmediately) {
+#ifndef NDEBUG
+                fprintf(stderr, "[ZAWRA] ZawraGstGLib: starting isolated GMainLoop for GStreamer bus watches\n");
+#endif
+                g_main_loop_run(loop);
+#ifndef NDEBUG
+                fprintf(stderr, "[ZAWRA] ZawraGstGLib: isolated GMainLoop exited cleanly\n");
+#endif
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(m_gstMutex);
+                m_gstMainLoop = nullptr;
+            }
+            g_main_loop_unref(loop);
+            g_main_context_pop_thread_default(defaultContext);
+        });
+
+        std::unique_lock<std::mutex> lock(m_gstMutex);
+        m_gstCv.wait(lock, [this]() { return m_gstReady; });
+    }
+
+    void stopGStreamerGLibThread()
+    {
+        if (!m_gstThread.joinable())
+            return;
+
+        {
+            std::lock_guard<std::mutex> lock(m_gstMutex);
+            m_gstStopRequested = true;
+            if (m_gstMainLoop)
+                g_main_loop_quit(m_gstMainLoop);
+        }
+        m_gstThread.join();
+    }
+
+    std::mutex m_gstMutex;
+    std::condition_variable m_gstCv;
+    GMainLoop* m_gstMainLoop { nullptr };
+    bool m_gstReady { false };
+    bool m_gstStopRequested { false };
+    std::thread m_gstThread;
+#endif
 };
 
 extern "C" int Z_Init_Subsystems(const char* profile_path);

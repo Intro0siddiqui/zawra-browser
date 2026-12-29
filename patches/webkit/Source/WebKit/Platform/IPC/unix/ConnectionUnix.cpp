@@ -965,6 +965,9 @@ void Connection::platformOpen()
 #if USE(GLIB)
     GSocket* monitorSocket = m_isHajrEnabled ? nullptr : m_socket.get();
     if (monitorSocket) {
+#if defined(ZAWRA_USE_PURE_ZRUNTIME_LOOP)
+        fprintf(stderr, "[ZAWRA-ERROR] Connection::platformOpen: pure z-runtime mode forbids GLib GSocketMonitor fallback (!m_isHajrEnabled, this=%p)\n", static_cast<void*>(this));
+#else
         m_readSocketMonitor.start(monitorSocket, static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR), m_connectionQueue->runLoop(), nullptr, [protectedThis](GIOCondition condition) -> gboolean {
             if (condition & (G_IO_HUP | G_IO_ERR)) {
                 protectedThis->connectionDidClose();
@@ -976,6 +979,7 @@ void Connection::platformOpen()
 
             return G_SOURCE_CONTINUE;
         });
+#endif
     }
 #endif
 

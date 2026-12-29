@@ -1223,7 +1223,11 @@ ZAWRA_API int32_t zawra_engine_watch_fd(ZawraEngineContext* engine, int32_t fd)
         return ZAWRA_OK;
 
     constexpr uint32_t kZrEventReadable = 1u;
-    uint64_t watchId = zawra_wtf_run_loop_watch_fd(nullptr, fd, kZrEventReadable, nullptr, nullptr);
+    // RunLoopGLib::addFdWatch strictly rejects null callbacks; supply an explicit
+    // wake-only callback because zawra_engine_watch_fd only registers fd readiness
+    // to wake zawra_engine_pump_events().
+    static const ZawraFdWatchCallback wakeOnlyCallback = [](int32_t, uint32_t, void*) { };
+    uint64_t watchId = zawra_wtf_run_loop_watch_fd(nullptr, fd, kZrEventReadable, wakeOnlyCallback, nullptr);
     if (!watchId) {
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_engine_watch_fd: zawra_wtf_run_loop_watch_fd failed for fd=%d\n", fd);
         return ZAWRA_ERROR_FAILURE;

@@ -496,20 +496,23 @@ pub const UIRenderer = struct {
         const ui_font_tex = self.zui_font_texture;
 
         if (wpe_vertex_count > 0 and active_tex != null) {
-            zgraphics.ZG_BindTexture(cmd, active_tex.?, 0);
-            zgraphics.ZG_CmdDraw(cmd, wpe_vertex_count, 1, 0, 0);
-
+            // Pass 3: draw video quad FIRST (underlay), then alpha-blend the WPE page texture
+            // ON TOP so HTML/CSS hover controls, scrubber, subtitles, popups, and rounded corners
+            // appear over the zero-copy video through its hole-punched (alpha = 0) region.
             if (video_vertex_count > 0) {
                 const S = struct {
                     var logged: bool = false;
                 };
                 if (!S.logged) {
                     S.logged = true;
-                    std.debug.print("[ZAWRA-RENDERER] FIRST video overlay draw: {d}x{d} tex={*} wpe_verts={d} video_off={d} video_cnt={d}\n", .{ self.video_width, self.video_height, self.video_texture, wpe_vertex_count, video_vertex_offset, video_vertex_count });
+                    std.debug.print("[ZAWRA-RENDERER] FIRST video underlay draw: {d}x{d} tex={*} wpe_verts={d} video_off={d} video_cnt={d}\n", .{ self.video_width, self.video_height, self.video_texture, wpe_vertex_count, video_vertex_offset, video_vertex_count });
                 }
                 zgraphics.ZG_BindTexture(cmd, self.video_texture.?, 0);
                 zgraphics.ZG_CmdDraw(cmd, video_vertex_count, 1, video_vertex_offset, 0);
             }
+
+            zgraphics.ZG_BindTexture(cmd, active_tex.?, 0);
+            zgraphics.ZG_CmdDraw(cmd, wpe_vertex_count, 1, 0, 0);
 
             const ui_pass_count: u32 = ui_draw_count - wpe_vertex_count;
             if (ui_pass_count > 0) {
@@ -523,7 +526,7 @@ pub const UIRenderer = struct {
                 };
                 if (!S.logged) {
                     S.logged = true;
-                    std.debug.print("[ZAWRA-RENDERER] FIRST video overlay draw: {d}x{d} tex={*} wpe_verts={d} video_off={d} video_cnt={d}\n", .{ self.video_width, self.video_height, self.video_texture, wpe_vertex_count, video_vertex_offset, video_vertex_count });
+                    std.debug.print("[ZAWRA-RENDERER] FIRST video underlay draw: {d}x{d} tex={*} wpe_verts={d} video_off={d} video_cnt={d}\n", .{ self.video_width, self.video_height, self.video_texture, wpe_vertex_count, video_vertex_offset, video_vertex_count });
                 }
                 zgraphics.ZG_BindTexture(cmd, self.video_texture.?, 0);
                 zgraphics.ZG_CmdDraw(cmd, video_vertex_count, 1, video_vertex_offset, 0);

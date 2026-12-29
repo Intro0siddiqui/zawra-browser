@@ -1,0 +1,19 @@
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayerBufferVideo.cpp
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayerBufferVideo.cpp
+@@ -255,6 +255,15 @@ void CoordinatedPlatformLayerBufferVideo::paintToTextureMapper(TextureMapper& te
+     if (m_buffer) {
+         m_buffer->paintToTextureMapper(textureMapper, targetRect, modelViewMatrix, opacity);
+         return;
+     }
++#if USE(LIBDRM) && !USE(GBM)
++    // Pass 3: Zero-copy hardware-decoded video is rendered directly by z-graphics
++    // as an underlay underneath the WPE page texture. Passing isBlendingAllowed=false
++    // with Color::transparentBlack overwrites targetRect to RGBA (0,0,0,0) in the page
++    // framebuffer so the video underlay shows through while HTML/CSS overlays painted
++    // later (controls, scrubber, subtitles, menus) preserve their real color and alpha.
++    if (m_videoFrame && m_videoFrame->memoryType() == VideoFrameGStreamer::MemoryType::DMABuf) {
++        textureMapper.drawSolidColor(targetRect, modelViewMatrix, Color::transparentBlack, false);
++        return;
++    }
++#endif
+ }

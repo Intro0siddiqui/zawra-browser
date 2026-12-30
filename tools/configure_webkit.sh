@@ -42,6 +42,8 @@ for rel in \
     Source/WebKit/NetworkProcess/cache/ZawraCacheBridge.cpp \
     Source/ThirdParty/skia/CMakeLists.txt \
     Source/WebCore/SourcesWPE.txt \
+    Source/WebCore/platform/graphics/PlatformDisplay.h \
+    Source/WebCore/platform/graphics/skia/PlatformDisplaySkia.cpp \
     Source/WebCore/platform/graphics/zawra/ZawraSkiaVulkan.h \
     Source/WebCore/platform/graphics/zawra/ZawraSkiaVulkan.cpp \
     Source/WebKit/WebProcess/wpe/WebProcessMainWPE.cpp; do

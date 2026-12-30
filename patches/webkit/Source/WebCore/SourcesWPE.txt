@@ -124,5 +124,6 @@ platform/xdg/MIMETypeRegistryXdg.cpp
 platform/graphics/zawra/ZawraGraphicsBridge.cpp
 platform/graphics/zawra/ZawraDisplayBackend.cpp
 platform/graphics/zawra/ZawraLegacyStubs.cpp
+platform/graphics/zawra/ZawraSkiaVulkan.cpp
 platform/network/zawra/Z_IDBStore.cpp
 platform/network/zawra/ZawraStorageBridge.cpp

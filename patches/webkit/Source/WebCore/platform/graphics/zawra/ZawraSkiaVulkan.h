@@ -1,0 +1,157 @@
+#pragma once
+
+#if USE(SKIA) && defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
+
+#include "include/core/SkRefCnt.h"
+#include "include/gpu/ganesh/GrDirectContext.h"
+#include "include/gpu/vk/VulkanBackendContext.h"
+#include "include/gpu/vk/VulkanMemoryAllocator.h"
+#include "include/gpu/vk/VulkanTypes.h"
+#include "include/private/gpu/vk/SkiaVulkan.h"
+
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+
+extern "C" {
+struct ZawraVulkanContext {
+    void* instance;
+    void* physical_device;
+    void* device;
+    void* queue;
+    uint32_t graphics_queue_family;
+    uint32_t api_version;
+    void* get_instance_proc_addr;
+    void* get_device_proc_addr;
+};
+
+bool ZG_Initialize();
+void* ZG_CreateSurface(void* window, uint32_t width, uint32_t height);
+void ZG_DestroySurface(void* surface);
+bool ZG_GetVulkanContext(void* surface, ZawraVulkanContext* out_ctx);
+}
+
+static_assert(sizeof(void*) != 8 || sizeof(ZawraVulkanContext) == 56,
+    "ZawraVulkanContext ABI size mismatch with z-graphics");
+
+class GrDirectContext;
+struct GrContextOptions;
+
+namespace WebCore {
+
+class ZawraSkiaVulkanMemoryAllocator final : public skgpu::VulkanMemoryAllocator {
+public:
+    static sk_sp<ZawraSkiaVulkanMemoryAllocator> create(const ZawraVulkanContext& ctx);
+    ~ZawraSkiaVulkanMemoryAllocator() override;
+
+    VkResult allocateImageMemory(VkImage image,
+                                 uint32_t allocationPropertyFlags,
+                                 skgpu::VulkanBackendMemory* memory) override;
+
+    VkResult allocateBufferMemory(VkBuffer buffer,
+                                  BufferUsage usage,
+                                  uint32_t allocationPropertyFlags,
+                                  skgpu::VulkanBackendMemory* memory) override;
+
+    void getAllocInfo(const skgpu::VulkanBackendMemory& memory,
+                      skgpu::VulkanAlloc* alloc) const override;
+
+    void* mapMemory(const skgpu::VulkanBackendMemory& memory) override;
+    VkResult mapMemory(const skgpu::VulkanBackendMemory& memory, void** data) override;
+    void unmapMemory(const skgpu::VulkanBackendMemory& memory) override;
+
+    VkResult flushMemory(const skgpu::VulkanBackendMemory& memory,
+                         VkDeviceSize offset,
+                         VkDeviceSize size) override;
+    VkResult invalidateMemory(const skgpu::VulkanBackendMemory& memory,
+                              VkDeviceSize offset,
+                              VkDeviceSize size) override;
+
+    void freeMemory(const skgpu::VulkanBackendMemory& memory) override;
+
+    std::pair<uint64_t, uint64_t> totalAllocatedAndUsedMemory() const override;
+
+private:
+    struct Allocation {
+        VkDeviceMemory memory { VK_NULL_HANDLE };
+        VkDeviceSize size { 0 };
+        VkDeviceSize offset { 0 };
+        uint32_t flags { 0 };
+        void* mappedPtr { nullptr };
+        uint32_t mapCount { 0 };
+        bool persistentlyMapped { false };
+    };
+
+    ZawraSkiaVulkanMemoryAllocator(VkInstance instance,
+                                   VkPhysicalDevice physicalDevice,
+                                   VkDevice device,
+                                   PFN_vkGetInstanceProcAddr getInstanceProcAddr,
+                                   PFN_vkGetDeviceProcAddr getDeviceProcAddr);
+
+    bool initProcsAndProperties();
+    uint32_t findMemoryTypeIndex(uint32_t typeFilter,
+                                 VkMemoryPropertyFlags required,
+                                 VkMemoryPropertyFlags preferred) const;
+    VkResult allocateFromRequirements(const VkMemoryRequirements& reqs,
+                                      uint32_t memoryTypeIndex,
+                                      uint32_t allocationPropertyFlags,
+                                      VkImage dedicatedImage,
+                                      VkBuffer dedicatedBuffer,
+                                      skgpu::VulkanBackendMemory* outMemory);
+    VkResult flushOrInvalidate(const skgpu::VulkanBackendMemory& memory,
+                               VkDeviceSize offset,
+                               VkDeviceSize size,
+                               bool isFlush);
+
+    VkInstance m_instance { VK_NULL_HANDLE };
+    VkPhysicalDevice m_physicalDevice { VK_NULL_HANDLE };
+    VkDevice m_device { VK_NULL_HANDLE };
+    PFN_vkGetInstanceProcAddr m_getInstanceProcAddr { nullptr };
+    PFN_vkGetDeviceProcAddr m_getDeviceProcAddr { nullptr };
+
+    PFN_vkGetPhysicalDeviceMemoryProperties m_getMemoryProperties { nullptr };
+    PFN_vkGetPhysicalDeviceProperties m_getDeviceProperties { nullptr };
+    PFN_vkGetImageMemoryRequirements m_getImageMemoryRequirements { nullptr };
+    PFN_vkGetBufferMemoryRequirements m_getBufferMemoryRequirements { nullptr };
+    PFN_vkAllocateMemory m_allocateMemory { nullptr };
+    PFN_vkFreeMemory m_freeMemory { nullptr };
+    PFN_vkMapMemory m_mapMemory { nullptr };
+    PFN_vkUnmapMemory m_unmapMemory { nullptr };
+    PFN_vkFlushMappedMemoryRanges m_flushMappedMemoryRanges { nullptr };
+    PFN_vkInvalidateMappedMemoryRanges m_invalidateMappedMemoryRanges { nullptr };
+
+    VkPhysicalDeviceMemoryProperties m_memoryProperties {};
+    VkDeviceSize m_nonCoherentAtomSize { 1 };
+
+    mutable std::mutex m_mutex;
+    std::unordered_map<skgpu::VulkanBackendMemory, std::unique_ptr<Allocation>> m_allocations;
+    uint64_t m_totalAllocated { 0 };
+    uint64_t m_totalUsed { 0 };
+};
+
+class ZawraSkiaVulkanContext {
+public:
+    static std::unique_ptr<ZawraSkiaVulkanContext> create(const GrContextOptions& options);
+    ~ZawraSkiaVulkanContext();
+
+    ZawraSkiaVulkanContext(const ZawraSkiaVulkanContext&) = delete;
+    ZawraSkiaVulkanContext& operator=(const ZawraSkiaVulkanContext&) = delete;
+
+    GrDirectContext* grContext() const { return m_grContext.get(); }
+    const ZawraVulkanContext& vulkanContext() const { return m_vkContext; }
+    void* zgSurface() const { return m_zgSurface; }
+
+private:
+    ZawraSkiaVulkanContext() = default;
+
+    void* m_zgSurface { nullptr };
+    ZawraVulkanContext m_vkContext {};
+    sk_sp<ZawraSkiaVulkanMemoryAllocator> m_allocator;
+    sk_sp<GrDirectContext> m_grContext;
+};
+
+} // namespace WebCore
+
+#endif // USE(SKIA) && defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN

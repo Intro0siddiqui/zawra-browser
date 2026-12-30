@@ -1,0 +1,617 @@
+#include "config.h"
+#include "ZawraSkiaVulkan.h"
+
+#if USE(SKIA) && defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
+
+#include "include/gpu/ganesh/GrContextOptions.h"
+#include "include/gpu/ganesh/vk/GrVkDirectContext.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <limits>
+
+#define ZVK_LOG(msg, ...) do { \
+    std::fprintf(stderr, "[ZAWRA-SKIA-VK] " msg "\n", ##__VA_ARGS__); \
+    std::fflush(stderr); \
+} while (0)
+
+namespace WebCore {
+
+namespace {
+
+VkDeviceSize alignDown(VkDeviceSize value, VkDeviceSize alignment)
+{
+    if (alignment <= 1)
+        return value;
+    return (value / alignment) * alignment;
+}
+
+VkDeviceSize alignUp(VkDeviceSize value, VkDeviceSize alignment)
+{
+    if (alignment <= 1)
+        return value;
+    VkDeviceSize rem = value % alignment;
+    return rem == 0 ? value : value + (alignment - rem);
+}
+
+constexpr uint32_t kInvalidMemoryTypeIndex = std::numeric_limits<uint32_t>::max();
+
+} // namespace
+
+sk_sp<ZawraSkiaVulkanMemoryAllocator> ZawraSkiaVulkanMemoryAllocator::create(const ZawraVulkanContext& ctx)
+{
+    if (!ctx.instance || !ctx.physical_device || !ctx.device
+        || !ctx.get_instance_proc_addr || !ctx.get_device_proc_addr) {
+        ZVK_LOG("ERROR: ZawraSkiaVulkanMemoryAllocator::create received null handle(s) in ZawraVulkanContext");
+        return nullptr;
+    }
+
+    auto allocator = sk_sp<ZawraSkiaVulkanMemoryAllocator>(new ZawraSkiaVulkanMemoryAllocator(
+        reinterpret_cast<VkInstance>(ctx.instance),
+        reinterpret_cast<VkPhysicalDevice>(ctx.physical_device),
+        reinterpret_cast<VkDevice>(ctx.device),
+        reinterpret_cast<PFN_vkGetInstanceProcAddr>(ctx.get_instance_proc_addr),
+        reinterpret_cast<PFN_vkGetDeviceProcAddr>(ctx.get_device_proc_addr)));
+
+    if (!allocator->initProcsAndProperties()) {
+        ZVK_LOG("ERROR: ZawraSkiaVulkanMemoryAllocator failed to resolve required Vulkan procs");
+        return nullptr;
+    }
+    return allocator;
+}
+
+ZawraSkiaVulkanMemoryAllocator::ZawraSkiaVulkanMemoryAllocator(
+    VkInstance instance,
+    VkPhysicalDevice physicalDevice,
+    VkDevice device,
+    PFN_vkGetInstanceProcAddr getInstanceProcAddr,
+    PFN_vkGetDeviceProcAddr getDeviceProcAddr)
+    : m_instance(instance)
+    , m_physicalDevice(physicalDevice)
+    , m_device(device)
+    , m_getInstanceProcAddr(getInstanceProcAddr)
+    , m_getDeviceProcAddr(getDeviceProcAddr)
+{
+}
+
+ZawraSkiaVulkanMemoryAllocator::~ZawraSkiaVulkanMemoryAllocator()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_allocations.empty()) {
+        ZVK_LOG("WARNING: ZawraSkiaVulkanMemoryAllocator destroyed with %zu live allocation(s); freeing",
+            m_allocations.size());
+        for (auto& [key, alloc] : m_allocations) {
+            if (alloc->mappedPtr && m_unmapMemory)
+                m_unmapMemory(m_device, alloc->memory);
+            if (alloc->memory != VK_NULL_HANDLE && m_freeMemory)
+                m_freeMemory(m_device, alloc->memory, nullptr);
+        }
+        m_allocations.clear();
+        m_totalAllocated = 0;
+        m_totalUsed = 0;
+    }
+}
+
+bool ZawraSkiaVulkanMemoryAllocator::initProcsAndProperties()
+{
+    auto loadInstanceProc = [this](const char* name) -> PFN_vkVoidFunction {
+        return m_getInstanceProcAddr(m_instance, name);
+    };
+    auto loadDeviceProc = [this](const char* name) -> PFN_vkVoidFunction {
+        return m_getDeviceProcAddr(m_device, name);
+    };
+
+    m_getMemoryProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        loadInstanceProc("vkGetPhysicalDeviceMemoryProperties"));
+    m_getDeviceProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        loadInstanceProc("vkGetPhysicalDeviceProperties"));
+
+    m_getImageMemoryRequirements = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(
+        loadDeviceProc("vkGetImageMemoryRequirements"));
+    m_getBufferMemoryRequirements = reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(
+        loadDeviceProc("vkGetBufferMemoryRequirements"));
+    m_allocateMemory = reinterpret_cast<PFN_vkAllocateMemory>(
+        loadDeviceProc("vkAllocateMemory"));
+    m_freeMemory = reinterpret_cast<PFN_vkFreeMemory>(
+        loadDeviceProc("vkFreeMemory"));
+    m_mapMemory = reinterpret_cast<PFN_vkMapMemory>(
+        loadDeviceProc("vkMapMemory"));
+    m_unmapMemory = reinterpret_cast<PFN_vkUnmapMemory>(
+        loadDeviceProc("vkUnmapMemory"));
+    m_flushMappedMemoryRanges = reinterpret_cast<PFN_vkFlushMappedMemoryRanges>(
+        loadDeviceProc("vkFlushMappedMemoryRanges"));
+    m_invalidateMappedMemoryRanges = reinterpret_cast<PFN_vkInvalidateMappedMemoryRanges>(
+        loadDeviceProc("vkInvalidateMappedMemoryRanges"));
+
+    if (!m_getMemoryProperties || !m_getDeviceProperties
+        || !m_getImageMemoryRequirements || !m_getBufferMemoryRequirements
+        || !m_allocateMemory || !m_freeMemory
+        || !m_mapMemory || !m_unmapMemory
+        || !m_flushMappedMemoryRanges || !m_invalidateMappedMemoryRanges) {
+        ZVK_LOG("ERROR: One or more required Vulkan function pointers returned null");
+        return false;
+    }
+
+    m_getMemoryProperties(m_physicalDevice, &m_memoryProperties);
+    VkPhysicalDeviceProperties deviceProps {};
+    m_getDeviceProperties(m_physicalDevice, &deviceProps);
+    m_nonCoherentAtomSize = std::max<VkDeviceSize>(1, deviceProps.limits.nonCoherentAtomSize);
+    ZVK_LOG("Allocator initialized: memoryTypes=%u nonCoherentAtomSize=%llu",
+        m_memoryProperties.memoryTypeCount,
+        static_cast<unsigned long long>(m_nonCoherentAtomSize));
+    return true;
+}
+
+uint32_t ZawraSkiaVulkanMemoryAllocator::findMemoryTypeIndex(
+    uint32_t typeFilter,
+    VkMemoryPropertyFlags required,
+    VkMemoryPropertyFlags preferred) const
+{
+    uint32_t fallback = kInvalidMemoryTypeIndex;
+    for (uint32_t i = 0; i < m_memoryProperties.memoryTypeCount; ++i) {
+        if (!(typeFilter & (1u << i)))
+            continue;
+        VkMemoryPropertyFlags props = m_memoryProperties.memoryTypes[i].propertyFlags;
+        if ((props & required) != required)
+            continue;
+        if ((props & preferred) == preferred)
+            return i;
+        if (fallback == kInvalidMemoryTypeIndex)
+            fallback = i;
+    }
+    return fallback;
+}
+
+VkResult ZawraSkiaVulkanMemoryAllocator::allocateFromRequirements(
+    const VkMemoryRequirements& reqs,
+    uint32_t memoryTypeIndex,
+    uint32_t allocationPropertyFlags,
+    VkImage dedicatedImage,
+    VkBuffer dedicatedBuffer,
+    skgpu::VulkanBackendMemory* outMemory)
+{
+    if (!outMemory) {
+        ZVK_LOG("ERROR: allocateFromRequirements called with null outMemory");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (memoryTypeIndex == kInvalidMemoryTypeIndex || memoryTypeIndex >= m_memoryProperties.memoryTypeCount) {
+        ZVK_LOG("ERROR: No suitable Vulkan memory type (typeFilter=0x%x)", reqs.memoryTypeBits);
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+
+    VkMemoryDedicatedAllocateInfo dedicatedInfo {};
+    VkMemoryAllocateInfo allocInfo {};
+    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocInfo.allocationSize = reqs.size;
+    allocInfo.memoryTypeIndex = memoryTypeIndex;
+
+    if (allocationPropertyFlags & kDedicatedAllocation_AllocationPropertyFlag) {
+        dedicatedInfo.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedicatedInfo.image = dedicatedImage;
+        dedicatedInfo.buffer = dedicatedBuffer;
+        allocInfo.pNext = &dedicatedInfo;
+    }
+
+    VkDeviceMemory deviceMemory = VK_NULL_HANDLE;
+    VkResult res = m_allocateMemory(m_device, &allocInfo, nullptr, &deviceMemory);
+    if (res != VK_SUCCESS) {
+        ZVK_LOG("ERROR: vkAllocateMemory failed (result=%d size=%llu memType=%u)",
+            static_cast<int>(res),
+            static_cast<unsigned long long>(reqs.size),
+            memoryTypeIndex);
+        return res;
+    }
+
+    VkMemoryPropertyFlags typeProps = m_memoryProperties.memoryTypes[memoryTypeIndex].propertyFlags;
+    uint32_t allocFlags = 0;
+    if (typeProps & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+        allocFlags |= skgpu::VulkanAlloc::kMappable_Flag;
+        if (!(typeProps & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+            allocFlags |= skgpu::VulkanAlloc::kNoncoherent_Flag;
+    }
+    if (typeProps & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
+        allocFlags |= skgpu::VulkanAlloc::kLazilyAllocated_Flag;
+
+    auto alloc = std::make_unique<Allocation>();
+    alloc->memory = deviceMemory;
+    alloc->size = reqs.size;
+    alloc->offset = 0;
+    alloc->flags = allocFlags;
+
+    if (allocationPropertyFlags & kPersistentlyMapped_AllocationPropertyFlag) {
+        if (!(allocFlags & skgpu::VulkanAlloc::kMappable_Flag)) {
+            ZVK_LOG("ERROR: kPersistentlyMapped requested on non-mappable memory type %u", memoryTypeIndex);
+            m_freeMemory(m_device, deviceMemory, nullptr);
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+        void* mapped = nullptr;
+        res = m_mapMemory(m_device, deviceMemory, 0, reqs.size, 0, &mapped);
+        if (res != VK_SUCCESS) {
+            ZVK_LOG("ERROR: vkMapMemory failed for persistent mapping (result=%d)", static_cast<int>(res));
+            m_freeMemory(m_device, deviceMemory, nullptr);
+            return res;
+        }
+        alloc->mappedPtr = mapped;
+        alloc->persistentlyMapped = true;
+    }
+
+    auto backendHandle = reinterpret_cast<skgpu::VulkanBackendMemory>(alloc.get());
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_totalAllocated += reqs.size;
+        m_totalUsed += reqs.size;
+        m_allocations.emplace(backendHandle, std::move(alloc));
+    }
+
+    *outMemory = backendHandle;
+    return VK_SUCCESS;
+}
+
+VkResult ZawraSkiaVulkanMemoryAllocator::allocateImageMemory(
+    VkImage image,
+    uint32_t allocationPropertyFlags,
+    skgpu::VulkanBackendMemory* memory)
+{
+    if (image == VK_NULL_HANDLE) {
+        ZVK_LOG("ERROR: allocateImageMemory called with VK_NULL_HANDLE image");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    VkMemoryRequirements reqs {};
+    m_getImageMemoryRequirements(m_device, image, &reqs);
+
+    VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    VkMemoryPropertyFlags preferred = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    if (allocationPropertyFlags & kProtected_AllocationPropertyFlag)
+        required |= VK_MEMORY_PROPERTY_PROTECTED_BIT;
+    if (allocationPropertyFlags & kLazyAllocation_AllocationPropertyFlag)
+        preferred |= VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+
+    uint32_t memType = findMemoryTypeIndex(reqs.memoryTypeBits, required, preferred);
+    if (memType == kInvalidMemoryTypeIndex && (required & VK_MEMORY_PROPERTY_PROTECTED_BIT))
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (memType == kInvalidMemoryTypeIndex)
+        memType = findMemoryTypeIndex(reqs.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+    return allocateFromRequirements(reqs, memType, allocationPropertyFlags, image, VK_NULL_HANDLE, memory);
+}
+
+VkResult ZawraSkiaVulkanMemoryAllocator::allocateBufferMemory(
+    VkBuffer buffer,
+    BufferUsage usage,
+    uint32_t allocationPropertyFlags,
+    skgpu::VulkanBackendMemory* memory)
+{
+    if (buffer == VK_NULL_HANDLE) {
+        ZVK_LOG("ERROR: allocateBufferMemory called with VK_NULL_HANDLE buffer");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    VkMemoryRequirements reqs {};
+    m_getBufferMemoryRequirements(m_device, buffer, &reqs);
+
+    VkMemoryPropertyFlags required = 0;
+    VkMemoryPropertyFlags preferred = 0;
+
+    switch (usage) {
+    case BufferUsage::kGpuOnly:
+        required = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        preferred = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        if (allocationPropertyFlags & kLazyAllocation_AllocationPropertyFlag)
+            preferred |= VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+        break;
+    case BufferUsage::kCpuWritesGpuReads:
+        required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        preferred = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        break;
+    case BufferUsage::kTransfersFromCpuToGpu:
+        required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        preferred = required;
+        break;
+    case BufferUsage::kTransfersFromGpuToCpu:
+        required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        preferred = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        break;
+    }
+
+    if (allocationPropertyFlags & kProtected_AllocationPropertyFlag)
+        required |= VK_MEMORY_PROPERTY_PROTECTED_BIT;
+
+    uint32_t memType = findMemoryTypeIndex(reqs.memoryTypeBits, required, preferred);
+    if (memType == kInvalidMemoryTypeIndex && usage == BufferUsage::kTransfersFromGpuToCpu)
+        memType = findMemoryTypeIndex(reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
+
+    return allocateFromRequirements(reqs, memType, allocationPropertyFlags, VK_NULL_HANDLE, buffer, memory);
+}
+
+void ZawraSkiaVulkanMemoryAllocator::getAllocInfo(
+    const skgpu::VulkanBackendMemory& memory,
+    skgpu::VulkanAlloc* alloc) const
+{
+    if (!alloc)
+        return;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_allocations.find(memory);
+    if (it == m_allocations.end()) {
+        ZVK_LOG("ERROR: getAllocInfo called with unknown backend memory handle");
+        *alloc = skgpu::VulkanAlloc {};
+        return;
+    }
+    const Allocation* entry = it->second.get();
+    alloc->fMemory = entry->memory;
+    alloc->fOffset = entry->offset;
+    alloc->fSize = entry->size;
+    alloc->fFlags = entry->flags;
+    alloc->fBackendMemory = memory;
+}
+
+void* ZawraSkiaVulkanMemoryAllocator::mapMemory(const skgpu::VulkanBackendMemory& memory)
+{
+    void* data = nullptr;
+    VkResult res = mapMemory(memory, &data);
+    return res == VK_SUCCESS ? data : nullptr;
+}
+
+VkResult ZawraSkiaVulkanMemoryAllocator::mapMemory(const skgpu::VulkanBackendMemory& memory, void** data)
+{
+    if (!data)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    *data = nullptr;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_allocations.find(memory);
+    if (it == m_allocations.end()) {
+        ZVK_LOG("ERROR: mapMemory called with unknown backend memory handle");
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+
+    Allocation* entry = it->second.get();
+    if (!(entry->flags & skgpu::VulkanAlloc::kMappable_Flag)) {
+        ZVK_LOG("ERROR: mapMemory called on non-mappable allocation");
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+
+    if (entry->mappedPtr) {
+        ++entry->mapCount;
+        *data = entry->mappedPtr;
+        return VK_SUCCESS;
+    }
+
+    void* mapped = nullptr;
+    VkResult res = m_mapMemory(m_device, entry->memory, entry->offset, entry->size, 0, &mapped);
+    if (res != VK_SUCCESS) {
+        ZVK_LOG("ERROR: vkMapMemory failed (result=%d)", static_cast<int>(res));
+        return res;
+    }
+
+    entry->mappedPtr = mapped;
+    entry->mapCount = 1;
+    *data = mapped;
+    return VK_SUCCESS;
+}
+
+void ZawraSkiaVulkanMemoryAllocator::unmapMemory(const skgpu::VulkanBackendMemory& memory)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_allocations.find(memory);
+    if (it == m_allocations.end()) {
+        ZVK_LOG("ERROR: unmapMemory called with unknown backend memory handle");
+        return;
+    }
+
+    Allocation* entry = it->second.get();
+    if (entry->persistentlyMapped) {
+        if (entry->mapCount > 0)
+            --entry->mapCount;
+        return;
+    }
+
+    if (entry->mapCount > 0)
+        --entry->mapCount;
+
+    if (entry->mapCount == 0 && entry->mappedPtr) {
+        m_unmapMemory(m_device, entry->memory);
+        entry->mappedPtr = nullptr;
+    }
+}
+
+VkResult ZawraSkiaVulkanMemoryAllocator::flushOrInvalidate(
+    const skgpu::VulkanBackendMemory& memory,
+    VkDeviceSize offset,
+    VkDeviceSize size,
+    bool isFlush)
+{
+    VkDeviceMemory deviceMemory = VK_NULL_HANDLE;
+    VkDeviceSize allocOffset = 0;
+    VkDeviceSize allocSize = 0;
+    bool nonCoherent = false;
+
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_allocations.find(memory);
+        if (it == m_allocations.end()) {
+            ZVK_LOG("ERROR: %s called with unknown backend memory handle",
+                isFlush ? "flushMemory" : "invalidateMemory");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const Allocation* entry = it->second.get();
+        deviceMemory = entry->memory;
+        allocOffset = entry->offset;
+        allocSize = entry->size;
+        nonCoherent = (entry->flags & skgpu::VulkanAlloc::kNoncoherent_Flag) != 0;
+    }
+
+    if (!nonCoherent || size == 0)
+        return VK_SUCCESS;
+
+    if (offset >= allocSize) {
+        ZVK_LOG("ERROR: %s offset (%llu) >= allocSize (%llu)",
+            isFlush ? "flushMemory" : "invalidateMemory",
+            static_cast<unsigned long long>(offset),
+            static_cast<unsigned long long>(allocSize));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    VkDeviceSize rangeOffset = allocOffset + offset;
+    VkDeviceSize rangeEnd = (size == VK_WHOLE_SIZE)
+        ? (allocOffset + allocSize)
+        : std::min<VkDeviceSize>(allocOffset + allocSize, rangeOffset + size);
+
+    VkDeviceSize alignedOffset = alignDown(rangeOffset, m_nonCoherentAtomSize);
+    VkDeviceSize alignedEnd = alignUp(rangeEnd, m_nonCoherentAtomSize);
+    VkDeviceSize alignedSize = (alignedEnd >= allocOffset + allocSize)
+        ? VK_WHOLE_SIZE
+        : (alignedEnd - alignedOffset);
+
+    VkMappedMemoryRange range {};
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    range.memory = deviceMemory;
+    range.offset = alignedOffset;
+    range.size = alignedSize;
+
+    VkResult res = isFlush
+        ? m_flushMappedMemoryRanges(m_device, 1, &range)
+        : m_invalidateMappedMemoryRanges(m_device, 1, &range);
+
+    if (res != VK_SUCCESS) {
+        ZVK_LOG("ERROR: %s failed (result=%d offset=%llu size=%llu)",
+            isFlush ? "vkFlushMappedMemoryRanges" : "vkInvalidateMappedMemoryRanges",
+            static_cast<int>(res),
+            static_cast<unsigned long long>(alignedOffset),
+            static_cast<unsigned long long>(alignedSize));
+    }
+    return res;
+}
+
+VkResult ZawraSkiaVulkanMemoryAllocator::flushMemory(
+    const skgpu::VulkanBackendMemory& memory,
+    VkDeviceSize offset,
+    VkDeviceSize size)
+{
+    return flushOrInvalidate(memory, offset, size, /*isFlush=*/true);
+}
+
+VkResult ZawraSkiaVulkanMemoryAllocator::invalidateMemory(
+    const skgpu::VulkanBackendMemory& memory,
+    VkDeviceSize offset,
+    VkDeviceSize size)
+{
+    return flushOrInvalidate(memory, offset, size, /*isFlush=*/false);
+}
+
+void ZawraSkiaVulkanMemoryAllocator::freeMemory(const skgpu::VulkanBackendMemory& memory)
+{
+    std::unique_ptr<Allocation> entry;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_allocations.find(memory);
+        if (it == m_allocations.end()) {
+            ZVK_LOG("ERROR: freeMemory called with unknown backend memory handle");
+            return;
+        }
+        entry = std::move(it->second);
+        m_allocations.erase(it);
+        if (m_totalAllocated >= entry->size)
+            m_totalAllocated -= entry->size;
+        else
+            m_totalAllocated = 0;
+        if (m_totalUsed >= entry->size)
+            m_totalUsed -= entry->size;
+        else
+            m_totalUsed = 0;
+    }
+
+    if (entry->mappedPtr)
+        m_unmapMemory(m_device, entry->memory);
+    if (entry->memory != VK_NULL_HANDLE)
+        m_freeMemory(m_device, entry->memory, nullptr);
+}
+
+std::pair<uint64_t, uint64_t> ZawraSkiaVulkanMemoryAllocator::totalAllocatedAndUsedMemory() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return { m_totalAllocated, m_totalUsed };
+}
+
+std::unique_ptr<ZawraSkiaVulkanContext> ZawraSkiaVulkanContext::create(const GrContextOptions& options)
+{
+    if (!ZG_Initialize()) {
+        ZVK_LOG("ERROR: ZG_Initialize() failed");
+        return nullptr;
+    }
+
+    void* surface = ZG_CreateSurface(nullptr, 1, 1);
+    if (!surface) {
+        ZVK_LOG("ERROR: ZG_CreateSurface(nullptr, 1, 1) failed");
+        return nullptr;
+    }
+
+    ZawraVulkanContext vkCtx {};
+    if (!ZG_GetVulkanContext(surface, &vkCtx)) {
+        ZVK_LOG("ERROR: ZG_GetVulkanContext() failed");
+        ZG_DestroySurface(surface);
+        return nullptr;
+    }
+
+    auto allocator = ZawraSkiaVulkanMemoryAllocator::create(vkCtx);
+    if (!allocator) {
+        ZVK_LOG("ERROR: Failed to create ZawraSkiaVulkanMemoryAllocator");
+        ZG_DestroySurface(surface);
+        return nullptr;
+    }
+
+    auto getInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(vkCtx.get_instance_proc_addr);
+    auto getDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(vkCtx.get_device_proc_addr);
+
+    skgpu::VulkanBackendContext backendContext {};
+    backendContext.fInstance = reinterpret_cast<VkInstance>(vkCtx.instance);
+    backendContext.fPhysicalDevice = reinterpret_cast<VkPhysicalDevice>(vkCtx.physical_device);
+    backendContext.fDevice = reinterpret_cast<VkDevice>(vkCtx.device);
+    backendContext.fQueue = reinterpret_cast<VkQueue>(vkCtx.queue);
+    backendContext.fGraphicsQueueIndex = vkCtx.graphics_queue_family;
+    backendContext.fMaxAPIVersion = vkCtx.api_version;
+    backendContext.fMemoryAllocator = allocator;
+    backendContext.fGetProc = [getInstanceProcAddr, getDeviceProcAddr](
+        const char* procName, VkInstance instance, VkDevice device) -> PFN_vkVoidFunction {
+        if (device != VK_NULL_HANDLE)
+            return getDeviceProcAddr(device, procName);
+        return getInstanceProcAddr(instance, procName);
+    };
+
+    sk_sp<GrDirectContext> grContext = GrDirectContexts::MakeVulkan(backendContext, options);
+    if (!grContext) {
+        ZVK_LOG("ERROR: GrDirectContexts::MakeVulkan() returned null (apiVersion=0x%x queueFamily=%u)",
+            vkCtx.api_version, vkCtx.graphics_queue_family);
+        allocator.reset();
+        ZG_DestroySurface(surface);
+        return nullptr;
+    }
+
+    auto result = std::unique_ptr<ZawraSkiaVulkanContext>(new ZawraSkiaVulkanContext());
+    result->m_zgSurface = surface;
+    result->m_vkContext = vkCtx;
+    result->m_allocator = std::move(allocator);
+    result->m_grContext = std::move(grContext);
+
+    ZVK_LOG("Created GrDirectContext via z-graphics Vulkan (apiVersion=0x%x queueFamily=%u)",
+        vkCtx.api_version, vkCtx.graphics_queue_family);
+    return result;
+}
+
+ZawraSkiaVulkanContext::~ZawraSkiaVulkanContext()
+{
+    if (m_grContext) {
+        m_grContext->releaseResourcesAndAbandonContext();
+        m_grContext.reset();
+    }
+    m_allocator.reset();
+    if (m_zgSurface) {
+        ZG_DestroySurface(m_zgSurface);
+        m_zgSurface = nullptr;
+    }
+}
+
+} // namespace WebCore
+
+#endif // USE(SKIA) && defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN

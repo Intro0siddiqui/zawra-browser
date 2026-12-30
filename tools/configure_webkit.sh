@@ -40,9 +40,14 @@ for rel in \
     Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp \
     Source/WebKit/NetworkProcess/cache/ZawraCacheBridge.h \
     Source/WebKit/NetworkProcess/cache/ZawraCacheBridge.cpp \
+    Source/ThirdParty/skia/CMakeLists.txt \
+    Source/WebCore/SourcesWPE.txt \
+    Source/WebCore/platform/graphics/zawra/ZawraSkiaVulkan.h \
+    Source/WebCore/platform/graphics/zawra/ZawraSkiaVulkan.cpp \
     Source/WebKit/WebProcess/wpe/WebProcessMainWPE.cpp; do
     if [ -f "$ROOT_DIR/patches/webkit/$rel" ] && [ -d "$SRC_DIR" ]; then
         if ! cmp -s "$ROOT_DIR/patches/webkit/$rel" "$SRC_DIR/$rel" 2>/dev/null; then
+            mkdir -p "$(dirname "$SRC_DIR/$rel")"
             cp "$ROOT_DIR/patches/webkit/$rel" "$SRC_DIR/$rel"
         fi
     fi
@@ -79,6 +84,9 @@ UNIFIED="${ENABLE_UNIFIED_BUILDS:-OFF}"
 
 # Opt-in Vulkan backend (WPE WebKit 2.54 requires the volk CMake package when USE_VULKAN=ON).
 USE_VULKAN="${USE_VULKAN:-OFF}"
+
+# Opt-in pure-Vulkan Skia Ganesh backend via z-graphics (zero volk / VMA).
+ZAWRA_SKIA_VULKAN="${ZAWRA_SKIA_VULKAN:-OFF}"
 
 # Build-safe non-EGL / non-GBM WPE WebKit 2.54.4 configuration:
 # - USE_GBM=OFF, USE_LIBDRM=ON, ENABLE_GPU_PROCESS=OFF, ENABLE_WPE_PLATFORM_DRM=OFF:
@@ -150,4 +158,5 @@ cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja \
     -DENABLE_WEBGL=OFF \
     -DENABLE_WEBXR=OFF \
     -DUSE_VULKAN="$USE_VULKAN" \
+    -DZAWRA_SKIA_VULKAN="$ZAWRA_SKIA_VULKAN" \
     "$@"

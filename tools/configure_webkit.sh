@@ -44,8 +44,16 @@ for rel in \
     Source/WebCore/SourcesWPE.txt \
     Source/WebCore/platform/graphics/PlatformDisplay.h \
     Source/WebCore/platform/graphics/skia/PlatformDisplaySkia.cpp \
+    Source/WebCore/platform/graphics/skia/ImageBufferSkiaAcceleratedBackend.cpp \
+    Source/WebCore/platform/graphics/skia/SkiaPaintingEngine.cpp \
+    Source/WebCore/platform/graphics/skia/SkiaBackingStore.cpp \
+    Source/WebCore/platform/graphics/skia/SkiaUtilities.cpp \
+    Source/WebCore/platform/graphics/skia/SkiaGPUAtlas.cpp \
+    Source/WebCore/platform/graphics/skia/NativeImageSkia.cpp \
     Source/WebCore/platform/graphics/zawra/ZawraSkiaVulkan.h \
     Source/WebCore/platform/graphics/zawra/ZawraSkiaVulkan.cpp \
+    Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.h \
+    Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp \
     Source/WebKit/WebProcess/wpe/WebProcessMainWPE.cpp; do
     if [ -f "$ROOT_DIR/patches/webkit/$rel" ] && [ -d "$SRC_DIR" ]; then
         if ! cmp -s "$ROOT_DIR/patches/webkit/$rel" "$SRC_DIR/$rel" 2>/dev/null; then

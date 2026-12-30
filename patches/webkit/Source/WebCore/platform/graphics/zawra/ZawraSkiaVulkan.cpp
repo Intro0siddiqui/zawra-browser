@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <limits>
+#include <unistd.h>
 
 #define ZVK_LOG(msg, ...) do { \
     std::fprintf(stderr, "[ZAWRA-SKIA-VK] " msg "\n", ##__VA_ARGS__); \
@@ -593,9 +594,10 @@ std::unique_ptr<ZawraSkiaVulkanContext> ZawraSkiaVulkanContext::create(const GrC
     result->m_vkContext = vkCtx;
     result->m_allocator = std::move(allocator);
     result->m_grContext = std::move(grContext);
+    result->resolveExportProcs();
 
-    ZVK_LOG("Created GrDirectContext via z-graphics Vulkan (apiVersion=0x%x queueFamily=%u)",
-        vkCtx.api_version, vkCtx.graphics_queue_family);
+    ZVK_LOG("Created GrDirectContext via z-graphics Vulkan (apiVersion=0x%x queueFamily=%u dmabufExport=%d)",
+        vkCtx.api_version, vkCtx.graphics_queue_family, result->supportsDMABufExport() ? 1 : 0);
     return result;
 }
 
@@ -610,6 +612,181 @@ ZawraSkiaVulkanContext::~ZawraSkiaVulkanContext()
         ZG_DestroySurface(m_zgSurface);
         m_zgSurface = nullptr;
     }
+}
+
+void ZawraSkiaVulkanContext::resolveExportProcs()
+{
+    auto instance = reinterpret_cast<VkInstance>(m_vkContext.instance);
+    auto device = reinterpret_cast<VkDevice>(m_vkContext.device);
+    auto getInstanceProc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(m_vkContext.get_instance_proc_addr);
+    auto getDeviceProc = reinterpret_cast<PFN_vkGetDeviceProcAddr>(m_vkContext.get_device_proc_addr);
+    if (!instance || !device || !getInstanceProc || !getDeviceProc)
+        return;
+
+    m_getMemoryProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        getInstanceProc(instance, "vkGetPhysicalDeviceMemoryProperties"));
+    m_createImage = reinterpret_cast<PFN_vkCreateImage>(getDeviceProc(device, "vkCreateImage"));
+    m_destroyImage = reinterpret_cast<PFN_vkDestroyImage>(getDeviceProc(device, "vkDestroyImage"));
+    m_getImageMemoryRequirements = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(
+        getDeviceProc(device, "vkGetImageMemoryRequirements"));
+    m_allocateMemory = reinterpret_cast<PFN_vkAllocateMemory>(getDeviceProc(device, "vkAllocateMemory"));
+    m_freeMemory = reinterpret_cast<PFN_vkFreeMemory>(getDeviceProc(device, "vkFreeMemory"));
+    m_bindImageMemory = reinterpret_cast<PFN_vkBindImageMemory>(getDeviceProc(device, "vkBindImageMemory"));
+    m_getImageSubresourceLayout = reinterpret_cast<PFN_vkGetImageSubresourceLayout>(
+        getDeviceProc(device, "vkGetImageSubresourceLayout"));
+    m_getMemoryFdKHR = reinterpret_cast<PFN_vkGetMemoryFdKHR>(getDeviceProc(device, "vkGetMemoryFdKHR"));
+}
+
+std::optional<ZawraVulkanExportableImage> ZawraSkiaVulkanContext::createExportableImage(uint32_t width, uint32_t height) const
+{
+    if (!width || !height) {
+        ZVK_LOG("ERROR: createExportableImage called with zero extent (%ux%u)", width, height);
+        return std::nullopt;
+    }
+    if (!m_getMemoryProperties || !m_createImage || !m_destroyImage || !m_getImageMemoryRequirements
+        || !m_allocateMemory || !m_freeMemory || !m_bindImageMemory || !m_getImageSubresourceLayout
+        || !m_getMemoryFdKHR) {
+        ZVK_LOG("ERROR: createExportableImage unavailable (missing Vulkan DMA-BUF export procs)");
+        return std::nullopt;
+    }
+
+    auto physicalDevice = reinterpret_cast<VkPhysicalDevice>(m_vkContext.physical_device);
+    auto device = reinterpret_cast<VkDevice>(m_vkContext.device);
+
+    VkExternalMemoryImageCreateInfo externalInfo {};
+    externalInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+    externalInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+    VkImageCreateInfo imageInfo {};
+    imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    imageInfo.pNext = &externalInfo;
+    imageInfo.imageType = VK_IMAGE_TYPE_2D;
+    imageInfo.format = VK_FORMAT_B8G8R8A8_UNORM;
+    imageInfo.extent = { width, height, 1 };
+    imageInfo.mipLevels = 1;
+    imageInfo.arrayLayers = 1;
+    imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    imageInfo.tiling = VK_IMAGE_TILING_LINEAR;
+    imageInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+        | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkImage image = VK_NULL_HANDLE;
+    VkResult res = m_createImage(device, &imageInfo, nullptr, &image);
+    if (res != VK_SUCCESS) {
+        ZVK_LOG("ERROR: vkCreateImage (exportable %ux%u) failed (result=%d)", width, height, static_cast<int>(res));
+        return std::nullopt;
+    }
+
+    VkMemoryRequirements memReqs {};
+    m_getImageMemoryRequirements(device, image, &memReqs);
+
+    VkPhysicalDeviceMemoryProperties memProps {};
+    m_getMemoryProperties(physicalDevice, &memProps);
+
+    uint32_t memTypeIndex = kInvalidMemoryTypeIndex;
+    for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+        if (!(memReqs.memoryTypeBits & (1u << i)))
+            continue;
+        if (memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+            memTypeIndex = i;
+            break;
+        }
+        if (memTypeIndex == kInvalidMemoryTypeIndex)
+            memTypeIndex = i;
+    }
+    if (memTypeIndex == kInvalidMemoryTypeIndex) {
+        ZVK_LOG("ERROR: No suitable Vulkan memory type for exportable image (bits=0x%x)", memReqs.memoryTypeBits);
+        m_destroyImage(device, image, nullptr);
+        return std::nullopt;
+    }
+
+    VkExportMemoryAllocateInfo exportAllocInfo {};
+    exportAllocInfo.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+    exportAllocInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+    VkMemoryDedicatedAllocateInfo dedicatedInfo {};
+    dedicatedInfo.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+    dedicatedInfo.pNext = &exportAllocInfo;
+    dedicatedInfo.image = image;
+
+    VkMemoryAllocateInfo allocInfo {};
+    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocInfo.pNext = &dedicatedInfo;
+    allocInfo.allocationSize = memReqs.size;
+    allocInfo.memoryTypeIndex = memTypeIndex;
+
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    res = m_allocateMemory(device, &allocInfo, nullptr, &memory);
+    if (res != VK_SUCCESS) {
+        ZVK_LOG("ERROR: vkAllocateMemory (exportable %ux%u) failed (result=%d)", width, height, static_cast<int>(res));
+        m_destroyImage(device, image, nullptr);
+        return std::nullopt;
+    }
+
+    res = m_bindImageMemory(device, image, memory, 0);
+    if (res != VK_SUCCESS) {
+        ZVK_LOG("ERROR: vkBindImageMemory (exportable %ux%u) failed (result=%d)", width, height, static_cast<int>(res));
+        m_freeMemory(device, memory, nullptr);
+        m_destroyImage(device, image, nullptr);
+        return std::nullopt;
+    }
+
+    VkImageSubresource subresource {};
+    subresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    subresource.mipLevel = 0;
+    subresource.arrayLayer = 0;
+    VkSubresourceLayout layout {};
+    m_getImageSubresourceLayout(device, image, &subresource, &layout);
+
+    VkMemoryGetFdInfoKHR fdInfo {};
+    fdInfo.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+    fdInfo.memory = memory;
+    fdInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+    int dmabufFd = -1;
+    res = m_getMemoryFdKHR(device, &fdInfo, &dmabufFd);
+    if (res != VK_SUCCESS || dmabufFd < 0) {
+        ZVK_LOG("ERROR: vkGetMemoryFdKHR (DMA-BUF %ux%u) failed (result=%d fd=%d)", width, height, static_cast<int>(res), dmabufFd);
+        m_freeMemory(device, memory, nullptr);
+        m_destroyImage(device, image, nullptr);
+        return std::nullopt;
+    }
+
+    ZawraVulkanExportableImage out {};
+    out.image = image;
+    out.memory = memory;
+    out.format = VK_FORMAT_B8G8R8A8_UNORM;
+    out.width = width;
+    out.height = height;
+    out.drmFormat = 0x34325241u; // DRM_FORMAT_ARGB8888
+    out.drmModifier = 0;         // DRM_FORMAT_MOD_LINEAR
+    out.stride = static_cast<uint32_t>(layout.rowPitch);
+    out.offset = static_cast<uint32_t>(layout.offset);
+    out.dmabufFd = dmabufFd;
+    return out;
+}
+
+void ZawraSkiaVulkanContext::destroyExportableImage(ZawraVulkanExportableImage& img) const
+{
+    auto device = reinterpret_cast<VkDevice>(m_vkContext.device);
+    if (img.dmabufFd >= 0) {
+        ::close(img.dmabufFd);
+        img.dmabufFd = -1;
+    }
+    if (img.image != VK_NULL_HANDLE && device && m_destroyImage) {
+        m_destroyImage(device, img.image, nullptr);
+        img.image = VK_NULL_HANDLE;
+    }
+    if (img.memory != VK_NULL_HANDLE && device && m_freeMemory) {
+        m_freeMemory(device, img.memory, nullptr);
+        img.memory = VK_NULL_HANDLE;
+    }
+    img.width = 0;
+    img.height = 0;
+    img.stride = 0;
+    img.offset = 0;
 }
 
 } // namespace WebCore

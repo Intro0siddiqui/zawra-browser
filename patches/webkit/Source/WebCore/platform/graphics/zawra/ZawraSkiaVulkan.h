@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 
@@ -131,6 +132,20 @@ private:
     uint64_t m_totalUsed { 0 };
 };
 
+
+struct ZawraVulkanExportableImage {
+    VkImage image { VK_NULL_HANDLE };
+    VkDeviceMemory memory { VK_NULL_HANDLE };
+    VkFormat format { VK_FORMAT_B8G8R8A8_UNORM };
+    uint32_t width { 0 };
+    uint32_t height { 0 };
+    uint32_t drmFormat { 0x34325241u }; // DRM_FORMAT_ARGB8888
+    uint64_t drmModifier { 0 };         // DRM_FORMAT_MOD_LINEAR
+    uint32_t stride { 0 };
+    uint32_t offset { 0 };
+    int dmabufFd { -1 };
+};
+
 class ZawraSkiaVulkanContext {
 public:
     static std::unique_ptr<ZawraSkiaVulkanContext> create(const GrContextOptions& options);
@@ -143,13 +158,28 @@ public:
     const ZawraVulkanContext& vulkanContext() const { return m_vkContext; }
     void* zgSurface() const { return m_zgSurface; }
 
+    bool supportsDMABufExport() const { return m_getMemoryFdKHR != nullptr; }
+    std::optional<ZawraVulkanExportableImage> createExportableImage(uint32_t width, uint32_t height) const;
+    void destroyExportableImage(ZawraVulkanExportableImage& image) const;
+
 private:
     ZawraSkiaVulkanContext() = default;
+    void resolveExportProcs();
 
     void* m_zgSurface { nullptr };
     ZawraVulkanContext m_vkContext {};
     sk_sp<ZawraSkiaVulkanMemoryAllocator> m_allocator;
     sk_sp<GrDirectContext> m_grContext;
+
+    PFN_vkGetPhysicalDeviceMemoryProperties m_getMemoryProperties { nullptr };
+    PFN_vkCreateImage m_createImage { nullptr };
+    PFN_vkDestroyImage m_destroyImage { nullptr };
+    PFN_vkGetImageMemoryRequirements m_getImageMemoryRequirements { nullptr };
+    PFN_vkAllocateMemory m_allocateMemory { nullptr };
+    PFN_vkFreeMemory m_freeMemory { nullptr };
+    PFN_vkBindImageMemory m_bindImageMemory { nullptr };
+    PFN_vkGetImageSubresourceLayout m_getImageSubresourceLayout { nullptr };
+    PFN_vkGetMemoryFdKHR m_getMemoryFdKHR { nullptr };
 };
 
 } // namespace WebCore

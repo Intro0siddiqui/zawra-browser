@@ -129,6 +129,11 @@ public:
 
 #if USE(SKIA)
     GLContext* skiaGLContext();
+    bool isSkiaVulkanActive() const;
+    bool makeSkiaContextCurrent();
+#if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
+    ZawraSkiaVulkanContext* zawraSkiaVulkanContext() const;
+#endif
     static void makeSkiaGLContextCurrentIfExists();
     void setSkiaGLContextForCurrentThread(std::unique_ptr<GLContext>&&);
     GrDirectContext* skiaGrContext() const;

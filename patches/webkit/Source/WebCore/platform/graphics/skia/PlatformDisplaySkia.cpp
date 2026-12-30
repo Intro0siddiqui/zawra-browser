@@ -480,6 +480,34 @@ GLContext* PlatformDisplay::skiaGLContext()
 #endif
 }
 
+bool PlatformDisplay::isSkiaVulkanActive() const
+{
+#if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
+    if (isSkiaCPURenderingForced())
+        return false;
+    return ensureZawraSkiaVulkanContext() != nullptr;
+#else
+    return false;
+#endif
+}
+
+bool PlatformDisplay::makeSkiaContextCurrent()
+{
+#if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
+    if (!isSkiaCPURenderingForced())
+        return ensureZawraSkiaVulkanContext() != nullptr;
+#endif
+    auto* glContext = skiaGLContext();
+    return glContext && glContext->makeContextCurrent();
+}
+
+#if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
+ZawraSkiaVulkanContext* PlatformDisplay::zawraSkiaVulkanContext() const
+{
+    return ensureZawraSkiaVulkanContext();
+}
+#endif
+
 void PlatformDisplay::makeSkiaGLContextCurrentIfExists()
 {
 #if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN

@@ -953,6 +953,10 @@ void ZawraSkiaPersistentCache::store(const SkData& key, const SkData& data)
     }
     m_entries.insert_or_assign(std::move(keyStr), std::move(value));
     m_dirty = true;
+    // WPEWebProcess exits via _exit(0) on IPC disconnect without running static destructors,
+    // so flush incrementally every 8 newly compiled shaders (atomic write + rename).
+    if (++m_unsavedStores >= 8)
+        saveToDiskLocked();
 }
 
 void ZawraSkiaPersistentCache::flush()
@@ -1123,6 +1127,7 @@ bool ZawraSkiaPersistentCache::saveToDiskLocked() const
     }
 
     const_cast<ZawraSkiaPersistentCache*>(this)->m_dirty = false;
+    const_cast<ZawraSkiaPersistentCache*>(this)->m_unsavedStores = 0;
     ZVK_LOG("Saved %u shader cache entries to '%s'", written, m_cachePath.c_str());
     return true;
 }

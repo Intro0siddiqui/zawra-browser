@@ -59,12 +59,12 @@ unsafe fn init_early_process_env(
 
         #[cfg(target_os = "linux")]
         {
-            // Default WPE WebKit runtime to Skia CPU rendering without EGL/DMA-BUF unless overridden.
+            // Default WPE WebKit runtime to pure-Vulkan Skia GPU rendering (override with WEBKIT_SKIA_ENABLE_CPU_RENDERING=1).
             if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
                 std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
             }
             if std::env::var_os("WEBKIT_SKIA_ENABLE_CPU_RENDERING").is_none() {
-                std::env::set_var("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "1");
+                std::env::set_var("WEBKIT_SKIA_ENABLE_CPU_RENDERING", "0");
             }
 
             // Prevent GStreamer from spawning gst-plugin-scanner (fork/execve blocked by Hajr seccomp).

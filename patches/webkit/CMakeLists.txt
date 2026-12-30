@@ -43,8 +43,8 @@ endif ()
 # --- Zawra z-runtime event loop integration for WTF ---
 # Declare before add_subdirectory(Source) so Source/cmake/OptionsWPE.cmake sees the default ON.
 option(ZAWRA_USE_ZRUNTIME_LOOP "Drive WTF GLib RunLoop/GSocketMonitor polling and timers through z-runtime C ABI" ON)
-option(ZAWRA_USE_PURE_ZRUNTIME_LOOP "Use pure z-runtime RunLoop without GLib GMainContext polling" OFF)
-option(ZAWRA_SKIA_VULKAN "Enable pure-Vulkan Skia backend via z-graphics" OFF)
+option(ZAWRA_USE_PURE_ZRUNTIME_LOOP "Use pure z-runtime RunLoop without GLib GMainContext polling" ON)
+option(ZAWRA_SKIA_VULKAN "Enable pure-Vulkan Skia backend via z-graphics" ON)
 if (ZAWRA_SKIA_VULKAN)
     add_compile_definitions(ZAWRA_SKIA_VULKAN=1)
 endif ()

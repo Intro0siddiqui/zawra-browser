@@ -101,8 +101,9 @@ UNIFIED="${ENABLE_UNIFIED_BUILDS:-OFF}"
 # Opt-in Vulkan backend (WPE WebKit 2.54 requires the volk CMake package when USE_VULKAN=ON).
 USE_VULKAN="${USE_VULKAN:-OFF}"
 
-# Opt-in pure-Vulkan Skia Ganesh backend via z-graphics (zero volk / VMA).
-ZAWRA_SKIA_VULKAN="${ZAWRA_SKIA_VULKAN:-OFF}"
+# Pure-Vulkan Skia Ganesh backend via z-graphics (zero volk / VMA) and pure z-runtime RunLoop.
+ZAWRA_SKIA_VULKAN="${ZAWRA_SKIA_VULKAN:-ON}"
+ZAWRA_USE_PURE_ZRUNTIME_LOOP="${ZAWRA_USE_PURE_ZRUNTIME_LOOP:-ON}"
 
 # Build-safe non-EGL / non-GBM WPE WebKit 2.54.4 configuration:
 # - USE_GBM=OFF, USE_LIBDRM=ON, ENABLE_GPU_PROCESS=OFF, ENABLE_WPE_PLATFORM_DRM=OFF:
@@ -160,6 +161,7 @@ cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja \
     -DENABLE_DOCUMENTATION=OFF \
     -DENABLE_WEBDRIVER=OFF \
     -DZAWRA_USE_ZRUNTIME_LOOP=ON \
+    -DZAWRA_USE_PURE_ZRUNTIME_LOOP="$ZAWRA_USE_PURE_ZRUNTIME_LOOP" \
     -DZAWRA_ZRUNTIME_INCLUDE_DIR="$ROOT_DIR/dependencies/z-runtime/include" \
     -DZAWRA_ZRUNTIME_LIBRARY="$ROOT_DIR/dependencies/z-runtime/zig-out/lib/libz_runtime.a" \
     -DUSE_GBM=OFF \

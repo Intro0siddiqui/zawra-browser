@@ -400,6 +400,12 @@ struct ThreadLocalZawraSkiaVulkanState {
 
 static thread_local ThreadLocalZawraSkiaVulkanState t_zawraSkiaVulkanState;
 
+static ZawraSkiaPersistentCache& sharedZawraSkiaPersistentCache()
+{
+    static ZawraSkiaPersistentCache s_persistentCache;
+    return s_persistentCache;
+}
+
 static GrContextOptions createZawraSkiaVulkanGrContextOptions()
 {
     GrContextOptions options;
@@ -409,8 +415,7 @@ static GrContextOptions createZawraSkiaVulkanGrContextOptions()
     thread_local std::unique_ptr<SkExecutor> s_executor = SkExecutor::MakeFIFOThreadPool(2);
     options.fExecutor = s_executor.get();
     // ZawraSkiaPersistentCache is internally mutex-protected and safe to share across threads.
-    static ZawraSkiaPersistentCache s_persistentCache;
-    options.fPersistentCache = &s_persistentCache;
+    options.fPersistentCache = &sharedZawraSkiaPersistentCache();
     if (auto bytes = glyphCacheTextureMaximumBytes())
         options.fGlyphCacheTextureMaximumBytes = *bytes;
     return options;
@@ -632,6 +637,7 @@ void PlatformDisplay::setSkiaVulkanMemoryBudget(bool isVisible) const
         size_t bgLimit = std::min<size_t>(fullLimit, s_backgroundResourceCacheLimitBytes);
         grContext->setResourceCacheLimit(bgLimit);
         grContext->purgeUnlockedResources(GrPurgeResourceOptions::kScratchResourcesOnly);
+        sharedZawraSkiaPersistentCache().flush();
         std::fprintf(stderr,
             "[ZAWRA-SKIA-VK] Memory budget transition: background (limit=%zu bytes, purged scratch resources)\n",
             bgLimit);

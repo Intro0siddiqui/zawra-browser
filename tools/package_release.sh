@@ -715,7 +715,7 @@ if [[ -d "${BUNDLE_DIR}/lib/gstreamer-1.0" ]]; then
     export GST_PLUGIN_SYSTEM_PATH_1_0="${BUNDLE_DIR}/lib/gstreamer-1.0"
 fi
 export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
-export WEBKIT_SKIA_ENABLE_CPU_RENDERING="${WEBKIT_SKIA_ENABLE_CPU_RENDERING:-1}"
+export WEBKIT_SKIA_ENABLE_CPU_RENDERING="${WEBKIT_SKIA_ENABLE_CPU_RENDERING:-0}"
 # Preserve host VA-API driver overrides (vendor-neutral; never hardcode iHD/radeonsi)
 # and enable generic /dev/dri/renderD* detection when a DRM render node exists.
 if [[ -n "${LIBVA_DRIVERS_PATH:-}" ]]; then

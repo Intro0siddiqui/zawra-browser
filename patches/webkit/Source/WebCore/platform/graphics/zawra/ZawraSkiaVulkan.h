@@ -169,6 +169,7 @@ private:
     mutable std::mutex m_mutex;
     std::unordered_map<std::string, std::vector<uint8_t>> m_entries;
     bool m_dirty { false };
+    size_t m_unsavedStores { 0 };
 };
 
 class ZawraSkiaVulkanContext {

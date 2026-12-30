@@ -756,6 +756,8 @@ AcceleratedSurface::RenderTargetVulkanDMABuf::RenderTargetVulkanDMABuf(Accelerat
     , m_vkImage(WTF::move(vkImage))
 {
     m_skiaSurface = WTF::move(skiaSurface);
+    if (auto* vkCtx = PlatformDisplay::sharedDisplay().zawraSkiaVulkanContext())
+        m_exportFence = vkCtx->createExportableFence();
     WebProcess::singleton().parentProcessConnection()->send(
         Messages::AcceleratedBackingStore::DidCreateDMABufBuffer(
             m_id,
@@ -768,8 +770,10 @@ AcceleratedSurface::RenderTargetVulkanDMABuf::~RenderTargetVulkanDMABuf()
 {
     auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     m_skiaSurface = nullptr;
-    if (auto* vkCtx = PlatformDisplay::sharedDisplay().zawraSkiaVulkanContext())
+    if (auto* vkCtx = PlatformDisplay::sharedDisplay().zawraSkiaVulkanContext()) {
+        vkCtx->destroyExportableFence(m_exportFence);
         vkCtx->destroyExportableImage(m_vkImage);
+    }
 }
 
 void AcceleratedSurface::RenderTargetVulkanDMABuf::willRenderFrame()
@@ -779,9 +783,23 @@ void AcceleratedSurface::RenderTargetVulkanDMABuf::willRenderFrame()
 
 void AcceleratedSurface::RenderTargetVulkanDMABuf::didRenderFrame()
 {
-    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
-    if (auto* grContext = PlatformDisplay::sharedDisplay().skiaGrContext(); grContext && m_skiaSurface)
-        grContext->flushAndSubmit(m_skiaSurface.get(), GrSyncCpu::kYes);
+    auto& display = PlatformDisplay::sharedDisplay();
+    auto skiaVkLock = display.lockSkiaVulkanContext();
+    auto* grContext = display.skiaGrContext();
+    if (!grContext || !m_skiaSurface)
+        return;
+
+    auto* vkCtx = display.zawraSkiaVulkanContext();
+    if (vkCtx && m_exportFence != VK_NULL_HANDLE) {
+        grContext->flushAndSubmit(m_skiaSurface.get(), GrSyncCpu::kNo);
+        int syncFd = vkCtx->exportQueueSyncFenceFd(m_exportFence);
+        if (syncFd >= 0) {
+            m_renderingFenceFD = UnixFileDescriptor { syncFd, UnixFileDescriptor::Adopt };
+            return;
+        }
+    }
+
+    grContext->flushAndSubmit(m_skiaSurface.get(), GrSyncCpu::kYes);
 }
 #endif
 

@@ -692,6 +692,9 @@ void ZawraSkiaVulkanContext::resolveExportProcs()
     m_getImageSubresourceLayout = reinterpret_cast<PFN_vkGetImageSubresourceLayout>(
         getDeviceProc(device, "vkGetImageSubresourceLayout"));
     m_getMemoryFdKHR = reinterpret_cast<PFN_vkGetMemoryFdKHR>(getDeviceProc(device, "vkGetMemoryFdKHR"));
+    m_createFence = reinterpret_cast<PFN_vkCreateFence>(getDeviceProc(device, "vkCreateFence"));
+    m_destroyFence = reinterpret_cast<PFN_vkDestroyFence>(getDeviceProc(device, "vkDestroyFence"));
+    m_getFenceFdKHR = reinterpret_cast<PFN_vkGetFenceFdKHR>(getDeviceProc(device, "vkGetFenceFdKHR"));
 }
 
 std::optional<ZawraVulkanExportableImage> ZawraSkiaVulkanContext::createExportableImage(uint32_t width, uint32_t height) const
@@ -1130,6 +1133,84 @@ bool ZawraSkiaPersistentCache::saveToDiskLocked() const
     const_cast<ZawraSkiaPersistentCache*>(this)->m_unsavedStores = 0;
     ZVK_LOG("Saved %u shader cache entries to '%s'", written, m_cachePath.c_str());
     return true;
+}
+
+VkFence ZawraSkiaVulkanContext::createExportableFence() const
+{
+    if (!supportsExternalFenceFd())
+        return VK_NULL_HANDLE;
+
+    auto device = reinterpret_cast<VkDevice>(m_vkContext.device);
+    if (!device)
+        return VK_NULL_HANDLE;
+
+    VkExportFenceCreateInfo exportInfo {};
+    exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO;
+    exportInfo.handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
+
+    VkFenceCreateInfo fenceInfo {};
+    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    fenceInfo.pNext = &exportInfo;
+
+    VkFence fence = VK_NULL_HANDLE;
+    VkResult res = m_createFence(device, &fenceInfo, nullptr, &fence);
+    if (res != VK_SUCCESS) {
+        ZVK_LOG("WARN: vkCreateFence(SYNC_FD) failed (VkResult=%d); falling back to synchronous flush", static_cast<int>(res));
+        return VK_NULL_HANDLE;
+    }
+    return fence;
+}
+
+int ZawraSkiaVulkanContext::exportQueueSyncFenceFd(VkFence fence) const
+{
+    if (fence == VK_NULL_HANDLE || !m_getFenceFdKHR)
+        return -1;
+
+    auto device = reinterpret_cast<VkDevice>(m_vkContext.device);
+    auto queue = reinterpret_cast<VkQueue>(m_vkContext.queue);
+    if (!device || !queue)
+        return -1;
+
+    {
+        std::lock_guard<std::mutex> lock(g_zawraVkQueueMutex);
+        if (!g_realVkQueueSubmit)
+            return -1;
+        VkResult submitRes = g_realVkQueueSubmit(queue, 0, nullptr, fence);
+        if (submitRes != VK_SUCCESS) {
+            ZVK_LOG("WARN: vkQueueSubmit(fence-only) failed (VkResult=%d); falling back to synchronous flush", static_cast<int>(submitRes));
+            return -1;
+        }
+    }
+
+    VkFenceGetFdInfoKHR getFdInfo {};
+    getFdInfo.sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR;
+    getFdInfo.fence = fence;
+    getFdInfo.handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
+
+    int syncFd = -1;
+    VkResult fdRes = m_getFenceFdKHR(device, &getFdInfo, &syncFd);
+    if (fdRes != VK_SUCCESS || syncFd < 0) {
+        ZVK_LOG("WARN: vkGetFenceFdKHR(SYNC_FD) failed (VkResult=%d, fd=%d); falling back to synchronous flush", static_cast<int>(fdRes), syncFd);
+        return -1;
+    }
+    return syncFd;
+}
+
+void ZawraSkiaVulkanContext::destroyExportableFence(VkFence& fence) const
+{
+    if (fence == VK_NULL_HANDLE)
+        return;
+
+    auto device = reinterpret_cast<VkDevice>(m_vkContext.device);
+    auto queue = reinterpret_cast<VkQueue>(m_vkContext.queue);
+    if (queue) {
+        std::lock_guard<std::mutex> lock(g_zawraVkQueueMutex);
+        if (g_realVkQueueWaitIdle)
+            g_realVkQueueWaitIdle(queue);
+    }
+    if (device && m_destroyFence)
+        m_destroyFence(device, fence, nullptr);
+    fence = VK_NULL_HANDLE;
 }
 
 } // namespace WebCore

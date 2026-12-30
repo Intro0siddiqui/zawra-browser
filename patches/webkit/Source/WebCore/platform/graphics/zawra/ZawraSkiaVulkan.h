@@ -189,6 +189,11 @@ public:
     std::optional<ZawraVulkanExportableImage> createExportableImage(uint32_t width, uint32_t height) const;
     void destroyExportableImage(ZawraVulkanExportableImage& image) const;
 
+    bool supportsExternalFenceFd() const { return m_createFence && m_destroyFence && m_getFenceFdKHR; }
+    VkFence createExportableFence() const;
+    int exportQueueSyncFenceFd(VkFence fence) const;
+    void destroyExportableFence(VkFence& fence) const;
+
 private:
     ZawraSkiaVulkanContext() = default;
     void resolveExportProcs();
@@ -207,6 +212,9 @@ private:
     PFN_vkBindImageMemory m_bindImageMemory { nullptr };
     PFN_vkGetImageSubresourceLayout m_getImageSubresourceLayout { nullptr };
     PFN_vkGetMemoryFdKHR m_getMemoryFdKHR { nullptr };
+    PFN_vkCreateFence m_createFence { nullptr };
+    PFN_vkDestroyFence m_destroyFence { nullptr };
+    PFN_vkGetFenceFdKHR m_getFenceFdKHR { nullptr };
 };
 
 } // namespace WebCore

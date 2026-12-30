@@ -355,11 +355,12 @@ private:
         ~RenderTargetVulkanDMABuf();
 
     private:
-        bool supportsExplicitSync() const override { return false; }
+        bool supportsExplicitSync() const override { return m_exportFence != VK_NULL_HANDLE; }
         void willRenderFrame() override;
         void didRenderFrame() override;
 
         WebCore::ZawraVulkanExportableImage m_vkImage;
+        VkFence m_exportFence { VK_NULL_HANDLE };
     };
 #endif
 #endif // PLATFORM(GTK) || ENABLE(WPE_PLATFORM)

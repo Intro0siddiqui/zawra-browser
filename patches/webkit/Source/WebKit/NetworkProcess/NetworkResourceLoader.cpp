@@ -658,7 +658,9 @@ void NetworkResourceLoader::convertToDownload(DownloadID downloadID, const Resou
 void NetworkResourceLoader::abort()
 {
     hajr_trace_policy_event(coreIdentifier().toUInt64(), static_cast<uint8_t>(PolicyAction::Ignore), 5 /* CancelledOnDestroy */);
-    WTFLogAlways("NetworkResourceLoader::abort() called! hasNetworkLoad=%d pendingHandlers=%zu", !!m_networkLoad, m_responseCompletionHandlers.size());
+    WTFLogAlways("NetworkResourceLoader::abort() called! hasNetworkLoad=%d pendingHandlers=%zu main=%d url='%s'",
+        !!m_networkLoad, m_responseCompletionHandlers.size(), isMainResource() ? 1 : 0,
+        originalRequest().url().string().utf8().data());
     LOADER_RELEASE_LOG("abort: (hasNetworkLoad=%d)", !!m_networkLoad);
     ASSERT(RunLoop::isMain());
 

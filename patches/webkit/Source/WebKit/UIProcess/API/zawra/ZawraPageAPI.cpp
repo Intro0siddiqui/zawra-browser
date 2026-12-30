@@ -479,11 +479,8 @@ private:
         if (!m_handle || !m_handle->page)
             return;
         std::string nextUri = toStdString(m_handle->page->pageLoadState().activeURL().string());
-        // Ignore transient "about:blank" emitted during PSON process swap when a real
-        // web URL is already active, so the UI does not revert to the New Tab overlay.
         if (nextUri == "about:blank" && (m_handle->cachedUri.rfind("https://", 0) == 0 || m_handle->cachedUri.rfind("http://", 0) == 0)) {
-            std::fprintf(stderr, "[ZAWRA-PAGE-API] ignoring transient PSON about:blank (keeping '%s')\n", m_handle->cachedUri.c_str());
-            return;
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] WARNING: unexpected about:blank after '%s' (not auto-reloading)\n", m_handle->cachedUri.c_str());
         }
         m_handle->cachedUri = std::move(nextUri);
         if (m_handle->callbacks.on_uri_changed) {
@@ -524,13 +521,16 @@ private:
     {
         if (!m_handle || !m_handle->page)
             return;
-        std::fprintf(stderr, "[ZAWRA-PAGE-API] didSwapWebProcesses (page=%p size=%ux%u visible=%d focused=%d cachedUri='%s')\n",
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] didSwapWebProcesses (page=%p size=%ux%u visible=%d focused=%d cachedUri='%s' activeURL='%s' url='%s' isLoading=%d)\n",
             static_cast<void*>(m_handle),
             m_handle->width,
             m_handle->height,
             m_handle->visible ? 1 : 0,
             m_handle->focused ? 1 : 0,
-            m_handle->cachedUri.c_str());
+            m_handle->cachedUri.c_str(),
+            m_handle->page->pageLoadState().activeURL().string().utf8().data(),
+            m_handle->page->pageLoadState().url().string().utf8().data(),
+            m_handle->page->pageLoadState().isLoading() ? 1 : 0);
         if (auto* drawingArea = m_handle->page->drawingArea(); drawingArea && m_handle->width > 0 && m_handle->height > 0)
             drawingArea->setSize(WebCore::IntSize(static_cast<int>(m_handle->width), static_cast<int>(m_handle->height)));
         m_handle->page->activityStateDidChange(computeActivityState(m_handle->visible, m_handle->focused));

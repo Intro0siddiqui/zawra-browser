@@ -20,7 +20,10 @@ for rel in \
     Source/WebKit/Shared/NativeWebMouseEvent.h \
     Source/WebKit/Shared/NativeWebWheelEvent.h \
     Source/WebKit/UIProcess/PageClient.h \
+    Source/WebKit/UIProcess/PageLoadState.h \
+    Source/WebKit/UIProcess/PageLoadState.cpp \
     Source/WebKit/UIProcess/API/wpe/PageClientImpl.h \
+    Source/WebKit/UIProcess/WebPageProxy.cpp \
     Source/WebKit/UIProcess/wpe/WebPageProxyWPE.cpp \
     Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.h \
     Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp \
@@ -37,6 +40,7 @@ for rel in \
     Source/WebCore/platform/network/zawra/ZawraStorageBridge.cpp \
     Source/WebKit/NetworkProcess/NetworkProcess.cpp \
     Source/WebKit/NetworkProcess/znet/NetworkDataTaskZNet.cpp \
+    Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp \
     Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp \
     Source/WebKit/NetworkProcess/cache/ZawraCacheBridge.h \
     Source/WebKit/NetworkProcess/cache/ZawraCacheBridge.cpp \

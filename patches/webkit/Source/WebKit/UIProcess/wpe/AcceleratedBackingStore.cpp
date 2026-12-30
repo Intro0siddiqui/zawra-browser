@@ -468,6 +468,12 @@ void AcceleratedBackingStore::frame(RendererBufferIdentifier bufferID, Rects&& d
         releaseZawraBuffer(*m_pendingZawraBufferID);
         frameDone();
     }
+    if (m_committedZawraBufferID == std::nullopt) {
+        std::fprintf(stderr, "[ZAWRA-BACKING-STORE] FIRST frame on surfaceID=%llu (process=%p bufferID=%llu)\n",
+            static_cast<unsigned long long>(m_surfaceID),
+            static_cast<void*>(m_legacyMainFrameProcess.get()),
+            static_cast<unsigned long long>(bufferID.toUInt64()));
+    }
     m_pendingZawraBufferID = bufferID;
     m_pendingDamageRects = WTF::move(damageRects);
     if (renderingFenceFD)

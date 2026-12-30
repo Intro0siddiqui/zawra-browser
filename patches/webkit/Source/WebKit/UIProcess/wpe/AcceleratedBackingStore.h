@@ -80,7 +80,7 @@ public:
     void ref() const final { RefCounted::ref(); }
     void deref() const final { RefCounted::deref(); }
 
-    void updateSurfaceID(uint64_t);
+    void updateSurfaceID(uint64_t, WebProcessProxy* targetProcess = nullptr);
 
     Expected<Ref<ViewSnapshot>, String> takeSnapshot(std::optional<WebCore::IntRect>&&);
 

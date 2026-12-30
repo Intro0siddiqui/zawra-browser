@@ -216,10 +216,10 @@ bool AcceleratedBackingStore::hasZawraFrameSink() const
     return pageClient && pageClient->hasZawraFrameSink();
 }
 
-void AcceleratedBackingStore::updateSurfaceID(uint64_t surfaceID)
+void AcceleratedBackingStore::updateSurfaceID(uint64_t surfaceID, WebProcessProxy* targetProcess)
 {
-    RefPtr currentProcess = m_webPage ? &m_webPage->legacyMainFrameProcess() : nullptr;
-    if (m_surfaceID == surfaceID && m_legacyMainFrameProcess.get() == currentProcess.get())
+    RefPtr nextProcess = targetProcess ? targetProcess : (m_webPage ? &m_webPage->legacyMainFrameProcess() : nullptr);
+    if (m_surfaceID == surfaceID && m_legacyMainFrameProcess.get() == nextProcess.get())
         return;
 
     if (m_surfaceID) {
@@ -246,17 +246,20 @@ void AcceleratedBackingStore::updateSurfaceID(uint64_t surfaceID)
     }
 
     m_surfaceID = surfaceID;
-    if (m_surfaceID && m_webPage) {
-        m_legacyMainFrameProcess = m_webPage->legacyMainFrameProcess();
+    if (m_surfaceID && nextProcess) {
+        m_legacyMainFrameProcess = *nextProcess;
         if (RefPtr legacyMainFrameProcess = m_legacyMainFrameProcess.get()) {
-            std::fprintf(stderr, "[ZAWRA-BACKING-STORE] updateSurfaceID(%llu): registered message receiver\n",
-                static_cast<unsigned long long>(m_surfaceID));
+            std::fprintf(stderr, "[ZAWRA-BACKING-STORE] updateSurfaceID(%llu): registered message receiver (process=%p)\n",
+                static_cast<unsigned long long>(m_surfaceID),
+                static_cast<void*>(legacyMainFrameProcess.get()));
             legacyMainFrameProcess->addMessageReceiver(Messages::AcceleratedBackingStore::messageReceiverName(), m_surfaceID, *this);
         } else {
             std::fprintf(stderr,
                 "[ZAWRA-BACKING-STORE] updateSurfaceID(%llu): legacyMainFrameProcess is null; cannot register message receiver\n",
                 static_cast<unsigned long long>(m_surfaceID));
         }
+    } else {
+        m_legacyMainFrameProcess = nullptr;
     }
 }
 

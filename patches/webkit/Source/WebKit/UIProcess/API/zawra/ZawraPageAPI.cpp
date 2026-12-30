@@ -520,7 +520,21 @@ private:
     void didChangeCertificateInfo() override { }
     void willChangeWebProcessIsResponsive() override { }
     void didChangeWebProcessIsResponsive() override { }
-    void didSwapWebProcesses() override { }
+    void didSwapWebProcesses() override
+    {
+        if (!m_handle || !m_handle->page)
+            return;
+        std::fprintf(stderr, "[ZAWRA-PAGE-API] didSwapWebProcesses (page=%p size=%ux%u visible=%d focused=%d cachedUri='%s')\n",
+            static_cast<void*>(m_handle),
+            m_handle->width,
+            m_handle->height,
+            m_handle->visible ? 1 : 0,
+            m_handle->focused ? 1 : 0,
+            m_handle->cachedUri.c_str());
+        if (auto* drawingArea = m_handle->page->drawingArea(); drawingArea && m_handle->width > 0 && m_handle->height > 0)
+            drawingArea->setSize(WebCore::IntSize(static_cast<int>(m_handle->width), static_cast<int>(m_handle->height)));
+        m_handle->page->activityStateDidChange(computeActivityState(m_handle->visible, m_handle->focused));
+    }
 
     ZawraPageHandle* m_handle { nullptr };
 };

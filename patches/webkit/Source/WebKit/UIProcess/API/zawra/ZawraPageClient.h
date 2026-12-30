@@ -38,6 +38,7 @@
 #if USE(WPE_RENDERER) && (OS(LINUX) || OS(MAC_OS_X) || OS(WINDOWS))
 #include "../../../../WebCore/platform/graphics/zawra/ZawraGraphicsBridge.h"
 #endif
+#include <WebCore/ActivityState.h>
 #include <WebCore/Color.h>
 #include <WebCore/Cursor.h>
 #include <WebCore/DOMPasteAccess.h>
@@ -589,12 +590,24 @@ public:
 
     void didRelaunchProcess() override
     {
-        std::fprintf(stderr, "[ZAWRA-PAGE-CLIENT] didRelaunchProcess (handle=%p size=%dx%d)\n",
-            static_cast<void*>(m_handle), m_size.width(), m_size.height());
-        if (m_page && !m_size.isEmpty()) {
+        std::fprintf(stderr, "[ZAWRA-PAGE-CLIENT] didRelaunchProcess (handle=%p size=%dx%d visible=%d focused=%d)\n",
+            static_cast<void*>(m_handle), m_size.width(), m_size.height(), m_visible ? 1 : 0, m_focused ? 1 : 0);
+        if (!m_page)
+            return;
+        if (!m_size.isEmpty()) {
             if (auto* drawingArea = m_page->drawingArea())
                 drawingArea->setSize(m_size);
         }
+        OptionSet<WebCore::ActivityState> state;
+        if (m_visible) {
+            state.add(WebCore::ActivityState::IsVisible);
+            state.add(WebCore::ActivityState::IsInWindow);
+        }
+        if (m_focused) {
+            state.add(WebCore::ActivityState::IsFocused);
+            state.add(WebCore::ActivityState::WindowIsActive);
+        }
+        m_page->activityStateDidChange(state);
     }
     void pageClosed() override
     {

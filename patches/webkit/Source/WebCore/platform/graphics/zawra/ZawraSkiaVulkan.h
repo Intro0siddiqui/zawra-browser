@@ -173,13 +173,13 @@ private:
 
 class ZawraSkiaVulkanContext {
 public:
-    static std::unique_ptr<ZawraSkiaVulkanContext> create(const GrContextOptions& options);
+    static std::unique_ptr<ZawraSkiaVulkanContext> create();
     ~ZawraSkiaVulkanContext();
 
     ZawraSkiaVulkanContext(const ZawraSkiaVulkanContext&) = delete;
     ZawraSkiaVulkanContext& operator=(const ZawraSkiaVulkanContext&) = delete;
 
-    GrDirectContext* grContext() const { return m_grContext.get(); }
+    sk_sp<GrDirectContext> createGrContext(const GrContextOptions& options) const;
     const ZawraVulkanContext& vulkanContext() const { return m_vkContext; }
     void* zgSurface() const { return m_zgSurface; }
     std::recursive_mutex& contextMutex() const { return m_contextMutex; }
@@ -196,7 +196,6 @@ private:
     void* m_zgSurface { nullptr };
     ZawraVulkanContext m_vkContext {};
     sk_sp<ZawraSkiaVulkanMemoryAllocator> m_allocator;
-    sk_sp<GrDirectContext> m_grContext;
 
     PFN_vkGetPhysicalDeviceMemoryProperties m_getMemoryProperties { nullptr };
     PFN_vkCreateImage m_createImage { nullptr };

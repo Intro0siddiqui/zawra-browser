@@ -540,7 +540,40 @@ std::pair<uint64_t, uint64_t> ZawraSkiaVulkanMemoryAllocator::totalAllocatedAndU
     return { m_totalAllocated, m_totalUsed };
 }
 
-std::unique_ptr<ZawraSkiaVulkanContext> ZawraSkiaVulkanContext::create(const GrContextOptions& options)
+namespace {
+
+// Per-thread GrDirectContexts share a single z-graphics VkDevice and VkQueue.
+// Vulkan requires external synchronization on VkQueue operations; wrapping the
+// queue entry points in fGetProc guarantees thread safety across WPEWebProcess
+// and ThreadedCompositor without sharing GrResourceCache or shader compiler state.
+std::mutex g_zawraVkQueueMutex;
+PFN_vkQueueSubmit g_realVkQueueSubmit = nullptr;
+PFN_vkQueueWaitIdle g_realVkQueueWaitIdle = nullptr;
+PFN_vkQueueBindSparse g_realVkQueueBindSparse = nullptr;
+
+VKAPI_ATTR VkResult VKAPI_CALL zawraVkQueueSubmit(
+    VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence)
+{
+    std::lock_guard<std::mutex> lock(g_zawraVkQueueMutex);
+    return g_realVkQueueSubmit ? g_realVkQueueSubmit(queue, submitCount, pSubmits, fence) : VK_ERROR_DEVICE_LOST;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL zawraVkQueueWaitIdle(VkQueue queue)
+{
+    std::lock_guard<std::mutex> lock(g_zawraVkQueueMutex);
+    return g_realVkQueueWaitIdle ? g_realVkQueueWaitIdle(queue) : VK_ERROR_DEVICE_LOST;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL zawraVkQueueBindSparse(
+    VkQueue queue, uint32_t bindInfoCount, const VkBindSparseInfo* pBindInfo, VkFence fence)
+{
+    std::lock_guard<std::mutex> lock(g_zawraVkQueueMutex);
+    return g_realVkQueueBindSparse ? g_realVkQueueBindSparse(queue, bindInfoCount, pBindInfo, fence) : VK_ERROR_DEVICE_LOST;
+}
+
+} // namespace
+
+std::unique_ptr<ZawraSkiaVulkanContext> ZawraSkiaVulkanContext::create()
 {
     if (!ZG_Initialize()) {
         ZVK_LOG("ERROR: ZG_Initialize() failed");
@@ -567,51 +600,70 @@ std::unique_ptr<ZawraSkiaVulkanContext> ZawraSkiaVulkanContext::create(const GrC
         return nullptr;
     }
 
-    auto getInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(vkCtx.get_instance_proc_addr);
     auto getDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(vkCtx.get_device_proc_addr);
-
-    skgpu::VulkanBackendContext backendContext {};
-    backendContext.fInstance = reinterpret_cast<VkInstance>(vkCtx.instance);
-    backendContext.fPhysicalDevice = reinterpret_cast<VkPhysicalDevice>(vkCtx.physical_device);
-    backendContext.fDevice = reinterpret_cast<VkDevice>(vkCtx.device);
-    backendContext.fQueue = reinterpret_cast<VkQueue>(vkCtx.queue);
-    backendContext.fGraphicsQueueIndex = vkCtx.graphics_queue_family;
-    backendContext.fMaxAPIVersion = vkCtx.api_version;
-    backendContext.fMemoryAllocator = allocator;
-    backendContext.fGetProc = [getInstanceProcAddr, getDeviceProcAddr](
-        const char* procName, VkInstance instance, VkDevice device) -> PFN_vkVoidFunction {
-        if (device != VK_NULL_HANDLE)
-            return getDeviceProcAddr(device, procName);
-        return getInstanceProcAddr(instance, procName);
-    };
-
-    sk_sp<GrDirectContext> grContext = GrDirectContexts::MakeVulkan(backendContext, options);
-    if (!grContext) {
-        ZVK_LOG("ERROR: GrDirectContexts::MakeVulkan() returned null (apiVersion=0x%x queueFamily=%u)",
-            vkCtx.api_version, vkCtx.graphics_queue_family);
-        allocator.reset();
-        ZG_DestroySurface(surface);
-        return nullptr;
+    auto vkDevice = reinterpret_cast<VkDevice>(vkCtx.device);
+    {
+        std::lock_guard<std::mutex> lock(g_zawraVkQueueMutex);
+        if (!g_realVkQueueSubmit)
+            g_realVkQueueSubmit = reinterpret_cast<PFN_vkQueueSubmit>(getDeviceProcAddr(vkDevice, "vkQueueSubmit"));
+        if (!g_realVkQueueWaitIdle)
+            g_realVkQueueWaitIdle = reinterpret_cast<PFN_vkQueueWaitIdle>(getDeviceProcAddr(vkDevice, "vkQueueWaitIdle"));
+        if (!g_realVkQueueBindSparse)
+            g_realVkQueueBindSparse = reinterpret_cast<PFN_vkQueueBindSparse>(getDeviceProcAddr(vkDevice, "vkQueueBindSparse"));
     }
 
     auto result = std::unique_ptr<ZawraSkiaVulkanContext>(new ZawraSkiaVulkanContext());
     result->m_zgSurface = surface;
     result->m_vkContext = vkCtx;
     result->m_allocator = std::move(allocator);
-    result->m_grContext = std::move(grContext);
     result->resolveExportProcs();
 
-    ZVK_LOG("Created GrDirectContext via z-graphics Vulkan (apiVersion=0x%x queueFamily=%u dmabufExport=%d)",
+    ZVK_LOG("Initialized shared z-graphics Vulkan device for per-thread GrDirectContexts (apiVersion=0x%x queueFamily=%u dmabufExport=%d)",
         vkCtx.api_version, vkCtx.graphics_queue_family, result->supportsDMABufExport() ? 1 : 0);
     return result;
 }
 
+sk_sp<GrDirectContext> ZawraSkiaVulkanContext::createGrContext(const GrContextOptions& options) const
+{
+    auto getInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(m_vkContext.get_instance_proc_addr);
+    auto getDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(m_vkContext.get_device_proc_addr);
+
+    skgpu::VulkanBackendContext backendContext {};
+    backendContext.fInstance = reinterpret_cast<VkInstance>(m_vkContext.instance);
+    backendContext.fPhysicalDevice = reinterpret_cast<VkPhysicalDevice>(m_vkContext.physical_device);
+    backendContext.fDevice = reinterpret_cast<VkDevice>(m_vkContext.device);
+    backendContext.fQueue = reinterpret_cast<VkQueue>(m_vkContext.queue);
+    backendContext.fGraphicsQueueIndex = m_vkContext.graphics_queue_family;
+    backendContext.fMaxAPIVersion = m_vkContext.api_version;
+    backendContext.fMemoryAllocator = m_allocator;
+    backendContext.fGetProc = [getInstanceProcAddr, getDeviceProcAddr](
+        const char* procName, VkInstance instance, VkDevice device) -> PFN_vkVoidFunction {
+        if (device != VK_NULL_HANDLE && procName) {
+            if (std::strcmp(procName, "vkQueueSubmit") == 0)
+                return reinterpret_cast<PFN_vkVoidFunction>(&zawraVkQueueSubmit);
+            if (std::strcmp(procName, "vkQueueWaitIdle") == 0)
+                return reinterpret_cast<PFN_vkVoidFunction>(&zawraVkQueueWaitIdle);
+            if (std::strcmp(procName, "vkQueueBindSparse") == 0)
+                return reinterpret_cast<PFN_vkVoidFunction>(&zawraVkQueueBindSparse);
+            return getDeviceProcAddr(device, procName);
+        }
+        return getInstanceProcAddr(instance, procName);
+    };
+
+    sk_sp<GrDirectContext> grContext = GrDirectContexts::MakeVulkan(backendContext, options);
+    if (!grContext) {
+        ZVK_LOG("ERROR: GrDirectContexts::MakeVulkan() returned null for thread (apiVersion=0x%x queueFamily=%u)",
+            m_vkContext.api_version, m_vkContext.graphics_queue_family);
+        return nullptr;
+    }
+
+    ZVK_LOG("Created thread-local GrDirectContext via z-graphics Vulkan (apiVersion=0x%x queueFamily=%u dmabufExport=%d)",
+        m_vkContext.api_version, m_vkContext.graphics_queue_family, supportsDMABufExport() ? 1 : 0);
+    return grContext;
+}
+
 ZawraSkiaVulkanContext::~ZawraSkiaVulkanContext()
 {
-    if (m_grContext) {
-        m_grContext->releaseResourcesAndAbandonContext();
-        m_grContext.reset();
-    }
     m_allocator.reset();
     if (m_zgSurface) {
         ZG_DestroySurface(m_zgSurface);

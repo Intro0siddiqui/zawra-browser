@@ -391,13 +391,24 @@ static bool isSkiaCPURenderingForced()
     return env && !std::strcmp(env, "1");
 }
 
+struct ThreadLocalZawraSkiaVulkanState {
+    sk_sp<GrDirectContext> grContext;
+    unsigned sampleCount { 0 };
+    size_t maxResourceCacheBytes { 0 };
+    bool initAttempted { false };
+};
+
+static thread_local ThreadLocalZawraSkiaVulkanState t_zawraSkiaVulkanState;
+
 static GrContextOptions createZawraSkiaVulkanGrContextOptions()
 {
     GrContextOptions options;
     // Deliberately avoid shouldAllowMSAAOnNewIntel() because it calls eglGetCurrentDisplay().
     options.fSharpenMipmappedTextures = false;
-    static SkExecutor* s_executor = SkExecutor::MakeFIFOThreadPool(2).release();
-    options.fExecutor = s_executor;
+    // Per-thread executor matching upstream SkiaGLContext (no cross-thread GrDirectContext access).
+    thread_local std::unique_ptr<SkExecutor> s_executor = SkExecutor::MakeFIFOThreadPool(2);
+    options.fExecutor = s_executor.get();
+    // ZawraSkiaPersistentCache is internally mutex-protected and safe to share across threads.
     static ZawraSkiaPersistentCache s_persistentCache;
     options.fPersistentCache = &s_persistentCache;
     if (auto bytes = glyphCacheTextureMaximumBytes())
@@ -421,24 +432,12 @@ ZawraSkiaVulkanContext* PlatformDisplay::ensureZawraSkiaVulkanContext() const
             return m_zawraSkiaVulkanContext.get();
     }
 
-    // Create outside m_zawraSkiaVulkanLock so z-graphics / Skia init never re-enters
-    // the non-recursive WTF::Lock (WebKit bug 335155).
-    GrContextOptions options = createZawraSkiaVulkanGrContextOptions();
-    auto created = ZawraSkiaVulkanContext::create(options);
-    unsigned sampleCount = 0;
-    size_t maxResourceCacheBytes = 0;
-    if (created && created->grContext()) {
-        auto* grContext = created->grContext();
-        sampleCount = initializeMSAASampleCount(grContext);
-        maxResourceCacheBytes = initializeMaxResourceCacheBytes(grContext);
+    // Create shared VkDevice/allocator outside m_zawraSkiaVulkanLock so z-graphics
+    // init never re-enters the non-recursive WTF::Lock (WebKit bug 335155).
+    auto created = ZawraSkiaVulkanContext::create();
+    if (!created) {
         std::fprintf(stderr,
-            "[ZAWRA-SKIA-VK] PlatformDisplay initialized Vulkan GrDirectContext (sampleCount=%u maxCacheBytes=%zu)\n",
-            sampleCount, maxResourceCacheBytes);
-        std::fflush(stderr);
-    } else {
-        created.reset();
-        std::fprintf(stderr,
-            "[ZAWRA-SKIA-VK] ERROR: PlatformDisplay failed to initialize Vulkan GrDirectContext; falling back to nullptr/CPU Skia\n");
+            "[ZAWRA-SKIA-VK] ERROR: PlatformDisplay failed to initialize shared Vulkan device; falling back to nullptr/CPU Skia\n");
         std::fflush(stderr);
     }
 
@@ -449,8 +448,6 @@ ZawraSkiaVulkanContext* PlatformDisplay::ensureZawraSkiaVulkanContext() const
         if (!m_zawraSkiaVulkanInitAttempted) {
             m_zawraSkiaVulkanInitAttempted = true;
             m_zawraSkiaVulkanContext.reset(created.release());
-            m_zawraSkiaVulkanSampleCount = sampleCount;
-            m_zawraSkiaVulkanMaxResourceCacheBytes = maxResourceCacheBytes;
             active = m_zawraSkiaVulkanContext.get();
         } else {
             // Another thread won the init race; destroy our duplicate outside the lock.
@@ -543,13 +540,45 @@ void PlatformDisplay::setSkiaGLContextForCurrentThread(std::unique_ptr<GLContext
     m_skiaGLContexts.add(*s_skiaGLContext);
 }
 
+static GrDirectContext* ensureThreadLocalZawraSkiaGrContext(const PlatformDisplay& display)
+{
+    if (isSkiaCPURenderingForced())
+        return nullptr;
+
+    if (t_zawraSkiaVulkanState.initAttempted)
+        return t_zawraSkiaVulkanState.grContext.get();
+
+    auto* sharedDevice = display.zawraSkiaVulkanContext();
+    if (!sharedDevice) {
+        t_zawraSkiaVulkanState.initAttempted = true;
+        return nullptr;
+    }
+
+    GrContextOptions options = createZawraSkiaVulkanGrContextOptions();
+    auto grContext = sharedDevice->createGrContext(options);
+    if (grContext) {
+        t_zawraSkiaVulkanState.sampleCount = initializeMSAASampleCount(grContext.get());
+        t_zawraSkiaVulkanState.maxResourceCacheBytes = initializeMaxResourceCacheBytes(grContext.get());
+        std::fprintf(stderr,
+            "[ZAWRA-SKIA-VK] PlatformDisplay initialized thread-local Vulkan GrDirectContext (sampleCount=%u maxCacheBytes=%zu)\n",
+            t_zawraSkiaVulkanState.sampleCount, t_zawraSkiaVulkanState.maxResourceCacheBytes);
+        std::fflush(stderr);
+    } else {
+        std::fprintf(stderr,
+            "[ZAWRA-SKIA-VK] ERROR: Failed to create thread-local Vulkan GrDirectContext\n");
+        std::fflush(stderr);
+    }
+
+    t_zawraSkiaVulkanState.grContext = std::move(grContext);
+    t_zawraSkiaVulkanState.initAttempted = true;
+    return t_zawraSkiaVulkanState.grContext.get();
+}
+
 GrDirectContext* PlatformDisplay::skiaGrContext() const
 {
 #if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
-    if (!isSkiaCPURenderingForced()) {
-        auto* vulkanContext = ensureZawraSkiaVulkanContext();
-        return vulkanContext ? vulkanContext->grContext() : nullptr;
-    }
+    if (!isSkiaCPURenderingForced())
+        return ensureThreadLocalZawraSkiaGrContext(*this);
 #endif
     RELEASE_ASSERT(s_skiaGLContext);
     return s_skiaGLContext->skiaGrContext();
@@ -559,8 +588,8 @@ unsigned PlatformDisplay::msaaSampleCount() const
 {
 #if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
     if (!isSkiaCPURenderingForced()) {
-        Locker locker { m_zawraSkiaVulkanLock };
-        return m_zawraSkiaVulkanSampleCount;
+        ensureThreadLocalZawraSkiaGrContext(*this);
+        return t_zawraSkiaVulkanState.sampleCount;
     }
 #endif
     return s_skiaGLContext ? s_skiaGLContext->sampleCount() : 0;
@@ -570,8 +599,8 @@ size_t PlatformDisplay::maxSkiaResourceCacheBytes() const
 {
 #if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
     if (!isSkiaCPURenderingForced()) {
-        Locker locker { m_zawraSkiaVulkanLock };
-        return m_zawraSkiaVulkanMaxResourceCacheBytes;
+        ensureThreadLocalZawraSkiaGrContext(*this);
+        return t_zawraSkiaVulkanState.maxResourceCacheBytes;
     }
 #endif
     return s_skiaGLContext ? s_skiaGLContext->maxResourceCacheBytes() : 0;
@@ -579,20 +608,9 @@ size_t PlatformDisplay::maxSkiaResourceCacheBytes() const
 
 std::unique_lock<std::recursive_mutex> PlatformDisplay::lockSkiaVulkanContext() const
 {
-#if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
-    if (isSkiaCPURenderingForced())
-        return {};
-    ZawraSkiaVulkanContext* context = nullptr;
-    {
-        Locker locker { m_zawraSkiaVulkanLock };
-        context = m_zawraSkiaVulkanContext.get();
-    }
-    if (!context)
-        return {};
-    return std::unique_lock<std::recursive_mutex>(context->contextMutex());
-#else
+    // Each thread now owns an independent GrDirectContext sharing the z-graphics VkDevice,
+    // and VkQueue operations are synchronized inside ZawraSkiaVulkan's queue wrappers.
     return {};
-#endif
 }
 
 void PlatformDisplay::setSkiaVulkanMemoryBudget(bool isVisible) const
@@ -600,19 +618,10 @@ void PlatformDisplay::setSkiaVulkanMemoryBudget(bool isVisible) const
 #if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
     if (isSkiaCPURenderingForced())
         return;
-    auto lock = lockSkiaVulkanContext();
-    if (!lock.owns_lock())
-        return;
-    GrDirectContext* grContext = nullptr;
-    size_t fullLimit = 0;
-    {
-        Locker locker { m_zawraSkiaVulkanLock };
-        if (m_zawraSkiaVulkanContext)
-            grContext = m_zawraSkiaVulkanContext->grContext();
-        fullLimit = m_zawraSkiaVulkanMaxResourceCacheBytes;
-    }
+    auto* grContext = t_zawraSkiaVulkanState.grContext.get();
     if (!grContext)
         return;
+    size_t fullLimit = t_zawraSkiaVulkanState.maxResourceCacheBytes;
     static constexpr size_t s_backgroundResourceCacheLimitBytes = 16u * 1024u * 1024u;
     if (isVisible) {
         grContext->setResourceCacheLimit(fullLimit);
@@ -622,9 +631,9 @@ void PlatformDisplay::setSkiaVulkanMemoryBudget(bool isVisible) const
     } else {
         size_t bgLimit = std::min<size_t>(fullLimit, s_backgroundResourceCacheLimitBytes);
         grContext->setResourceCacheLimit(bgLimit);
-        grContext->freeGpuResources();
+        grContext->purgeUnlockedResources(GrPurgeResourceOptions::kScratchResourcesOnly);
         std::fprintf(stderr,
-            "[ZAWRA-SKIA-VK] Memory budget transition: background (limit=%zu bytes, freed GPU resources)\n",
+            "[ZAWRA-SKIA-VK] Memory budget transition: background (limit=%zu bytes, purged scratch resources)\n",
             bgLimit);
     }
     std::fflush(stderr);
@@ -637,16 +646,7 @@ void PlatformDisplay::skiaReleaseUnusedResources(WTF::Critical critical)
 {
 #if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
     if (!isSkiaCPURenderingForced()) {
-        auto lock = lockSkiaVulkanContext();
-        if (!lock.owns_lock())
-            return;
-        GrDirectContext* grContext = nullptr;
-        {
-            Locker locker { m_zawraSkiaVulkanLock };
-            if (m_zawraSkiaVulkanContext)
-                grContext = m_zawraSkiaVulkanContext->grContext();
-        }
-        if (grContext) {
+        if (auto* grContext = t_zawraSkiaVulkanState.grContext.get()) {
             switch (critical) {
             case Critical::No:
                 grContext->purgeUnlockedResources(GrPurgeResourceOptions::kScratchResourcesOnly);
@@ -666,6 +666,13 @@ void PlatformDisplay::skiaReleaseUnusedResources(WTF::Critical critical)
 void PlatformDisplay::clearSkiaGLContext()
 {
 #if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
+    if (t_zawraSkiaVulkanState.grContext) {
+        t_zawraSkiaVulkanState.grContext->releaseResourcesAndAbandonContext();
+        t_zawraSkiaVulkanState.grContext.reset();
+    }
+    t_zawraSkiaVulkanState.sampleCount = 0;
+    t_zawraSkiaVulkanState.maxResourceCacheBytes = 0;
+    t_zawraSkiaVulkanState.initAttempted = false;
     std::unique_ptr<ZawraSkiaVulkanContext, ZawraSkiaVulkanContextDeleter> contextToDestroy;
     {
         Locker locker { m_zawraSkiaVulkanLock };

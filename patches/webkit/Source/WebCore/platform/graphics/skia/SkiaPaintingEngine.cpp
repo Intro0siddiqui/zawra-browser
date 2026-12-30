@@ -122,6 +122,7 @@ Ref<CoordinatedTileBuffer> SkiaPaintingEngine::createBuffer(RenderingMode render
         if (canUseDDL())
             return CoordinatedAcceleratedTileBuffer::create(m_threadSafeGrContext, size, contentsOpaque ? CoordinatedTileBuffer::NoFlags : CoordinatedTileBuffer::SupportsAlpha);
 
+        auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
         if (!PlatformDisplay::sharedDisplay().makeSkiaContextCurrent())
             return CoordinatedUnacceleratedTileBuffer::create(size, contentsOpaque ? CoordinatedTileBuffer::NoFlags : CoordinatedTileBuffer::SupportsAlpha);
 
@@ -214,6 +215,7 @@ Ref<SkiaRecordingResult> SkiaPaintingEngine::record(const GraphicsLayerCoordinat
 
         // Fast path: reuse cached atlases if the image set is unchanged.
         if (!tryReuseCachedAtlases(result.get(), fingerprint)) {
+            auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
             if (!PlatformDisplay::sharedDisplay().makeSkiaContextCurrent())
                 return result;
 

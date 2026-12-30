@@ -3,12 +3,17 @@
 
 #if USE(SKIA) && defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
 
+#include "include/core/SkData.h"
 #include "include/gpu/ganesh/GrContextOptions.h"
 #include "include/gpu/ganesh/vk/GrVkDirectContext.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define ZVK_LOG(msg, ...) do { \
@@ -787,6 +792,287 @@ void ZawraSkiaVulkanContext::destroyExportableImage(ZawraVulkanExportableImage& 
     img.height = 0;
     img.stride = 0;
     img.offset = 0;
+}
+
+namespace {
+
+constexpr uint8_t kShaderCacheMagic[8] = { 'Z', 'W', 'S', 'K', 'V', 'K', '0', '1' };
+constexpr uint32_t kShaderCacheVersion = 1;
+constexpr uint32_t kMaxShaderCacheEntries = 65536;
+constexpr uint32_t kMaxShaderCacheKeySize = 1024u * 1024u;
+constexpr uint32_t kMaxShaderCacheValueSize = 64u * 1024u * 1024u;
+
+bool ensureParentDirectory(const std::string& filePath)
+{
+    auto lastSlash = filePath.find_last_of('/');
+    if (lastSlash == std::string::npos || lastSlash == 0)
+        return true;
+
+    std::string dirPath = filePath.substr(0, lastSlash);
+    std::string current;
+    current.reserve(dirPath.size());
+
+    size_t pos = 0;
+    while (pos < dirPath.size()) {
+        size_t next = dirPath.find('/', pos);
+        if (next == std::string::npos)
+            next = dirPath.size();
+
+        std::string segment = dirPath.substr(pos, next - pos);
+        if (next == 0) {
+            current.push_back('/');
+        } else if (!segment.empty()) {
+            if (current.empty() && dirPath[0] == '/')
+                current.push_back('/');
+            else if (!current.empty() && current.back() != '/')
+                current.push_back('/');
+            current += segment;
+
+            if (::mkdir(current.c_str(), 0700) != 0 && errno != EEXIST) {
+                ZVK_LOG("WARNING: Failed to create shader cache directory '%s' (errno=%d)",
+                    current.c_str(), errno);
+                return false;
+            }
+        }
+        pos = next + 1;
+    }
+    return true;
+}
+
+} // namespace
+
+std::string ZawraSkiaPersistentCache::defaultCachePath()
+{
+    const char* xdgCacheHome = std::getenv("XDG_CACHE_HOME");
+    if (xdgCacheHome && *xdgCacheHome)
+        return std::string(xdgCacheHome) + "/zawra/skia_vk_shader_cache.bin";
+
+    const char* home = std::getenv("HOME");
+    if (home && *home)
+        return std::string(home) + "/.cache/zawra/skia_vk_shader_cache.bin";
+
+    return {};
+}
+
+ZawraSkiaPersistentCache::ZawraSkiaPersistentCache(std::string cachePath)
+    : m_cachePath(std::move(cachePath))
+{
+    loadFromDisk();
+}
+
+ZawraSkiaPersistentCache::~ZawraSkiaPersistentCache()
+{
+    flush();
+}
+
+sk_sp<SkData> ZawraSkiaPersistentCache::load(const SkData& key)
+{
+    if (!key.data() || !key.size())
+        return nullptr;
+
+    std::string keyStr(static_cast<const char*>(key.data()), key.size());
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_entries.find(keyStr);
+    if (it == m_entries.end())
+        return nullptr;
+
+    return SkData::MakeWithCopy(it->second.data(), it->second.size());
+}
+
+void ZawraSkiaPersistentCache::store(const SkData& key, const SkData& data)
+{
+    if (!key.data() || !key.size() || !data.data() || !data.size())
+        return;
+    if (key.size() > kMaxShaderCacheKeySize || data.size() > kMaxShaderCacheValueSize) {
+        ZVK_LOG("WARNING: Skipping oversized shader cache entry (key=%zu val=%zu)",
+            key.size(), data.size());
+        return;
+    }
+
+    std::string keyStr(static_cast<const char*>(key.data()), key.size());
+    std::vector<uint8_t> value(data.size());
+    std::memcpy(value.data(), data.data(), data.size());
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_entries.find(keyStr) == m_entries.end() && m_entries.size() >= kMaxShaderCacheEntries) {
+        ZVK_LOG("WARNING: Shader cache entry limit (%u) reached; dropping new entry",
+            kMaxShaderCacheEntries);
+        return;
+    }
+    m_entries.insert_or_assign(std::move(keyStr), std::move(value));
+    m_dirty = true;
+}
+
+void ZawraSkiaPersistentCache::flush()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_dirty)
+        return;
+    saveToDiskLocked();
+}
+
+void ZawraSkiaPersistentCache::loadFromDisk()
+{
+    if (m_cachePath.empty())
+        return;
+
+    std::FILE* file = std::fopen(m_cachePath.c_str(), "rb");
+    if (!file) {
+        if (errno != ENOENT) {
+            ZVK_LOG("WARNING: Could not open shader cache '%s' for reading (errno=%d)",
+                m_cachePath.c_str(), errno);
+        }
+        return;
+    }
+
+    struct stat st {};
+    if (::fstat(::fileno(file), &st) != 0 || st.st_size < 0) {
+        ZVK_LOG("WARNING: Could not stat shader cache '%s' (errno=%d)",
+            m_cachePath.c_str(), errno);
+        std::fclose(file);
+        return;
+    }
+    const uint64_t fileSize = static_cast<uint64_t>(st.st_size);
+    if (fileSize < sizeof(kShaderCacheMagic) + sizeof(uint32_t) * 2) {
+        ZVK_LOG("WARNING: Ignoring truncated shader cache '%s' (size=%llu)",
+            m_cachePath.c_str(), static_cast<unsigned long long>(fileSize));
+        std::fclose(file);
+        return;
+    }
+
+    uint8_t magic[sizeof(kShaderCacheMagic)] {};
+    uint32_t version = 0;
+    uint32_t entryCount = 0;
+    if (std::fread(magic, 1, sizeof(magic), file) != sizeof(magic)
+        || std::memcmp(magic, kShaderCacheMagic, sizeof(kShaderCacheMagic)) != 0
+        || std::fread(&version, sizeof(version), 1, file) != 1
+        || version != kShaderCacheVersion
+        || std::fread(&entryCount, sizeof(entryCount), 1, file) != 1
+        || entryCount > kMaxShaderCacheEntries) {
+        ZVK_LOG("WARNING: Ignoring corrupt or incompatible shader cache header in '%s'",
+            m_cachePath.c_str());
+        std::fclose(file);
+        return;
+    }
+
+    uint64_t remaining = fileSize - (sizeof(kShaderCacheMagic) + sizeof(uint32_t) * 2);
+    std::unordered_map<std::string, std::vector<uint8_t>> loaded;
+    loaded.reserve(std::min<size_t>(entryCount, 4096));
+
+    for (uint32_t i = 0; i < entryCount; ++i) {
+        if (remaining < sizeof(uint32_t) * 2) {
+            ZVK_LOG("WARNING: Truncated entry header in shader cache '%s'; discarding cache",
+                m_cachePath.c_str());
+            std::fclose(file);
+            return;
+        }
+        uint32_t keyLen = 0;
+        uint32_t valLen = 0;
+        if (std::fread(&keyLen, sizeof(keyLen), 1, file) != 1
+            || std::fread(&valLen, sizeof(valLen), 1, file) != 1) {
+            ZVK_LOG("WARNING: Failed reading entry header in shader cache '%s'; discarding cache",
+                m_cachePath.c_str());
+            std::fclose(file);
+            return;
+        }
+        remaining -= sizeof(uint32_t) * 2;
+
+        if (keyLen == 0 || keyLen > kMaxShaderCacheKeySize
+            || valLen == 0 || valLen > kMaxShaderCacheValueSize
+            || static_cast<uint64_t>(keyLen) + static_cast<uint64_t>(valLen) > remaining) {
+            ZVK_LOG("WARNING: Out-of-bounds entry in shader cache '%s' (key=%u val=%u rem=%llu); discarding cache",
+                m_cachePath.c_str(), keyLen, valLen, static_cast<unsigned long long>(remaining));
+            std::fclose(file);
+            return;
+        }
+
+        std::string key(keyLen, '\0');
+        std::vector<uint8_t> val(valLen);
+        if (std::fread(key.data(), 1, keyLen, file) != keyLen
+            || std::fread(val.data(), 1, valLen, file) != valLen) {
+            ZVK_LOG("WARNING: Short read in shader cache '%s'; discarding cache",
+                m_cachePath.c_str());
+            std::fclose(file);
+            return;
+        }
+        remaining -= static_cast<uint64_t>(keyLen) + static_cast<uint64_t>(valLen);
+        loaded.insert_or_assign(std::move(key), std::move(val));
+    }
+
+    std::fclose(file);
+    size_t loadedCount = loaded.size();
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_entries = std::move(loaded);
+        m_dirty = false;
+    }
+    ZVK_LOG("Loaded %zu shader cache entries from '%s'", loadedCount, m_cachePath.c_str());
+}
+
+bool ZawraSkiaPersistentCache::saveToDiskLocked() const
+{
+    if (m_cachePath.empty())
+        return false;
+
+    if (!ensureParentDirectory(m_cachePath))
+        return false;
+
+    std::string tmpPath = m_cachePath + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+    std::FILE* file = std::fopen(tmpPath.c_str(), "wb");
+    if (!file) {
+        ZVK_LOG("WARNING: Could not open temp shader cache '%s' for writing (errno=%d)",
+            tmpPath.c_str(), errno);
+        return false;
+    }
+
+    bool ok = true;
+    uint32_t version = kShaderCacheVersion;
+    uint32_t entryCount = static_cast<uint32_t>(std::min<size_t>(m_entries.size(), kMaxShaderCacheEntries));
+    if (std::fwrite(kShaderCacheMagic, 1, sizeof(kShaderCacheMagic), file) != sizeof(kShaderCacheMagic)
+        || std::fwrite(&version, sizeof(version), 1, file) != 1
+        || std::fwrite(&entryCount, sizeof(entryCount), 1, file) != 1) {
+        ok = false;
+    }
+
+    uint32_t written = 0;
+    for (const auto& [key, val] : m_entries) {
+        if (!ok || written >= entryCount)
+            break;
+        uint32_t keyLen = static_cast<uint32_t>(key.size());
+        uint32_t valLen = static_cast<uint32_t>(val.size());
+        if (std::fwrite(&keyLen, sizeof(keyLen), 1, file) != 1
+            || std::fwrite(&valLen, sizeof(valLen), 1, file) != 1
+            || std::fwrite(key.data(), 1, keyLen, file) != keyLen
+            || std::fwrite(val.data(), 1, valLen, file) != valLen) {
+            ok = false;
+            break;
+        }
+        ++written;
+    }
+
+    if (ok && (std::ferror(file) != 0 || std::fflush(file) != 0))
+        ok = false;
+
+    if (std::fclose(file) != 0)
+        ok = false;
+
+    if (!ok) {
+        ::unlink(tmpPath.c_str());
+        ZVK_LOG("WARNING: Failed writing shader cache '%s'", tmpPath.c_str());
+        return false;
+    }
+
+    if (std::rename(tmpPath.c_str(), m_cachePath.c_str()) != 0) {
+        int err = errno;
+        ::unlink(tmpPath.c_str());
+        ZVK_LOG("WARNING: Failed renaming shader cache '%s' -> '%s' (errno=%d)",
+            tmpPath.c_str(), m_cachePath.c_str(), err);
+        return false;
+    }
+
+    const_cast<ZawraSkiaPersistentCache*>(this)->m_dirty = false;
+    ZVK_LOG("Saved %u shader cache entries to '%s'", written, m_cachePath.c_str());
+    return true;
 }
 
 } // namespace WebCore

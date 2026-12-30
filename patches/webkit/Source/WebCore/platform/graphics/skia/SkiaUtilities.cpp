@@ -76,12 +76,14 @@ sk_sp<SkSurface> createSurface(GrDirectContext* grContext, const BitmapTexture& 
 {
     RELEASE_ASSERT(grContext);
 
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     auto backendTexture = createBackendTexture(texture);
     return SkSurfaces::WrapBackendTexture(grContext, backendTexture, origin, sampleCount, kRGBA_8888_SkColorType, sRGBColorSpaceSingleton(), &properties);
 }
 
 sk_sp<SkImage> rewrapImageForContext(GrDirectContext* grContext, const SkImage& image)
 {
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     GrBackendTexture backendTexture;
     if (!SkImages::GetBackendTextureFromImage(&image, &backendTexture, false))
         return nullptr;
@@ -106,6 +108,7 @@ std::optional<unsigned> retrieveGLTextureID(const SkImage& image)
 
 static std::unique_ptr<GLFence> createFenceAfterFlush(GrDirectContext* grContext)
 {
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     if (PlatformDisplay::sharedDisplay().isSkiaVulkanActive()) {
         grContext->submit(GrSyncCpu::kYes);
         return nullptr;
@@ -125,18 +128,21 @@ static std::unique_ptr<GLFence> createFenceAfterFlush(GrDirectContext* grContext
 
 std::unique_ptr<GLFence> flushAndSubmitSurfaceWithFence(GrDirectContext* grContext, SkSurface* surface)
 {
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     grContext->flush(surface);
     return createFenceAfterFlush(grContext);
 }
 
 std::unique_ptr<GLFence> flushAndSubmitImageWithFence(GrDirectContext* grContext, const sk_sp<SkImage>& image)
 {
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     grContext->flush(image);
     return createFenceAfterFlush(grContext);
 }
 
 std::unique_ptr<GLFence> flushAndSubmitWithFence(GrDirectContext* grContext)
 {
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     grContext->flush();
     return createFenceAfterFlush(grContext);
 }
@@ -222,6 +228,7 @@ class PromiseImageContext {
 public:
     static std::unique_ptr<PromiseImageContext> create(const sk_sp<SkImage>& image)
     {
+        auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
         auto* grContext = PlatformDisplay::sharedDisplay().skiaGrContext();
         ASSERT(grContext);
 
@@ -260,6 +267,7 @@ public:
 
     sk_sp<GrPromiseImageTexture> promiseImageTexture()
     {
+        auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
         if (!PlatformDisplay::sharedDisplay().makeSkiaContextCurrent())
             return nullptr;
 

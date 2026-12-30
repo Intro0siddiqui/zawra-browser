@@ -164,6 +164,7 @@ sk_sp<SkImage> SkiaGPUAtlas::atlasImageForCurrentThread() const
             }, const_cast<SkiaGPUAtlas*>(this));
     }
 
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     if (!PlatformDisplay::sharedDisplay().makeSkiaContextCurrent())
         return nullptr;
 

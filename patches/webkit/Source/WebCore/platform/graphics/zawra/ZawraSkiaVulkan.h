@@ -3,6 +3,7 @@
 #if USE(SKIA) && defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
 
 #include "include/core/SkRefCnt.h"
+#include "include/gpu/ganesh/GrContextOptions.h"
 #include "include/gpu/ganesh/GrDirectContext.h"
 #include "include/gpu/vk/VulkanBackendContext.h"
 #include "include/gpu/vk/VulkanMemoryAllocator.h"
@@ -13,8 +14,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 extern "C" {
 struct ZawraVulkanContext {
@@ -146,6 +149,28 @@ struct ZawraVulkanExportableImage {
     int dmabufFd { -1 };
 };
 
+class ZawraSkiaPersistentCache final : public GrContextOptions::PersistentCache {
+public:
+    static std::string defaultCachePath();
+
+    explicit ZawraSkiaPersistentCache(std::string cachePath = defaultCachePath());
+    ~ZawraSkiaPersistentCache() override;
+
+    sk_sp<SkData> load(const SkData& key) override;
+    void store(const SkData& key, const SkData& data) override;
+
+    void flush();
+
+private:
+    void loadFromDisk();
+    bool saveToDiskLocked() const;
+
+    std::string m_cachePath;
+    mutable std::mutex m_mutex;
+    std::unordered_map<std::string, std::vector<uint8_t>> m_entries;
+    bool m_dirty { false };
+};
+
 class ZawraSkiaVulkanContext {
 public:
     static std::unique_ptr<ZawraSkiaVulkanContext> create(const GrContextOptions& options);
@@ -157,6 +182,7 @@ public:
     GrDirectContext* grContext() const { return m_grContext.get(); }
     const ZawraVulkanContext& vulkanContext() const { return m_vkContext; }
     void* zgSurface() const { return m_zgSurface; }
+    std::recursive_mutex& contextMutex() const { return m_contextMutex; }
 
     bool supportsDMABufExport() const { return m_getMemoryFdKHR != nullptr; }
     std::optional<ZawraVulkanExportableImage> createExportableImage(uint32_t width, uint32_t height) const;
@@ -166,6 +192,7 @@ private:
     ZawraSkiaVulkanContext() = default;
     void resolveExportProcs();
 
+    mutable std::recursive_mutex m_contextMutex;
     void* m_zgSurface { nullptr };
     ZawraVulkanContext m_vkContext {};
     sk_sp<ZawraSkiaVulkanMemoryAllocator> m_allocator;

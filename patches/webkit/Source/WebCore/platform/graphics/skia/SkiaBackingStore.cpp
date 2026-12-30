@@ -280,6 +280,7 @@ void SkiaBackingStore::Tile::update(const IntRect& dirtyRect, const IntRect& til
             ASSERT(!m_texture);
             ASSERT(!m_cachedImage);
 
+            auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
             auto* grContext = PlatformDisplay::sharedDisplay().skiaGrContext();
             ASSERT(grContext);
 
@@ -310,6 +311,7 @@ void SkiaBackingStore::Tile::update(const IntRect& dirtyRect, const IntRect& til
         auto& unacceleratedBuffer = static_cast<CoordinatedUnacceleratedTileBuffer&>(buffer);
         auto& display = PlatformDisplay::sharedDisplay();
         if (display.isSkiaVulkanActive()) {
+            auto skiaVkLock = display.lockSkiaVulkanContext();
             if (auto* grContext = display.skiaGrContext()) {
                 auto colorType = (buffer.pixelFormat() == PixelFormat::BGRA8) ? kBGRA_8888_SkColorType : kRGBA_8888_SkColorType;
                 auto alphaType = buffer.supportsAlpha() ? kPremul_SkAlphaType : kOpaque_SkAlphaType;
@@ -336,6 +338,7 @@ void SkiaBackingStore::Tile::update(const IntRect& dirtyRect, const IntRect& til
 
 sk_sp<SkImage> SkiaBackingStore::Tile::image() const
 {
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     if (m_surface)
         return m_surface->makeImageSnapshot();
 

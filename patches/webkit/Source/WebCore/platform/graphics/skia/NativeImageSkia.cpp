@@ -95,6 +95,7 @@ std::optional<Color> NativeImage::singlePixelSolidColor() const
 
     auto platformImage = this->platformImage();
     if (platformImage->isTextureBacked()) {
+        auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
         if (!PlatformDisplay::sharedDisplay().makeSkiaContextCurrent())
             return std::nullopt;
 

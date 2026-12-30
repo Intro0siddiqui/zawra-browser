@@ -168,6 +168,7 @@ void AcceleratedSurface::RenderTarget::createSkiaSurfaceForFramebuffer(unsigned 
     glGetIntegerv(GL_STENCIL_BITS, &stencilBits);
 
     auto& display = PlatformDisplay::sharedDisplay();
+    auto skiaVkLock = display.lockSkiaVulkanContext();
     GLContext::ScopedGLContextCurrent scopedCurrent(*display.skiaGLContext());
 
     GrGLFramebufferInfo framebufferInfo;
@@ -457,6 +458,7 @@ void AcceleratedSurface::RenderTargetSHMImage::didRenderFrame()
         SkImageInfo info = SkImageInfo::Make(m_bitmap->size().width(), m_bitmap->size().height(), SkColorType::kBGRA_8888_SkColorType, SkAlphaType::kPremul_SkAlphaType);
 
         if (m_surface->usesGL()) {
+            auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
             GLContext::ScopedGLContextCurrent scopedCurrent(*PlatformDisplay::sharedDisplay().skiaGLContext());
             m_skiaSurface->readPixels(info, m_bitmap->mutableSpan().data(), m_bitmap->bytesPerRow(), 0, 0);
         } else
@@ -527,6 +529,7 @@ AcceleratedSurface::RenderTargetTexture::~RenderTargetTexture() = default;
 std::unique_ptr<AcceleratedSurface::RenderTarget> AcceleratedSurface::RenderTargetVulkanDMABuf::create(AcceleratedSurface& surface, const IntSize& size)
 {
     auto& display = PlatformDisplay::sharedDisplay();
+    auto skiaVkLock = display.lockSkiaVulkanContext();
     auto* vkCtx = display.zawraSkiaVulkanContext();
     auto* grContext = display.skiaGrContext();
     if (!vkCtx || !grContext || size.isEmpty())
@@ -592,6 +595,7 @@ AcceleratedSurface::RenderTargetVulkanDMABuf::RenderTargetVulkanDMABuf(Accelerat
 
 AcceleratedSurface::RenderTargetVulkanDMABuf::~RenderTargetVulkanDMABuf()
 {
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     m_skiaSurface = nullptr;
     if (auto* vkCtx = PlatformDisplay::sharedDisplay().zawraSkiaVulkanContext())
         vkCtx->destroyExportableImage(m_vkImage);
@@ -604,6 +608,7 @@ void AcceleratedSurface::RenderTargetVulkanDMABuf::willRenderFrame()
 
 void AcceleratedSurface::RenderTargetVulkanDMABuf::didRenderFrame()
 {
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     if (auto* grContext = PlatformDisplay::sharedDisplay().skiaGrContext(); grContext && m_skiaSurface)
         grContext->flushAndSubmit(m_skiaSurface.get(), GrSyncCpu::kYes);
 }

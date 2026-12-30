@@ -112,6 +112,7 @@ std::unique_ptr<ImageBufferSkiaAcceleratedBackend> ImageBufferSkiaAcceleratedBac
         return nullptr;
 #endif
 
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     if (!PlatformDisplay::sharedDisplay().makeSkiaContextCurrent())
         return nullptr;
 
@@ -153,6 +154,7 @@ ImageBufferSkiaAcceleratedBackend::ImageBufferSkiaAcceleratedBackend(const Param
 
 ImageBufferSkiaAcceleratedBackend::~ImageBufferSkiaAcceleratedBackend()
 {
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     PlatformDisplay::makeSkiaGLContextCurrentIfExists();
 
     // Unwind the surface context's save/restore stack before destruction
@@ -199,6 +201,7 @@ void ImageBufferSkiaAcceleratedBackend::replayCanvasRecordingContextIfNeeded()
     if (!m_canvasRecordingContext || !m_hasActiveRecording)
         return;
 
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     auto* grContext = this->grContext();
     if (!grContext)
         return;
@@ -231,6 +234,7 @@ void ImageBufferSkiaAcceleratedBackend::replayCanvasRecordingContextIfNeeded()
 
 void ImageBufferSkiaAcceleratedBackend::flushContext()
 {
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     replayCanvasRecordingContextIfNeeded();
 
     auto* grContext = this->grContext();
@@ -250,6 +254,7 @@ void ImageBufferSkiaAcceleratedBackend::prepareForDisplay()
     if (!m_layerContentsDisplayDelegate)
         return;
 
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     auto image = createNativeImageReference();
     if (!image)
         return;
@@ -296,6 +301,7 @@ RefPtr<NativeImage> ImageBufferSkiaAcceleratedBackend::copyNativeImage()
 
 RefPtr<NativeImage> ImageBufferSkiaAcceleratedBackend::createNativeImageReference()
 {
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     replayCanvasRecordingContextIfNeeded();
 
     auto* grContext = this->grContext();
@@ -314,6 +320,7 @@ RefPtr<NativeImage> ImageBufferSkiaAcceleratedBackend::createNativeImageReferenc
 
 void ImageBufferSkiaAcceleratedBackend::getPixelBuffer(const IntRect& srcRect, PixelBuffer& destination)
 {
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     if (!PlatformDisplay::sharedDisplay().makeSkiaContextCurrent())
         return;
 
@@ -356,6 +363,7 @@ static std::span<uint8_t> mutableSpan(SkData* data)
 
 void ImageBufferSkiaAcceleratedBackend::putPixelBuffer(const PixelBufferSourceView& pixelBuffer, const IntRect& srcRect, const IntPoint& destPoint, AlphaPremultiplication destFormat)
 {
+    auto skiaVkLock = PlatformDisplay::sharedDisplay().lockSkiaVulkanContext();
     if (!PlatformDisplay::sharedDisplay().makeSkiaContextCurrent())
         return;
 

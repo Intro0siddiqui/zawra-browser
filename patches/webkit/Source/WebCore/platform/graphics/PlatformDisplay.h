@@ -43,6 +43,7 @@ typedef struct _GstGLDisplay GstGLDisplay;
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/gpu/ganesh/GrDirectContext.h>
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
+#include <mutex>
 #include <wtf/ThreadSafeWeakHashSet.h>
 #if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
 #include <wtf/Lock.h>
@@ -140,6 +141,8 @@ public:
     unsigned msaaSampleCount() const;
     size_t maxSkiaResourceCacheBytes() const;
     void skiaReleaseUnusedResources(WTF::Critical);
+    [[nodiscard]] std::unique_lock<std::recursive_mutex> lockSkiaVulkanContext() const;
+    void setSkiaVulkanMemoryBudget(bool isVisible) const;
 #endif
 
 protected:

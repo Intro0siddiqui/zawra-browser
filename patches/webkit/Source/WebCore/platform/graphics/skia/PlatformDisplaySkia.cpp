@@ -64,6 +64,7 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
 
 #if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
 #include "ZawraSkiaVulkan.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #endif
@@ -397,6 +398,8 @@ static GrContextOptions createZawraSkiaVulkanGrContextOptions()
     options.fSharpenMipmappedTextures = false;
     static SkExecutor* s_executor = SkExecutor::MakeFIFOThreadPool(2).release();
     options.fExecutor = s_executor;
+    static ZawraSkiaPersistentCache s_persistentCache;
+    options.fPersistentCache = &s_persistentCache;
     if (auto bytes = glyphCacheTextureMaximumBytes())
         options.fGlyphCacheTextureMaximumBytes = *bytes;
     return options;
@@ -574,10 +577,69 @@ size_t PlatformDisplay::maxSkiaResourceCacheBytes() const
     return s_skiaGLContext ? s_skiaGLContext->maxResourceCacheBytes() : 0;
 }
 
+std::unique_lock<std::recursive_mutex> PlatformDisplay::lockSkiaVulkanContext() const
+{
+#if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
+    if (isSkiaCPURenderingForced())
+        return {};
+    ZawraSkiaVulkanContext* context = nullptr;
+    {
+        Locker locker { m_zawraSkiaVulkanLock };
+        context = m_zawraSkiaVulkanContext.get();
+    }
+    if (!context)
+        return {};
+    return std::unique_lock<std::recursive_mutex>(context->contextMutex());
+#else
+    return {};
+#endif
+}
+
+void PlatformDisplay::setSkiaVulkanMemoryBudget(bool isVisible) const
+{
+#if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
+    if (isSkiaCPURenderingForced())
+        return;
+    auto lock = lockSkiaVulkanContext();
+    if (!lock.owns_lock())
+        return;
+    GrDirectContext* grContext = nullptr;
+    size_t fullLimit = 0;
+    {
+        Locker locker { m_zawraSkiaVulkanLock };
+        if (m_zawraSkiaVulkanContext)
+            grContext = m_zawraSkiaVulkanContext->grContext();
+        fullLimit = m_zawraSkiaVulkanMaxResourceCacheBytes;
+    }
+    if (!grContext)
+        return;
+    static constexpr size_t s_backgroundResourceCacheLimitBytes = 16u * 1024u * 1024u;
+    if (isVisible) {
+        grContext->setResourceCacheLimit(fullLimit);
+        std::fprintf(stderr,
+            "[ZAWRA-SKIA-VK] Memory budget transition: visible (limit=%zu bytes)\n",
+            fullLimit);
+    } else {
+        size_t bgLimit = std::min<size_t>(fullLimit, s_backgroundResourceCacheLimitBytes);
+        grContext->setResourceCacheLimit(bgLimit);
+        grContext->freeGpuResources();
+        std::fprintf(stderr,
+            "[ZAWRA-SKIA-VK] Memory budget transition: background (limit=%zu bytes, freed GPU resources)\n",
+            bgLimit);
+    }
+    std::fflush(stderr);
+#else
+    UNUSED_PARAM(isVisible);
+#endif
+}
+
 void PlatformDisplay::skiaReleaseUnusedResources(WTF::Critical critical)
 {
 #if defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
     if (!isSkiaCPURenderingForced()) {
+        auto lock = lockSkiaVulkanContext();
+        if (!lock.owns_lock())
+            return;
         GrDirectContext* grContext = nullptr;
         {
             Locker locker { m_zawraSkiaVulkanLock };

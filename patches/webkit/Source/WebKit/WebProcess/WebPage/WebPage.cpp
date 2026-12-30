@@ -297,6 +297,9 @@
 #include <WebCore/PageGroup.h>
 #include <WebCore/PageInspectorController.h>
 #include <WebCore/PingLoader.h>
+#if USE(SKIA)
+#include <WebCore/PlatformDisplay.h>
+#endif
 #include <WebCore/PlatformKeyboardEvent.h>
 #include <WebCore/PlatformMediaSessionManager.h>
 #include <WebCore/PlatformMouseEvent.h>
@@ -4720,8 +4723,12 @@ void WebPage::setActivityState(OptionSet<ActivityState> activityState, ActivityS
     if (changed & ActivityState::IsInWindow)
         updateIsInWindow();
 
-    if (changed & ActivityState::IsVisible)
+    if (changed & ActivityState::IsVisible) {
         visibilityDidChange();
+#if USE(SKIA)
+        WebCore::PlatformDisplay::sharedDisplay().setSkiaVulkanMemoryBudget(m_activityState.contains(ActivityState::IsVisible));
+#endif
+    }
 
     if (changed & ActivityState::WindowIsActive)
         windowActivityDidChange();

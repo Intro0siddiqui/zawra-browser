@@ -57,7 +57,9 @@ for rel in \
     Source/WebCore/platform/graphics/zawra/ZawraSkiaVulkan.h \
     Source/WebCore/platform/graphics/zawra/ZawraSkiaVulkan.cpp \
     Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.h \
+    Source/WebKit/WebProcess/WebPage/WebPage.cpp \
     Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp \
+    Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.cpp \
     Source/WebKit/WebProcess/wpe/WebProcessMainWPE.cpp; do
     if [ -f "$ROOT_DIR/patches/webkit/$rel" ] && [ -d "$SRC_DIR" ]; then
         if ! cmp -s "$ROOT_DIR/patches/webkit/$rel" "$SRC_DIR/$rel" 2>/dev/null; then

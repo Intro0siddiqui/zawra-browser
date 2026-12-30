@@ -1192,14 +1192,12 @@ void connectSimpleBusMessageCallback(GstElement* pipeline, Function<void(GstMess
     }), data, reinterpret_cast<GClosureNotify>(+[](gpointer data, GClosure*) {
 #if defined(ZAWRA_USE_PURE_ZRUNTIME_LOOP)
         auto* busData = reinterpret_cast<MessageBusData*>(data);
-        if (!isMainThread()) {
-            // Defer destruction onto the main RunLoop so all previously dispatched
-            // bus messages finish before busData is freed (FIFO ordering).
-            RunLoop::mainSingleton().dispatch([busData] {
-                destroyMessageBusData(busData);
-            });
-            return;
-        }
+        // Always defer destruction onto the main RunLoop so any bus message previously
+        // dispatched from ZawraGstGLib executes before busData is freed (FIFO ordering).
+        RunLoop::mainSingleton().dispatch([busData] {
+            destroyMessageBusData(busData);
+        });
+        return;
 #endif
         destroyMessageBusData(reinterpret_cast<MessageBusData*>(data));
     }), static_cast<GConnectFlags>(0));

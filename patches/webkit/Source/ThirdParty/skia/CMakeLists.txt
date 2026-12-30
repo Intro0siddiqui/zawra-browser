@@ -1078,6 +1078,8 @@ target_compile_definitions(Skia PRIVATE
 
 if (ZAWRA_SKIA_VULKAN)
     target_sources(Skia PRIVATE
+        src/gpu/MutableTextureState.cpp
+        src/gpu/ganesh/GrUniformDataManager.cpp
         src/gpu/ganesh/vk/GrVkBackendSemaphore.cpp
         src/gpu/ganesh/vk/GrVkBackendSurface.cpp
         src/gpu/ganesh/vk/GrVkBuffer.cpp

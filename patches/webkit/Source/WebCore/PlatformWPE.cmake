@@ -90,7 +90,6 @@ list(APPEND WebCore_PRIVATE_LIBRARIES
 
 list(APPEND WebCore_LIBRARIES
     GLib::Module
-    "${CMAKE_SOURCE_DIR}/../../dependencies/z-graphics/zig-out/lib/libz-graphics.a"
     "${CMAKE_SOURCE_DIR}/../../dependencies/z-runtime/zig-out/lib/libz_runtime.a"
     vulkan
 )

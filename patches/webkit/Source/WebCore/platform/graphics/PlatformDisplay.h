@@ -102,7 +102,7 @@ public:
     WEBCORE_EXPORT GLContext* sharingGLContext();
     void clearGLContexts();
     EGLDisplay eglDisplay() const;
-    GLDisplay& glDisplay() const { return m_eglDisplay.get(); }
+    GLDisplay& glDisplay() const { return *m_eglDisplay; }
     bool eglCheckVersion(int major, int minor) const;
 
     const GLDisplay::Extensions& eglExtensions() const;
@@ -143,9 +143,10 @@ public:
 #endif
 
 protected:
+    PlatformDisplay();
     explicit PlatformDisplay(Ref<GLDisplay>&&);
 
-    const Ref<GLDisplay> m_eglDisplay;
+    const RefPtr<GLDisplay> m_eglDisplay;
     std::unique_ptr<GLContext> m_sharingGLContext;
 
 #if ENABLE(WEBGL) && !PLATFORM(WIN)

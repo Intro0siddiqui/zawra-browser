@@ -258,7 +258,7 @@ void DrawingAreaProxyCoordinatedGraphics::enterAcceleratedCompositingMode(const 
         if (auto* pageClient = page->pageClient(); pageClient && pageClient->hasZawraFrameSink()) {
             if (!m_zawraBackingStore)
                 m_zawraBackingStore = AcceleratedBackingStore::create(*page);
-            m_zawraBackingStore->updateSurfaceID(layerTreeContext.contextID, &process());
+            m_zawraBackingStore->updateSurfaceID(layerTreeContext.contextID, &webProcessProxy());
         }
 #endif
         page->enterAcceleratedCompositingMode(layerTreeContext);
@@ -288,7 +288,7 @@ void DrawingAreaProxyCoordinatedGraphics::updateAcceleratedCompositingMode(const
         if (auto* pageClient = page->pageClient(); pageClient && pageClient->hasZawraFrameSink()) {
             if (!m_zawraBackingStore)
                 m_zawraBackingStore = AcceleratedBackingStore::create(*page);
-            m_zawraBackingStore->updateSurfaceID(layerTreeContext.contextID, &process());
+            m_zawraBackingStore->updateSurfaceID(layerTreeContext.contextID, &webProcessProxy());
         }
 #endif
         page->updateAcceleratedCompositingMode(layerTreeContext);

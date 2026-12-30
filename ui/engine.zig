@@ -505,10 +505,15 @@ fn onSessionLoadChanged(
     if (findTabMeta(tab_id)) |m| {
         m.loading = loading;
         if (event == .finished) m.loaded = true;
-        if (event == .started or event == .redirected) {
+        if (event == .started or event == .redirected or event == .committed) {
             const cur = m.currentUri();
-            if (cur.len > 0 and !std.mem.eql(u8, m.lastSieveUri(), cur)) {
-                applyContentScriptsForTab(tab_id, cur);
+            if (cur.len > 0) {
+                if ((event == .started or event == .redirected) and !std.mem.eql(u8, m.lastSieveUri(), cur)) {
+                    applyContentScriptsForTab(tab_id, cur);
+                }
+                if (event == .committed) {
+                    if (g_metadata_cb) |cb| cb(tab_id, cur, null);
+                }
             }
         }
     }
@@ -952,7 +957,9 @@ pub fn loadUrl(url: []const u8) void {
         applyContentScriptsForTab(tab_id, url);
         sess.navigate(tab_id, url_z) catch |err| {
             logEngineErr("navigate(tab={d}) failed: {}", .{ tab_id, err });
+            return;
         };
+        if (g_metadata_cb) |cb| cb(tab_id, url, null);
     }
 }
 

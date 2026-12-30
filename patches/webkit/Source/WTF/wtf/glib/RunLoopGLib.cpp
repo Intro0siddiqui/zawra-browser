@@ -784,10 +784,19 @@ void RunLoop::runGLibMainLoopIteration(MayBlock mayBlock)
         readyEvents.resize(eventCapacity);
         int32_t readyCount = zr_loop_poll(pollLoop.get(), readyEvents.mutableSpan().data(), readyEvents.size(), timeoutInMilliseconds);
         if (readyCount < 0) {
-            char buf[256];
-            std::snprintf(buf, sizeof(buf), "zr_loop_poll(pure, timeoutMs=%d) failed with rc=%d errno=%d (%s)",
-                timeoutInMilliseconds, readyCount, errno, safeStrerror(errno).data());
-            zrtLog(ZRT_LOG_ERROR, buf);
+            static std::atomic<uint32_t> pollErrorCount { 0 };
+            const uint32_t count = ++pollErrorCount;
+            const int savedErrno = errno;
+            if (count <= 5 || (count % 10000) == 0) {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf), "zr_loop_poll(pure, timeoutMs=%d) failed with rc=%d errno=%d (%s) [count=%u]",
+                    timeoutInMilliseconds, readyCount, savedErrno, safeStrerror(savedErrno).data(), count);
+                zrtLog(ZRT_LOG_ERROR, buf);
+            }
+            if (savedErrno == EBADF || savedErrno == EINVAL)
+                m_shouldStop = true;
+            else
+                usleep(10000);
         } else if (readyCount > 0) {
             Locker locker { zrtStateLock() };
             if (auto* zrtState = zrtLoopStates().get(this)) {

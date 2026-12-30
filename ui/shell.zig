@@ -984,6 +984,13 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             shell_state.web_process_crashed = now_crashed;
             shell_state.ui_dirty = true;
             markZuiChromeDirty();
+            if (now_crashed) {
+                ui_renderer.setWpeTexture(null);
+                ui_renderer.setVideoOverlay(null, 0, 0, 0, 0, 0, 0);
+            } else {
+                // Re-sync viewport dimensions after process relaunch so hit-testing matches render size.
+                wpe.resize(vp_w, vp_h);
+            }
             if (now_crashed and !effective_headless) {
                 std.debug.print(
                     "[ZAWRA-SHELL] WPEWebProcess crashed (count={d}, reason={d}, signal={d}, exit_code={d})\n",

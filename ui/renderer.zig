@@ -231,7 +231,10 @@ pub const UIRenderer = struct {
     }
 
     pub fn setWpeTexture(self: *UIRenderer, texture: ?zgraphics.ZawraGraphicsTexture) void {
-        self.wpe_texture = texture;
+        if (self.wpe_texture != texture) {
+            self.wpe_texture = texture;
+            self.chrome_vb_dirty = true;
+        }
     }
 
     pub fn setVideoOverlay(
@@ -384,7 +387,11 @@ pub const UIRenderer = struct {
     }
 
     fn submitFrame(self: *UIRenderer, state: *const state_mod.ShellState) void {
-        const active_tex = self.wpe_texture orelse zgraphics.ZG_GetWpeTexture();
+        var active_tex = self.wpe_texture;
+        if (active_tex != null and active_tex == self.zui_font_texture) {
+            std.debug.print("[ZAWRA-RENDERER] ERROR: rejecting wpe_texture matching zui_font_texture ({*})\n", .{active_tex});
+            active_tex = null;
+        }
         const active_tab = state.getActiveTabConst();
         const active_url = if (active_tab) |tab| tab.getUrl() else "";
         const is_internal = state_mod.isInternalPage(active_url);
@@ -604,9 +611,14 @@ pub const UIRenderer = struct {
                 zgraphics.ZG_BindTexture(cmd, self.video_texture.?, 0);
                 zgraphics.ZG_CmdDraw(cmd, video_vertex_count, 1, video_vertex_offset, 0);
             }
-            if (ui_draw_count > 0) {
+            // Indices [0..6) are permanently reserved for the WPE web-page quad; never
+            // draw them with ui_font_tex when show_wpe_quad is false (otherwise a stale
+            // wpe_verts quad renders the raw font/icon atlas across the viewport).
+            const ui_pass_start: u32 = if (ui_draw_count > 6) 6 else 0;
+            const ui_pass_count: u32 = ui_draw_count - ui_pass_start;
+            if (ui_pass_count > 0) {
                 zgraphics.ZG_BindTexture(cmd, ui_font_tex, 0);
-                zgraphics.ZG_CmdDraw(cmd, ui_draw_count, 1, 0, 0);
+                zgraphics.ZG_CmdDraw(cmd, ui_pass_count, 1, ui_pass_start, 0);
             }
         }
 

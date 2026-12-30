@@ -311,7 +311,33 @@ fn applyContentScriptsForTab(tab_id: u32, url: []const u8) void {
     }
 }
 
+var g_nav_debug_cached: i8 = -1;
+fn navDebugLogsEnabled() bool {
+    if (g_nav_debug_cached >= 0) return g_nav_debug_cached == 1;
+    var enabled = false;
+    if (std.c.getenv("ZAWRA_DEBUG")) |raw| {
+        const val = std.mem.span(raw);
+        if (val.len > 0 and !std.mem.eql(u8, val, "0")) enabled = true;
+    }
+    if (!enabled) {
+        if (std.c.getenv("ZAWRA_DEBUG_LOGS")) |raw| {
+            const val = std.mem.span(raw);
+            var it = std.mem.splitScalar(u8, val, ',');
+            while (it.next()) |tok| {
+                const t = std.mem.trim(u8, tok, " \t");
+                if (std.mem.eql(u8, t, "shell") or std.mem.eql(u8, t, "all") or std.mem.eql(u8, t, "1")) {
+                    enabled = true;
+                    break;
+                }
+            }
+        }
+    }
+    g_nav_debug_cached = if (enabled) 1 else 0;
+    return enabled;
+}
+
 fn onSessionMetadata(tab_id: u32, uri: ?[]const u8, title: ?[]const u8, _: ?*anyopaque) void {
+    if (navDebugLogsEnabled()) std.debug.print("[ZAWRA-NAV] onSessionMetadata tab={d} uri='{s}' title='{s}'\n", .{ tab_id, uri orelse "<null>", title orelse "<null>" });
     if (uri) |u| {
         if (u.len > 0) {
             if (findTabMeta(tab_id)) |m| {
@@ -507,6 +533,7 @@ fn onSessionLoadChanged(
         if (event == .finished) m.loaded = true;
         if (event == .started or event == .redirected or event == .committed) {
             const cur = m.currentUri();
+            if (navDebugLogsEnabled()) std.debug.print("[ZAWRA-NAV] onSessionLoadChanged tab={d} event={s} cur='{s}'\n", .{ tab_id, @tagName(event), cur });
             if (cur.len > 0) {
                 if ((event == .started or event == .redirected) and !std.mem.eql(u8, m.lastSieveUri(), cur)) {
                     applyContentScriptsForTab(tab_id, cur);
@@ -951,6 +978,7 @@ pub fn loadUrl(url: []const u8) void {
     };
     if (g_session) |*sess| {
         const tab_id = sess.activeTabId();
+        if (navDebugLogsEnabled()) std.debug.print("[ZAWRA-NAV] loadUrl tab={d} url='{s}'\n", .{ tab_id, url });
         if (findTabMeta(tab_id)) |m| {
             m.setCurrentUri(url);
         }

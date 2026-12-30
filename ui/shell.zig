@@ -534,6 +534,7 @@ fn onFaviconReceived(tab_id: u32, page_uri: []const u8, rgba: *const [32 * 32 * 
 }
 
 fn onPageMetadataChanged(tab_id: u32, maybe_uri: ?[]const u8, maybe_title: ?[]const u8) void {
+    if (shellDebugLogsEnabled()) std.debug.print("[ZAWRA-NAV] onPageMetadataChanged tab={d} uri='{s}' title='{s}'\n", .{ tab_id, maybe_uri orelse "<null>", maybe_title orelse "<null>" });
     if (global_shell_state) |shell| {
         var target_tab: ?*state_mod.TabItem = null;
         if (tab_id != 0) {

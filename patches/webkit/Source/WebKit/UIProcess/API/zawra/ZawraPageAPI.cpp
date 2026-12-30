@@ -478,7 +478,14 @@ private:
     {
         if (!m_handle || !m_handle->page)
             return;
-        m_handle->cachedUri = toStdString(m_handle->page->pageLoadState().activeURL().string());
+        std::string nextUri = toStdString(m_handle->page->pageLoadState().activeURL().string());
+        // Ignore transient "about:blank" emitted during PSON process swap when a real
+        // web URL is already active, so the UI does not revert to the New Tab overlay.
+        if (nextUri == "about:blank" && (m_handle->cachedUri.rfind("https://", 0) == 0 || m_handle->cachedUri.rfind("http://", 0) == 0)) {
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] ignoring transient PSON about:blank (keeping '%s')\n", m_handle->cachedUri.c_str());
+            return;
+        }
+        m_handle->cachedUri = std::move(nextUri);
         if (m_handle->callbacks.on_uri_changed) {
             m_handle->callbacks.on_uri_changed(
                 m_handle,

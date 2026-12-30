@@ -218,7 +218,8 @@ bool AcceleratedBackingStore::hasZawraFrameSink() const
 
 void AcceleratedBackingStore::updateSurfaceID(uint64_t surfaceID)
 {
-    if (m_surfaceID == surfaceID)
+    RefPtr currentProcess = m_webPage ? &m_webPage->legacyMainFrameProcess() : nullptr;
+    if (m_surfaceID == surfaceID && m_legacyMainFrameProcess.get() == currentProcess.get())
         return;
 
     if (m_surfaceID) {

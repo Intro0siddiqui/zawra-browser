@@ -116,6 +116,10 @@ static bool useExplicitSync()
     return extensions.ANDROID_native_fence_sync && (display.eglCheckVersion(1, 5) || extensions.KHR_fence_sync);
 }
 
+#if USE(LIBDRM) && !USE(GBM)
+static AcceleratedSurface* g_zawraActiveVideoSurface { nullptr };
+#endif
+
 AcceleratedSurface::AcceleratedSurface(WebPage& webPage, Function<void()>&& frameCompleteHandler, RenderingPurpose renderingPurpose, bool useSkia)
     : m_webPage(webPage)
     , m_frameCompleteHandler(WTF::move(frameCompleteHandler))
@@ -133,6 +137,38 @@ AcceleratedSurface::AcceleratedSurface(WebPage& webPage, Function<void()>&& fram
     , m_damageTracker(m_swapChain, !usesGL())
 #endif
 {
+#if USE(LIBDRM) && !USE(GBM)
+    g_zawraActiveVideoSurface = this;
+    WebCore::DMABufBuffer::setZawraVideoDMABufDeliveryCallback([](WebCore::DMABufBuffer& buffer, uint32_t colorModel, uint32_t colorRange) {
+        if (!g_zawraActiveVideoSurface)
+            return;
+        const auto& src = buffer.attributes();
+        Vector<UnixFileDescriptor> dupFds;
+        dupFds.reserveInitialCapacity(src.fds.size());
+        for (const auto& fd : src.fds) {
+            auto dupFd = fd.duplicate();
+            if (!dupFd) {
+                std::fprintf(stderr, "[ZAWRA-GST-VA] ERROR: failed to duplicate video DMA-BUF fd\n");
+                return;
+            }
+            dupFds.append(WTF::move(dupFd));
+        }
+        WebCore::DMABufBufferAttributes attrs {
+            src.size,
+            src.fourcc,
+            WTF::move(dupFds),
+            Vector<uint32_t> { src.offsets },
+            Vector<uint32_t> { src.strides },
+            src.modifier
+        };
+        float destX = 0.0f;
+        float destY = 0.0f;
+        float destW = static_cast<float>(src.size.width());
+        float destH = static_cast<float>(src.size.height());
+        if (auto* conn = WebProcess::singleton().parentProcessConnection())
+            conn->send(Messages::AcceleratedBackingStore::DeliverVideoDMABufFrame(WTF::move(attrs), colorModel, colorRange, destX, destY, destW, destH), g_zawraActiveVideoSurface->surfaceID());
+    });
+#endif
 }
 
 #if (PLATFORM(GTK) || ENABLE(WPE_PLATFORM)) && USE(SKIA) && defined(ZAWRA_SKIA_VULKAN) && ZAWRA_SKIA_VULKAN
@@ -144,7 +180,15 @@ bool AcceleratedSurface::usesGL() const
 }
 #endif
 
-AcceleratedSurface::~AcceleratedSurface() = default;
+AcceleratedSurface::~AcceleratedSurface()
+{
+#if USE(LIBDRM) && !USE(GBM)
+    if (g_zawraActiveVideoSurface == this) {
+        WebCore::DMABufBuffer::setZawraVideoDMABufDeliveryCallback(nullptr);
+        g_zawraActiveVideoSurface = nullptr;
+    }
+#endif
+}
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(AcceleratedSurface::RenderTarget);
 

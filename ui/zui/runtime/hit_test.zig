@@ -17,6 +17,7 @@ pub const HitResult = struct {
     hovered_widget_id: u32 = 0,
     action: Action = Action.none,
     is_input: bool = false,
+    is_text: bool = false,
     input_slot: u8 = 0,
     scroll_id: u32 = 0,
     layer: Layer = .base,
@@ -87,6 +88,7 @@ pub fn hitTest(arena: *const Arena, px: f32, py: f32) HitResult {
                 .hovered_widget_id = findWidgetIdAncestor(arena, i),
                 .action = findActionAncestor(arena, i),
                 .is_input = (l.kind == .input),
+                .is_text = (l.kind == .text),
                 .input_slot = arena.styles[i].input_slot,
                 .scroll_id = findScrollAncestor(arena, i),
                 .layer = layer,
@@ -105,12 +107,13 @@ pub fn dispatchClick(arena: *const Arena, state: *RuntimeState, px: f32, py: f32
     }
 
     if (hit.is_input) {
-        state.setFocus(.{ .input = arena.layouts[hit.hovered_id].id });
+        state.focusInput(arena.layouts[hit.hovered_id].id, hit.input_slot);
         return Action.none;
     }
 
     if (hit.action.kind == .dismiss_overlay) {
         state.overlay_open = false;
+        state.clearSelectedText();
         state.focusWebView();
         return hit.action;
     }
@@ -124,6 +127,14 @@ pub fn dispatchClick(arena: *const Arena, state: *RuntimeState, px: f32, py: f32
         return hit.action;
     }
 
+    if (hit.is_text) {
+        const txt = arena.getText(hit.hovered_id);
+        state.setSelectedText(hit.hovered_widget_id, txt);
+        state.focusWebView();
+        return Action.none;
+    }
+
+    state.clearSelectedText();
     state.focusWebView();
     return Action.none;
 }

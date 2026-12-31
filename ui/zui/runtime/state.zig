@@ -18,11 +18,24 @@ pub const ZuiError = types.ZuiError;
 
 const ANIM_EPSILON: f32 = 0.01;
 
+pub const InputKeyResult = enum {
+    unhandled,
+    edited,
+    moved,
+    copy_requested,
+    submit,
+    escape,
+};
+
 pub const RuntimeState = struct {
     scroll_slots: [MAX_SCROLL_SLOTS]ScrollSlot = @splat(.{}),
     anim_slots: [MAX_ANIM_SLOTS]AnimSlot = @splat(.{}),
     text_inputs: [MAX_TEXT_INPUTS]TextInputState = @splat(.{}),
     focus: FocusTarget = .web_view,
+    focused_input_slot: ?u8 = null,
+    selected_text_buf: [TEXT_INPUT_BUF_CAP]u8 = @splat(0),
+    selected_text_len: usize = 0,
+    selected_text_node_id: u32 = 0,
     overlay_open: bool = false,
     is_animating: bool = false,
 
@@ -177,14 +190,128 @@ pub const RuntimeState = struct {
 
     pub fn setFocus(self: *RuntimeState, target: FocusTarget) void {
         self.focus = target;
+        if (target != .input) {
+            self.focused_input_slot = null;
+        }
+    }
+
+    pub fn focusInput(self: *RuntimeState, widget_id: u32, slot_idx: u8) void {
+        self.focus = .{ .input = widget_id };
+        self.focused_input_slot = if (slot_idx < MAX_TEXT_INPUTS) slot_idx else null;
+        self.clearSelectedText();
     }
 
     pub fn focusWebView(self: *RuntimeState) void {
         self.focus = .web_view;
+        self.focused_input_slot = null;
+    }
+
+    pub fn setSelectedText(self: *RuntimeState, node_id: u32, text: []const u8) void {
+        const n = @min(text.len, self.selected_text_buf.len);
+        if (n > 0) {
+            @memcpy(self.selected_text_buf[0..n], text[0..n]);
+        }
+        self.selected_text_len = n;
+        self.selected_text_node_id = if (n > 0) node_id else 0;
+    }
+
+    pub fn clearSelectedText(self: *RuntimeState) void {
+        self.selected_text_len = 0;
+        self.selected_text_node_id = 0;
+    }
+
+    /// Returns the currently copyable text slice:
+    /// 1) Active text selection inside the focused ZUI input slot, if any.
+    /// 2) Selected read-only `.text` node text captured on click, if any.
+    pub fn getSelectedText(self: *const RuntimeState) []const u8 {
+        if (self.focused_input_slot) |slot| {
+            if (slot < MAX_TEXT_INPUTS) {
+                const inp = &self.text_inputs[slot];
+                if (hasSelection(inp)) {
+                    const r = selectionRange(inp);
+                    return inp.buf[r.start..r.end];
+                }
+            }
+        }
+        return self.selected_text_buf[0..self.selected_text_len];
+    }
+
+    /// Handle a Linux evdev key-down event for ZUI-owned text inputs or
+    /// selected text-node copy (`Ctrl+C`).
+    pub fn handleInputKey(self: *RuntimeState, evdev_key: u32, shift: bool, ctrl: bool) InputKeyResult {
+        // Ctrl+C copies either focused input selection or selected `.text` node.
+        if (ctrl and evdev_key == 46) {
+            if (self.getSelectedText().len > 0) return .copy_requested;
+            return .unhandled;
+        }
+
+        const slot = self.focused_input_slot orelse return .unhandled;
+        const inp = self.getTextInput(slot) orelse return .unhandled;
+
+        // Escape unfocuses the ZUI input.
+        if (evdev_key == 1 or evdev_key == 27) {
+            self.focusWebView();
+            return .escape;
+        }
+        // Enter submits.
+        if (evdev_key == 28) {
+            return .submit;
+        }
+        // Ctrl+A selects all text in the focused input.
+        if (ctrl and evdev_key == 30) {
+            selectAll(inp);
+            return .moved;
+        }
+        // Backspace / Delete
+        if (evdev_key == 14) {
+            backspace(inp);
+            return .edited;
+        }
+        if (evdev_key == 111) {
+            deleteForward(inp);
+            return .edited;
+        }
+        // Left / Right / Home / End (with Shift selection extension)
+        if (evdev_key == 105) {
+            moveLeft(inp, shift);
+            return .moved;
+        }
+        if (evdev_key == 106) {
+            moveRight(inp, shift);
+            return .moved;
+        }
+        if (evdev_key == 102) {
+            inp.cursor = 0;
+            if (!shift) inp.sel_anchor = 0;
+            return .moved;
+        }
+        if (evdev_key == 107) {
+            inp.cursor = inp.len;
+            if (!shift) inp.sel_anchor = inp.len;
+            return .moved;
+        }
+        // Printable ASCII insertion when Ctrl is not held.
+        if (!ctrl) {
+            if (evdevToAscii(evdev_key, shift)) |ch| {
+                insertBytes(inp, &.{ch}) catch return .unhandled;
+                return .edited;
+            }
+        }
+        return .unhandled;
+    }
+
+    pub fn pasteIntoFocusedInput(self: *RuntimeState, text: []const u8) bool {
+        if (text.len == 0) return false;
+        const slot = self.focused_input_slot orelse return false;
+        const inp = self.getTextInput(slot) orelse return false;
+        insertBytes(inp, text) catch return false;
+        return true;
     }
 
     pub fn handleEscape(self: *RuntimeState) Action {
         self.focus = .web_view;
+        self.focused_input_slot = null;
+        self.clearSelectedText();
         if (self.overlay_open) {
             self.overlay_open = false;
             return .{ .kind = .dismiss_overlay, .payload = 0 };
@@ -194,6 +321,8 @@ pub const RuntimeState = struct {
 
     pub fn handleClickOutside(self: *RuntimeState) Action {
         self.focus = .web_view;
+        self.focused_input_slot = null;
+        self.clearSelectedText();
         if (self.overlay_open) {
             self.overlay_open = false;
             return .{ .kind = .dismiss_overlay, .payload = 0 };
@@ -201,6 +330,60 @@ pub const RuntimeState = struct {
         return Action.none;
     }
 };
+
+pub fn evdevToAscii(key: u32, shift: bool) ?u8 {
+    return switch (key) {
+        2 => if (shift) '!' else '1',
+        3 => if (shift) '@' else '2',
+        4 => if (shift) '#' else '3',
+        5 => if (shift) '$' else '4',
+        6 => if (shift) '%' else '5',
+        7 => if (shift) '^' else '6',
+        8 => if (shift) '&' else '7',
+        9 => if (shift) '*' else '8',
+        10 => if (shift) '(' else '9',
+        11 => if (shift) ')' else '0',
+        12 => if (shift) '_' else '-',
+        13 => if (shift) '+' else '=',
+        16 => if (shift) 'Q' else 'q',
+        17 => if (shift) 'W' else 'w',
+        18 => if (shift) 'E' else 'e',
+        19 => if (shift) 'R' else 'r',
+        20 => if (shift) 'T' else 't',
+        21 => if (shift) 'Y' else 'y',
+        22 => if (shift) 'U' else 'u',
+        23 => if (shift) 'I' else 'i',
+        24 => if (shift) 'O' else 'o',
+        25 => if (shift) 'P' else 'p',
+        26 => if (shift) '{' else '[',
+        27 => if (shift) '}' else ']',
+        30 => if (shift) 'A' else 'a',
+        31 => if (shift) 'S' else 's',
+        32 => if (shift) 'D' else 'd',
+        33 => if (shift) 'F' else 'f',
+        34 => if (shift) 'G' else 'g',
+        35 => if (shift) 'H' else 'h',
+        36 => if (shift) 'J' else 'j',
+        37 => if (shift) 'K' else 'k',
+        38 => if (shift) 'L' else 'l',
+        39 => if (shift) ':' else ';',
+        40 => if (shift) '\"' else '\'',
+        41 => if (shift) '~' else '`',
+        43 => if (shift) '|' else '\\',
+        44 => if (shift) 'Z' else 'z',
+        45 => if (shift) 'X' else 'x',
+        46 => if (shift) 'C' else 'c',
+        47 => if (shift) 'V' else 'v',
+        48 => if (shift) 'B' else 'b',
+        49 => if (shift) 'N' else 'n',
+        50 => if (shift) 'M' else 'm',
+        51 => if (shift) '<' else ',',
+        52 => if (shift) '>' else '.',
+        53 => if (shift) '?' else '/',
+        57 => ' ',
+        else => null,
+    };
+}
 
 // ---------------------------------------------------------------------------
 // UTF-8-Aware TextInputState Editing Helpers

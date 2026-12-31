@@ -426,3 +426,42 @@ test "focus handoff between web_view and input with overlay dismissal" {
     try testing.expect(!state.overlay_open);
     try testing.expectEqual(types.ActionKind.dismiss_overlay, out_action.kind);
 }
+
+test "ZUI upgrade: MAX_TEXT_INPUTS >= 16 and ZUI-owned focus + keyboard editing" {
+    try std.testing.expect(types.MAX_TEXT_INPUTS >= 16);
+
+    var arena = Arena.init();
+    var st = RuntimeState.init();
+
+    const root = try arena.push(.{ .kind = .col, .id = 1, .w = 400, .h = 100 }, .{});
+    _ = try arena.pushChild(root, .{ .kind = .input, .id = 0xDC010D00, .flags = types.F_INTERACTIVE, .w = 300, .h = 28 }, .{ .input_slot = 12 });
+    const text_idx = try arena.pushChild(root, .{ .kind = .text, .id = 0xDC011100, .w = 300, .h = 24 }, .{});
+    try arena.setText(text_idx, "TypeError: x is undefined");
+    layout_mod.computeLayout(&arena, &st, .{ .viewport_w = 400, .viewport_h = 100 });
+
+    // Click input at slot 12 -> ZUI owns focus & slot tracking.
+    _ = hit_mod.dispatchClick(&arena, &st, 100, 10);
+    try std.testing.expectEqual(@as(?u8, 12), st.focused_input_slot);
+    try std.testing.expectEqual(types.FocusTarget{ .input = 0xDC010D00 }, st.focus);
+
+    // Type "err", Shift+Left x3, Ctrl+C -> copies "err"
+    try std.testing.expectEqual(state_mod.InputKeyResult.edited, st.handleInputKey(18, false, false)); // e
+    try std.testing.expectEqual(state_mod.InputKeyResult.edited, st.handleInputKey(19, false, false)); // r
+    try std.testing.expectEqual(state_mod.InputKeyResult.edited, st.handleInputKey(19, false, false)); // r
+    try std.testing.expectEqualStrings("err", st.text_inputs[12].slice());
+
+    try std.testing.expectEqual(state_mod.InputKeyResult.moved, st.handleInputKey(30, false, true)); // Ctrl+A
+    try std.testing.expectEqual(state_mod.InputKeyResult.copy_requested, st.handleInputKey(46, false, true)); // Ctrl+C
+    try std.testing.expectEqualStrings("err", st.getSelectedText());
+
+    // Backspace deletes selection, Escape unfocuses.
+    try std.testing.expectEqual(state_mod.InputKeyResult.edited, st.handleInputKey(14, false, false));
+    try std.testing.expectEqualStrings("", st.text_inputs[12].slice());
+    try std.testing.expectEqual(state_mod.InputKeyResult.escape, st.handleInputKey(1, false, false));
+    try std.testing.expectEqual(@as(?u8, null), st.focused_input_slot);
+
+    // Click read-only .text node -> captures text for Ctrl+C copy.
+    _ = hit_mod.dispatchClick(&arena, &st, 100, 40);
+    try std.testing.expectEqualStrings("TypeError: x is undefined", st.getSelectedText());
+    try std.testing.expectEqual(state_mod.InputKeyResult.copy_requested, st.handleInputKey(46, false, true));
+}

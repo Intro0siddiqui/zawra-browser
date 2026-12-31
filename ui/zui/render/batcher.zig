@@ -368,6 +368,7 @@ pub const Batcher = struct {
                     const placeholder: []const u8 = switch (st.input_slot) {
                         0 => "Search or enter URL...",
                         1 => "Find in page...",
+                        3 => "Filter console...",
                         else => "",
                     };
                     if (placeholder.len > 0) {
@@ -391,6 +392,24 @@ pub const Batcher = struct {
                 if (is_focused) {
                     const raw_cursor = getInputCursor(arena, st, input_text.len);
                     const cursor = @min(raw_cursor, input_text.len);
+                    const raw_anchor = getInputSelAnchor(arena, st, cursor);
+                    const anchor = @min(raw_anchor, input_text.len);
+                    if (anchor != cursor) {
+                        const sel_start = @min(anchor, cursor);
+                        const sel_end = @max(anchor, cursor);
+                        const sel_x0 = atlas.measureText(input_text[0..sel_start], st.font_size, st.font_weight);
+                        const sel_x1 = atlas.measureText(input_text[0..sel_end], st.font_size, st.font_weight);
+                        const sel_h = @max(1.0, @min(inner_h, st.font_size * 1.25));
+                        const sel_y = nr.y + (nr.h - sel_h) * 0.5;
+                        const sel_rect: types.Rect = .{
+                            .x = (nr.x + li.pad_l + sel_x0) * scale,
+                            .y = sel_y * scale,
+                            .w = @max(1.0, sel_x1 - sel_x0) * scale,
+                            .h = sel_h * scale,
+                        };
+                        const sel_color = (types.DEFAULT_PALETTE[0].accent & 0xFFFFFF00) | 0x55;
+                        try self.pushRect(sel_rect, sclip, sel_color, 2.0 * scale);
+                    }
                     const caret_dx = atlas.measureText(input_text[0..cursor], st.font_size, st.font_weight);
                     const caret_h = @max(1.0, @min(inner_h, st.font_size * 1.25));
                     const caret_y = nr.y + (nr.h - caret_h) * 0.5;
@@ -560,6 +579,17 @@ fn getInputCursor(arena: anytype, st: types.VisualStyle, fallback_len: usize) us
         }
     }
     return fallback_len;
+}
+
+fn getInputSelAnchor(arena: anytype, st: types.VisualStyle, fallback: usize) usize {
+    const ArenaT = @TypeOf(arena.*);
+    if (@hasField(ArenaT, "text_inputs")) {
+        if (st.input_slot < arena.text_inputs.len) {
+            const inp = &arena.text_inputs[st.input_slot];
+            if (inp.used) return inp.sel_anchor;
+        }
+    }
+    return fallback;
 }
 
 fn adjustBrightness(c: types.Color, factor: f32) types.Color {

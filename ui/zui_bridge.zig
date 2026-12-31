@@ -5,6 +5,8 @@ const zui = @import("zui");
 const shell_view = @import("views/zawra_shell_gen.zig");
 const pages_view = @import("views/pages_gen.zig");
 const modals_view = @import("views/modals_gen.zig");
+const dev_console_view = @import("views/dev_console_gen.zig");
+const dev_console_mod = @import("dev_console.zig");
 const vertex = @import("vertex.zig");
 const state_mod = @import("state.zig");
 const wpe = @import("engine.zig");
@@ -197,6 +199,7 @@ pub const ZuiBridge = struct {
         } else {
             syncTextInput(&self.rt_state.text_inputs[1], state.search_hud_input.getText(), state.search_hud_input.cursor_pos);
         }
+        syncTextInput(&self.rt_state.text_inputs[3], state.dev_console.getInputText(), state.dev_console.input_len);
 
         var tab_views: [64]TabView = undefined;
         const active_ptr = state.getActiveTabConst();
@@ -302,6 +305,17 @@ pub const ZuiBridge = struct {
         } else if (state_mod.url_nav.isSettingsPage(active_url)) {
             const page_idx = try pages_view.buildSettingsPage(self.arena, theme_idx, state.web_dark_mode, state.sidebar_collapsed);
             attachChild(self.arena, root_idx, page_idx);
+        }
+
+        if (state.dev_console.open) {
+            var console_views: [64]dev_console_mod.ConsoleEntryView = undefined;
+            const console_count = state.dev_console.collectVisible(&console_views);
+            _ = try dev_console_view.buildDevConsolePanel(
+                self.arena,
+                theme_idx,
+                console_views[0..console_count],
+                @intFromEnum(state.dev_console.filter),
+            );
         }
 
         if (state.context_menu.open) {
@@ -547,7 +561,12 @@ pub const ZuiBridge = struct {
 
 pub fn dispatchAction(action: zui.types.Action, shell: *state_mod.ShellState) void {
     switch (action.kind) {
-        .none, .custom => {},
+        .none => {},
+        .custom => {
+            if (shell.dev_console.handleCustomAction(action.payload)) {
+                shell.ui_dirty = true;
+            }
+        },
         .nav_back => wpe.goBack(),
         .nav_forward => wpe.goForward(),
         .nav_reload => wpe.reload(),

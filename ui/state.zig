@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const dev_console_mod = @import("dev_console.zig");
 pub const wpe = @import("engine.zig");
 pub const storage_ffi = @import("state/storage_ffi.zig");
 pub const layout_mod = @import("state/layout.zig");
@@ -150,6 +151,9 @@ pub const ShellState = struct {
     find_open: bool = false,
     find_buf: [128]u8 = @splat(0),
     find_len: usize = 0,
+
+    // Developer Console Panel (ZUI overlay, F12 / Action.custom)
+    dev_console: dev_console_mod.DevConsoleState = .{},
 
     // Omnibar Autocomplete (Bookmarks + History)
     autocomplete_items: [4]AutocompleteItem = @splat(.{}),

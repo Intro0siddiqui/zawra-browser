@@ -1,0 +1,80 @@
+// ZUI Developer Console Panel (docked overlay)
+// Toggled via F12 / Action.custom(100); uses input slot 3 for live filtering.
+
+theme dark {
+  bg_sidebar: #14161B,
+  bg_surface: #1B1E25,
+  surface_hover: #242832,
+  surface_active: #2E3340,
+  border_subtle: #FFFFFF14,
+  accent: #E5A04A,
+  text_primary: #ECEEF2,
+  text_muted: #9096A2,
+}
+
+theme light {
+  bg_sidebar: #F3F4F6,
+  bg_surface: #FFFFFF,
+  surface_hover: #E7E9EE,
+  surface_active: #DCE0E8,
+  border_subtle: #00000014,
+  accent: #C67A1B,
+  text_primary: #181A1F,
+  text_muted: #5C6270,
+}
+
+component DevConsolePanel(
+  entries: anytype,
+  filter_mode: u8,
+) {
+  col(layer: overlay, w: 680, h: 320, pad: 8, gap: 6, r: 10, bg: theme.bg_sidebar, border: theme.border_subtle, border_w: 1) {
+    // Header toolbar: title, filter pills, clear, close
+    row(w: fill, h: 30, px: 4, gap: 6, align_cross: center) {
+      text("Console") { color: theme.text_primary, size: 13, weight: semibold }
+      spacer(w: fill)
+      row(w: 44, h: 24, r: 5, align_main: center, align_cross: center,
+          bg: filter_mode == 0 ? theme.surface_active : theme.bg_surface,
+          @click: Action.custom(103)) {
+        text("All") { color: theme.text_primary, size: 11.5, weight: medium }
+      }
+      row(w: 56, h: 24, r: 5, align_main: center, align_cross: center,
+          bg: filter_mode == 1 ? theme.surface_active : theme.bg_surface,
+          @click: Action.custom(104)) {
+        text("Errors") { color: theme.accent, size: 11.5, weight: medium }
+      }
+      row(w: 56, h: 24, r: 5, align_main: center, align_cross: center,
+          bg: filter_mode == 2 ? theme.surface_active : theme.bg_surface,
+          @click: Action.custom(105)) {
+        text("Warns") { color: theme.text_primary, size: 11.5, weight: medium }
+      }
+      row(w: 48, h: 24, r: 5, align_main: center, align_cross: center,
+          bg: filter_mode == 3 ? theme.surface_active : theme.bg_surface,
+          @click: Action.custom(106)) {
+        text("Logs") { color: theme.text_muted, size: 11.5, weight: medium }
+      }
+      row(w: 50, h: 24, r: 5, align_main: center, align_cross: center,
+          bg: theme.bg_surface,
+          @click: Action.custom(102)) {
+        text("Clear") { color: theme.text_muted, size: 11.5 }
+      }
+      icon { icon: close, w: 20, h: 20, r: 4, color: theme.text_muted, @click: Action.custom(101) }
+    }
+
+    // Filter input bar (ZUI text_inputs slot 3)
+    row(w: fill, h: 28, px: 8, gap: 6, r: 6, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, align_cross: center) {
+      icon { icon: search, w: 13, h: 13, color: theme.text_muted }
+      input { w: fill, h: 24, slot: 3, color: theme.text_primary, size: 12 }
+    }
+
+    // Scrollable console entries
+    scroll(w: fill, h: fill, gap: 2) {
+      for entry, i in entries {
+        row(w: fill, h: 24, px: 8, gap: 8, r: 4, align_cross: center, bg: theme.bg_surface) {
+          text(entry.level_tag) { w: 40, color: entry.is_error ? theme.accent : theme.text_muted, size: 11, weight: semibold }
+          text(entry.message) { w: fill, color: theme.text_primary, size: 12, ellipsis: true }
+          text(entry.source) { w: 140, color: theme.text_muted, size: 11, ellipsis: true }
+        }
+      }
+    }
+  }
+}

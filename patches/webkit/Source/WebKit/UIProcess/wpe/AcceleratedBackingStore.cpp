@@ -253,6 +253,10 @@ void AcceleratedBackingStore::updateSurfaceID(uint64_t surfaceID, WebProcessProx
                 static_cast<unsigned long long>(m_surfaceID),
                 static_cast<void*>(legacyMainFrameProcess.get()));
             legacyMainFrameProcess->addMessageReceiver(Messages::AcceleratedBackingStore::messageReceiverName(), m_surfaceID, *this);
+            // Unblock ThreadedCompositor if the new PSON WebProcess already sent
+            // its first Frame before addMessageReceiver attached (harmless no-op
+            // if ThreadedCompositor is still Idle/Scheduled).
+            frameDone();
         } else {
             std::fprintf(stderr,
                 "[ZAWRA-BACKING-STORE] updateSurfaceID(%llu): legacyMainFrameProcess is null; cannot register message receiver\n",

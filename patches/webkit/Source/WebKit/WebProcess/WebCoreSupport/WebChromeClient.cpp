@@ -586,8 +586,7 @@ void WebChromeClient::addMessageToConsole(MessageSource source, MessageLevel lev
             const size_t msgLen = msgUtf8.length() > kMaxMsgBytes ? kMaxMsgBytes : msgUtf8.length();
             std::fprintf(
                 stderr,
-                "[ZAWRA-JS][%s] %s:%u:%u %.*s%s
-",
+                "[ZAWRA-JS][%s] %s:%u:%u %.*s%s\n",
                 zawraJsConsoleLevelTag(level),
                 srcUtf8.length() ? srcUtf8.data() : "<inline>",
                 lineNumber,

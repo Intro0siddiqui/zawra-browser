@@ -40,7 +40,10 @@
 #if ENABLE(WPE_PLATFORM)
 #include <wtf/glib/GRefPtr.h>
 #endif
+#include <wtf/WorkQueue.h>
 #include <wtf/unix/UnixFileDescriptor.h>
+#include <atomic>
+#include <memory>
 
 #if ENABLE(WPE_PLATFORM)
 typedef struct _WPEBuffer WPEBuffer;
@@ -155,6 +158,9 @@ private:
     std::optional<RendererBufferIdentifier> m_committedZawraBufferID;
     HashMap<RendererBufferIdentifier, ZawraBuffer> m_zawraBuffers;
     std::optional<unsigned> m_targetBufferCount;
+    uint64_t m_surfaceGeneration { 0 };
+    RefPtr<WorkQueue> m_zawraFenceQueue;
+    std::shared_ptr<std::atomic<AcceleratedBackingStore*>> m_aliveSelf;
 };
 
 } // namespace WebKit

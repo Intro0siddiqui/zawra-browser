@@ -34,9 +34,12 @@
 #include "WebPageProxy.h"
 #include "WebProcessProxy.h"
 #include <WebCore/ShareableBitmap.h>
+#include <wtf/RunLoop.h>
 #include <wtf/TZoneMallocInlines.h>
+#include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #if ENABLE(WPE_PLATFORM)
 #include <wpe/wpe-platform.h>
@@ -94,6 +97,7 @@ AcceleratedBackingStore::AcceleratedBackingStore(WebPageProxy& webPage)
 #endif
     })
     , m_legacyMainFrameProcess(webPage.legacyMainFrameProcess())
+    , m_aliveSelf(std::make_shared<std::atomic<AcceleratedBackingStore*>>(this))
 {
 }
 
@@ -106,6 +110,7 @@ AcceleratedBackingStore::AcceleratedBackingStore(WebPageProxy& webPage, WPEView*
             renderPendingBuffer();
     })
     , m_legacyMainFrameProcess(webPage.legacyMainFrameProcess())
+    , m_aliveSelf(std::make_shared<std::atomic<AcceleratedBackingStore*>>(this))
 {
     if (m_wpeView) {
         g_signal_connect(m_wpeView.get(), "buffer-rendered", G_CALLBACK(+[](WPEView*, WPEBuffer*, gpointer userData) {
@@ -126,6 +131,8 @@ AcceleratedBackingStore::AcceleratedBackingStore(WebPageProxy& webPage, WPEView*
 
 AcceleratedBackingStore::~AcceleratedBackingStore()
 {
+    if (m_aliveSelf)
+        m_aliveSelf->store(nullptr, std::memory_order_release);
     if (m_surfaceID) {
         if (RefPtr legacyMainFrameProcess = m_legacyMainFrameProcess.get())
             legacyMainFrameProcess->removeMessageReceiver(Messages::AcceleratedBackingStore::messageReceiverName(), m_surfaceID);
@@ -221,6 +228,8 @@ void AcceleratedBackingStore::updateSurfaceID(uint64_t surfaceID, WebProcessProx
     RefPtr nextProcess = targetProcess ? targetProcess : (m_webPage ? &m_webPage->legacyMainFrameProcess() : nullptr);
     if (m_surfaceID == surfaceID && m_legacyMainFrameProcess.get() == nextProcess.get())
         return;
+
+    ++m_surfaceGeneration;
 
     if (m_surfaceID) {
 #if ENABLE(WPE_PLATFORM)
@@ -480,9 +489,43 @@ void AcceleratedBackingStore::frame(RendererBufferIdentifier bufferID, Rects&& d
     }
     m_pendingZawraBufferID = bufferID;
     m_pendingDamageRects = WTF::move(damageRects);
-    if (renderingFenceFD)
-        m_fenceMonitor.addFileDescriptor(WTF::move(renderingFenceFD));
-    else
+    if (renderingFenceFD) {
+        // Fast-path: if the Vulkan sync_file fence already signaled during IPC
+        // transit, present immediately on the main thread with zero thread hop.
+        struct pollfd pfd { renderingFenceFD.value(), POLLIN, 0 };
+        int ready = 0;
+        do {
+            ready = ::poll(&pfd, 1, 0);
+        } while (ready < 0 && errno == EINTR);
+        if (ready > 0) {
+            renderPendingBuffer();
+        } else {
+            // Wait asynchronously off the main thread and dispatch back to
+            // RunLoop::mainSingleton() (z-runtime), avoiding GLib FenceMonitor
+            // GMainContext stalls or cross-PSON stale-FD wedging.
+            if (!m_zawraFenceQueue)
+                m_zawraFenceQueue = WorkQueue::create("ZawraFenceWait"_s);
+            auto alive = m_aliveSelf;
+            const uint64_t generation = m_surfaceGeneration;
+            m_zawraFenceQueue->dispatch([fd = WTF::move(renderingFenceFD), alive = WTF::move(alive), generation]() mutable {
+                struct pollfd wpfd { fd.value(), POLLIN, 0 };
+                int rc = 0;
+                do {
+                    rc = ::poll(&wpfd, 1, 500);
+                } while (rc < 0 && errno == EINTR);
+                if (rc == 0)
+                    std::fprintf(stderr, "[ZAWRA-BACKING-STORE] WARN: rendering fence timed out after 500ms; presenting anyway\n");
+                else if (rc < 0)
+                    std::fprintf(stderr, "[ZAWRA-BACKING-STORE] WARN: rendering fence poll failed (errno=%d); presenting anyway\n", errno);
+                RunLoop::mainSingleton().dispatch([alive = WTF::move(alive), generation]() {
+                    if (auto* self = alive->load(std::memory_order_acquire)) {
+                        if (self->m_surfaceGeneration == generation && self->m_pendingZawraBufferID)
+                            self->renderPendingBuffer();
+                    }
+                });
+            });
+        }
+    } else
         renderPendingBuffer();
 }
 

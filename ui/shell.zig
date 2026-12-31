@@ -807,7 +807,7 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     } else -1;
     defer if (win_poll_fd >= 0) wpe.unwatchFd(win_poll_fd);
 
-    const ctrl_listen_fd: i32 = if (ctrl_sock) |*cs| @intCast(cs.getListenFd()) else -1;
+    var ctrl_listen_fd: i32 = if (ctrl_sock) |*cs| @intCast(cs.getListenFd()) else -1;
     if (ctrl_listen_fd >= 0) wpe.watchFd(ctrl_listen_fd);
     defer if (ctrl_listen_fd >= 0) wpe.unwatchFd(ctrl_listen_fd);
 
@@ -857,6 +857,10 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             if (cs.quit_requested) {
                 std.debug.print("[ZAWRA-SHELL] Quit requested via control socket; exiting cleanly.\n", .{});
                 break;
+            }
+            if (cs.listen_dead and ctrl_listen_fd >= 0) {
+                wpe.unwatchFd(ctrl_listen_fd);
+                ctrl_listen_fd = -1;
             }
             var active_raw: [8]std.c.fd_t = @splat(-1);
             const active_count = cs.getActiveClientFds(&active_raw);

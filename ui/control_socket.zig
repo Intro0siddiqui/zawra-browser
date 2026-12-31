@@ -350,6 +350,7 @@ pub const ControlSocket = struct {
     path_len: usize = 0,
     clients: [MAX_CLIENTS]Client = @splat(.{}),
     quit_requested: bool = false,
+    listen_dead: bool = false,
 
     pub fn init(path: []const u8) !ControlSocket {
         if (path.len == 0 or path.len > MAX_PATH_LEN) {
@@ -406,8 +407,54 @@ pub const ControlSocket = struct {
     /// newline-delimited JSON commands currently buffered.
     pub fn poll(self: *ControlSocket, shell: anytype, callbacks: Callbacks) void {
         if (!Transport.isValid(self.listen_handle)) return;
-        self.acceptPending();
 
+        if (comptime builtin.os.tag != .windows) {
+            var pfds: [1 + MAX_CLIENTS]std.c.pollfd = undefined;
+            var pfd_client_idx: [1 + MAX_CLIENTS]usize = undefined;
+            pfds[0] = .{
+                .fd = self.listen_handle,
+                .events = std.c.POLL.IN,
+                .revents = 0,
+            };
+            var n: usize = 1;
+            for (&self.clients, 0..) |*client, idx| {
+                if (!client.isActive()) continue;
+                pfds[n] = .{
+                    .fd = client.handle,
+                    .events = std.c.POLL.IN,
+                    .revents = 0,
+                };
+                pfd_client_idx[n] = idx;
+                n += 1;
+            }
+            const rc = std.c.poll(pfds[0..n].ptr, @intCast(n), 0);
+            if (rc <= 0) return;
+
+            const lrev = pfds[0].revents;
+            if ((lrev & (std.c.POLL.HUP | std.c.POLL.ERR | std.c.POLL.NVAL)) != 0 and !self.listen_dead) {
+                std.debug.print("[ZAWRA-CTRL] ERROR: control listen fd {d} reported revents=0x{x}; disarming watch to prevent spin\n", .{ self.listen_handle, lrev });
+                self.listen_dead = true;
+            } else if ((lrev & std.c.POLL.IN) != 0) {
+                self.acceptPending();
+            }
+
+            var i: usize = 1;
+            while (i < n) : (i += 1) {
+                const crev = pfds[i].revents;
+                if (crev == 0) continue;
+                const client = &self.clients[pfd_client_idx[i]];
+                if (!client.isActive()) continue;
+                if ((crev & std.c.POLL.IN) != 0) {
+                    self.serviceClient(client, shell, callbacks);
+                }
+                if (client.isActive() and (crev & (std.c.POLL.HUP | std.c.POLL.ERR | std.c.POLL.NVAL)) != 0) {
+                    client.close();
+                }
+            }
+            return;
+        }
+
+        self.acceptPending();
         for (&self.clients) |*client| {
             if (!client.isActive()) continue;
             self.serviceClient(client, shell, callbacks);
@@ -418,7 +465,8 @@ pub const ControlSocket = struct {
         while (true) {
             const client_handle = switch (Transport.accept(self.listen_handle)) {
                 .client => |h| h,
-                .would_block, .interrupted, .failed => break,
+                .interrupted => continue,
+                .would_block, .failed => break,
             };
 
             var stored = false;

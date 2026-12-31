@@ -429,6 +429,15 @@ typedef struct ZawraPageCallbacks {
         ZawraPageHandle* page,
         const ZawraDmaBufMultiPlaneInfo* frame,
         void* user_data);
+
+    /* Live JS console messages (level: 0=log, 1=info, 2=warn, 3=err, 4=debug) */
+    void (*on_console_message)(
+        ZawraPageHandle* page,
+        uint8_t level,
+        const char* source,
+        uint32_t line,
+        const char* message,
+        void* user_data);
 } ZawraPageCallbacks;
 
 /* ============================================================================

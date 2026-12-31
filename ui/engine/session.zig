@@ -159,6 +159,15 @@ pub const SessionCallbacks = struct {
         user_data: ?*anyopaque,
     ) void = null,
 
+    on_console_message: ?*const fn (
+        tab_id: u32,
+        level: u8,
+        source: []const u8,
+        line: u32,
+        message: []const u8,
+        user_data: ?*anyopaque,
+    ) void = null,
+
     on_load_changed: ?*const fn (
         tab_id: u32,
         event: page.LoadEvent,
@@ -572,6 +581,9 @@ pub const Session = struct {
     }
     pub fn setMultiPlaneFrameReadyCallback(self: *Session, cb: @TypeOf(SessionCallbacks.on_multiplane_frame_ready)) void {
         self.callbacks.on_multiplane_frame_ready = cb;
+    }
+    pub fn setConsoleMessageCallback(self: *Session, cb: @TypeOf(SessionCallbacks.on_console_message)) void {
+        self.callbacks.on_console_message = cb;
     }
     pub fn setLoadChangedCallback(self: *Session, cb: @TypeOf(SessionCallbacks.on_load_changed)) void {
         self.callbacks.on_load_changed = cb;
@@ -1400,6 +1412,28 @@ fn onMultiPlaneFrameReadyTrampoline(
     }
 }
 
+fn onConsoleMessageTrampoline(
+    _: ?*page.ZawraPageHandle,
+    level: u8,
+    source: ?[*:0]const u8,
+    line: u32,
+    message: ?[*:0]const u8,
+    user_data: ?*anyopaque,
+) callconv(.c) void {
+    const slot = slotFromUserData(user_data) orelse return;
+    const sess = slot.session orelse return;
+    if (sess.callbacks.on_console_message) |cb| {
+        cb(
+            slot.tab_id,
+            level,
+            cStrSlice(source) orelse "",
+            line,
+            cStrSlice(message) orelse "",
+            sess.callbacks.user_data,
+        );
+    }
+}
+
 fn onFullscreenChangedTrampoline(
     _: ?*page.ZawraPageHandle,
     entering: bool,
@@ -1465,6 +1499,7 @@ fn makePageCallbacks(slot: *PageSlot) page.PageCallbacks {
         .on_find_result = onFindResultTrampoline,
         .on_run_file_chooser = onRunFileChooserTrampoline,
         .on_multiplane_frame_ready = onMultiPlaneFrameReadyTrampoline,
+        .on_console_message = onConsoleMessageTrampoline,
     };
 }
 

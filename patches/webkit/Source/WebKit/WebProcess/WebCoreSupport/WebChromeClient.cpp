@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include "APIArray.h"
 #include "APIDictionary.h"
@@ -608,7 +609,34 @@ void WebChromeClient::addMessageToConsole(MessageSource source, MessageLevel lev
 
     if (!page->shouldSendConsoleLogsToUIProcessForTesting())
         return;
-    page->send(Messages::WebPageProxy::AddMessageToConsoleForTesting(message.length() > String::MaxLength / 2 ? "Out of memory"_s : message), IPC::SendOption::DispatchMessageEvenWhenWaitingForSyncReply);
+    // Zawra Dev Console: pack structured metadata into the existing console IPC string:
+    //   \x1fZC\x1f<level_u8>\x1f<line>\x1f<source>\x1f<message>
+    // Level encoding matches ui/dev_console.zig LogLevel (0=log,1=info,2=warn,3=err,4=debug).
+    const unsigned zawraLevel = [level]() -> unsigned {
+        switch (level) {
+        case MessageLevel::Error: return 3;
+        case MessageLevel::Warning: return 2;
+        case MessageLevel::Info: return 1;
+        case MessageLevel::Debug: return 4;
+        default: return 0;
+        }
+    }();
+    constexpr size_t kMaxForwardMsgBytes = 2048;
+    constexpr size_t kMaxForwardSrcBytes = 256;
+    auto fwdMsgUtf8 = (message.length() > String::MaxLength / 2 ? "Out of memory"_s : message).utf8();
+    auto fwdSrcUtf8 = sourceID.utf8();
+    const size_t fwdMsgLen = fwdMsgUtf8.length() > kMaxForwardMsgBytes ? kMaxForwardMsgBytes : fwdMsgUtf8.length();
+    const size_t fwdSrcLen = fwdSrcUtf8.length() > kMaxForwardSrcBytes ? kMaxForwardSrcBytes : fwdSrcUtf8.length();
+    char headerBuf[64];
+    const int headerLen = std::snprintf(headerBuf, sizeof(headerBuf), "\x1fZC\x1f%u\x1f%u\x1f", zawraLevel, lineNumber);
+    std::string packedUtf8;
+    packedUtf8.reserve(static_cast<size_t>(headerLen > 0 ? headerLen : 0) + fwdSrcLen + 1 + fwdMsgLen);
+    if (headerLen > 0)
+        packedUtf8.append(headerBuf, static_cast<size_t>(headerLen));
+    packedUtf8.append(fwdSrcUtf8.data(), fwdSrcLen);
+    packedUtf8.push_back('\x1f');
+    packedUtf8.append(fwdMsgUtf8.data(), fwdMsgLen);
+    page->send(Messages::WebPageProxy::AddMessageToConsoleForTesting(String::fromUTF8(packedUtf8.c_str())), IPC::SendOption::DispatchMessageEvenWhenWaitingForSyncReply);
 }
 
 bool WebChromeClient::canRunBeforeUnloadConfirmPanel()

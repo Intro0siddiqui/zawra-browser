@@ -223,7 +223,16 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
 
     if (!is_down) return;
 
-    // Escape dismisses open context menu or pending permission/auth/TLS prompt first
+    // Dev Console toggle: F12 (evdev KEY_F12 = 88) or Ctrl+Shift+I (evdev KEY_I = 23)
+    if ((key == 88 and !is_ctrl and !self.alt_pressed and !self.shift_pressed) or
+        (is_ctrl and self.shift_pressed and key == 23))
+    {
+        self.dev_console.toggle();
+        self.ui_dirty = true;
+        return;
+    }
+
+    // Escape dismisses open context menu, pending permission/auth/TLS prompt, or Dev Console
     if (key == 1 or key == 27) {
         if (self.context_menu.open) {
             self.dismissContextMenu();
@@ -231,6 +240,11 @@ pub fn handleKey(self: anytype, key: u32, is_down: bool, is_ctrl: bool) void {
         }
         if (self.hasPendingPrompt()) {
             self.resolveActivePrompt(false);
+            return;
+        }
+        if (self.focus == .none and !self.find_open and self.dev_console.open) {
+            self.dev_console.setOpen(false);
+            self.ui_dirty = true;
             return;
         }
     }

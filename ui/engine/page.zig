@@ -475,6 +475,15 @@ pub const PageCallbacks = extern struct {
         frame: ?*const DmaBufMultiPlaneInfo,
         user_data: ?*anyopaque,
     ) callconv(.c) void = null,
+
+    on_console_message: ?*const fn (
+        page: ?*ZawraPageHandle,
+        level: u8,
+        source: ?[*:0]const u8,
+        line: u32,
+        message: ?[*:0]const u8,
+        user_data: ?*anyopaque,
+    ) callconv(.c) void = null,
 };
 
 // ============================================================================
@@ -1117,8 +1126,8 @@ test "C-ABI struct sizes, alignments, and offsets match ZawraPageAPI.h" {
     try std.testing.expectEqual(@as(usize, 104), @offsetOf(DmaBufMultiPlaneInfo, "dest_w"));
     try std.testing.expectEqual(@as(usize, 108), @offsetOf(DmaBufMultiPlaneInfo, "dest_h"));
 
-    // ZawraPageCallbacks: size=168 align=8
-    try std.testing.expectEqual(@as(usize, 168), @sizeOf(PageCallbacks));
+    // ZawraPageCallbacks: size=176 align=8
+    try std.testing.expectEqual(@as(usize, 176), @sizeOf(PageCallbacks));
     try std.testing.expectEqual(@as(usize, 8), @alignOf(PageCallbacks));
     try std.testing.expectEqual(@as(usize, 0), @offsetOf(PageCallbacks, "user_data"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(PageCallbacks, "on_load_changed"));
@@ -1141,6 +1150,7 @@ test "C-ABI struct sizes, alignments, and offsets match ZawraPageAPI.h" {
     try std.testing.expectEqual(@as(usize, 144), @offsetOf(PageCallbacks, "on_find_result"));
     try std.testing.expectEqual(@as(usize, 152), @offsetOf(PageCallbacks, "on_run_file_chooser"));
     try std.testing.expectEqual(@as(usize, 160), @offsetOf(PageCallbacks, "on_multiplane_frame_ready"));
+    try std.testing.expectEqual(@as(usize, 168), @offsetOf(PageCallbacks, "on_console_message"));
 }
 
 test "enum discriminants and sizes match ZawraPageAPI.h" {

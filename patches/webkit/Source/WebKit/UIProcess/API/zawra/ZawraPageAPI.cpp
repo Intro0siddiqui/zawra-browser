@@ -103,6 +103,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -935,6 +936,44 @@ private:
             std::move(completionHandler));
     }
 
+    void addMessageToConsoleForTesting(WebKit::WebPageProxy&, WTF::String&& rawMessage) override
+    {
+        auto* h = liveHandle();
+        if (!h || !h->callbacks.on_console_message)
+            return;
+
+        auto utf8 = toStdString(rawMessage);
+        uint8_t level = 0;
+        uint32_t line = 0;
+        std::string source;
+        std::string msg;
+
+        // Parse structured packet: \x1fZC\x1f<level>\x1f<line>\x1f<source>\x1f<message>
+        if (utf8.size() >= 4 && utf8[0] == '\x1f' && utf8[1] == 'Z' && utf8[2] == 'C' && utf8[3] == '\x1f') {
+            const size_t p1 = utf8.find('\x1f', 4);
+            const size_t p2 = (p1 != std::string::npos) ? utf8.find('\x1f', p1 + 1) : std::string::npos;
+            const size_t p3 = (p2 != std::string::npos) ? utf8.find('\x1f', p2 + 1) : std::string::npos;
+            if (p1 != std::string::npos && p2 != std::string::npos && p3 != std::string::npos) {
+                level = static_cast<uint8_t>(std::strtoul(utf8.substr(4, p1 - 4).c_str(), nullptr, 10));
+                line = static_cast<uint32_t>(std::strtoul(utf8.substr(p1 + 1, p2 - (p1 + 1)).c_str(), nullptr, 10));
+                source = utf8.substr(p2 + 1, p3 - (p2 + 1));
+                msg = utf8.substr(p3 + 1);
+            } else {
+                msg = utf8;
+            }
+        } else {
+            msg = utf8;
+        }
+
+        h->callbacks.on_console_message(
+            h,
+            level,
+            source.c_str(),
+            line,
+            msg.c_str(),
+            h->callbacks.user_data);
+    }
+
     void mouseDidMoveOverElement(
         WebKit::WebPageProxy&,
         const WebKit::WebHitTestResultData& hitTestResultData,
@@ -1408,6 +1447,7 @@ ZAWRA_API ZawraPageHandle* zawra_page_create(
         handle->callbacks = *callbacks;
 
     auto pageConfig = API::PageConfiguration::create();
+    pageConfig->setShouldSendConsoleLogsToUIProcessForTesting(true);
     pageConfig->setProcessPool(engine->processPool.get());
     pageConfig->setWebsiteDataStore(
         handle->config.is_private

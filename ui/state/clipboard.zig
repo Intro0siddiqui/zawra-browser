@@ -75,6 +75,21 @@ pub fn readClipboardText(out_buf: []u8) ?[]const u8 {
     };
 }
 
+pub fn writeClipboardText(text: []const u8) bool {
+    if (text.len == 0) return false;
+
+    if (builtin.is_test) {
+        setTestClipboard(text);
+        return true;
+    }
+
+    zrt.clipboard.writeText(text) catch |err| {
+        std.debug.print("[ZAWRA-CLIPBOARD] writeClipboardText failed: {s}\n", .{@errorName(err)});
+        return false;
+    };
+    return true;
+}
+
 test "sanitizeSingleLinePaste strips controls and collapses newlines/tabs" {
     var out: [128]u8 = @splat(0);
 

@@ -234,7 +234,8 @@ fn onPointerEvent(event_type: u32, x: f32, y: f32, button: u32, state: u32) call
         shell.mouse_y = y;
         const is_internal = if (active_tab) |tab| state_mod.isNativeInternalPage(tab.getUrl()) else true;
         const overlay_active = shell.history_open or shell.context_menu.open or shell.hasPendingPrompt();
-        const web_active = vp.contains(x, y) and !is_internal and !overlay_active;
+        const zui_overlay_hit = if (global_zui_bridge) |zb| zb.hitsOverlay(x, y) else false;
+        const web_active = vp.contains(x, y) and !is_internal and !overlay_active and !zui_overlay_hit;
 
         // Event types: 0 = motion, 1 = button down, 2 = button up, 3 = axis/scroll
         if (event_type == 1) {
@@ -255,7 +256,8 @@ fn onPointerEvent(event_type: u32, x: f32, y: f32, button: u32, state: u32) call
                     shell.handleMouseDown(x, y);
                 }
                 markZuiChromeDirty();
-                if (shell.focus != .none) {
+                const zui_focused = if (global_zui_bridge) |zb| zb.hasFocusedInput() else false;
+                if (shell.focus != .none or zui_focused) {
                     wpe.setFocus(false);
                 }
             }
@@ -306,7 +308,8 @@ fn onScrollEvent(x: f32, y: f32, delta_x: f64, delta_y: f64, source: u32, time_m
         const vp = shell.layout.viewport_rect;
         const active_tab = shell.getActiveTabConst();
         const is_internal = if (active_tab) |tab| state_mod.isNativeInternalPage(tab.getUrl()) else true;
-        const web_active = vp.contains(x, y) and !is_internal and !shell.history_open;
+        const zui_overlay_hit = if (global_zui_bridge) |zb| zb.hitsOverlay(x, y) else false;
+        const web_active = vp.contains(x, y) and !is_internal and !shell.history_open and !zui_overlay_hit;
         if (web_active) {
             const local_x: f64 = @floatCast(x - vp.x);
             const local_y: f64 = @floatCast(y - vp.y);
@@ -403,8 +406,25 @@ fn onKeyboardEvent(key: u32, state: u32, modifiers: u32) callconv(.c) void {
 
         shell.shift_pressed = shift;
         shell.alt_pressed = alt;
+
+        // Global Dev Console toggle (F12 or Ctrl+Shift+I) bypasses ZUI input capture so it always toggles.
+        const is_dev_console_toggle = is_down and (
+            (key == 88 and !ctrl and !alt and !shift) or
+            (ctrl and shift and key == 23)
+        );
+        if (!is_dev_console_toggle) {
+            if (global_zui_bridge) |zb| {
+                if (zb.handleKey(key, is_down, shift, ctrl, shell)) {
+                    markZuiChromeDirty();
+                    return;
+                }
+            }
+        } else if (global_zui_bridge) |zb| {
+            if (shell.dev_console.open) zb.clearFocusedInput();
+        }
+
         const focus_before = shell.focus;
-        const overlay_before = shell.history_open or shell.context_menu.open or shell.find_open or shell.hasPendingPrompt();
+        const overlay_before = shell.history_open or shell.context_menu.open or shell.find_open or shell.dev_console.open or shell.hasPendingPrompt();
         const ui_dirty_before = shell.ui_dirty;
         shell.ui_dirty = false;
         shell.handleKey(key, is_down, ctrl);
@@ -414,14 +434,15 @@ fn onKeyboardEvent(key: u32, state: u32, modifiers: u32) callconv(.c) void {
         } else {
             shell.ui_dirty = ui_dirty_before;
             if (focus_before != .none or shell.focus != .none or overlay_before or
-                shell.history_open or shell.context_menu.open or shell.find_open or shell.hasPendingPrompt())
+                shell.history_open or shell.context_menu.open or shell.find_open or shell.dev_console.open or shell.hasPendingPrompt())
             {
                 markZuiChromeDirty();
             }
         }
 
-        // Forward keystrokes to WPE only when neither omnibar nor search_hud is focused and history drawer is closed
-        if (shell.focus == .none and !shell.history_open) {
+        // Forward keystrokes to WPE only when neither shell nor ZUI owns text focus and history drawer is closed
+        const zui_focused = if (global_zui_bridge) |zb| zb.hasFocusedInput() else false;
+        if (shell.focus == .none and !zui_focused and !shell.history_open) {
             const active_tab = shell.getActiveTabConst();
             const is_internal = if (active_tab) |tab| state_mod.isNativeInternalPage(tab.getUrl()) else true;
             if (!is_internal) {
@@ -596,6 +617,23 @@ fn onWpeFullscreen(entering: bool) void {
     }
 }
 
+fn onWpeConsoleMessage(level: u8, source: []const u8, line: u32, message: []const u8) void {
+    if (global_shell_state) |shell| {
+        const log_level: state_mod.dev_console_mod.LogLevel = switch (level) {
+            1 => .info,
+            2 => .warn,
+            3 => .err,
+            4 => .debug,
+            else => .log,
+        };
+        shell.dev_console.push(log_level, source, line, message);
+        if (shell.dev_console.open) {
+            shell.ui_dirty = true;
+            markZuiChromeDirty();
+        }
+    }
+}
+
 fn onWpeContextMenu(link_uri: []const u8, image_uri: []const u8, has_selection: bool) void {
     if (global_shell_state) |shell| {
         shell.openContextMenu(shell.mouse_x, shell.mouse_y, link_uri, image_uri, has_selection);
@@ -730,8 +768,10 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
     wpe.setAuthPromptCallback(&onWpeAuthPrompt);
     wpe.setTlsErrorCallback(&onWpeTlsError);
     wpe.setFullscreenCallback(&onWpeFullscreen);
+    wpe.setConsoleMessageCallback(&onWpeConsoleMessage);
     _ = wpe.loadUserscriptsFromProfile();
     defer {
+        wpe.setConsoleMessageCallback(null);
         wpe.setFullscreenCallback(null);
         wpe.setTlsErrorCallback(null);
         wpe.setAuthPromptCallback(null);

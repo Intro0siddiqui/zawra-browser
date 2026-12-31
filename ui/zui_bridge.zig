@@ -9,6 +9,7 @@ const dev_console_view = @import("views/dev_console_gen.zig");
 const dev_console_mod = @import("dev_console.zig");
 const vertex = @import("vertex.zig");
 const state_mod = @import("state.zig");
+const clipboard = @import("state/clipboard.zig");
 const wpe = @import("engine.zig");
 
 pub const ATLAS_WIDTH: u32 = zui.types.ATLAS_WIDTH;
@@ -199,7 +200,12 @@ pub const ZuiBridge = struct {
         } else {
             syncTextInput(&self.rt_state.text_inputs[1], state.search_hud_input.getText(), state.search_hud_input.cursor_pos);
         }
-        syncTextInput(&self.rt_state.text_inputs[3], state.dev_console.getInputText(), state.dev_console.input_len);
+        if (!state.dev_console.open and self.rt_state.focused_input_slot == 3) {
+            self.rt_state.focusWebView();
+        }
+        if (self.rt_state.focused_input_slot != 3) {
+            syncTextInput(&self.rt_state.text_inputs[3], state.dev_console.getInputText(), state.dev_console.input_len);
+        }
 
         var tab_views: [64]TabView = undefined;
         const active_ptr = state.getActiveTabConst();
@@ -366,7 +372,16 @@ pub const ZuiBridge = struct {
         const focus_target: zui.types.FocusTarget = switch (state.focus) {
             .omnibar => .{ .input = findInputWidgetId(self.arena, 0) },
             .search_hud, .find_bar => .{ .input = findInputWidgetId(self.arena, 1) },
-            else => .web_view,
+            else => blk: {
+                if (self.rt_state.focused_input_slot) |slot| {
+                    if (slot >= 2) {
+                        const wid = findInputWidgetId(self.arena, slot);
+                        if (wid != 0) break :blk .{ .input = wid };
+                        self.rt_state.focused_input_slot = null;
+                    }
+                }
+                break :blk .web_view;
+            },
         };
         self.rt_state.focus = focus_target;
 
@@ -534,6 +549,19 @@ pub const ZuiBridge = struct {
         return false;
     }
 
+    pub fn hitsOverlay(self: *const ZuiBridge, x: f32, y: f32) bool {
+        const hit = zui.runtime.hit_test.hitTest(self.arena, x, y);
+        return hit.has_hit and (hit.layer == .overlay or hit.layer == .modal);
+    }
+
+    pub fn hasFocusedInput(self: *const ZuiBridge) bool {
+        return self.rt_state.focused_input_slot != null;
+    }
+
+    pub fn clearFocusedInput(self: *ZuiBridge) void {
+        self.rt_state.focusWebView();
+    }
+
     pub fn handlePointerDown(self: *ZuiBridge, x: f32, y: f32, shell: *state_mod.ShellState) bool {
         const hit = zui.runtime.hit_test.hitTest(self.arena, x, y);
         const action = zui.runtime.hit_test.dispatchClick(self.arena, &self.rt_state, x, y);
@@ -545,11 +573,76 @@ pub const ZuiBridge = struct {
             shell.focus = if (shell.find_open) .find_bar else .search_hud;
             shell.ui_dirty = true;
             return true;
+        } else if (hit.is_input) {
+            // ZUI-owned text input slot (e.g. Dev Console filter bar slot 3).
+            shell.focus = .none;
+            shell.ui_dirty = true;
+            return true;
         }
-        if (action.kind == .none) return false;
-        dispatchAction(action, shell);
-        shell.ui_dirty = true;
-        return true;
+        if (action.kind != .none) {
+            dispatchAction(action, shell);
+            shell.ui_dirty = true;
+            return true;
+        }
+        if (hit.has_hit and (hit.layer == .overlay or hit.layer == .modal)) {
+            if (hit.is_text) {
+                shell.ui_dirty = true;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    pub fn handleKey(self: *ZuiBridge, key: u32, is_down: bool, shift: bool, ctrl: bool, shell: *state_mod.ShellState) bool {
+        const zui_slot = self.rt_state.focused_input_slot;
+        const zui_owns_input = (zui_slot != null and zui_slot.? >= 2);
+
+        if (!is_down) return zui_owns_input;
+
+        // Ctrl+V paste into a ZUI-owned input slot.
+        if (zui_owns_input and ctrl and key == 47) {
+            var raw_buf: [2048]u8 = undefined;
+            if (clipboard.readClipboardText(&raw_buf)) |raw| {
+                var clean_buf: [2048]u8 = undefined;
+                const clean = clipboard.sanitizeSingleLinePaste(raw, &clean_buf);
+                if (self.rt_state.pasteIntoFocusedInput(clean)) {
+                    if (zui_slot.? == 3) {
+                        shell.dev_console.setInputText(self.rt_state.text_inputs[3].slice());
+                    }
+                    shell.ui_dirty = true;
+                }
+            }
+            return true;
+        }
+
+        // Only dispatch to ZUI when ZUI owns a slot >= 2 or when Ctrl+C copies a selected `.text` node.
+        if (!zui_owns_input and !(ctrl and key == 46 and self.rt_state.selected_text_len > 0)) {
+            return false;
+        }
+
+        switch (self.rt_state.handleInputKey(key, shift, ctrl)) {
+            .edited => {
+                if (zui_slot) |slot| {
+                    if (slot == 3) {
+                        shell.dev_console.setInputText(self.rt_state.text_inputs[3].slice());
+                    }
+                }
+                shell.ui_dirty = true;
+                return true;
+            },
+            .moved, .submit, .escape => {
+                shell.ui_dirty = true;
+                return true;
+            },
+            .copy_requested => {
+                const sel = self.rt_state.getSelectedText();
+                if (sel.len > 0) {
+                    _ = clipboard.writeClipboardText(sel);
+                }
+                return true;
+            },
+            .unhandled => return zui_owns_input,
+        }
     }
 
     pub fn handleWheel(self: *ZuiBridge, x: f32, y: f32, dy: f32, shell: *state_mod.ShellState) bool {

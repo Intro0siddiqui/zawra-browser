@@ -60,6 +60,7 @@ pub const FaviconCallback = *const fn (tab_id: u32, page_uri: []const u8, rgba_3
 pub const DownloadCallback = *const fn (ev: DownloadEvent) void;
 pub const NewTabCallback = *const fn (url: []const u8, is_private: bool) void;
 pub const HoverCallback = *const fn (maybe_uri: ?[]const u8) void;
+pub const ConsoleMessageCallback = *const fn (level: u8, source: []const u8, line: u32, message: []const u8) void;
 pub const ContextMenuCallback = *const fn (link_uri: []const u8, image_uri: []const u8, has_selection: bool) void;
 pub const PermissionCallback = *const fn (tab_id: u32, kind: permissions.PermissionKind, origin: []const u8, request_ptr: ?*anyopaque) void;
 pub const AuthPromptCallback = *const fn (tab_id: u32, host: []const u8, realm: []const u8, port: u16, is_proxy: bool, request_ptr: ?*anyopaque) void;
@@ -99,6 +100,7 @@ var g_favicon_cb: ?FaviconCallback = null;
 var g_download_cb: ?DownloadCallback = null;
 var g_new_tab_cb: ?NewTabCallback = null;
 var g_hover_cb: ?HoverCallback = null;
+var g_console_message_cb: ?ConsoleMessageCallback = null;
 var g_context_menu_cb: ?ContextMenuCallback = null;
 var g_permission_cb: ?PermissionCallback = null;
 var g_auth_prompt_cb: ?AuthPromptCallback = null;
@@ -391,6 +393,10 @@ fn onSessionHover(_: u32, uri: ?[]const u8, _: ?*anyopaque) void {
     if (g_hover_cb) |cb| cb(uri);
 }
 
+fn onSessionConsoleMessage(_: u32, level: u8, source: []const u8, line: u32, message: []const u8, _: ?*anyopaque) void {
+    if (g_console_message_cb) |cb| cb(level, source, line, message);
+}
+
 fn onSessionContextMenu(_: u32, info: *const page.ContextMenuInfo, _: ?*anyopaque) bool {
     if (g_context_menu_cb) |cb| {
         cb(
@@ -610,6 +616,7 @@ fn buildSessionCallbacks() session.SessionCallbacks {
         .on_download = &onSessionDownload,
         .on_new_tab = &onSessionNewTab,
         .on_hover = &onSessionHover,
+        .on_console_message = &onSessionConsoleMessage,
         .on_context_menu = &onSessionContextMenu,
         .on_permission = &onSessionPermission,
         .on_auth_prompt = &onSessionAuthPrompt,
@@ -862,6 +869,10 @@ pub fn setNewTabCallback(cb: ?NewTabCallback) void {
 
 pub fn setHoverCallback(cb: ?HoverCallback) void {
     g_hover_cb = cb;
+}
+
+pub fn setConsoleMessageCallback(cb: ?ConsoleMessageCallback) void {
+    g_console_message_cb = cb;
 }
 
 pub fn setContextMenuCallback(cb: ?ContextMenuCallback) void {

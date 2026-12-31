@@ -1245,10 +1245,28 @@ ZAWRA_API int32_t zawra_engine_watch_fd(ZawraEngineContext* engine, int32_t fd)
 
     constexpr uint32_t kZrEventReadable = 1u;
     // RunLoopGLib::addFdWatch strictly rejects null callbacks; supply an explicit
-    // wake-only callback because zawra_engine_watch_fd only registers fd readiness
-    // to wake zawra_engine_pump_events().
-    static const ZawraFdWatchCallback wakeOnlyCallback = [](int32_t, uint32_t, void*) { };
-    uint64_t watchId = zawra_wtf_run_loop_watch_fd(nullptr, fd, kZrEventReadable, wakeOnlyCallback, nullptr);
+    // wake-only callback that also auto-unwatches hung-up/errored FDs so a dead
+    // level-triggered FD cannot spin epoll_wait at 300k+ loop/s forever.
+    static const ZawraFdWatchCallback wakeOnlyCallback = [](int32_t watchedFd, uint32_t revents, void* userdata) {
+        constexpr uint32_t kZrEventError = 4u;
+        constexpr uint32_t kZrEventHangup = 8u;
+        if ((revents & (kZrEventError | kZrEventHangup)) == 0)
+            return;
+        auto* eng = static_cast<ZawraEngineContext*>(userdata);
+        if (!eng)
+            return;
+        auto it = eng->watchedFds.find(watchedFd);
+        if (it == eng->watchedFds.end())
+            return;
+        const uint64_t id = it->second;
+        eng->watchedFds.erase(it);
+        std::fprintf(stderr,
+            "[ZAWRA-PAGE-API] WARN: watched fd=%d (watchId=0x%llx) reported revents=0x%x (HUP/ERR); auto-unwatching to prevent epoll spin\n",
+            watchedFd, static_cast<unsigned long long>(id), revents);
+        if (id)
+            zawra_wtf_run_loop_unwatch_fd(nullptr, id);
+    };
+    uint64_t watchId = zawra_wtf_run_loop_watch_fd(nullptr, fd, kZrEventReadable, wakeOnlyCallback, engine);
     if (!watchId) {
         std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_engine_watch_fd: zawra_wtf_run_loop_watch_fd failed for fd=%d\n", fd);
         return ZAWRA_ERROR_FAILURE;

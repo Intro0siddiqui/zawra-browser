@@ -26,6 +26,9 @@
 
 #include "config.h"
 #include "WebChromeClient.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 #include "APIArray.h"
 #include "APIDictionary.h"
@@ -525,8 +528,77 @@ void WebChromeClient::setResizable(bool resizable)
         page->send(Messages::WebPageProxy::SetIsResizable(resizable));
 }
 
+enum class ZawraJsConsoleMode : uint8_t {
+    Off,
+    ErrorsOnly,
+    WarningsAndErrors,
+    All,
+};
+
+static ZawraJsConsoleMode zawraJsConsoleMode()
+{
+    static const ZawraJsConsoleMode mode = []() -> ZawraJsConsoleMode {
+        if (const char* env = std::getenv("ZAWRA_JS_CONSOLE"); env && *env) {
+            if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0)
+                return ZawraJsConsoleMode::Off;
+            if (std::strcmp(env, "errors") == 0 || std::strcmp(env, "error") == 0 || std::strcmp(env, "err") == 0)
+                return ZawraJsConsoleMode::ErrorsOnly;
+            if (std::strcmp(env, "warn") == 0 || std::strcmp(env, "warnings") == 0)
+                return ZawraJsConsoleMode::WarningsAndErrors;
+            return ZawraJsConsoleMode::All;
+        }
+        if (const char* logs = std::getenv("ZAWRA_DEBUG_LOGS"); logs && *logs) {
+            if (std::strstr(logs, "js") || std::strstr(logs, "console"))
+                return ZawraJsConsoleMode::All;
+        }
+        return ZawraJsConsoleMode::Off;
+    }();
+    return mode;
+}
+
+static const char* zawraJsConsoleLevelTag(MessageLevel level)
+{
+    switch (level) {
+    case MessageLevel::Error:
+        return "ERR";
+    case MessageLevel::Warning:
+        return "WARN";
+    case MessageLevel::Info:
+        return "INFO";
+    case MessageLevel::Debug:
+        return "DBG";
+    case MessageLevel::Log:
+    default:
+        return "LOG";
+    }
+}
+
 void WebChromeClient::addMessageToConsole(MessageSource source, MessageLevel level, const String& message, unsigned lineNumber, unsigned columnNumber, const String& sourceID)
 {
+    if (const auto consoleMode = zawraJsConsoleMode(); consoleMode != ZawraJsConsoleMode::Off) {
+        const bool shouldPrint = consoleMode == ZawraJsConsoleMode::All
+            || (consoleMode == ZawraJsConsoleMode::ErrorsOnly && level == MessageLevel::Error)
+            || (consoleMode == ZawraJsConsoleMode::WarningsAndErrors && (level == MessageLevel::Error || level == MessageLevel::Warning));
+        if (shouldPrint) {
+            auto msgUtf8 = message.utf8();
+            auto srcUtf8 = sourceID.utf8();
+            constexpr size_t kMaxMsgBytes = 1024;
+            const size_t msgLen = msgUtf8.length() > kMaxMsgBytes ? kMaxMsgBytes : msgUtf8.length();
+            std::fprintf(
+                stderr,
+                "[ZAWRA-JS][%s] %s:%u:%u %.*s%s
+",
+                zawraJsConsoleLevelTag(level),
+                srcUtf8.length() ? srcUtf8.data() : "<inline>",
+                lineNumber,
+                columnNumber,
+                static_cast<int>(msgLen),
+                msgUtf8.data(),
+                msgUtf8.length() > kMaxMsgBytes ? "..." : "");
+            std::fflush(stderr);
+        }
+    }
+
     RefPtr page = m_page.get();
     if (!page)
         return;

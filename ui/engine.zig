@@ -450,15 +450,30 @@ fn onSessionFullscreen(_: u32, entering: bool, _: ?*anyopaque) void {
     if (g_fullscreen_cb) |cb| cb(entering);
 }
 
+fn closeDroppedSinglePlaneFd(frame: *const page.FrameReadyInfo) void {
+    if (@import("builtin").os.tag != .linux) return;
+    if (frame.dmabuf_fd >= 0) _ = std.c.close(frame.dmabuf_fd);
+}
+
 fn onSessionFrameReady(tab_id: u32, frame: *const page.FrameReadyInfo, _: ?*anyopaque) void {
     if (g_session) |*sess| {
         const active_id = sess.activeTabId();
-        if (active_id != 0 and tab_id != active_id) return;
+        if (active_id != 0 and tab_id != active_id) {
+            closeDroppedSinglePlaneFd(frame);
+            return;
+        }
     }
     if (g_frame_sink) |*sink| {
         sink.ingestFrame(frame) catch |err| {
+            // importTextureDMABuf already closes dmabuf_fd on ImportFailed;
+            // pre-import validation errors return before backend handoff.
+            if (err != error.ImportFailed) {
+                closeDroppedSinglePlaneFd(frame);
+            }
             logEngineErr("FrameSink ingest failed: {}", .{err});
         };
+    } else {
+        closeDroppedSinglePlaneFd(frame);
     }
 }
 
@@ -509,6 +524,11 @@ fn onSessionMultiPlaneFrameReady(tab_id: u32, frame: *const page.DmaBufMultiPlan
             .h = frame.dest_h,
         };
         sink.ingestDmaBufMultiPlaneWithRect(&mp, dest_rect) catch |err| {
+            // importTextureDMABufMultiPlane already closes plane FDs on ImportFailed;
+            // pre-import validation errors return before backend handoff.
+            if (err != error.ImportFailed) {
+                closeDroppedMultiPlaneFds(frame);
+            }
             logEngineErr("FrameSink multi-plane ingest failed: {}", .{err});
         };
     } else {

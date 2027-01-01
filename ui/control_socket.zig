@@ -670,8 +670,9 @@ pub const ControlSocket = struct {
             }
 
             if (maybe_keysym) |ks| {
-                callbacks.on_key(ks, 1, modifiers);
-                callbacks.on_key(ks, 0, modifiers);
+                const evdev_code = keysymToEvdev(ks);
+                callbacks.on_key(evdev_code, 1, modifiers);
+                callbacks.on_key(evdev_code, 0, modifiers);
             }
             if (maybe_text) |txt| {
                 for (txt) |ch| {
@@ -838,6 +839,37 @@ pub fn asciiToEvdev(ch: u8) ?EvdevKey {
         8 => .{ .code = 14, .shift = false },
         27 => .{ .code = 1, .shift = false },
         else => null,
+    };
+}
+
+/// Translate common X11 keysyms (>= 0xFF00) to Linux evdev keycodes while
+/// passing raw Linux evdev keycodes (< 0xFF00) through unchanged.
+fn keysymToEvdev(ks: u32) u32 {
+    return switch (ks) {
+        0xFF08 => 14, // XK_BackSpace -> KEY_BACKSPACE
+        0xFF09 => 15, // XK_Tab       -> KEY_TAB
+        0xFF0D => 28, // XK_Return    -> KEY_ENTER
+        0xFF1B => 1,  // XK_Escape    -> KEY_ESC
+        0xFF50 => 102, // XK_Home     -> KEY_HOME
+        0xFF51 => 105, // XK_Left     -> KEY_LEFT
+        0xFF52 => 103, // XK_Up       -> KEY_UP
+        0xFF53 => 106, // XK_Right    -> KEY_RIGHT
+        0xFF54 => 108, // XK_Down     -> KEY_DOWN
+        0xFF57 => 107, // XK_End      -> KEY_END
+        0xFFFF => 111, // XK_Delete   -> KEY_DELETE
+        0xFFBE => 59, // XK_F1        -> KEY_F1
+        0xFFBF => 60, // XK_F2        -> KEY_F2
+        0xFFC0 => 61, // XK_F3        -> KEY_F3
+        0xFFC1 => 62, // XK_F4        -> KEY_F4
+        0xFFC2 => 63, // XK_F5        -> KEY_F5
+        0xFFC3 => 64, // XK_F6        -> KEY_F6
+        0xFFC4 => 65, // XK_F7        -> KEY_F7
+        0xFFC5 => 66, // XK_F8        -> KEY_F8
+        0xFFC6 => 67, // XK_F9        -> KEY_F9
+        0xFFC7 => 68, // XK_F10       -> KEY_F10
+        0xFFC8 => 87, // XK_F11       -> KEY_F11
+        0xFFC9 => 88, // XK_F12       -> KEY_F12
+        else => ks,
     };
 }
 
@@ -1030,10 +1062,24 @@ fn formatState(buf: *[RESP_BUF_LEN]u8, id_val: ?std.json.Value, shell: anytype) 
         },
     );
     writeJsonEscapedString(&w, shell.find_buf[0..@min(shell.find_len, shell.find_buf.len)]);
+    const ShellT = @TypeOf(shell.*);
+    const dev_console_open = if (@hasField(ShellT, "dev_console")) shell.dev_console.open else false;
+    const dev_console_count: usize = if (@hasField(ShellT, "dev_console")) shell.dev_console.len else 0;
+    const dev_console_filter: u8 = if (@hasField(ShellT, "dev_console")) @intFromEnum(shell.dev_console.filter) else 0;
+    const dev_console_query: []const u8 = if (@hasField(ShellT, "dev_console")) shell.dev_console.getInputText() else "";
     w.print(
-        ",\"history_open\":{},\"can_go_back\":{},\"can_go_forward\":{},\"viewport\":{{\"x\":{d:.2},\"y\":{d:.2},\"w\":{d:.2},\"h\":{d:.2}}}}}\n",
+        ",\"history_open\":{},\"dev_console_open\":{},\"dev_console_count\":{d},\"dev_console_filter\":{d},\"dev_console_query\":",
         .{
             shell.history_open,
+            dev_console_open,
+            dev_console_count,
+            dev_console_filter,
+        },
+    );
+    writeJsonEscapedString(&w, dev_console_query);
+    w.print(
+        ",\"can_go_back\":{},\"can_go_forward\":{},\"viewport\":{{\"x\":{d:.2},\"y\":{d:.2},\"w\":{d:.2},\"h\":{d:.2}}}}}\n",
+        .{
             shell.can_go_back,
             shell.can_go_forward,
             vp.x,

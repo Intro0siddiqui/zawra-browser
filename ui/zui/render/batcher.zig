@@ -349,6 +349,18 @@ pub const Batcher = struct {
                 const input_text = getInputText(arena, st);
                 const max_w = @max(0.0, nr.w - li.pad_l - li.pad_r);
                 const inner_h = nr.h - li.pad_t - li.pad_b;
+                const input_clip = clip.intersect(.{
+                    .x = nr.x + li.pad_l,
+                    .y = nr.y,
+                    .w = max_w,
+                    .h = nr.h,
+                });
+                const s_input_clip = types.Rect{
+                    .x = input_clip.x * scale,
+                    .y = input_clip.y * scale,
+                    .w = input_clip.w * scale,
+                    .h = input_clip.h * scale,
+                };
                 if (input_text.len > 0) {
                     try self.emitText(
                         input_text,
@@ -356,11 +368,11 @@ pub const Batcher = struct {
                         nr.y + li.pad_t,
                         max_w,
                         inner_h,
-                        clip,
+                        input_clip,
                         st.text_color,
                         st.font_size,
                         st.font_weight,
-                        (li.flags & types.F_ELLIPSIS) != 0,
+                        true,
                         atlas,
                         scale,
                     );
@@ -394,23 +406,25 @@ pub const Batcher = struct {
                     const cursor = @min(raw_cursor, input_text.len);
                     const raw_anchor = getInputSelAnchor(arena, st, cursor);
                     const anchor = @min(raw_anchor, input_text.len);
-                    if (anchor != cursor) {
+                    if (anchor != cursor and max_w > 0.0) {
                         const sel_start = @min(anchor, cursor);
                         const sel_end = @max(anchor, cursor);
-                        const sel_x0 = atlas.measureText(input_text[0..sel_start], st.font_size, st.font_weight);
-                        const sel_x1 = atlas.measureText(input_text[0..sel_end], st.font_size, st.font_weight);
-                        const sel_h = @max(1.0, @min(inner_h, st.font_size * 1.25));
-                        const sel_y = nr.y + (nr.h - sel_h) * 0.5;
-                        const sel_rect: types.Rect = .{
-                            .x = (nr.x + li.pad_l + sel_x0) * scale,
-                            .y = sel_y * scale,
-                            .w = @max(1.0, sel_x1 - sel_x0) * scale,
-                            .h = sel_h * scale,
-                        };
-                        const sel_color = (types.DEFAULT_PALETTE[0].accent & 0xFFFFFF00) | 0x55;
-                        try self.pushRect(sel_rect, sclip, sel_color, 2.0 * scale);
+                        const sel_x0 = @min(atlas.measureText(input_text[0..sel_start], st.font_size, st.font_weight), max_w);
+                        const sel_x1 = @min(atlas.measureText(input_text[0..sel_end], st.font_size, st.font_weight), max_w);
+                        if (sel_x1 > sel_x0) {
+                            const sel_h = @max(1.0, @min(inner_h, st.font_size * 1.25));
+                            const sel_y = nr.y + (nr.h - sel_h) * 0.5;
+                            const sel_rect: types.Rect = .{
+                                .x = (nr.x + li.pad_l + sel_x0) * scale,
+                                .y = sel_y * scale,
+                                .w = (sel_x1 - sel_x0) * scale,
+                                .h = sel_h * scale,
+                            };
+                            const sel_color = (types.DEFAULT_PALETTE[0].accent & 0xFFFFFF00) | 0x55;
+                            try self.pushRect(sel_rect, s_input_clip, sel_color, 2.0 * scale);
+                        }
                     }
-                    const caret_dx = atlas.measureText(input_text[0..cursor], st.font_size, st.font_weight);
+                    const caret_dx = @min(atlas.measureText(input_text[0..cursor], st.font_size, st.font_weight), max_w);
                     const caret_h = @max(1.0, @min(inner_h, st.font_size * 1.25));
                     const caret_y = nr.y + (nr.h - caret_h) * 0.5;
                     const caret_rect: types.Rect = .{
@@ -419,7 +433,7 @@ pub const Batcher = struct {
                         .w = 1.5 * scale,
                         .h = caret_h * scale,
                     };
-                    try self.pushRect(caret_rect, sclip, types.DEFAULT_PALETTE[0].accent, 0);
+                    try self.pushRect(caret_rect, s_input_clip, types.DEFAULT_PALETTE[0].accent, 0);
                 }
             },
             .icon => {

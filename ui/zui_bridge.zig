@@ -67,6 +67,7 @@ fn syncTextInput(dst: *zui.types.TextInputState, text: []const u8, cursor_pos: u
     if (n > 0) @memcpy(dst.buf[0..n], text[0..n]);
     dst.len = n;
     dst.cursor = @min(cursor_pos, n);
+    dst.sel_anchor = dst.cursor;
     dst.used = true;
 }
 

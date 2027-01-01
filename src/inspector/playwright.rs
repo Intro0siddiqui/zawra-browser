@@ -6,6 +6,8 @@
 //! `on_shell_command` so the Zig host can drive contexts, pages, shutdown, and
 //! pure-Vulkan `z-graphics` screenshots without software readback.
 
+use std::collections::HashSet;
+
 use serde_json::{Map, Value, json};
 
 use crate::ffi_error::{FfiErrorTuple, ZawraFfiStatus, ffi_err};
@@ -38,7 +40,15 @@ pub const ZAWRA_JS_VERSION: &str = "JavaScriptCore";
 /// Default User-Agent string advertised by `Playwright.getInfo` and `Browser.getVersion`.
 pub const ZAWRA_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Zawra/0.1.0 Safari/605.1.15";
 
-/// Validates raw JSON frame size and container nesting depth without allocating.
+enum JsonContainer {
+    Object {
+        expect_key: bool,
+        keys: HashSet<String>,
+    },
+    Array,
+}
+
+/// Validates raw JSON frame size, container nesting depth, and uniqueness of object keys.
 pub fn check_json_bounds(raw_json: &str) -> Result<(), FfiErrorTuple> {
     if raw_json.len() > MAX_FRAME_BYTES {
         return Err(ffi_err(
@@ -53,27 +63,53 @@ pub fn check_json_bounds(raw_json: &str) -> Result<(), FfiErrorTuple> {
         ));
     }
 
-    let mut depth: usize = 0;
-    let mut in_string = false;
-    let mut escaped = false;
+    let bytes = raw_json.as_bytes();
+    let mut stack: Vec<JsonContainer> = Vec::new();
+    let mut i: usize = 0;
 
-    for b in raw_json.bytes() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                let mut escaped = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    let raw_token = &raw_json[start..=i];
+                    if let Some(JsonContainer::Object {
+                        expect_key: true,
+                        keys,
+                    }) = stack.last_mut()
+                    {
+                        let key = serde_json::from_str::<String>(raw_token)
+                            .unwrap_or_else(|_| raw_token.to_owned());
+                        if !keys.insert(key.clone()) {
+                            return Err(ffi_err(
+                                ZawraFfiStatus::InvalidJson,
+                                "playwright::check_json_bounds",
+                                file!(),
+                                line!(),
+                                format!("duplicate JSON object key: '{key}'"),
+                            ));
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                break;
             }
-            continue;
-        }
-
-        match b {
-            b'"' => in_string = true,
-            b'{' | b'[' => {
-                depth = depth.saturating_add(1);
-                if depth > MAX_JSON_DEPTH {
+            b'{' => {
+                if stack.len() >= MAX_JSON_DEPTH {
                     return Err(ffi_err(
                         ZawraFfiStatus::InvalidJson,
                         "playwright::check_json_bounds",
@@ -82,12 +118,39 @@ pub fn check_json_bounds(raw_json: &str) -> Result<(), FfiErrorTuple> {
                         format!("JSON nesting depth exceeded MAX_JSON_DEPTH ({MAX_JSON_DEPTH})"),
                     ));
                 }
+                stack.push(JsonContainer::Object {
+                    expect_key: true,
+                    keys: HashSet::new(),
+                });
+            }
+            b'[' => {
+                if stack.len() >= MAX_JSON_DEPTH {
+                    return Err(ffi_err(
+                        ZawraFfiStatus::InvalidJson,
+                        "playwright::check_json_bounds",
+                        file!(),
+                        line!(),
+                        format!("JSON nesting depth exceeded MAX_JSON_DEPTH ({MAX_JSON_DEPTH})"),
+                    ));
+                }
+                stack.push(JsonContainer::Array);
             }
             b'}' | b']' => {
-                depth = depth.saturating_sub(1);
+                let _ = stack.pop();
+            }
+            b':' => {
+                if let Some(JsonContainer::Object { expect_key, .. }) = stack.last_mut() {
+                    *expect_key = false;
+                }
+            }
+            b',' => {
+                if let Some(JsonContainer::Object { expect_key, .. }) = stack.last_mut() {
+                    *expect_key = true;
+                }
             }
             _ => {}
         }
+        i += 1;
     }
 
     Ok(())
@@ -274,7 +337,7 @@ pub fn dispatch_dialect_method(
             let name = parse_optional_bounded_str(params, "name", Some("private"))?
                 .unwrap_or_else(|| "private".to_owned());
 
-            let id = router.alloc_context_id();
+            let id = router.alloc_context_id()?;
             let browser_context_id = format_context_id(id);
             router.contexts.insert(
                 id,
@@ -398,7 +461,7 @@ pub fn dispatch_dialect_method(
             }
             let url = parse_optional_bounded_str(params, "url", Some("about:blank"))?
                 .unwrap_or_else(|| "about:blank".to_owned());
-            let tab_id = router.alloc_tab_id();
+            let tab_id = router.alloc_tab_id()?;
             let target = router.register_target(tab_id, ctx_id, url)?;
             let page_proxy_id = tab_id.to_string();
             let browser_context_id = format_context_id(ctx_id);

@@ -117,28 +117,37 @@ pub fn set_last_error(
     msg: impl Into<String>,
 ) {
     let message = msg.into();
-    LAST_FFI_ERROR.with(|slot| {
-        let mut err = slot.borrow_mut();
-        err.status = status;
-        err.layer = "rust";
-        err.func = func;
-        err.file = file;
-        err.line = line;
-        err.message = message;
+    let _ = LAST_FFI_ERROR.try_with(|slot| {
+        if let Ok(mut err) = slot.try_borrow_mut() {
+            err.status = status;
+            err.layer = "rust";
+            err.func = func;
+            err.file = file;
+            err.line = line;
+            err.message = message;
+        }
     });
 }
 
 /// Clears the calling thread's last FFI error slot.
 pub fn clear_last_error() {
-    LAST_FFI_ERROR.with(|slot| {
-        *slot.borrow_mut() = LastFfiError::empty();
+    let _ = LAST_FFI_ERROR.try_with(|slot| {
+        if let Ok(mut err) = slot.try_borrow_mut() {
+            *err = LastFfiError::empty();
+        }
     });
 }
 
 /// Returns the calling thread's formatted last FFI error string.
 #[must_use]
 pub fn last_error_formatted() -> String {
-    LAST_FFI_ERROR.with(|slot| slot.borrow().format_detail())
+    LAST_FFI_ERROR
+        .try_with(|slot| {
+            slot.try_borrow()
+                .map(|err| err.format_detail())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
 }
 
 /// Convenience helper for constructing an [`FfiErrorTuple`].
@@ -222,26 +231,29 @@ fn floor_utf8_boundary(s: &str, max_len: usize) -> usize {
 /// overlap with Rust's thread-local error storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zawra_ffi_last_error_copy(out_buf: *mut u8, cap: usize) -> usize {
-    if out_buf.is_null() || cap == 0 {
-        return 0;
-    }
-
-    let formatted = last_error_formatted();
-    let max_copy = cap - 1;
-    let copy_len = floor_utf8_boundary(&formatted, max_copy);
-    let src = formatted.as_bytes();
-
-    // SAFETY: Caller guarantees `out_buf` is valid for writes of `cap` bytes.
-    // `copy_len <= cap - 1`, so copying `copy_len` bytes and writing the NUL
-    // terminator at `out_buf.add(copy_len)` both stay strictly within bounds.
-    // `formatted` is a fresh heap/local `String`, so it cannot overlap `out_buf`.
-    unsafe {
-        if copy_len > 0 {
-            ptr::copy_nonoverlapping(src.as_ptr(), out_buf, copy_len);
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_buf.is_null() || cap == 0 {
+            return 0;
         }
-        *out_buf.add(copy_len) = 0;
-    }
-    copy_len
+
+        let formatted = last_error_formatted();
+        let max_copy = cap - 1;
+        let copy_len = floor_utf8_boundary(&formatted, max_copy);
+        let src = formatted.as_bytes();
+
+        // SAFETY: Caller guarantees `out_buf` is valid for writes of `cap` bytes.
+        // `copy_len <= cap - 1`, so copying `copy_len` bytes and writing the NUL
+        // terminator at `out_buf.add(copy_len)` both stay strictly within bounds.
+        // `formatted` is a fresh heap/local `String`, so it cannot overlap `out_buf`.
+        unsafe {
+            if copy_len > 0 {
+                ptr::copy_nonoverlapping(src.as_ptr(), out_buf, copy_len);
+            }
+            *out_buf.add(copy_len) = 0;
+        }
+        copy_len
+    }))
+    .unwrap_or(0)
 }
 
 /// Verifies that the caller's compiled `ZAWRA_INSPECTOR_ABI_VERSION` and

@@ -18,6 +18,7 @@ pub mod playwright;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
@@ -191,6 +192,14 @@ pub enum RouterAction {
     ShellCommand { action: String },
 }
 
+struct CallbackGuard<'a>(&'a AtomicBool);
+
+impl Drop for CallbackGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Memory-safe router bridging Zig pipe I/O and WebKit's single Inspector channel.
 pub struct InspectorRouter {
     pub contexts: HashMap<u32, ContextInfo>,
@@ -202,6 +211,7 @@ pub struct InspectorRouter {
     auto_attach: bool,
     decoder: FrameDecoder,
     callbacks: ZawraInspectorCallbacks,
+    in_callback: AtomicBool,
 }
 
 impl InspectorRouter {
@@ -227,6 +237,7 @@ impl InspectorRouter {
             auto_attach: false,
             decoder: FrameDecoder::new(),
             callbacks,
+            in_callback: AtomicBool::new(false),
         }
     }
 
@@ -240,16 +251,32 @@ impl InspectorRouter {
         self.auto_attach = enable;
     }
 
-    pub(crate) fn alloc_context_id(&mut self) -> u32 {
+    pub(crate) fn alloc_context_id(&mut self) -> Result<u32, crate::ffi_error::FfiErrorTuple> {
         let id = self.next_context_id;
-        self.next_context_id = self.next_context_id.saturating_add(1);
-        id
+        self.next_context_id = id.checked_add(1).ok_or_else(|| {
+            ffi_err(
+                ZawraFfiStatus::InvalidArg,
+                "InspectorRouter::alloc_context_id",
+                file!(),
+                line!(),
+                "browser context ID space exhausted",
+            )
+        })?;
+        Ok(id)
     }
 
-    pub(crate) fn alloc_tab_id(&mut self) -> u32 {
+    pub(crate) fn alloc_tab_id(&mut self) -> Result<u32, crate::ffi_error::FfiErrorTuple> {
         let id = self.next_tab_id;
-        self.next_tab_id = self.next_tab_id.saturating_add(1);
-        id
+        self.next_tab_id = id.checked_add(1).ok_or_else(|| {
+            ffi_err(
+                ZawraFfiStatus::InvalidArg,
+                "InspectorRouter::alloc_tab_id",
+                file!(),
+                line!(),
+                "tab ID space exhausted",
+            )
+        })?;
+        Ok(id)
     }
 
     /// Registers (or updates) a page target mapping `tab_id` <-> `"page-<id>"`.
@@ -280,7 +307,7 @@ impl InspectorRouter {
             closed: false,
         };
         if tab_id >= self.next_tab_id {
-            self.next_tab_id = tab_id.saturating_add(1);
+            self.next_tab_id = tab_id.checked_add(1).unwrap_or(u32::MAX);
         }
         self.target_id_to_tab.insert(target_id, tab_id);
         self.targets.insert(tab_id, info.clone());
@@ -339,6 +366,10 @@ impl InspectorRouter {
 
     pub(crate) fn emit_pipe(&self, json_bytes: &[u8]) {
         if let Some(cb) = self.callbacks.on_send_pipe {
+            if self.in_callback.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let _guard = CallbackGuard(&self.in_callback);
             cb(json_bytes.as_ptr(), json_bytes.len(), self.callbacks.user_data);
         }
     }
@@ -357,12 +388,26 @@ impl InspectorRouter {
                 "on_send_webkit_inspector callback is not registered",
             ));
         };
+        if self.in_callback.swap(true, Ordering::AcqRel) {
+            return Err(ffi_err(
+                ZawraFfiStatus::NotReady,
+                "InspectorRouter::emit_webkit",
+                file!(),
+                line!(),
+                "re-entrant C callback invocation rejected",
+            ));
+        }
+        let _guard = CallbackGuard(&self.in_callback);
         cb(tab_id, json_bytes.as_ptr(), json_bytes.len(), self.callbacks.user_data);
         Ok(())
     }
 
     pub(crate) fn emit_shell(&self, cmd_json: &str) {
         if let Some(cb) = self.callbacks.on_shell_command {
+            if self.in_callback.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let _guard = CallbackGuard(&self.in_callback);
             let bytes = cmd_json.as_bytes();
             cb(bytes.as_ptr(), bytes.len(), self.callbacks.user_data);
         }
@@ -576,11 +621,15 @@ impl InspectorRouter {
                     if inner_val.get("method").and_then(Value::as_str)
                         == Some("Page.captureScreenshot")
                     {
-                        return Ok(self.intercept_screenshot(
+                        let action = self.intercept_screenshot(
                             inner_val.get("id").or(req_id),
                             tab_id,
                             inner_val.get("params"),
-                        ));
+                        );
+                        if inner_val.get("id").is_some() && req_id.is_some() {
+                            self.send_rpc_result(req_id, json!({}));
+                        }
+                        return Ok(action);
                     }
                     // Forward original slice with zero re-serialization.
                     self.emit_webkit(tab_id, inner_str.as_bytes())?;
@@ -597,11 +646,15 @@ impl InspectorRouter {
                     if inner_msg.get("method").and_then(Value::as_str)
                         == Some("Page.captureScreenshot")
                     {
-                        return Ok(self.intercept_screenshot(
+                        let action = self.intercept_screenshot(
                             inner_msg.get("id").or(req_id),
                             tab_id,
                             inner_msg.get("params"),
-                        ));
+                        );
+                        if inner_msg.get("id").is_some() && req_id.is_some() {
+                            self.send_rpc_result(req_id, json!({}));
+                        }
+                        return Ok(action);
                     }
                     let serialized = inner_msg.to_string();
                     self.emit_webkit(tab_id, serialized.as_bytes())?;
@@ -657,7 +710,7 @@ impl InspectorRouter {
         })?;
 
         let envelope = json!({
-            "method": "Target.receivedMessageFromTarget",
+            "method": "Target.dispatchMessageFromTarget",
             "params": {
                 "targetId": target_id,
                 "message": raw_json,
@@ -749,7 +802,17 @@ pub unsafe extern "C" fn zawra_inspector_router_free(router: *mut InspectorRoute
     }
     let _ = ffi_guard("zawra_inspector_router_free", || {
         // SAFETY: Caller guarantees `router` came from `Box::into_raw` in
-        // `zawra_inspector_router_new` and is freed exactly once.
+        // `zawra_inspector_router_new`. Check re-entrancy before freeing.
+        let in_cb = unsafe { (*std::ptr::addr_of!((*router).in_callback)).load(Ordering::Acquire) };
+        if in_cb {
+            return Err(ffi_err(
+                ZawraFfiStatus::NotReady,
+                "zawra_inspector_router_free",
+                file!(),
+                line!(),
+                "cannot free InspectorRouter from inside a C callback",
+            ));
+        }
         unsafe {
             drop(Box::from_raw(router));
         }
@@ -776,6 +839,16 @@ pub unsafe extern "C" fn zawra_inspector_router_feed_pipe(
                 file!(),
                 line!(),
                 "router handle is null",
+            ));
+        }
+        // SAFETY: Checked non-null above; read AtomicBool via raw field pointer before creating `&mut`.
+        if unsafe { (*std::ptr::addr_of!((*router).in_callback)).load(Ordering::Acquire) } {
+            return Err(ffi_err(
+                ZawraFfiStatus::NotReady,
+                "zawra_inspector_router_feed_pipe",
+                file!(),
+                line!(),
+                "re-entrant call into InspectorRouter rejected",
             ));
         }
         if len > 0 && data.is_null() {
@@ -813,18 +886,41 @@ pub unsafe extern "C" fn zawra_inspector_router_webkit_event(
     len: usize,
 ) -> i32 {
     ffi_guard("zawra_inspector_router_webkit_event", || {
-        if router.is_null() || data.is_null() {
+        if router.is_null() {
             return Err(ffi_err(
                 ZawraFfiStatus::NullHandle,
                 "zawra_inspector_router_webkit_event",
                 file!(),
                 line!(),
-                "router or data pointer is null",
+                "router handle is null",
             ));
         }
-        // SAFETY: Checked non-null above; caller guarantees `data` is readable
-        // for `len` bytes.
-        let bytes = unsafe { slice::from_raw_parts(data, len) };
+        // SAFETY: Checked non-null above; read AtomicBool via raw field pointer before creating `&mut`.
+        if unsafe { (*std::ptr::addr_of!((*router).in_callback)).load(Ordering::Acquire) } {
+            return Err(ffi_err(
+                ZawraFfiStatus::NotReady,
+                "zawra_inspector_router_webkit_event",
+                file!(),
+                line!(),
+                "re-entrant call into InspectorRouter rejected",
+            ));
+        }
+        if len > 0 && data.is_null() {
+            return Err(ffi_err(
+                ZawraFfiStatus::NullHandle,
+                "zawra_inspector_router_webkit_event",
+                file!(),
+                line!(),
+                "data pointer is null with non-zero len",
+            ));
+        }
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            // SAFETY: Checked non-null for `len > 0`; caller guarantees `data` is readable
+            // for `len` bytes.
+            unsafe { slice::from_raw_parts(data, len) }
+        };
         let raw_json = std::str::from_utf8(bytes).map_err(|e| {
             ffi_err(
                 ZawraFfiStatus::InvalidUtf8,
@@ -861,6 +957,28 @@ pub unsafe extern "C" fn zawra_inspector_router_register_target(
                 file!(),
                 line!(),
                 "router handle is null",
+            ));
+        }
+        // SAFETY: Checked non-null above; read AtomicBool via raw field pointer before creating `&mut`.
+        if unsafe { (*std::ptr::addr_of!((*router).in_callback)).load(Ordering::Acquire) } {
+            return Err(ffi_err(
+                ZawraFfiStatus::NotReady,
+                "zawra_inspector_router_register_target",
+                file!(),
+                line!(),
+                "re-entrant call into InspectorRouter rejected",
+            ));
+        }
+        if url_len > playwright::MAX_STRING_FIELD_BYTES {
+            return Err(ffi_err(
+                ZawraFfiStatus::InvalidArg,
+                "zawra_inspector_router_register_target",
+                file!(),
+                line!(),
+                format!(
+                    "url_len exceeded MAX_STRING_FIELD_BYTES ({url_len} > {})",
+                    playwright::MAX_STRING_FIELD_BYTES
+                ),
             ));
         }
         let url = if url_len == 0 {
@@ -911,6 +1029,16 @@ pub unsafe extern "C" fn zawra_inspector_router_unregister_target(
                 file!(),
                 line!(),
                 "router handle is null",
+            ));
+        }
+        // SAFETY: Checked non-null above; read AtomicBool via raw field pointer before creating `&mut`.
+        if unsafe { (*std::ptr::addr_of!((*router).in_callback)).load(Ordering::Acquire) } {
+            return Err(ffi_err(
+                ZawraFfiStatus::NotReady,
+                "zawra_inspector_router_unregister_target",
+                file!(),
+                line!(),
+                "re-entrant call into InspectorRouter rejected",
             ));
         }
         // SAFETY: Checked non-null above; caller guarantees exclusive access.
@@ -1494,7 +1622,7 @@ mod tests {
         );
         assert_eq!(cap.webkit.last().unwrap().1, inner);
 
-        // Outgoing WebKit event routes back wrapped in Target.receivedMessageFromTarget.
+        // Outgoing WebKit event routes back wrapped in Target.dispatchMessageFromTarget.
         router
             .on_webkit_inspector_event(1, r#"{"method":"Console.messageAdded","params":{}}"#)
             .unwrap();
@@ -1502,7 +1630,7 @@ mod tests {
             cap.pipe
                 .last()
                 .unwrap()
-                .contains("Target.receivedMessageFromTarget")
+                .contains("Target.dispatchMessageFromTarget")
         );
 
         // Unknown target fails cleanly with UnknownTarget.
@@ -1510,5 +1638,175 @@ mod tests {
             .route_incoming_json(r#"{"id":8,"method":"Page.reload","targetId":"page-404"}"#)
             .unwrap_err();
         assert_eq!(err.0, ZawraFfiStatus::UnknownTarget);
+    }
+
+    #[test]
+    fn rejects_duplicate_json_object_keys() {
+        let mut cap = Capture::default();
+        let cb = make_callbacks(&mut cap);
+        let mut router = InspectorRouter::new(cb);
+
+        let err = router
+            .route_incoming_json(r#"{"id":1,"method":"Playwright.enable","id":2}"#)
+            .unwrap_err();
+        assert_eq!(err.0, ZawraFfiStatus::InvalidJson);
+        assert!(err.4.contains("duplicate"), "{}", err.4);
+
+        // Escaped duplicate key (\u0069d == id).
+        let err = router
+            .route_incoming_json(r#"{"id":1,"method":"Playwright.enable","\u0069d":2}"#)
+            .unwrap_err();
+        assert_eq!(err.0, ZawraFfiStatus::InvalidJson);
+        assert!(err.4.contains("duplicate"), "{}", err.4);
+
+        // Same key name in different nested objects is allowed.
+        assert!(
+            playwright::check_json_bounds(
+                r#"{"id":1,"params":{"id":2,"nested":{"id":3}}}"#
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn screenshot_interception_sends_outer_ack_when_inner_has_id() {
+        let mut cap = Capture::default();
+        let cb = make_callbacks(&mut cap);
+        let mut router = InspectorRouter::new(cb);
+        router.register_target(7, 0, "https://shot.example").unwrap();
+
+        // String inner payload with id -> outer ack {"id": 99, "result": {}} emitted on pipe.
+        let inner_str = r#"{"id":43,"method":"Page.captureScreenshot","params":{"format":"png"}}"#;
+        let wrapped_str = json!({
+            "id": 99,
+            "method": "Target.sendMessageToTarget",
+            "params": {
+                "targetId": "page-7",
+                "message": inner_str,
+            }
+        })
+        .to_string();
+        assert_eq!(
+            router.route_incoming_json(&wrapped_str).unwrap(),
+            RouterAction::ShellCommand {
+                action: "screenshot".to_owned()
+            }
+        );
+        let ack_str: Value = serde_json::from_str(cap.pipe.last().unwrap()).unwrap();
+        assert_eq!(ack_str, json!({ "id": 99, "result": {} }));
+
+        // Object inner payload with id -> outer ack {"id": 100, "result": {}} emitted on pipe.
+        let wrapped_obj = json!({
+            "id": 100,
+            "method": "Target.sendMessageToTarget",
+            "params": {
+                "targetId": "page-7",
+                "message": {
+                    "id": 44,
+                    "method": "Page.captureScreenshot",
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            router.route_incoming_json(&wrapped_obj).unwrap(),
+            RouterAction::ShellCommand {
+                action: "screenshot".to_owned()
+            }
+        );
+        let ack_obj: Value = serde_json::from_str(cap.pipe.last().unwrap()).unwrap();
+        assert_eq!(ack_obj, json!({ "id": 100, "result": {} }));
+    }
+
+    #[test]
+    fn id_allocators_error_on_u32_max_exhaustion() {
+        let mut cap = Capture::default();
+        let cb = make_callbacks(&mut cap);
+        let mut router = InspectorRouter::new(cb);
+
+        router.next_context_id = u32::MAX;
+        let err = router
+            .route_incoming_json(r#"{"id":1,"method":"Playwright.createContext"}"#)
+            .unwrap_err();
+        assert_eq!(err.0, ZawraFfiStatus::InvalidArg);
+        assert!(err.4.contains("exhausted"), "{}", err.4);
+
+        router.next_tab_id = u32::MAX;
+        let err = router
+            .route_incoming_json(r#"{"id":2,"method":"Playwright.createPage"}"#)
+            .unwrap_err();
+        assert_eq!(err.0, ZawraFfiStatus::InvalidArg);
+        assert!(err.4.contains("exhausted"), "{}", err.4);
+    }
+
+    #[test]
+    fn register_target_url_len_and_webkit_event_empty_len_guards() {
+        let mut cap = Capture::default();
+        let cb = make_callbacks(&mut cap);
+        // SAFETY: Test owns router pointer until freed below.
+        let router = unsafe { zawra_inspector_router_new(&cb) };
+        assert!(!router.is_null());
+
+        let overlong = vec![b'a'; playwright::MAX_STRING_FIELD_BYTES + 1];
+        let rc = unsafe {
+            zawra_inspector_router_register_target(
+                router,
+                1,
+                0,
+                overlong.as_ptr(),
+                overlong.len(),
+            )
+        };
+        assert_eq!(rc, ZawraFfiStatus::InvalidArg.as_i32());
+
+        // len == 0 with null data returns InvalidJson (not NullHandle).
+        let rc_empty = unsafe { zawra_inspector_router_webkit_event(router, 1, std::ptr::null(), 0) };
+        assert_ne!(rc_empty, ZawraFfiStatus::NullHandle.as_i32());
+
+        unsafe { zawra_inspector_router_free(router) };
+    }
+
+    struct ReentrantState {
+        router: *mut InspectorRouter,
+        reentry_rc: i32,
+    }
+
+    extern "C" fn reentrant_pipe_cb(_ptr: *const u8, _len: usize, user_data: *mut c_void) {
+        // SAFETY: Test passes valid `&mut ReentrantState`.
+        let st = unsafe { &mut *(user_data.cast::<ReentrantState>()) };
+        let frame = br#"{"id":2,"method":"Playwright.enable"}"#;
+        let mut buf = frame.to_vec();
+        buf.push(0);
+        // SAFETY: Calling C-ABI entrypoint to verify re-entry is rejected with NotReady.
+        st.reentry_rc = unsafe { zawra_inspector_router_feed_pipe(st.router, buf.as_ptr(), buf.len()) };
+    }
+
+    #[test]
+    fn reentrant_c_callback_is_rejected_with_not_ready() {
+        let mut st = ReentrantState {
+            router: std::ptr::null_mut(),
+            reentry_rc: -1,
+        };
+        let cb = ZawraInspectorCallbacks {
+            abi_version: ZAWRA_INSPECTOR_ABI_VERSION,
+            struct_size: std::mem::size_of::<ZawraInspectorCallbacks>(),
+            user_data: (&mut st as *mut ReentrantState).cast::<c_void>(),
+            on_send_pipe: Some(reentrant_pipe_cb),
+            on_send_webkit_inspector: None,
+            on_shell_command: None,
+        };
+        // SAFETY: Test owns router pointer until freed below.
+        let router = unsafe { zawra_inspector_router_new(&cb) };
+        assert!(!router.is_null());
+        st.router = router;
+
+        let frame = br#"{"id":1,"method":"Playwright.enable"}"#;
+        let mut buf = frame.to_vec();
+        buf.push(0);
+        let rc = unsafe { zawra_inspector_router_feed_pipe(router, buf.as_ptr(), buf.len()) };
+        assert_eq!(rc, ZawraFfiStatus::Ok.as_i32());
+        assert_eq!(st.reentry_rc, ZawraFfiStatus::NotReady.as_i32());
+
+        unsafe { zawra_inspector_router_free(router) };
     }
 }

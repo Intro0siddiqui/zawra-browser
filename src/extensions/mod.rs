@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -281,17 +282,7 @@ impl ExtensionManifest {
                         Some(s.to_owned())
                     }
                 };
-                let default_title = match obj.get("default_title") {
-                    None | Some(Value::Null) => None,
-                    Some(t) => Some(
-                        t.as_str()
-                            .ok_or(ExtensionError::InvalidFieldType {
-                                field: "action.default_title",
-                                expected: "a string",
-                            })?
-                            .to_owned(),
-                    ),
-                };
+                let default_title = read_optional_string(obj, "default_title")?;
                 Some(ActionConfig {
                     default_popup,
                     default_title,
@@ -527,7 +518,7 @@ fn validate_relative_path(field: &'static str, path: &str) -> Result<(), Extensi
         path: path.to_owned(),
     };
 
-    if path.is_empty() || path.starts_with('/') || path.contains('\\') {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains('%') {
         return Err(err());
     }
     if path.chars().any(|c| c == '\0' || c.is_control()) {
@@ -724,7 +715,7 @@ impl MatchPattern {
 
 /// Parses `(scheme, host, path_with_query)` from a URL with bounded length and
 /// zero regex. Strips `#fragment` before returning the path.
-fn parse_url_parts(url: &str) -> Option<(&str, &str, &str)> {
+fn parse_url_parts(url: &str) -> Option<(&str, &str, Cow<'_, str>)> {
     if url.is_empty() || url.len() > MAX_URL_BYTES {
         return None;
     }
@@ -745,24 +736,30 @@ fn parse_url_parts(url: &str) -> Option<(&str, &str, &str)> {
     };
 
     if scheme == "file" {
-        return Some((scheme, "", after_scheme));
+        return Some((scheme, "", Cow::Borrowed(after_scheme)));
     }
 
-    // Authority ends at the first '/', '?', or end of string.
+    // Authority ends at the first '/', '?', '\\', or end of string.
     let auth_end = after_scheme
-        .find(['/', '?'])
+        .find(['/', '?', '\\'])
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..auth_end];
     let path = if auth_end < after_scheme.len() {
         let rest = &after_scheme[auth_end..];
-        if rest.starts_with('?') {
-            // Query-only URLs implicitly match against path "/".
-            // Caller only sees path starting with '/'.
-            return Some((scheme, strip_userinfo_and_port(authority)?, "/"));
+        if rest.starts_with('\\') {
+            return None;
         }
-        rest
+        if rest.starts_with('?') {
+            // Preserve query string on query-only URLs (e.g. "https://example.com?a=1" -> "/?a=1").
+            return Some((
+                scheme,
+                strip_userinfo_and_port(authority)?,
+                Cow::Owned(format!("/{rest}")),
+            ));
+        }
+        Cow::Borrowed(rest)
     } else {
-        "/"
+        Cow::Borrowed("/")
     };
 
     let host = strip_userinfo_and_port(authority)?;
@@ -1227,5 +1224,61 @@ mod tests {
 
         assert!(reg.unregister(&id).is_some());
         assert!(reg.is_empty());
+    }
+
+    #[test]
+    fn rejects_backslash_authority_confusion() {
+        let good = MatchPattern::parse("https://good.com/*").unwrap();
+        assert!(!good.matches_url(r"https://evil.com\@good.com/"));
+        assert!(!good.matches_url(r"https://evil.com\good.com/path"));
+        assert_eq!(parse_url_parts(r"https://evil.com\@good.com/"), None);
+    }
+
+    #[test]
+    fn rejects_percent_encoded_path_traversal() {
+        let manifest = r#"{
+            "manifest_version": 3,
+            "name": "PctTraversal",
+            "version": "1.0",
+            "background": { "service_worker": "%2e%2e%2fevil.js" }
+        }"#;
+        let err = ExtensionManifest::parse_json(manifest)
+            .expect_err("percent-encoded traversal must be rejected");
+        assert!(matches!(err, ExtensionError::UnsafePath { .. }), "{err:?}");
+
+        assert!(matches!(
+            validate_relative_path("content_scripts.js", "scripts/%2e%2e/x.js"),
+            Err(ExtensionError::UnsafePath { .. })
+        ));
+    }
+
+    #[test]
+    fn preserves_query_on_query_only_urls() {
+        let parts = parse_url_parts("https://example.com?admin=1").unwrap();
+        assert_eq!(parts.0, "https");
+        assert_eq!(parts.1, "example.com");
+        assert_eq!(parts.2.as_ref(), "/?admin=1");
+
+        let admin_pat = MatchPattern::parse("https://example.com/*admin=1*").unwrap();
+        assert!(admin_pat.matches_url("https://example.com?admin=1"));
+
+        let root_exact = MatchPattern::parse("https://example.com/").unwrap();
+        assert!(!root_exact.matches_url("https://example.com?admin=1"));
+    }
+
+    #[test]
+    fn rejects_nul_in_action_default_title() {
+        let manifest = r#"{
+            "manifest_version": 3,
+            "name": "NulTitle",
+            "version": "1.0",
+            "action": { "default_title": "Good\u0000Evil" }
+        }"#;
+        let err = ExtensionManifest::parse_json(manifest)
+            .expect_err("NUL in default_title must be rejected");
+        assert!(
+            matches!(err, ExtensionError::InvalidFieldValue { field: "default_title", .. }),
+            "{err:?}"
+        );
     }
 }

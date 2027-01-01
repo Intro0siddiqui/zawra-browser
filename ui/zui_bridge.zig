@@ -204,7 +204,7 @@ pub const ZuiBridge = struct {
         if (!state.dev_console.open and self.rt_state.focused_input_slot != null and self.rt_state.focused_input_slot.? >= 3) {
             self.rt_state.focusWebView();
         }
-        if (self.rt_state.focused_input_slot != 3) {
+        if (self.rt_state.text_inputs.len > 3 and self.rt_state.focused_input_slot != 3) {
             const filter_text = switch (state.dev_console.active_tab) {
                 .console => state.dev_console.getInputText(),
                 .network => state.dev_console.getNetworkFilter(),
@@ -618,7 +618,7 @@ pub const ZuiBridge = struct {
                 var clean_buf: [2048]u8 = undefined;
                 const clean = clipboard.sanitizeSingleLinePaste(raw, &clean_buf);
                 if (self.rt_state.pasteIntoFocusedInput(clean)) {
-                    if (zui_slot.? == 3) {
+                    if (zui_slot.? == 3 and self.rt_state.text_inputs.len > 3) {
                         const txt = self.rt_state.text_inputs[3].slice();
                         switch (shell.dev_console.active_tab) {
                             .console => shell.dev_console.setInputText(txt),
@@ -641,7 +641,7 @@ pub const ZuiBridge = struct {
         switch (self.rt_state.handleInputKey(key, shift, ctrl)) {
             .edited => {
                 if (zui_slot) |slot| {
-                    if (slot == 3) {
+                    if (slot == 3 and self.rt_state.text_inputs.len > 3) {
                         const txt = self.rt_state.text_inputs[3].slice();
                         switch (shell.dev_console.active_tab) {
                             .console => shell.dev_console.setInputText(txt),
@@ -657,7 +657,7 @@ pub const ZuiBridge = struct {
             .submit => {
                 if (zui_slot) |slot| {
                     if (slot == 4) {
-                        _ = shell.dev_console.handleCustomAction(dev_console_mod.ACTION_REPL_SUBMIT);
+                        submitReplEval(shell);
                     }
                 }
                 shell.ui_dirty = true;
@@ -685,12 +685,39 @@ pub const ZuiBridge = struct {
     }
 };
 
+var g_network_enabled: bool = false;
+
+fn submitReplEval(shell: *state_mod.ShellState) void {
+    const expr = shell.dev_console.getReplText();
+    if (expr.len == 0) return;
+    var eval_buf: [2048]u8 = undefined;
+    const req = shell.dev_console.formatEvalRequest(&eval_buf, expr) catch |err| {
+        std.debug.print("[ZAWRA-ZUI] formatEvalRequest failed: {}\n", .{err});
+        return;
+    };
+    wpe.inspectorSendMessage(req);
+}
+
+fn ensureNetworkEnabled() void {
+    if (g_network_enabled) return;
+    wpe.inspectorSendMessage("{\"id\":999999,\"method\":\"Network.enable\"}");
+    g_network_enabled = true;
+}
+
 pub fn dispatchAction(action: zui.types.Action, shell: *state_mod.ShellState) void {
     switch (action.kind) {
         .none => {},
         .custom => {
-            if (shell.dev_console.handleCustomAction(action.payload)) {
+            if (action.payload == dev_console_mod.ACTION_REPL_SUBMIT) {
+                submitReplEval(shell);
                 shell.ui_dirty = true;
+            } else {
+                if (shell.dev_console.handleCustomAction(action.payload)) {
+                    shell.ui_dirty = true;
+                }
+                if (action.payload == dev_console_mod.ACTION_TAB_NETWORK) {
+                    ensureNetworkEnabled();
+                }
             }
         },
         .nav_back => wpe.goBack(),

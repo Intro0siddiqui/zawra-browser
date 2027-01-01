@@ -1064,7 +1064,7 @@ fn formatState(buf: *[RESP_BUF_LEN]u8, id_val: ?std.json.Value, shell: anytype) 
     writeJsonEscapedString(&w, shell.find_buf[0..@min(shell.find_len, shell.find_buf.len)]);
     const ShellT = @TypeOf(shell.*);
     const dev_console_open = if (@hasField(ShellT, "dev_console")) shell.dev_console.open else false;
-    const dev_console_count: usize = if (@hasField(ShellT, "dev_console")) shell.dev_console.len else 0;
+    const dev_console_count: usize = if (@hasField(ShellT, "dev_console")) shell.dev_console.count else 0;
     const dev_console_filter: u8 = if (@hasField(ShellT, "dev_console")) @intFromEnum(shell.dev_console.filter) else 0;
     const dev_console_query: []const u8 = if (@hasField(ShellT, "dev_console")) shell.dev_console.getInputText() else "";
     w.print(

@@ -915,6 +915,15 @@ pub const Session = struct {
         };
     }
 
+    pub fn inspectorSendMessageForTab(self: *Session, tab_id: u32, json: []const u8) SessionError!void {
+        const slot = try self.requireTab(tab_id);
+        const handle = try requireHandle(slot);
+        self.ops.pageInspectorSendMessage(self.ops.ctx, handle, json) catch |err| {
+            logErr("[ZAWRA-SESSION] inspectorSendMessageForTab failed for tab_id={d}: {}", .{ slot.tab_id, err });
+            return SessionError.PageFailure;
+        };
+    }
+
     pub fn printToPdf(self: *Session, out_path: [:0]const u8) SessionError!void {
         const slot = try self.requireActiveTab();
         const handle = try requireHandle(slot);

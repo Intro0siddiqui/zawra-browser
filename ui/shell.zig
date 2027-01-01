@@ -691,8 +691,8 @@ fn onInspectorSendPipe(ptr: [*]const u8, len: usize, _: ?*anyopaque) callconv(.c
     };
 }
 
-fn onInspectorSendWebKit(_: u32, ptr: [*]const u8, len: usize, _: ?*anyopaque) callconv(.c) void {
-    wpe.inspectorSendMessage(ptr[0..len]);
+fn onInspectorSendWebKit(tab_id: u32, ptr: [*]const u8, len: usize, _: ?*anyopaque) callconv(.c) void {
+    wpe.inspectorSendMessageForTab(tab_id, ptr[0..len]);
 }
 
 fn onInspectorShellCommand(cmd_json: [*]const u8, len: usize, _: ?*anyopaque) callconv(.c) void {
@@ -706,7 +706,15 @@ fn onInspectorShellCommand(cmd_json: [*]const u8, len: usize, _: ?*anyopaque) ca
         .create_page => {
             if (g_inspector_shell_state) |ss| {
                 const url = cmd.url orelse "about:blank";
-                _ = ss.addTab(url, cmd.is_private);
+                ss.addTab("New Tab", url) catch |err| {
+                    std.debug.print("[ZAWRA-INSPECTOR] create_page addTab failed: {}\n", .{err});
+                    return;
+                };
+                if (g_inspector_pipe) |pipe| {
+                    if (ss.getActiveTabConst()) |tab| {
+                        pipe.registerTarget(tab.id, cmd.context_id orelse 0, url);
+                    }
+                }
             }
         },
         .delete_context => {
@@ -722,6 +730,12 @@ fn onInspectorShellCommand(cmd_json: [*]const u8, len: usize, _: ?*anyopaque) ca
 }
 
 fn onEngineInspectorMessage(tab_id: u32, json: []const u8) void {
+    if (g_inspector_shell_state) |ss| {
+        if (ss.dev_console.handleInspectorResponse(json)) {
+            ss.ui_dirty = true;
+            markZuiChromeDirty();
+        }
+    }
     if (g_inspector_pipe) |pipe| {
         pipe.forwardWebKitEvent(tab_id, json);
     }
@@ -892,8 +906,8 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             inspector_pipe_mod.DEFAULT_READ_FD,
             inspector_pipe_mod.DEFAULT_WRITE_FD,
         ) catch |err| {
-            std.debug.print("[ZAWRA-INSPECTOR] WARNING: Failed to init --inspector-pipe: {}\n", .{err});
-            break :blk null;
+            std.debug.print("[ZAWRA-INSPECTOR] ERROR: Failed to init --inspector-pipe: {}\n", .{err});
+            return err;
         };
         const insp_cbs = inspector_pipe_mod.InspectorCallbacks{
             .on_send_pipe = &onInspectorSendPipe,
@@ -901,9 +915,9 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             .on_shell_command = &onInspectorShellCommand,
         };
         p.initRouter(&insp_cbs) catch |err| {
-            std.debug.print("[ZAWRA-INSPECTOR] WARNING: Failed to init InspectorRouter: {}\n", .{err});
+            std.debug.print("[ZAWRA-INSPECTOR] ERROR: Failed to init InspectorRouter: {}\n", .{err});
             p.deinit();
-            break :blk null;
+            return err;
         };
         break :blk p;
     } else null;
@@ -913,15 +927,21 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         wpe.setInspectorMessageCallback(null);
         if (insp_pipe) |*p| p.deinit();
     }
+    g_inspector_shell_state = &shell_state;
+    wpe.setInspectorMessageCallback(&onEngineInspectorMessage);
     if (insp_pipe) |*p| {
         g_inspector_pipe = p;
-        g_inspector_shell_state = &shell_state;
-        wpe.setInspectorMessageCallback(&onEngineInspectorMessage);
+        if (shell_state.getActiveTabConst()) |first_tab| {
+            p.registerTarget(first_tab.id, 0, first_tab.getUrl());
+        }
     }
 
     var insp_read_fd: i32 = if (insp_pipe) |*p| @intCast(p.pollFd()) else -1;
     if (insp_read_fd >= 0) wpe.watchFd(insp_read_fd);
     defer if (insp_read_fd >= 0) wpe.unwatchFd(insp_read_fd);
+
+    var insp_write_fd: i32 = -1;
+    defer if (insp_write_fd >= 0) wpe.unwatchFd(insp_write_fd);
 
     const win_poll_fd: i32 = if (!effective_headless) blk: {
         if (window) |win| {
@@ -984,6 +1004,12 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
             if (p.read_dead and insp_read_fd >= 0) {
                 wpe.unwatchFd(insp_read_fd);
                 insp_read_fd = -1;
+            }
+            const want_write_fd: i32 = if (!p.write_dead and p.out_queue.hasPending()) @intCast(p.writePollFd()) else -1;
+            if (want_write_fd != insp_write_fd) {
+                if (insp_write_fd >= 0) wpe.unwatchFd(insp_write_fd);
+                if (want_write_fd >= 0) wpe.watchFd(want_write_fd);
+                insp_write_fd = want_write_fd;
             }
             if (g_inspector_quit_requested) {
                 std.debug.print("[ZAWRA-INSPECTOR] close_browser requested via inspector pipe; exiting cleanly.\n", .{});

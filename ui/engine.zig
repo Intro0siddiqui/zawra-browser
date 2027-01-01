@@ -900,6 +900,16 @@ pub fn inspectorSendMessage(json: []const u8) void {
     }
 }
 
+pub fn inspectorSendMessageForTab(tab_id: u32, json: []const u8) void {
+    if (!builtin.is_test) {
+        if (g_session) |*sess| {
+            sess.inspectorSendMessageForTab(tab_id, json) catch |err| {
+                logEngineErr("inspectorSendMessageForTab({d}) failed: {}", .{ tab_id, err });
+            };
+        }
+    }
+}
+
 pub fn setContextMenuCallback(cb: ?ContextMenuCallback) void {
     g_context_menu_cb = cb;
 }

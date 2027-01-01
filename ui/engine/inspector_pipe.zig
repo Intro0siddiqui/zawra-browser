@@ -299,6 +299,7 @@ pub const OutboundQueue = struct {
             self.allocator.free(buf);
         }
         self.frames.deinit(self.allocator);
+        self.frames = .empty;
         self.head_offset = 0;
         self.total_bytes = 0;
     }
@@ -532,6 +533,7 @@ pub const InspectorPipe = struct {
         const ok = self.out_queue.flushWith(self.write_fd, posixWriteNonBlocking);
         if (!ok) {
             std.debug.print("[ZAWRA-INSPECTOR] pipe write failed on fd {d}; disarming write\n", .{self.write_fd});
+            self.out_queue.deinit();
             self.write_dead = true;
         }
     }

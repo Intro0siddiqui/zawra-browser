@@ -481,9 +481,36 @@ pub const ShellState = struct {
                     }
                 }
             },
+            .open_link_bg_tab => {
+                if (saved_link.len > 0) {
+                    self.addTab(saved_link, saved_link) catch |err| {
+                        std.debug.print("[ZAWRA-STATE] open_link_bg_tab failed: {}\n", .{err});
+                        return;
+                    };
+                }
+            },
+            .open_link_private_tab => {
+                if (saved_link.len > 0) {
+                    self.openUrlInNewTab(saved_link, true) catch |err| {
+                        std.debug.print("[ZAWRA-STATE] open_link_private_tab failed: {}\n", .{err});
+                        return;
+                    };
+                }
+            },
             .copy_link => {
                 if (saved_link.len > 0) {
                     _ = wpe.copyTextToClipboard(saved_link);
+                }
+            },
+            .open_image_new_tab => {
+                if (saved_img.len > 0) {
+                    self.addTab(saved_img, saved_img) catch |err| {
+                        std.debug.print("[ZAWRA-STATE] open_image_new_tab failed: {}\n", .{err});
+                        return;
+                    };
+                    if (self.tabs.items.len > 0) {
+                        self.setActiveTab(self.tabs.items.len - 1);
+                    }
                 }
             },
             .save_image => {
@@ -491,10 +518,31 @@ pub const ShellState = struct {
                     _ = wpe.downloadUri(saved_img);
                 }
             },
+            .copy_image_addr => {
+                if (saved_img.len > 0) {
+                    _ = wpe.copyTextToClipboard(saved_img);
+                }
+            },
             .copy_text => {
                 wpe.copySelection();
             },
+            .cut => {
+                wpe.cutSelection();
+            },
+            .paste => {
+                wpe.pasteClipboard();
+            },
+            .select_all => {
+                wpe.selectAll();
+            },
+            .view_source => {
+                self.openViewSourceForActiveTab();
+            },
+            .print_page => {
+                wpe.printActivePage();
+            },
             .inspect => {
+                self.dev_console.setOpen(true);
                 wpe.openInspector();
             },
         }
@@ -1177,7 +1225,65 @@ test "Context menu dispatches copy_link, save_image, copy_text, and inspect" {
 
     state.openContextMenu(300.0, 200.0, "", "", false);
     state.executeContextAction(.inspect);
+    try std.testing.expect(state.dev_console.open);
     try std.testing.expectEqual(insp_before + 1, wpe.test_inspector_open_count);
+}
+
+test "Context menu dispatches Wave 1 link, image, editing, and page actions" {
+    const allocator = std.testing.allocator;
+    var state = try ShellState.init(allocator, 1280, 800);
+    defer state.deinit();
+
+    // Background tab does not switch active tab
+    state.openContextMenu(300.0, 200.0, "https://bg.example", "", false);
+    state.executeContextAction(.open_link_bg_tab);
+    try std.testing.expectEqual(@as(usize, 2), state.tabs.items.len);
+    try std.testing.expectEqualStrings("zawra://start", state.getActiveTabConst().?.getUrl());
+    try std.testing.expectEqualStrings("https://bg.example", state.tabs.items[1].getUrl());
+
+    // Private tab opens and switches to private tab
+    state.openContextMenu(300.0, 200.0, "https://priv.example", "", false);
+    state.executeContextAction(.open_link_private_tab);
+    try std.testing.expectEqual(@as(usize, 3), state.tabs.items.len);
+    try std.testing.expect(state.getActiveTabConst().?.is_private);
+    try std.testing.expectEqualStrings("https://priv.example", state.getActiveTabConst().?.getUrl());
+
+    // Image actions
+    const clip_before = wpe.test_clipboard_copy_count;
+    state.openContextMenu(300.0, 200.0, "", "https://img.example/a.png", false);
+    state.executeContextAction(.copy_image_addr);
+    try std.testing.expectEqual(clip_before + 1, wpe.test_clipboard_copy_count);
+    try std.testing.expectEqualStrings("https://img.example/a.png", wpe.getTestLastClipboard());
+
+    state.openContextMenu(300.0, 200.0, "", "https://img.example/a.png", false);
+    state.executeContextAction(.open_image_new_tab);
+    try std.testing.expectEqual(@as(usize, 4), state.tabs.items.len);
+    try std.testing.expectEqualStrings("https://img.example/a.png", state.getActiveTabConst().?.getUrl());
+
+    // Editing commands
+    const cut_before = wpe.test_cut_count;
+    const paste_before = wpe.test_paste_count;
+    const select_before = wpe.test_select_all_count;
+    state.openContextMenu(300.0, 200.0, "", "", true);
+    state.executeContextAction(.cut);
+    try std.testing.expectEqual(cut_before + 1, wpe.test_cut_count);
+    state.openContextMenu(300.0, 200.0, "", "", false);
+    state.executeContextAction(.paste);
+    try std.testing.expectEqual(paste_before + 1, wpe.test_paste_count);
+    state.openContextMenu(300.0, 200.0, "", "", false);
+    state.executeContextAction(.select_all);
+    try std.testing.expectEqual(select_before + 1, wpe.test_select_all_count);
+
+    // Page actions: view_source and print_page
+    const print_before = wpe.test_print_count;
+    state.openContextMenu(300.0, 200.0, "", "", false);
+    state.executeContextAction(.print_page);
+    try std.testing.expectEqual(print_before + 1, wpe.test_print_count);
+
+    state.openContextMenu(300.0, 200.0, "", "", false);
+    state.executeContextAction(.view_source);
+    try std.testing.expectEqual(@as(usize, 5), state.tabs.items.len);
+    try std.testing.expectEqualStrings("view-source:https://img.example/a.png", state.getActiveTabConst().?.getUrl());
 }
 
 test "Ctrl+M toggles active tab mute and middle-click closes sidebar tab" {

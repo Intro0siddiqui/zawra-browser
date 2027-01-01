@@ -865,6 +865,15 @@ pub const Session = struct {
         };
     }
 
+    pub fn executeEditingCommand(self: *Session, command: [:0]const u8) SessionError!void {
+        const slot = try self.requireActiveTab();
+        const handle = try requireHandle(slot);
+        self.ops.pageExecuteEditingCommand(self.ops.ctx, handle, command) catch |err| {
+            logErr("[ZAWRA-SESSION] executeEditingCommand({s}) failed for tab_id={d}: {}", .{ command, slot.tab_id, err });
+            return SessionError.PageFailure;
+        };
+    }
+
     pub fn downloadUri(self: *Session, uri: [:0]const u8) SessionError!void {
         const slot = try self.requireActiveTab();
         const handle = try requireHandle(slot);

@@ -153,6 +153,7 @@ pub var test_auth_submit_count: u32 = 0;
 pub var test_back_count: u32 = 0;
 pub var test_clipboard_copy_count: u32 = 0;
 pub var test_copy_selection_count: u32 = 0;
+pub var test_cut_count: u32 = 0;
 pub var test_dark_mode_calls: u32 = 0;
 pub var test_download_uri_count: u32 = 0;
 pub var test_find_finish_count: u32 = 0;
@@ -162,9 +163,11 @@ pub var test_find_search_count: u32 = 0;
 pub var test_forward_count: u32 = 0;
 pub var test_inspector_open_count: u32 = 0;
 pub var test_mute_toggle_count: u32 = 0;
+pub var test_paste_count: u32 = 0;
 pub var test_print_count: u32 = 0;
 pub var test_reload_bypass_count: u32 = 0;
 pub var test_reload_count: u32 = 0;
+pub var test_select_all_count: u32 = 0;
 pub var test_tls_allow_count: u32 = 0;
 pub var test_zoom_in_count: u32 = 0;
 pub var test_zoom_out_count: u32 = 0;
@@ -1279,6 +1282,39 @@ pub fn copySelection() void {
         if (g_session) |*sess| {
             sess.copySelection() catch |err| {
                 logEngineErr("copySelection failed: {}", .{err});
+            };
+        }
+    }
+}
+
+pub fn cutSelection() void {
+    test_cut_count +%= 1;
+    if (!builtin.is_test) {
+        if (g_session) |*sess| {
+            sess.executeEditingCommand("Cut") catch |err| {
+                logEngineErr("cutSelection failed: {}", .{err});
+            };
+        }
+    }
+}
+
+pub fn pasteClipboard() void {
+    test_paste_count +%= 1;
+    if (!builtin.is_test) {
+        if (g_session) |*sess| {
+            sess.executeEditingCommand("Paste") catch |err| {
+                logEngineErr("pasteClipboard failed: {}", .{err});
+            };
+        }
+    }
+}
+
+pub fn selectAll() void {
+    test_select_all_count +%= 1;
+    if (!builtin.is_test) {
+        if (g_session) |*sess| {
+            sess.executeEditingCommand("SelectAll") catch |err| {
+                logEngineErr("selectAll failed: {}", .{err});
             };
         }
     }

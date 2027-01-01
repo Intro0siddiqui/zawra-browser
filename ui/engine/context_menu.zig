@@ -7,16 +7,25 @@
 const std = @import("std");
 
 pub const MAX_URI_LEN: usize = 1024;
-pub const MAX_MENU_ITEMS: usize = 8;
+pub const MAX_MENU_ITEMS: usize = 20;
 
 pub const ContextAction = enum {
     back,
     forward,
     reload,
     open_link_new_tab,
+    open_link_bg_tab,
+    open_link_private_tab,
     copy_link,
+    open_image_new_tab,
     save_image,
+    copy_image_addr,
     copy_text,
+    cut,
+    paste,
+    select_all,
+    view_source,
+    print_page,
     inspect,
 };
 
@@ -63,7 +72,7 @@ pub const ContextMenuState = struct {
     }
 
     /// Open the context menu at `(x, y)` and dynamically populate items for the
-    /// hit-test target (link, image, selection, and page navigation actions).
+    /// hit-test target (link, image, selection, editing, and page actions).
     pub fn openForHit(
         self: *ContextMenuState,
         x: f32,
@@ -84,19 +93,28 @@ pub const ContextMenuState = struct {
 
         if (self.link_uri_len > 0) {
             self.appendItem(.{ .action = .open_link_new_tab, .label = "Open Link in New Tab", .enabled = true });
+            self.appendItem(.{ .action = .open_link_bg_tab, .label = "Open Link in Background Tab", .enabled = true });
+            self.appendItem(.{ .action = .open_link_private_tab, .label = "Open Link in Private Tab", .enabled = true });
             self.appendItem(.{ .action = .copy_link, .label = "Copy Link Address", .enabled = true });
         }
         if (self.image_uri_len > 0) {
+            self.appendItem(.{ .action = .open_image_new_tab, .label = "Open Image in New Tab", .enabled = true });
             self.appendItem(.{ .action = .save_image, .label = "Save Image As", .enabled = true });
+            self.appendItem(.{ .action = .copy_image_addr, .label = "Copy Image Address", .enabled = true });
         }
         if (has_selection) {
             self.appendItem(.{ .action = .copy_text, .label = "Copy", .enabled = true });
+            self.appendItem(.{ .action = .cut, .label = "Cut", .enabled = true });
         }
+        self.appendItem(.{ .action = .paste, .label = "Paste", .enabled = true });
+        self.appendItem(.{ .action = .select_all, .label = "Select All", .enabled = true });
 
         self.appendItem(.{ .action = .back, .label = "Back", .enabled = can_go_back });
         self.appendItem(.{ .action = .forward, .label = "Forward", .enabled = can_go_forward });
         self.appendItem(.{ .action = .reload, .label = "Reload", .enabled = true });
-        self.appendItem(.{ .action = .inspect, .label = "Inspect Element", .enabled = true });
+        self.appendItem(.{ .action = .view_source, .label = "View Page Source", .enabled = true });
+        self.appendItem(.{ .action = .print_page, .label = "Print...", .enabled = true });
+        self.appendItem(.{ .action = .inspect, .label = "Inspect", .enabled = true });
     }
 
     /// Hit-test a pointer position `(px, py)` against the menu rectangle defined
@@ -130,7 +148,7 @@ pub const ContextMenuState = struct {
     }
 };
 
-test "context_menu: link hit populates link and navigation actions" {
+test "context_menu: link hit populates link, editing, and page actions" {
     var menu: ContextMenuState = .{};
     menu.openForHit(120, 80, "https://example.com/page", "", false, true, false);
 
@@ -142,48 +160,70 @@ test "context_menu: link hit populates link and navigation actions" {
     try std.testing.expect(!menu.has_selection);
 
     const items = menu.activeItems();
-    try std.testing.expectEqual(@as(usize, 6), items.len);
+    // 4 link + 2 edit (paste, select_all) + 6 page (back, forward, reload, view_source, print_page, inspect) = 12
+    try std.testing.expectEqual(@as(usize, 12), items.len);
     try std.testing.expectEqual(ContextAction.open_link_new_tab, items[0].action);
-    try std.testing.expectEqual(ContextAction.copy_link, items[1].action);
-    try std.testing.expectEqual(ContextAction.back, items[2].action);
-    try std.testing.expect(items[2].enabled);
-    try std.testing.expectEqual(ContextAction.forward, items[3].action);
-    try std.testing.expect(!items[3].enabled);
-    try std.testing.expectEqual(ContextAction.reload, items[4].action);
-    try std.testing.expectEqual(ContextAction.inspect, items[5].action);
+    try std.testing.expectEqual(ContextAction.open_link_bg_tab, items[1].action);
+    try std.testing.expectEqual(ContextAction.open_link_private_tab, items[2].action);
+    try std.testing.expectEqual(ContextAction.copy_link, items[3].action);
+    try std.testing.expectEqual(ContextAction.paste, items[4].action);
+    try std.testing.expectEqual(ContextAction.select_all, items[5].action);
+    try std.testing.expectEqual(ContextAction.back, items[6].action);
+    try std.testing.expect(items[6].enabled);
+    try std.testing.expectEqual(ContextAction.forward, items[7].action);
+    try std.testing.expect(!items[7].enabled);
+    try std.testing.expectEqual(ContextAction.reload, items[8].action);
+    try std.testing.expectEqual(ContextAction.view_source, items[9].action);
+    try std.testing.expectEqual(ContextAction.print_page, items[10].action);
+    try std.testing.expectEqual(ContextAction.inspect, items[11].action);
 }
 
-test "context_menu: image hit populates save_image and clamps long URIs" {
+test "context_menu: image hit populates image, selection, editing, and clamps long URIs" {
     var menu: ContextMenuState = .{};
     var long_uri: [MAX_URI_LEN + 64]u8 = @splat('a');
     menu.openForHit(10, 20, "", &long_uri, true, false, true);
 
     try std.testing.expectEqual(@as(usize, MAX_URI_LEN), menu.imageUri().len);
     const items = menu.activeItems();
-    try std.testing.expectEqual(@as(usize, 6), items.len);
-    try std.testing.expectEqual(ContextAction.save_image, items[0].action);
-    try std.testing.expectEqual(ContextAction.copy_text, items[1].action);
-    try std.testing.expectEqual(ContextAction.back, items[2].action);
-    try std.testing.expect(!items[2].enabled);
-    try std.testing.expectEqual(ContextAction.forward, items[3].action);
-    try std.testing.expect(items[3].enabled);
-    try std.testing.expectEqual(ContextAction.reload, items[4].action);
-    try std.testing.expectEqual(ContextAction.inspect, items[5].action);
+    // 3 image + 4 edit (copy_text, cut, paste, select_all) + 6 page = 13
+    try std.testing.expectEqual(@as(usize, 13), items.len);
+    try std.testing.expectEqual(ContextAction.open_image_new_tab, items[0].action);
+    try std.testing.expectEqual(ContextAction.save_image, items[1].action);
+    try std.testing.expectEqual(ContextAction.copy_image_addr, items[2].action);
+    try std.testing.expectEqual(ContextAction.copy_text, items[3].action);
+    try std.testing.expectEqual(ContextAction.cut, items[4].action);
+    try std.testing.expectEqual(ContextAction.paste, items[5].action);
+    try std.testing.expectEqual(ContextAction.select_all, items[6].action);
+    try std.testing.expectEqual(ContextAction.back, items[7].action);
+    try std.testing.expect(!items[7].enabled);
+    try std.testing.expectEqual(ContextAction.forward, items[8].action);
+    try std.testing.expect(items[8].enabled);
+    try std.testing.expectEqual(ContextAction.reload, items[9].action);
+    try std.testing.expectEqual(ContextAction.view_source, items[10].action);
+    try std.testing.expectEqual(ContextAction.print_page, items[11].action);
+    try std.testing.expectEqual(ContextAction.inspect, items[12].action);
 }
 
-test "context_menu: plain page hit and full 8-item hit" {
+test "context_menu: plain page hit and full combined hit without truncation" {
     var menu: ContextMenuState = .{};
     menu.openForHit(0, 0, "", "", false, false, false);
 
     const plain = menu.activeItems();
-    try std.testing.expectEqual(@as(usize, 4), plain.len);
-    try std.testing.expectEqual(ContextAction.back, plain[0].action);
-    try std.testing.expectEqual(ContextAction.forward, plain[1].action);
-    try std.testing.expectEqual(ContextAction.reload, plain[2].action);
-    try std.testing.expectEqual(ContextAction.inspect, plain[3].action);
+    // 2 edit (paste, select_all) + 6 page = 8
+    try std.testing.expectEqual(@as(usize, 8), plain.len);
+    try std.testing.expectEqual(ContextAction.paste, plain[0].action);
+    try std.testing.expectEqual(ContextAction.select_all, plain[1].action);
+    try std.testing.expectEqual(ContextAction.back, plain[2].action);
+    try std.testing.expectEqual(ContextAction.forward, plain[3].action);
+    try std.testing.expectEqual(ContextAction.reload, plain[4].action);
+    try std.testing.expectEqual(ContextAction.view_source, plain[5].action);
+    try std.testing.expectEqual(ContextAction.print_page, plain[6].action);
+    try std.testing.expectEqual(ContextAction.inspect, plain[7].action);
 
     menu.openForHit(50, 60, "https://a.example", "https://a.example/img.png", true, true, true);
-    try std.testing.expectEqual(@as(usize, MAX_MENU_ITEMS), menu.activeItems().len);
+    // 4 link + 3 image + 4 edit + 6 page = 17 (fits within MAX_MENU_ITEMS = 20)
+    try std.testing.expectEqual(@as(usize, 17), menu.activeItems().len);
+    try std.testing.expectEqual(ContextAction.inspect, menu.activeItems()[16].action);
 }
 
 test "context_menu: hitTestItem respects bounds, disabled rows, and invalid dimensions" {
@@ -195,18 +235,20 @@ test "context_menu: hitTestItem respects bounds, disabled rows, and invalid dime
     // Row 0: open_link_new_tab (enabled)
     try std.testing.expectEqual(ContextAction.open_link_new_tab, menu.hitTestItem(100, 200, w, h).?);
     try std.testing.expectEqual(ContextAction.open_link_new_tab, menu.hitTestItem(279, 227, w, h).?);
-    // Row 2: back (disabled) -> null
-    try std.testing.expect(menu.hitTestItem(150, 200 + 2 * h + 10, w, h) == null);
-    // Row 3: forward (enabled)
-    try std.testing.expectEqual(ContextAction.forward, menu.hitTestItem(150, 200 + 3 * h + 1, w, h).?);
-    // Row 5: inspect (enabled)
-    try std.testing.expectEqual(ContextAction.inspect, menu.hitTestItem(150, 200 + 5 * h + 14, w, h).?);
+    // Row 1: open_link_bg_tab (enabled)
+    try std.testing.expectEqual(ContextAction.open_link_bg_tab, menu.hitTestItem(150, 200 + 1 * h + 1, w, h).?);
+    // Row 6: back (disabled) -> null
+    try std.testing.expect(menu.hitTestItem(150, 200 + 6 * h + 10, w, h) == null);
+    // Row 7: forward (enabled)
+    try std.testing.expectEqual(ContextAction.forward, menu.hitTestItem(150, 200 + 7 * h + 1, w, h).?);
+    // Row 11: inspect (enabled)
+    try std.testing.expectEqual(ContextAction.inspect, menu.hitTestItem(150, 200 + 11 * h + 14, w, h).?);
 
     // Out of bounds
     try std.testing.expect(menu.hitTestItem(99, 205, w, h) == null);
     try std.testing.expect(menu.hitTestItem(280, 205, w, h) == null);
     try std.testing.expect(menu.hitTestItem(150, 199, w, h) == null);
-    try std.testing.expect(menu.hitTestItem(150, 200 + 6 * h, w, h) == null);
+    try std.testing.expect(menu.hitTestItem(150, 200 + 12 * h, w, h) == null);
 
     // Non-positive dimensions
     try std.testing.expect(menu.hitTestItem(110, 210, 0, h) == null);

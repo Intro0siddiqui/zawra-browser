@@ -105,7 +105,7 @@ USE_VULKAN="${USE_VULKAN:-OFF}"
 ZAWRA_SKIA_VULKAN="${ZAWRA_SKIA_VULKAN:-ON}"
 ZAWRA_USE_PURE_ZRUNTIME_LOOP="${ZAWRA_USE_PURE_ZRUNTIME_LOOP:-ON}"
 
-# Build-safe non-EGL / non-GBM WPE WebKit 2.54.4 configuration:
+# Build-safe non-EGL / non-GBM WPE WebKit 2.54.6 configuration:
 # - USE_GBM=OFF, USE_LIBDRM=ON, ENABLE_GPU_PROCESS=OFF, ENABLE_WPE_PLATFORM_DRM=OFF:
 #   Removes libgbm linkage and disables the GBM-dependent GPU/DRM paths while keeping libdrm for zero-copy video DMA-BUF IPC.
 # - ENABLE_WPE_LEGACY_API=OFF, ENABLE_WPE_QT_API=OFF:

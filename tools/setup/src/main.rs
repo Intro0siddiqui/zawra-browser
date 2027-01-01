@@ -47,12 +47,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_path_buf()
     };
 
-    let webkit_version = "2.54.4";
+    let webkit_version = "2.54.6";
     let url = format!("https://wpewebkit.org/releases/wpewebkit-{}.tar.xz", webkit_version);
     let target_dir    = project_root.join("webkit/source");
     let patch_dir     = project_root.join("patches/webkit");
-    let download_path = project_root.join("webkit_source_2.54.4.tar.xz");
-    let sentinel      = target_dir.join(".zawra_webkit_2.54.4");
+    let download_path = project_root.join("webkit_source_2.54.6.tar.xz");
+    let sentinel      = target_dir.join(".zawra_webkit_2.54.6");
 
     println!("🚀 Starting Zawra Browser Setup...");
     println!("📁 Project root: {}", project_root.display());
@@ -87,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let path = entry.path()?.to_path_buf();
 
             let mut components = path.components();
-            components.next(); // skip wpewebkit-2.42.5/
+            components.next(); // skip wpewebkit-2.54.6/
             let stripped_path: PathBuf = components.collect();
 
             if stripped_path.as_os_str().is_empty() {
@@ -100,7 +100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             entry.unpack(out_path)?;
         }
-        fs::write(&sentinel, "2.54.4\n")?;
+        fs::write(&sentinel, "2.54.6\n")?;
         println!("✅ Extraction complete.");
     }
 

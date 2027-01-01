@@ -1,5 +1,8 @@
-// ZUI Developer Console Panel (docked overlay)
-// Toggled via F12 / Action.custom(100); uses input slot 3 for live filtering.
+// ZUI Developer Console Panel Stage 2 (docked overlay)
+// Toggled via F12 / Action.custom(100);
+// Tab switch via Action.custom(107) [Console] / Action.custom(108) [Network].
+// Slot 3: live filter input (Console or Network depending on active tab).
+// Slot 4: live JS REPL expression input (Console tab).
 
 theme dark {
   bg_sidebar: #14161B,
@@ -25,37 +28,56 @@ theme light {
 
 component DevConsolePanel(
   entries: anytype,
+  network_entries: anytype,
+  active_tab: u8,
   filter_mode: u8,
 ) {
-  col(layer: overlay, w: 680, h: 320, pad: 8, gap: 6, r: 10, bg: theme.bg_sidebar, border: theme.border_subtle, border_w: 1) {
-    // Header toolbar: title, filter pills, clear, close
+  col(layer: overlay, w: 720, h: 360, pad: 8, gap: 6, r: 10, bg: theme.bg_sidebar, border: theme.border_subtle, border_w: 1) {
+    // Header toolbar: Console | Network tabs, filter pills, clear, close
     row(w: fill, h: 30, px: 4, gap: 6, align_cross: center) {
-      text("Console") { color: theme.text_primary, size: 13, weight: semibold }
+      row(w: 66, h: 24, r: 5, align_main: center, align_cross: center,
+          bg: active_tab == 0 ? theme.surface_active : theme.bg_surface,
+          @click: Action.custom(107)) {
+        text("Console") { color: theme.text_primary, size: 12, weight: semibold }
+      }
+      row(w: 66, h: 24, r: 5, align_main: center, align_cross: center,
+          bg: active_tab == 1 ? theme.surface_active : theme.bg_surface,
+          @click: Action.custom(108)) {
+        text("Network") { color: theme.text_primary, size: 12, weight: semibold }
+      }
       spacer(w: fill)
-      row(w: 44, h: 24, r: 5, align_main: center, align_cross: center,
-          bg: filter_mode == 0 ? theme.surface_active : theme.bg_surface,
-          @click: Action.custom(103)) {
-        text("All") { color: theme.text_primary, size: 11.5, weight: medium }
-      }
-      row(w: 56, h: 24, r: 5, align_main: center, align_cross: center,
-          bg: filter_mode == 1 ? theme.surface_active : theme.bg_surface,
-          @click: Action.custom(104)) {
-        text("Errors") { color: theme.accent, size: 11.5, weight: medium }
-      }
-      row(w: 56, h: 24, r: 5, align_main: center, align_cross: center,
-          bg: filter_mode == 2 ? theme.surface_active : theme.bg_surface,
-          @click: Action.custom(105)) {
-        text("Warns") { color: theme.text_primary, size: 11.5, weight: medium }
-      }
-      row(w: 48, h: 24, r: 5, align_main: center, align_cross: center,
-          bg: filter_mode == 3 ? theme.surface_active : theme.bg_surface,
-          @click: Action.custom(106)) {
-        text("Logs") { color: theme.text_muted, size: 11.5, weight: medium }
-      }
-      row(w: 50, h: 24, r: 5, align_main: center, align_cross: center,
-          bg: theme.bg_surface,
-          @click: Action.custom(102)) {
-        text("Clear") { color: theme.text_muted, size: 11.5 }
+      if active_tab == 0 {
+        row(w: 44, h: 24, r: 5, align_main: center, align_cross: center,
+            bg: filter_mode == 0 ? theme.surface_active : theme.bg_surface,
+            @click: Action.custom(103)) {
+          text("All") { color: theme.text_primary, size: 11.5, weight: medium }
+        }
+        row(w: 56, h: 24, r: 5, align_main: center, align_cross: center,
+            bg: filter_mode == 1 ? theme.surface_active : theme.bg_surface,
+            @click: Action.custom(104)) {
+          text("Errors") { color: theme.accent, size: 11.5, weight: medium }
+        }
+        row(w: 56, h: 24, r: 5, align_main: center, align_cross: center,
+            bg: filter_mode == 2 ? theme.surface_active : theme.bg_surface,
+            @click: Action.custom(105)) {
+          text("Warns") { color: theme.text_primary, size: 11.5, weight: medium }
+        }
+        row(w: 48, h: 24, r: 5, align_main: center, align_cross: center,
+            bg: filter_mode == 3 ? theme.surface_active : theme.bg_surface,
+            @click: Action.custom(106)) {
+          text("Logs") { color: theme.text_muted, size: 11.5, weight: medium }
+        }
+        row(w: 50, h: 24, r: 5, align_main: center, align_cross: center,
+            bg: theme.bg_surface,
+            @click: Action.custom(102)) {
+          text("Clear") { color: theme.text_muted, size: 11.5 }
+        }
+      } else {
+        row(w: 50, h: 24, r: 5, align_main: center, align_cross: center,
+            bg: theme.bg_surface,
+            @click: Action.custom(109)) {
+          text("Clear") { color: theme.text_muted, size: 11.5 }
+        }
       }
       icon { icon: close, w: 20, h: 20, r: 4, color: theme.text_muted, @click: Action.custom(101) }
     }
@@ -66,13 +88,48 @@ component DevConsolePanel(
       input { w: fill, h: 24, slot: 3, color: theme.text_primary, size: 12 }
     }
 
-    // Scrollable console entries
-    scroll(w: fill, h: fill, gap: 2) {
-      for entry, i in entries {
-        row(w: fill, h: 24, px: 8, gap: 8, r: 4, align_cross: center, bg: theme.bg_surface) {
-          text(entry.level_tag) { w: 40, color: entry.is_error ? theme.accent : theme.text_muted, size: 11, weight: semibold }
-          text(entry.message) { w: fill, color: theme.text_primary, size: 12, ellipsis: true }
-          text(entry.source) { w: 140, color: theme.text_muted, size: 11, ellipsis: true }
+    if active_tab == 0 {
+      // Scrollable console entries
+      scroll(w: fill, h: fill, gap: 2) {
+        for entry, i in entries {
+          row(w: fill, h: 24, px: 8, gap: 8, r: 4, align_cross: center, bg: theme.bg_surface) {
+            text(entry.level_tag) { w: 40, color: entry.is_error ? theme.accent : theme.text_muted, size: 11, weight: semibold }
+            text(entry.message) { w: fill, color: theme.text_primary, size: 12, ellipsis: true }
+            text(entry.source) { w: 140, color: theme.text_muted, size: 11, ellipsis: true }
+          }
+        }
+      }
+
+      // Live JS REPL input bar (ZUI text_inputs slot 4)
+      row(w: fill, h: 30, px: 8, gap: 6, r: 6, bg: theme.bg_surface, border: theme.border_subtle, border_w: 1, align_cross: center) {
+        text(">") { w: 14, color: theme.accent, size: 13, weight: semibold }
+        input { w: fill, h: 24, slot: 4, color: theme.text_primary, size: 12 }
+        row(w: 44, h: 22, r: 4, align_main: center, align_cross: center,
+            bg: theme.surface_active,
+            @click: Action.custom(110)) {
+          text("Run") { color: theme.text_primary, size: 11, weight: medium }
+        }
+      }
+    } else {
+      // Network table header
+      row(w: fill, h: 22, px: 8, gap: 8, align_cross: center) {
+        text("METHOD") { w: 48, color: theme.text_muted, size: 10.5, weight: semibold }
+        text("STATUS") { w: 48, color: theme.text_muted, size: 10.5, weight: semibold }
+        text("URL") { w: fill, color: theme.text_muted, size: 10.5, weight: semibold }
+        text("TYPE") { w: 120, color: theme.text_muted, size: 10.5, weight: semibold }
+        text("STATE") { w: 44, color: theme.text_muted, size: 10.5, weight: semibold }
+      }
+
+      // Scrollable network entries
+      scroll(w: fill, h: fill, gap: 2) {
+        for req, i in network_entries {
+          row(w: fill, h: 24, px: 8, gap: 8, r: 4, align_cross: center, bg: theme.bg_surface) {
+            text(req.method) { w: 48, color: theme.text_muted, size: 11, weight: semibold }
+            text(req.status_text) { w: 48, color: req.is_error ? theme.accent : theme.text_primary, size: 11, weight: semibold }
+            text(req.url) { w: fill, color: theme.text_primary, size: 11.5, ellipsis: true }
+            text(req.mime_type) { w: 120, color: theme.text_muted, size: 11, ellipsis: true }
+            text(req.state_tag) { w: 44, color: req.is_error ? theme.accent : theme.text_muted, size: 10.5, weight: medium }
+          }
         }
       }
     }

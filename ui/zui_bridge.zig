@@ -201,11 +201,18 @@ pub const ZuiBridge = struct {
         } else {
             syncTextInput(&self.rt_state.text_inputs[1], state.search_hud_input.getText(), state.search_hud_input.cursor_pos);
         }
-        if (!state.dev_console.open and self.rt_state.focused_input_slot == 3) {
+        if (!state.dev_console.open and self.rt_state.focused_input_slot != null and self.rt_state.focused_input_slot.? >= 3) {
             self.rt_state.focusWebView();
         }
         if (self.rt_state.focused_input_slot != 3) {
-            syncTextInput(&self.rt_state.text_inputs[3], state.dev_console.getInputText(), state.dev_console.input_len);
+            const filter_text = switch (state.dev_console.active_tab) {
+                .console => state.dev_console.getInputText(),
+                .network => state.dev_console.getNetworkFilter(),
+            };
+            syncTextInput(&self.rt_state.text_inputs[3], filter_text, filter_text.len);
+        }
+        if (self.rt_state.text_inputs.len > 4 and self.rt_state.focused_input_slot != 4) {
+            syncTextInput(&self.rt_state.text_inputs[4], state.dev_console.getReplText(), state.dev_console.repl_len);
         }
 
         var tab_views: [64]TabView = undefined;
@@ -317,10 +324,14 @@ pub const ZuiBridge = struct {
         if (state.dev_console.open) {
             var console_views: [64]dev_console_mod.ConsoleEntryView = undefined;
             const console_count = state.dev_console.collectVisible(&console_views);
+            var network_views: [64]dev_console_mod.NetworkEntryView = undefined;
+            const network_count = state.dev_console.collectVisibleNetwork(&network_views);
             _ = try dev_console_view.buildDevConsolePanel(
                 self.arena,
                 theme_idx,
                 console_views[0..console_count],
+                network_views[0..network_count],
+                @intFromEnum(state.dev_console.active_tab),
                 @intFromEnum(state.dev_console.filter),
             );
         }
@@ -608,7 +619,13 @@ pub const ZuiBridge = struct {
                 const clean = clipboard.sanitizeSingleLinePaste(raw, &clean_buf);
                 if (self.rt_state.pasteIntoFocusedInput(clean)) {
                     if (zui_slot.? == 3) {
-                        shell.dev_console.setInputText(self.rt_state.text_inputs[3].slice());
+                        const txt = self.rt_state.text_inputs[3].slice();
+                        switch (shell.dev_console.active_tab) {
+                            .console => shell.dev_console.setInputText(txt),
+                            .network => shell.dev_console.setNetworkFilter(txt),
+                        }
+                    } else if (zui_slot.? == 4 and self.rt_state.text_inputs.len > 4) {
+                        shell.dev_console.setReplText(self.rt_state.text_inputs[4].slice());
                     }
                     shell.ui_dirty = true;
                 }
@@ -625,13 +642,28 @@ pub const ZuiBridge = struct {
             .edited => {
                 if (zui_slot) |slot| {
                     if (slot == 3) {
-                        shell.dev_console.setInputText(self.rt_state.text_inputs[3].slice());
+                        const txt = self.rt_state.text_inputs[3].slice();
+                        switch (shell.dev_console.active_tab) {
+                            .console => shell.dev_console.setInputText(txt),
+                            .network => shell.dev_console.setNetworkFilter(txt),
+                        }
+                    } else if (slot == 4 and self.rt_state.text_inputs.len > 4) {
+                        shell.dev_console.setReplText(self.rt_state.text_inputs[4].slice());
                     }
                 }
                 shell.ui_dirty = true;
                 return true;
             },
-            .moved, .submit, .escape => {
+            .submit => {
+                if (zui_slot) |slot| {
+                    if (slot == 4) {
+                        _ = shell.dev_console.handleCustomAction(dev_console_mod.ACTION_REPL_SUBMIT);
+                    }
+                }
+                shell.ui_dirty = true;
+                return true;
+            },
+            .moved, .escape => {
                 shell.ui_dirty = true;
                 return true;
             },

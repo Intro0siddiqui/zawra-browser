@@ -35,3 +35,6 @@ pub mod ffi_error;
 
 /// Memory-safe WebKit Inspector & automation JSON-RPC router
 pub mod inspector;
+
+/// Chrome MV3 extension loader, validator & match-pattern registry
+pub mod extensions;

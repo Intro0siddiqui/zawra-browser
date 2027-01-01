@@ -168,6 +168,12 @@ pub const SessionCallbacks = struct {
         user_data: ?*anyopaque,
     ) void = null,
 
+    on_inspector_message: ?*const fn (
+        tab_id: u32,
+        json: []const u8,
+        user_data: ?*anyopaque,
+    ) void = null,
+
     on_load_changed: ?*const fn (
         tab_id: u32,
         event: page.LoadEvent,
@@ -225,6 +231,7 @@ pub const PageOps = struct {
     pageExecuteEditingCommand: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle, command: [:0]const u8) page.PageError!void,
     pageDownloadUri: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle, uri: [:0]const u8) page.PageError!void,
     pageOpenInspector: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle) page.PageError!void,
+    pageInspectorSendMessage: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle, json: []const u8) page.PageError!void,
     pagePrintToPdf: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle, out_path: [:0]const u8) page.PageError!void,
     pageFindInPage: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle, query: [:0]const u8, options: u32, max_match_count: u32) page.PageError!void,
     pageFindNext: *const fn (ctx: ?*anyopaque, handle: *page.ZawraPageHandle) page.PageError!void,
@@ -324,6 +331,9 @@ const RealOpsImpl = struct {
     fn pageOpenInspector(_: ?*anyopaque, handle: *page.ZawraPageHandle) page.PageError!void {
         return (page.Page{ .handle = handle }).openInspector();
     }
+    fn pageInspectorSendMessage(_: ?*anyopaque, handle: *page.ZawraPageHandle, json: []const u8) page.PageError!void {
+        return (page.Page{ .handle = handle }).inspectorSendMessage(json);
+    }
     fn noopPrintCb(_: ?*page.ZawraPageHandle, status: i32, _: ?[*:0]const u8, err_msg: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
         if (status != 0) {
             const msg = if (err_msg) |m| std.mem.span(m) else "unknown";
@@ -405,6 +415,7 @@ pub fn realPageOps() PageOps {
         .pageExecuteEditingCommand = RealOpsImpl.pageExecuteEditingCommand,
         .pageDownloadUri = RealOpsImpl.pageDownloadUri,
         .pageOpenInspector = RealOpsImpl.pageOpenInspector,
+        .pageInspectorSendMessage = RealOpsImpl.pageInspectorSendMessage,
         .pagePrintToPdf = RealOpsImpl.pagePrintToPdf,
         .pageFindInPage = RealOpsImpl.pageFindInPage,
         .pageFindNext = RealOpsImpl.pageFindNext,
@@ -584,6 +595,9 @@ pub const Session = struct {
     }
     pub fn setConsoleMessageCallback(self: *Session, cb: @TypeOf(SessionCallbacks.on_console_message)) void {
         self.callbacks.on_console_message = cb;
+    }
+    pub fn setInspectorMessageCallback(self: *Session, cb: @TypeOf(SessionCallbacks.on_inspector_message)) void {
+        self.callbacks.on_inspector_message = cb;
     }
     pub fn setLoadChangedCallback(self: *Session, cb: @TypeOf(SessionCallbacks.on_load_changed)) void {
         self.callbacks.on_load_changed = cb;
@@ -888,6 +902,15 @@ pub const Session = struct {
         const handle = try requireHandle(slot);
         self.ops.pageOpenInspector(self.ops.ctx, handle) catch |err| {
             logErr("[ZAWRA-SESSION] openInspector failed for tab_id={d}: {}", .{ slot.tab_id, err });
+            return SessionError.PageFailure;
+        };
+    }
+
+    pub fn inspectorSendMessage(self: *Session, json: []const u8) SessionError!void {
+        const slot = try self.requireActiveTab();
+        const handle = try requireHandle(slot);
+        self.ops.pageInspectorSendMessage(self.ops.ctx, handle, json) catch |err| {
+            logErr("[ZAWRA-SESSION] inspectorSendMessage failed for tab_id={d}: {}", .{ slot.tab_id, err });
             return SessionError.PageFailure;
         };
     }
@@ -1421,6 +1444,21 @@ fn onMultiPlaneFrameReadyTrampoline(
     }
 }
 
+fn onInspectorMessageTrampoline(
+    _: ?*page.ZawraPageHandle,
+    json: ?[*]const u8,
+    len: usize,
+    user_data: ?*anyopaque,
+) callconv(.c) void {
+    const slot = slotFromUserData(user_data) orelse return;
+    const sess = slot.session orelse return;
+    const ptr = json orelse return;
+    if (len == 0) return;
+    if (sess.callbacks.on_inspector_message) |cb| {
+        cb(slot.tab_id, ptr[0..len], sess.callbacks.user_data);
+    }
+}
+
 fn onConsoleMessageTrampoline(
     _: ?*page.ZawraPageHandle,
     level: u8,
@@ -1509,6 +1547,7 @@ fn makePageCallbacks(slot: *PageSlot) page.PageCallbacks {
         .on_run_file_chooser = onRunFileChooserTrampoline,
         .on_multiplane_frame_ready = onMultiPlaneFrameReadyTrampoline,
         .on_console_message = onConsoleMessageTrampoline,
+        .on_inspector_message = onInspectorMessageTrampoline,
     };
 }
 
@@ -1606,6 +1645,7 @@ const MockPageOps = struct {
             .pageExecuteEditingCommand = pageExecuteEditingCommand,
             .pageDownloadUri = pageDownloadUri,
             .pageOpenInspector = pageOpenInspector,
+            .pageInspectorSendMessage = pageInspectorSendMessage,
             .pagePrintToPdf = pagePrintToPdf,
             .pageFindInPage = pageFindInPage,
             .pageFindNext = pageFindNext,
@@ -1735,6 +1775,7 @@ const MockPageOps = struct {
     fn pageExecuteEditingCommand(_: ?*anyopaque, _: *page.ZawraPageHandle, _: [:0]const u8) page.PageError!void {}
     fn pageDownloadUri(_: ?*anyopaque, _: *page.ZawraPageHandle, _: [:0]const u8) page.PageError!void {}
     fn pageOpenInspector(_: ?*anyopaque, _: *page.ZawraPageHandle) page.PageError!void {}
+    fn pageInspectorSendMessage(_: ?*anyopaque, _: *page.ZawraPageHandle, _: []const u8) page.PageError!void {}
     fn pagePrintToPdf(_: ?*anyopaque, _: *page.ZawraPageHandle, _: [:0]const u8) page.PageError!void {}
     fn pageFindInPage(ctx: ?*anyopaque, _: *page.ZawraPageHandle, _: [:0]const u8, _: u32, _: u32) page.PageError!void {
         asSelf(ctx).find_calls += 1;

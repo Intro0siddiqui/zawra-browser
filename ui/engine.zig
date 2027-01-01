@@ -61,6 +61,7 @@ pub const DownloadCallback = *const fn (ev: DownloadEvent) void;
 pub const NewTabCallback = *const fn (url: []const u8, is_private: bool) void;
 pub const HoverCallback = *const fn (maybe_uri: ?[]const u8) void;
 pub const ConsoleMessageCallback = *const fn (level: u8, source: []const u8, line: u32, message: []const u8) void;
+pub const InspectorMessageCallback = *const fn (tab_id: u32, json: []const u8) void;
 pub const ContextMenuCallback = *const fn (link_uri: []const u8, image_uri: []const u8, has_selection: bool) void;
 pub const PermissionCallback = *const fn (tab_id: u32, kind: permissions.PermissionKind, origin: []const u8, request_ptr: ?*anyopaque) void;
 pub const AuthPromptCallback = *const fn (tab_id: u32, host: []const u8, realm: []const u8, port: u16, is_proxy: bool, request_ptr: ?*anyopaque) void;
@@ -101,6 +102,7 @@ var g_download_cb: ?DownloadCallback = null;
 var g_new_tab_cb: ?NewTabCallback = null;
 var g_hover_cb: ?HoverCallback = null;
 var g_console_message_cb: ?ConsoleMessageCallback = null;
+var g_inspector_message_cb: ?InspectorMessageCallback = null;
 var g_context_menu_cb: ?ContextMenuCallback = null;
 var g_permission_cb: ?PermissionCallback = null;
 var g_auth_prompt_cb: ?AuthPromptCallback = null;
@@ -400,6 +402,10 @@ fn onSessionConsoleMessage(_: u32, level: u8, source: []const u8, line: u32, mes
     if (g_console_message_cb) |cb| cb(level, source, line, message);
 }
 
+fn onSessionInspectorMessage(tab_id: u32, json: []const u8, _: ?*anyopaque) void {
+    if (g_inspector_message_cb) |cb| cb(tab_id, json);
+}
+
 fn onSessionContextMenu(_: u32, info: *const page.ContextMenuInfo, _: ?*anyopaque) bool {
     if (g_context_menu_cb) |cb| {
         cb(
@@ -620,6 +626,8 @@ fn buildSessionCallbacks() session.SessionCallbacks {
         .on_new_tab = &onSessionNewTab,
         .on_hover = &onSessionHover,
         .on_console_message = &onSessionConsoleMessage,
+        // Requires matching `on_inspector_message` field in ui/engine/session.zig (see integration notes).
+        .on_inspector_message = &onSessionInspectorMessage,
         .on_context_menu = &onSessionContextMenu,
         .on_permission = &onSessionPermission,
         .on_auth_prompt = &onSessionAuthPrompt,
@@ -876,6 +884,20 @@ pub fn setHoverCallback(cb: ?HoverCallback) void {
 
 pub fn setConsoleMessageCallback(cb: ?ConsoleMessageCallback) void {
     g_console_message_cb = cb;
+}
+
+pub fn setInspectorMessageCallback(cb: ?InspectorMessageCallback) void {
+    g_inspector_message_cb = cb;
+}
+
+pub fn inspectorSendMessage(json: []const u8) void {
+    if (!builtin.is_test) {
+        if (g_session) |*sess| {
+            sess.inspectorSendMessage(json) catch |err| {
+                logEngineErr("inspectorSendMessage failed: {}", .{err});
+            };
+        }
+    }
 }
 
 pub fn setContextMenuCallback(cb: ?ContextMenuCallback) void {

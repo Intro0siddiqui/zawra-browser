@@ -6,6 +6,7 @@ const zui_bridge_mod = @import("zui_bridge.zig");
 const renderer_mod = @import("renderer.zig");
 const wpe = @import("engine.zig");
 const control_socket_mod = @import("control_socket.zig");
+const inspector_pipe_mod = @import("engine/inspector_pipe.zig");
 
 pub fn installFatalSignalHandler() void {
     const alloc = std.heap.c_allocator;
@@ -678,7 +679,55 @@ fn injectScrollEvent(x: f32, y: f32, delta_x: f64, delta_y: f64, source: u32, ti
     onScrollEvent(x, y, delta_x, delta_y, source, time_ms, is_stop);
 }
 
-pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, target_url: ?[]const u8, initial_find: ?[]const u8, control_socket_path: ?[]const u8) !void {
+// Opt-in `--inspector-pipe` global bridge state (active only when flag is passed).
+var g_inspector_pipe: ?*inspector_pipe_mod.InspectorPipe = null;
+var g_inspector_quit_requested: bool = false;
+var g_inspector_shell_state: ?*state_mod.ShellState = null;
+
+fn onInspectorSendPipe(ptr: [*]const u8, len: usize, _: ?*anyopaque) callconv(.c) void {
+    const pipe = g_inspector_pipe orelse return;
+    pipe.writeFrame(ptr[0..len]) catch |err| {
+        std.debug.print("[ZAWRA-INSPECTOR] writeFrame failed: {}\n", .{err});
+    };
+}
+
+fn onInspectorSendWebKit(_: u32, ptr: [*]const u8, len: usize, _: ?*anyopaque) callconv(.c) void {
+    wpe.inspectorSendMessage(ptr[0..len]);
+}
+
+fn onInspectorShellCommand(cmd_json: [*]const u8, len: usize, _: ?*anyopaque) callconv(.c) void {
+    var parsed = inspector_pipe_mod.parseShellCommand(std.heap.c_allocator, cmd_json[0..len]) orelse return;
+    defer parsed.parsed.deinit();
+    const cmd = parsed.cmd;
+    switch (cmd.kind) {
+        .create_context => {
+            std.debug.print("[ZAWRA-INSPECTOR] shell cmd create_context private={}\n", .{cmd.is_private});
+        },
+        .create_page => {
+            if (g_inspector_shell_state) |ss| {
+                const url = cmd.url orelse "about:blank";
+                _ = ss.addTab(url, cmd.is_private);
+            }
+        },
+        .delete_context => {
+            std.debug.print("[ZAWRA-INSPECTOR] shell cmd delete_context context_id={?d}\n", .{cmd.context_id});
+        },
+        .close_browser => {
+            g_inspector_quit_requested = true;
+        },
+        .screenshot => {
+            std.debug.print("[ZAWRA-INSPECTOR] shell cmd screenshot tab_id={?d}\n", .{cmd.tab_id});
+        },
+    }
+}
+
+fn onEngineInspectorMessage(tab_id: u32, json: []const u8) void {
+    if (g_inspector_pipe) |pipe| {
+        pipe.forwardWebKitEvent(tab_id, json);
+    }
+}
+
+pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, target_url: ?[]const u8, initial_find: ?[]const u8, control_socket_path: ?[]const u8, inspector_pipe_enabled: bool) !void {
     // Defense in depth: both CLI parsers already reject these values via
     // parseShellDimension, but runShell is the shared choke point for every
     // caller, and a zero extent must never reach z-graphics/Vulkan.
@@ -837,6 +886,43 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         .on_scroll = &injectScrollEvent,
     };
 
+    var insp_pipe: ?inspector_pipe_mod.InspectorPipe = if (inspector_pipe_enabled) blk: {
+        var p = inspector_pipe_mod.InspectorPipe.init(
+            allocator,
+            inspector_pipe_mod.DEFAULT_READ_FD,
+            inspector_pipe_mod.DEFAULT_WRITE_FD,
+        ) catch |err| {
+            std.debug.print("[ZAWRA-INSPECTOR] WARNING: Failed to init --inspector-pipe: {}\n", .{err});
+            break :blk null;
+        };
+        const insp_cbs = inspector_pipe_mod.InspectorCallbacks{
+            .on_send_pipe = &onInspectorSendPipe,
+            .on_send_webkit_inspector = &onInspectorSendWebKit,
+            .on_shell_command = &onInspectorShellCommand,
+        };
+        p.initRouter(&insp_cbs) catch |err| {
+            std.debug.print("[ZAWRA-INSPECTOR] WARNING: Failed to init InspectorRouter: {}\n", .{err});
+            p.deinit();
+            break :blk null;
+        };
+        break :blk p;
+    } else null;
+    defer {
+        g_inspector_pipe = null;
+        g_inspector_shell_state = null;
+        wpe.setInspectorMessageCallback(null);
+        if (insp_pipe) |*p| p.deinit();
+    }
+    if (insp_pipe) |*p| {
+        g_inspector_pipe = p;
+        g_inspector_shell_state = &shell_state;
+        wpe.setInspectorMessageCallback(&onEngineInspectorMessage);
+    }
+
+    var insp_read_fd: i32 = if (insp_pipe) |*p| @intCast(p.pollFd()) else -1;
+    if (insp_read_fd >= 0) wpe.watchFd(insp_read_fd);
+    defer if (insp_read_fd >= 0) wpe.unwatchFd(insp_read_fd);
+
     const win_poll_fd: i32 = if (!effective_headless) blk: {
         if (window) |win| {
             const fd = zgraphics.ZG_GetWindowPollFd(win);
@@ -890,6 +976,20 @@ pub fn runShell(width: u32, height: u32, headless: bool, max_frames: ?usize, tar
         }
         already_pumped = false;
         telemetry.recordPump(getMonotonicNs() - pump_start_ns);
+
+        // 1c. Drain --inspector-pipe fd 3 and flush pending fd 4 frames (if enabled)
+        if (insp_pipe) |*p| {
+            p.drainRead();
+            p.flushWrite();
+            if (p.read_dead and insp_read_fd >= 0) {
+                wpe.unwatchFd(insp_read_fd);
+                insp_read_fd = -1;
+            }
+            if (g_inspector_quit_requested) {
+                std.debug.print("[ZAWRA-INSPECTOR] close_browser requested via inspector pipe; exiting cleanly.\n", .{});
+                break;
+            }
+        }
 
         // 1b. Poll opt-in non-blocking control socket (if enabled)
         if (ctrl_sock) |*cs| {
@@ -1304,6 +1404,7 @@ pub export fn Zawra_UI_Run(argc: c_int, argv: ?[*]const ?[*:0]const u8) c_int {
     var target_url: ?[]const u8 = null;
     var initial_find: ?[]const u8 = null;
     var control_socket_path: ?[]const u8 = null;
+    var inspector_pipe_enabled: bool = false;
     var seen_double_dash: bool = false;
 
     if (argv) |args| {
@@ -1321,6 +1422,8 @@ pub export fn Zawra_UI_Run(argc: c_int, argv: ?[*]const ?[*:0]const u8) c_int {
                     return 0;
                 } else if (std.mem.eql(u8, arg, "--headless")) {
                     headless = true;
+                } else if (inspector_pipe_mod.isInspectorPipeFlag(arg)) {
+                    inspector_pipe_enabled = true;
                 } else if (std.mem.eql(u8, arg, "--smoke")) {
                     max_frames = 10;
                 } else if (std.mem.startsWith(u8, arg, "--frames=")) {
@@ -1364,7 +1467,7 @@ pub export fn Zawra_UI_Run(argc: c_int, argv: ?[*]const ?[*:0]const u8) c_int {
         }
     }
 
-    runShell(width, height, headless, max_frames, target_url, initial_find, control_socket_path) catch |err| {
+    runShell(width, height, headless, max_frames, target_url, initial_find, control_socket_path, inspector_pipe_enabled) catch |err| {
         std.debug.print("[ZAWRA-SHELL] Error: {}\n", .{err});
         return 1;
     };
@@ -1389,6 +1492,7 @@ pub fn runShellFromArgs(init: std.process.Init.Minimal) !void {
     var target_url: ?[]const u8 = null;
     var initial_find: ?[]const u8 = null;
     var control_socket_path: ?[]const u8 = null;
+    var inspector_pipe_enabled: bool = false;
     var seen_double_dash: bool = false;
 
     _ = args.next(); // skip exe name
@@ -1405,6 +1509,8 @@ pub fn runShellFromArgs(init: std.process.Init.Minimal) !void {
             return;
         } else if (std.mem.eql(u8, arg, "--headless")) {
             headless = true;
+        } else if (inspector_pipe_mod.isInspectorPipeFlag(arg)) {
+            inspector_pipe_enabled = true;
         } else if (std.mem.eql(u8, arg, "--smoke")) {
             max_frames = 10;
         } else if (std.mem.startsWith(u8, arg, "--frames=")) {
@@ -1447,5 +1553,5 @@ pub fn runShellFromArgs(init: std.process.Init.Minimal) !void {
         }
     }
 
-    try runShell(width, height, headless, max_frames, target_url, initial_find, control_socket_path);
+    try runShell(width, height, headless, max_frames, target_url, initial_find, control_socket_path, inspector_pipe_enabled);
 }

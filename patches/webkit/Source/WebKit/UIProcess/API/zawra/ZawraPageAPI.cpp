@@ -1269,21 +1269,32 @@ ZAWRA_API ZawraEngineContext* zawra_engine_create(const ZawraEngineConfig* confi
     if (engine->config.memory_limit_mb > 0) {
         WTF::MemoryPressureHandler::Configuration memCfg;
         memCfg.baseThreshold = static_cast<uint64_t>(engine->config.memory_limit_mb) * 1024ULL * 1024ULL;
-        if (engine->config.conservative_memory_threshold > 0.0)
+        if (std::isfinite(engine->config.conservative_memory_threshold) && engine->config.conservative_memory_threshold > 0.0)
             memCfg.conservativeThresholdFraction = engine->config.conservative_memory_threshold;
-        if (engine->config.strict_memory_threshold > 0.0)
+        if (std::isfinite(engine->config.strict_memory_threshold) && engine->config.strict_memory_threshold > 0.0)
             memCfg.strictThresholdFraction = engine->config.strict_memory_threshold;
-        if (engine->config.kill_memory_threshold > 0.0)
+        if (std::isfinite(engine->config.kill_memory_threshold) && engine->config.kill_memory_threshold > 0.0)
             memCfg.killThresholdFraction = engine->config.kill_memory_threshold;
-        if (engine->config.memory_poll_interval_sec > 0.0)
-            memCfg.pollInterval = WTF::Seconds(engine->config.memory_poll_interval_sec);
+        if (!std::isfinite(memCfg.conservativeThresholdFraction) || memCfg.conservativeThresholdFraction <= 0.0)
+            memCfg.conservativeThresholdFraction = WTF::MemoryPressureHandler::Configuration {}.conservativeThresholdFraction;
+        if (!std::isfinite(memCfg.strictThresholdFraction) || memCfg.strictThresholdFraction < memCfg.conservativeThresholdFraction)
+            memCfg.strictThresholdFraction = memCfg.conservativeThresholdFraction;
+        if (memCfg.killThresholdFraction) {
+            if (!std::isfinite(*memCfg.killThresholdFraction))
+                memCfg.killThresholdFraction = std::nullopt;
+            else if (*memCfg.killThresholdFraction < memCfg.strictThresholdFraction)
+                memCfg.killThresholdFraction = memCfg.strictThresholdFraction;
+        }
+        if (std::isfinite(engine->config.memory_poll_interval_sec) && engine->config.memory_poll_interval_sec > 0.0)
+            memCfg.pollInterval = WTF::Seconds(std::max(1.0, engine->config.memory_poll_interval_sec));
+        else if (!std::isfinite(memCfg.pollInterval.value()) || memCfg.pollInterval.value() < 1.0)
+            memCfg.pollInterval = WTF::Seconds(1.0);
         poolConfig->setMemoryPressureHandlerConfiguration(memCfg);
         memPressureConfig = memCfg;
     }
 #endif
 #if USE(SOUP) && (PLATFORM(GTK) || PLATFORM(WPE))
-    if (memPressureConfig)
-        WebKit::WebProcessPool::setNetworkProcessMemoryPressureHandlerConfiguration(memPressureConfig);
+    WebKit::WebProcessPool::setNetworkProcessMemoryPressureHandlerConfiguration(memPressureConfig);
 #endif
     engine->processPool = WebKit::WebProcessPool::create(poolConfig.get());
     if (engine->processPool) {
@@ -1775,10 +1786,12 @@ ZAWRA_API int32_t zawra_page_set_visible(ZawraPageHandle* page, bool visible)
         page->page->activityStateDidChange(changedState);
     }
     if (wasVisible != visible) {
-        if (!visible)
-            page->page->suspendAllMediaPlayback([] { });
-        else
+        if (!visible) {
+            if (!page->page->isPlayingAudio())
+                page->page->suspendAllMediaPlayback([] { });
+        } else {
             page->page->resumeAllMediaPlayback([] { });
+        }
     }
     return ZAWRA_OK;
 }
@@ -2183,13 +2196,29 @@ ZAWRA_API int32_t zawra_page_inspector_connect(ZawraPageHandle* page)
         if (page->inspectorConnected && page->inspectorChannel)
             return ZAWRA_OK;
         page->inspectorChannel = std::make_unique<ZawraInspectorFrontendChannel>(page);
-        page->page->inspectorController().connectFrontend(*page->inspectorChannel);
         page->inspectorConnected = true;
+        page->page->inspectorController().connectFrontend(*page->inspectorChannel);
         return ZAWRA_OK;
     } catch (const std::exception& e) {
+        if (page && page->inspectorChannel) {
+            if (page->inspectorConnected && page->page)
+                page->page->inspectorController().disconnectFrontend(*page->inspectorChannel);
+            page->inspectorChannel->detach();
+            page->inspectorChannel = nullptr;
+        }
+        if (page)
+            page->inspectorConnected = false;
         setLastError(e.what());
         return ZAWRA_ERROR_FAILURE;
     } catch (...) {
+        if (page && page->inspectorChannel) {
+            if (page->inspectorConnected && page->page)
+                page->page->inspectorController().disconnectFrontend(*page->inspectorChannel);
+            page->inspectorChannel->detach();
+            page->inspectorChannel = nullptr;
+        }
+        if (page)
+            page->inspectorConnected = false;
         setLastError("Unknown C++ exception in zawra_page_inspector_connect");
         return ZAWRA_ERROR_FAILURE;
     }
@@ -2199,13 +2228,15 @@ ZAWRA_API int32_t zawra_page_inspector_disconnect(ZawraPageHandle* page)
 {
     clearLastError();
     try {
-        if (!page || !page->page) {
+        if (!page) {
             setLastError("zawra_page_inspector_disconnect called with null page");
             return ZAWRA_ERROR_INVALID_ARG;
         }
-        if (!page->inspectorChannel)
+        if (!page->inspectorChannel) {
+            page->inspectorConnected = false;
             return ZAWRA_OK;
-        if (page->inspectorConnected)
+        }
+        if (page->inspectorConnected && page->page)
             page->page->inspectorController().disconnectFrontend(*page->inspectorChannel);
         page->inspectorChannel->detach();
         page->inspectorChannel = nullptr;
@@ -2235,8 +2266,8 @@ ZAWRA_API int32_t zawra_page_inspector_send_message(
             setLastError("Inspector frontend channel not connected");
             return ZAWRA_ERROR_FAILURE;
         }
-        std::string payload(json, len);
-        page->page->inspectorController().dispatchMessageFromFrontend(WTF::String::fromUTF8(payload.c_str()));
+        page->page->inspectorController().dispatchMessageFromFrontend(
+            WTF::String::fromUTF8(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(json), len)));
         return ZAWRA_OK;
     } catch (const std::exception& e) {
         setLastError(e.what());

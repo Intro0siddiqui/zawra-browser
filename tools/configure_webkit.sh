@@ -151,7 +151,7 @@ cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
     -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=mold" \
     -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=mold" \
-    -DCMAKE_JOB_POOLS="compile=8;link=1" \
+    -DCMAKE_JOB_POOLS="compile=${WEBKIT_NINJA_COMPILE_MAX};link=${WEBKIT_NINJA_LINK_MAX}" \
     -DCMAKE_JOB_POOL_COMPILE=compile \
     -DCMAKE_JOB_POOL_LINK=link \
     -DENABLE_UNIFIED_BUILDS="$UNIFIED" \

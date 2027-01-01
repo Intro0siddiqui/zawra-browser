@@ -55,6 +55,8 @@
 #include "WebFrameProxy.h"
 #include "WebHitTestResultData.h"
 #include "WebInspectorUIProxy.h"
+#include "WebPageInspectorController.h"
+#include <JavaScriptCore/InspectorFrontendChannel.h>
 #include "WebKeyboardEvent.h"
 #include "WebMouseEvent.h"
 #include "WebOpenPanelResultListenerProxy.h"
@@ -101,6 +103,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <cstdlib>
@@ -404,6 +407,16 @@ class ZawraFindClient;
 
 } // namespace
 
+namespace {
+thread_local std::string g_lastError;
+
+inline void clearLastError() { g_lastError.clear(); }
+inline void setLastError(const char* msg) { g_lastError = msg ? msg : "Unknown error"; }
+inline void setLastError(const std::string& msg) { g_lastError = msg; }
+
+class ZawraInspectorFrontendChannel;
+} // namespace
+
 struct ZawraPageHandle {
     ZawraEngineContext* engine { nullptr };
     std::shared_ptr<std::atomic<bool>> alive { std::make_shared<std::atomic<bool>>(true) };
@@ -428,9 +441,53 @@ struct ZawraPageHandle {
     int32_t subsurfaceY { 0 };
     bool visible { true };
     bool focused { false };
+    std::unique_ptr<ZawraInspectorFrontendChannel> inspectorChannel;
+    bool inspectorConnected { false };
 };
 
 namespace {
+
+/* ============================================================================
+ * In-Process Inspector FrontendChannel Bridge
+ * ============================================================================ */
+
+class ZawraInspectorFrontendChannel final : public Inspector::FrontendChannel {
+public:
+    explicit ZawraInspectorFrontendChannel(ZawraPageHandle* handle)
+        : m_handle(handle)
+    {
+    }
+
+    void detach() { m_handle = nullptr; }
+
+    ConnectionType connectionType() const final
+    {
+        return ConnectionType::Remote;
+    }
+
+    void sendMessageToFrontend(const WTF::String& message) final
+    {
+        if (!m_handle || !m_handle->callbacks.on_inspector_message)
+            return;
+        if (m_handle->alive && !m_handle->alive->load())
+            return;
+        try {
+            WTF::CString utf8 = message.utf8();
+            m_handle->callbacks.on_inspector_message(
+                m_handle,
+                utf8.data(),
+                utf8.length(),
+                m_handle->callbacks.user_data);
+        } catch (const std::exception& e) {
+            setLastError(e.what());
+        } catch (...) {
+            setLastError("Unknown C++ exception in on_inspector_message");
+        }
+    }
+
+private:
+    ZawraPageHandle* m_handle { nullptr };
+};
 
 /* ============================================================================
  * PageLoadState Observer
@@ -1582,6 +1639,14 @@ ZAWRA_API void zawra_page_destroy(ZawraPageHandle* page)
         page->engine = nullptr;
     }
 
+    if (page->inspectorChannel) {
+        if (page->inspectorConnected && page->page)
+            page->page->inspectorController().disconnectFrontend(*page->inspectorChannel);
+        page->inspectorChannel->detach();
+        page->inspectorChannel = nullptr;
+        page->inspectorConnected = false;
+    }
+
     if (page->pageClient)
         page->pageClient->attachPage(nullptr);
     if (page->page) {
@@ -1993,18 +2058,131 @@ ZAWRA_API int32_t zawra_page_execute_editing_command(
     return ZAWRA_OK;
 }
 
-ZAWRA_API int32_t zawra_page_open_inspector(ZawraPageHandle* page)
+ZAWRA_API int32_t zawra_page_abi_verify(uint32_t abi_version, size_t callbacks_size)
 {
-    if (!page || !page->page) {
-        std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_open_inspector called with null page\n");
-        return ZAWRA_ERROR_INVALID_ARG;
-    }
-    if (!page->page->inspector()) {
-        std::fprintf(stderr, "[ZAWRA-PAGE-API] WebInspectorUIProxy unavailable for page\n");
+    clearLastError();
+    try {
+        if (abi_version != ZAWRA_PAGE_API_VERSION) {
+            setLastError("ABI version mismatch");
+            return ZAWRA_ERROR_INVALID_ARG;
+        }
+        if (callbacks_size != sizeof(ZawraPageCallbacks)) {
+            setLastError("ZawraPageCallbacks size mismatch");
+            return ZAWRA_ERROR_INVALID_ARG;
+        }
+        return ZAWRA_OK;
+    } catch (const std::exception& e) {
+        setLastError(e.what());
+        return ZAWRA_ERROR_FAILURE;
+    } catch (...) {
+        setLastError("Unknown C++ exception in zawra_page_abi_verify");
         return ZAWRA_ERROR_FAILURE;
     }
-    page->page->inspector()->show();
-    return ZAWRA_OK;
+}
+
+ZAWRA_API const char* zawra_page_last_error(void)
+{
+    return g_lastError.c_str();
+}
+
+ZAWRA_API int32_t zawra_page_open_inspector(ZawraPageHandle* page)
+{
+    clearLastError();
+    try {
+        if (!page || !page->page) {
+            setLastError("zawra_page_open_inspector called with null page");
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] zawra_page_open_inspector called with null page\n");
+            return ZAWRA_ERROR_INVALID_ARG;
+        }
+        if (!page->page->inspector()) {
+            setLastError("WebInspectorUIProxy unavailable for page");
+            std::fprintf(stderr, "[ZAWRA-PAGE-API] WebInspectorUIProxy unavailable for page\n");
+            return ZAWRA_ERROR_FAILURE;
+        }
+        page->page->inspector()->show();
+        return ZAWRA_OK;
+    } catch (const std::exception& e) {
+        setLastError(e.what());
+        return ZAWRA_ERROR_FAILURE;
+    } catch (...) {
+        setLastError("Unknown C++ exception in zawra_page_open_inspector");
+        return ZAWRA_ERROR_FAILURE;
+    }
+}
+
+ZAWRA_API int32_t zawra_page_inspector_connect(ZawraPageHandle* page)
+{
+    clearLastError();
+    try {
+        if (!page || !page->page) {
+            setLastError("zawra_page_inspector_connect called with null page");
+            return ZAWRA_ERROR_INVALID_ARG;
+        }
+        if (page->inspectorConnected && page->inspectorChannel)
+            return ZAWRA_OK;
+        page->inspectorChannel = std::make_unique<ZawraInspectorFrontendChannel>(page);
+        page->page->inspectorController().connectFrontend(*page->inspectorChannel);
+        page->inspectorConnected = true;
+        return ZAWRA_OK;
+    } catch (const std::exception& e) {
+        setLastError(e.what());
+        return ZAWRA_ERROR_FAILURE;
+    } catch (...) {
+        setLastError("Unknown C++ exception in zawra_page_inspector_connect");
+        return ZAWRA_ERROR_FAILURE;
+    }
+}
+
+ZAWRA_API int32_t zawra_page_inspector_disconnect(ZawraPageHandle* page)
+{
+    clearLastError();
+    try {
+        if (!page || !page->page) {
+            setLastError("zawra_page_inspector_disconnect called with null page");
+            return ZAWRA_ERROR_INVALID_ARG;
+        }
+        if (!page->inspectorChannel)
+            return ZAWRA_OK;
+        if (page->inspectorConnected)
+            page->page->inspectorController().disconnectFrontend(*page->inspectorChannel);
+        page->inspectorChannel->detach();
+        page->inspectorChannel = nullptr;
+        page->inspectorConnected = false;
+        return ZAWRA_OK;
+    } catch (const std::exception& e) {
+        setLastError(e.what());
+        return ZAWRA_ERROR_FAILURE;
+    } catch (...) {
+        setLastError("Unknown C++ exception in zawra_page_inspector_disconnect");
+        return ZAWRA_ERROR_FAILURE;
+    }
+}
+
+ZAWRA_API int32_t zawra_page_inspector_send_message(
+    ZawraPageHandle* page,
+    const char* json,
+    size_t len)
+{
+    clearLastError();
+    try {
+        if (!page || !page->page || !json || len == 0) {
+            setLastError("zawra_page_inspector_send_message invalid arguments");
+            return ZAWRA_ERROR_INVALID_ARG;
+        }
+        if (!page->inspectorConnected || !page->inspectorChannel) {
+            setLastError("Inspector frontend channel not connected");
+            return ZAWRA_ERROR_FAILURE;
+        }
+        std::string payload(json, len);
+        page->page->inspectorController().dispatchMessageFromFrontend(WTF::String::fromUTF8(payload.c_str()));
+        return ZAWRA_OK;
+    } catch (const std::exception& e) {
+        setLastError(e.what());
+        return ZAWRA_ERROR_FAILURE;
+    } catch (...) {
+        setLastError("Unknown C++ exception in zawra_page_inspector_send_message");
+        return ZAWRA_ERROR_FAILURE;
+    }
 }
 
 /* ============================================================================

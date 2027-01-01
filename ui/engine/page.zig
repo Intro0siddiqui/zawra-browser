@@ -17,7 +17,7 @@ fn logErr(comptime fmt: []const u8, args: anytype) void {
 // Version & Status Codes (AGENTS.md §5)
 // ============================================================================
 
-pub const ZAWRA_PAGE_API_VERSION: u32 = 1;
+pub const ZAWRA_PAGE_API_VERSION: u32 = 2;
 
 pub const ZAWRA_OK: i32 = 0;
 pub const ZAWRA_ERROR_FAILURE: i32 = -2_147_467_259; // 0x80004005
@@ -484,6 +484,13 @@ pub const PageCallbacks = extern struct {
         message: ?[*:0]const u8,
         user_data: ?*anyopaque,
     ) callconv(.c) void = null,
+
+    on_inspector_message: ?*const fn (
+        page: ?*ZawraPageHandle,
+        json: ?[*]const u8,
+        len: usize,
+        user_data: ?*anyopaque,
+    ) callconv(.c) void = null,
 };
 
 // ============================================================================
@@ -589,7 +596,16 @@ pub extern "c" fn zawra_page_execute_editing_command(
     page: ?*ZawraPageHandle,
     command: ?[*:0]const u8,
 ) i32;
+pub extern "c" fn zawra_page_abi_verify(abi_version: u32, callbacks_size: usize) i32;
+pub extern "c" fn zawra_page_last_error() ?[*:0]const u8;
 pub extern "c" fn zawra_page_open_inspector(page: ?*ZawraPageHandle) i32;
+pub extern "c" fn zawra_page_inspector_connect(page: ?*ZawraPageHandle) i32;
+pub extern "c" fn zawra_page_inspector_disconnect(page: ?*ZawraPageHandle) i32;
+pub extern "c" fn zawra_page_inspector_send_message(
+    page: ?*ZawraPageHandle,
+    json: [*]const u8,
+    len: usize,
+) i32;
 
 // Input Forwarding (3)
 pub extern "c" fn zawra_page_send_key_event(
@@ -912,8 +928,36 @@ pub const Page = struct {
         );
     }
 
+    pub fn verifyAbi() PageError!void {
+        return checkStatus(
+            "zawra_page_abi_verify",
+            zawra_page_abi_verify(ZAWRA_PAGE_API_VERSION, @sizeOf(PageCallbacks)),
+        );
+    }
+
+    pub fn lastError() []const u8 {
+        const ptr = zawra_page_last_error() orelse return "";
+        return std.mem.span(ptr);
+    }
+
     pub fn openInspector(self: Page) PageError!void {
         return checkStatus("zawra_page_open_inspector", zawra_page_open_inspector(self.handle));
+    }
+
+    pub fn inspectorConnect(self: Page) PageError!void {
+        return checkStatus("zawra_page_inspector_connect", zawra_page_inspector_connect(self.handle));
+    }
+
+    pub fn inspectorDisconnect(self: Page) PageError!void {
+        return checkStatus("zawra_page_inspector_disconnect", zawra_page_inspector_disconnect(self.handle));
+    }
+
+    pub fn inspectorSendMessage(self: Page, json: []const u8) PageError!void {
+        if (json.len == 0) return PageError.InvalidArg;
+        return checkStatus(
+            "zawra_page_inspector_send_message",
+            zawra_page_inspector_send_message(self.handle, json.ptr, json.len),
+        );
     }
 
     pub fn sendKeyEvent(
@@ -1126,8 +1170,8 @@ test "C-ABI struct sizes, alignments, and offsets match ZawraPageAPI.h" {
     try std.testing.expectEqual(@as(usize, 104), @offsetOf(DmaBufMultiPlaneInfo, "dest_w"));
     try std.testing.expectEqual(@as(usize, 108), @offsetOf(DmaBufMultiPlaneInfo, "dest_h"));
 
-    // ZawraPageCallbacks: size=176 align=8
-    try std.testing.expectEqual(@as(usize, 176), @sizeOf(PageCallbacks));
+    // ZawraPageCallbacks: size=184 align=8
+    try std.testing.expectEqual(@as(usize, 184), @sizeOf(PageCallbacks));
     try std.testing.expectEqual(@as(usize, 8), @alignOf(PageCallbacks));
     try std.testing.expectEqual(@as(usize, 0), @offsetOf(PageCallbacks, "user_data"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(PageCallbacks, "on_load_changed"));
@@ -1151,6 +1195,7 @@ test "C-ABI struct sizes, alignments, and offsets match ZawraPageAPI.h" {
     try std.testing.expectEqual(@as(usize, 152), @offsetOf(PageCallbacks, "on_run_file_chooser"));
     try std.testing.expectEqual(@as(usize, 160), @offsetOf(PageCallbacks, "on_multiplane_frame_ready"));
     try std.testing.expectEqual(@as(usize, 168), @offsetOf(PageCallbacks, "on_console_message"));
+    try std.testing.expectEqual(@as(usize, 176), @offsetOf(PageCallbacks, "on_inspector_message"));
 }
 
 test "enum discriminants and sizes match ZawraPageAPI.h" {

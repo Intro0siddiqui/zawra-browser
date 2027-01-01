@@ -20,7 +20,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define ZAWRA_PAGE_API_VERSION 1u
+#define ZAWRA_PAGE_API_VERSION 2u
 
 #if !defined(ZAWRA_API)
 #  if defined(_WIN32) || defined(__CYGWIN__)
@@ -438,7 +438,21 @@ typedef struct ZawraPageCallbacks {
         uint32_t line,
         const char* message,
         void* user_data);
+
+    /* Raw Inspector JSON-RPC responses and events (Target.* and Target.dispatchMessageFromTarget) */
+    void (*on_inspector_message)(
+        ZawraPageHandle* page,
+        const char* json,
+        size_t len,
+        void* user_data);
 } ZawraPageCallbacks;
+
+/* ============================================================================
+ * ABI Verification & Diagnostics
+ * ============================================================================ */
+
+ZAWRA_API int32_t zawra_page_abi_verify(uint32_t abi_version, size_t callbacks_size);
+ZAWRA_API const char* zawra_page_last_error(void);
 
 /* ============================================================================
  * Engine Context Lifecycle
@@ -540,6 +554,12 @@ ZAWRA_API int32_t zawra_page_execute_editing_command(
     ZawraPageHandle* page,
     const char* command);
 ZAWRA_API int32_t zawra_page_open_inspector(ZawraPageHandle* page);
+ZAWRA_API int32_t zawra_page_inspector_connect(ZawraPageHandle* page);
+ZAWRA_API int32_t zawra_page_inspector_disconnect(ZawraPageHandle* page);
+ZAWRA_API int32_t zawra_page_inspector_send_message(
+    ZawraPageHandle* page,
+    const char* json,
+    size_t len);
 
 /* ============================================================================
  * Input Forwarding

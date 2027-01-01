@@ -32,6 +32,7 @@
 #include "APINavigationResponse.h"
 #include "APIOpenPanelParameters.h"
 #include "APIPageConfiguration.h"
+#include "APIProcessPoolConfiguration.h"
 #include "APISecurityOrigin.h"
 #include "APISerializedScriptValue.h"
 #include "APIUIClient.h"
@@ -69,6 +70,7 @@
 #include "WebWheelEvent.h"
 #include "WebsiteDataStore.h"
 #include "WebsiteDataStoreConfiguration.h"
+#include "CacheModel.h"
 #include <WebCore/ActivityState.h>
 #include <WebCore/CertificateInfo.h>
 #include <WebCore/Credential.h>
@@ -86,7 +88,9 @@
 #include <WebCore/UserStyleSheetTypes.h>
 #include <pal/SessionID.h>
 #include <wtf/CompletionHandler.h>
+#include <wtf/MemoryPressureHandler.h>
 #include <wtf/MonotonicTime.h>
+#include <wtf/Seconds.h>
 #include <wtf/OptionSet.h>
 #include <wtf/RefCounted.h>
 #include <wtf/RefPtr.h>
@@ -1260,7 +1264,34 @@ ZAWRA_API ZawraEngineContext* zawra_engine_create(const ZawraEngineConfig* confi
     }
 
     auto poolConfig = API::ProcessPoolConfiguration::create();
+#if PLATFORM(GTK) || PLATFORM(WPE)
+    std::optional<WTF::MemoryPressureHandler::Configuration> memPressureConfig;
+    if (engine->config.memory_limit_mb > 0) {
+        WTF::MemoryPressureHandler::Configuration memCfg;
+        memCfg.baseThreshold = static_cast<uint64_t>(engine->config.memory_limit_mb) * 1024ULL * 1024ULL;
+        if (engine->config.conservative_memory_threshold > 0.0)
+            memCfg.conservativeThresholdFraction = engine->config.conservative_memory_threshold;
+        if (engine->config.strict_memory_threshold > 0.0)
+            memCfg.strictThresholdFraction = engine->config.strict_memory_threshold;
+        if (engine->config.kill_memory_threshold > 0.0)
+            memCfg.killThresholdFraction = engine->config.kill_memory_threshold;
+        if (engine->config.memory_poll_interval_sec > 0.0)
+            memCfg.pollInterval = WTF::Seconds(engine->config.memory_poll_interval_sec);
+        poolConfig->setMemoryPressureHandlerConfiguration(memCfg);
+        memPressureConfig = memCfg;
+    }
+#endif
+#if USE(SOUP) && (PLATFORM(GTK) || PLATFORM(WPE))
+    if (memPressureConfig)
+        WebKit::WebProcessPool::setNetworkProcessMemoryPressureHandlerConfiguration(memPressureConfig);
+#endif
     engine->processPool = WebKit::WebProcessPool::create(poolConfig.get());
+    if (engine->processPool) {
+        const auto cacheModel = (engine->config.memory_limit_mb > 0)
+            ? WebKit::CacheModel::DocumentBrowser
+            : WebKit::CacheModel::PrimaryWebBrowser;
+        engine->processPool->setCacheModel(cacheModel);
+    }
 
     if (engine->config.ephemeral) {
         engine->dataStore = WebKit::WebsiteDataStore::createNonPersistent();
@@ -1417,6 +1448,30 @@ ZAWRA_API int32_t zawra_engine_set_dark_mode(ZawraEngineContext* engine, bool en
         }
     }
     return ZAWRA_OK;
+}
+
+ZAWRA_API int32_t zawra_engine_send_memory_pressure(ZawraEngineContext* engine, int32_t is_critical)
+{
+    clearLastError();
+    try {
+        if (!engine || !engine->processPool) {
+            setLastError("zawra_engine_send_memory_pressure called with null engine or processPool");
+            return ZAWRA_ERROR_INVALID_ARG;
+        }
+#if OS(LINUX) && !OS(ANDROID)
+        engine->processPool->sendMemoryPressureEvent(is_critical != 0);
+        return ZAWRA_OK;
+#else
+        (void)is_critical;
+        return ZAWRA_OK;
+#endif
+    } catch (const std::exception& e) {
+        setLastError(e.what());
+        return ZAWRA_ERROR_FAILURE;
+    } catch (...) {
+        setLastError("Unknown C++ exception in zawra_engine_send_memory_pressure");
+        return ZAWRA_ERROR_FAILURE;
+    }
 }
 
 ZAWRA_API int32_t zawra_engine_register_uri_scheme(
@@ -1710,6 +1765,7 @@ ZAWRA_API int32_t zawra_page_set_visible(ZawraPageHandle* page, bool visible)
         return ZAWRA_ERROR_INVALID_ARG;
     }
 
+    const bool wasVisible = page->visible;
     uint32_t diffMask = Z_PageReg_DiffActivityStateMask(page->visible, page->focused, visible, page->focused);
     page->visible = visible;
     if (page->pageClient)
@@ -1717,6 +1773,12 @@ ZAWRA_API int32_t zawra_page_set_visible(ZawraPageHandle* page, bool visible)
     if (diffMask) {
         auto changedState = activityStateFromMask(diffMask);
         page->page->activityStateDidChange(changedState);
+    }
+    if (wasVisible != visible) {
+        if (!visible)
+            page->page->suspendAllMediaPlayback([] { });
+        else
+            page->page->resumeAllMediaPlayback([] { });
     }
     return ZAWRA_OK;
 }

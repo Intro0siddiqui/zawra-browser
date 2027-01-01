@@ -506,6 +506,7 @@ pub extern "c" fn zawra_engine_watch_fd(engine: ?*ZawraEngineContext, fd: i32) i
 pub extern "c" fn zawra_engine_unwatch_fd(engine: ?*ZawraEngineContext, fd: i32) i32;
 pub extern "c" fn zawra_engine_wake(engine: ?*ZawraEngineContext) i32;
 pub extern "c" fn zawra_engine_set_dark_mode(engine: ?*ZawraEngineContext, enabled: bool) i32;
+pub extern "c" fn zawra_engine_send_memory_pressure(engine: ?*ZawraEngineContext, is_critical: i32) i32;
 pub extern "c" fn zawra_engine_register_uri_scheme(
     engine: ?*ZawraEngineContext,
     scheme: ?[*:0]const u8,
@@ -710,6 +711,13 @@ pub const Engine = struct {
 
     pub fn setDarkMode(self: Engine, enabled: bool) PageError!void {
         return checkStatus("zawra_engine_set_dark_mode", zawra_engine_set_dark_mode(self.handle, enabled));
+    }
+
+    pub fn sendMemoryPressure(self: Engine, is_critical: bool) PageError!void {
+        return checkStatus(
+            "zawra_engine_send_memory_pressure",
+            zawra_engine_send_memory_pressure(self.handle, if (is_critical) 1 else 0),
+        );
     }
 
     pub fn registerUriScheme(

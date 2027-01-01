@@ -466,6 +466,7 @@ ZAWRA_API int32_t zawra_engine_watch_fd(ZawraEngineContext* engine, int32_t fd);
 ZAWRA_API int32_t zawra_engine_unwatch_fd(ZawraEngineContext* engine, int32_t fd);
 ZAWRA_API int32_t zawra_engine_wake(ZawraEngineContext* engine);
 ZAWRA_API int32_t zawra_engine_set_dark_mode(ZawraEngineContext* engine, bool enabled);
+ZAWRA_API int32_t zawra_engine_send_memory_pressure(ZawraEngineContext* engine, int32_t is_critical);
 ZAWRA_API int32_t zawra_engine_register_uri_scheme(
     ZawraEngineContext* engine,
     const char* scheme,

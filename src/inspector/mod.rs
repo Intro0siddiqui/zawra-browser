@@ -4,12 +4,16 @@
 //! - Bounds-checked `\0`-delimited frame decoding (`MAX_FRAME_BYTES = 4 MiB`)
 //!   with partial chunk buffering, multi-frame extraction, and oversized frame
 //!   rejection + drain-to-next-NUL resynchronization.
-//! - Browser context registry (`0` = default persistent, `1+` = private).
+//! - Browser context registry (`0` = default persistent `"ctx-0"`, `1+` = created contexts).
 //! - Target registry mapping `tab_id: u32` <-> `"page-<id>"` and `context_id`.
-//! - Routing of `Playwright.*` / `Target.sendMessageToTarget` browser commands
-//!   and zero-re-serialization forwarding of direct page-scoped Inspector
-//!   JSON-RPC (`Runtime.*`, `DOM.*`, `Network.*`, `Page.*`, `Console.*`).
+//! - Playwright WebKit dialect routing (`Playwright.*`, `Browser.*`, `Target.*`)
+//!   via [`playwright`], including `Page.captureScreenshot` interception to
+//!   `on_shell_command` for pure-Vulkan `z-graphics` capture.
+//! - Zero-re-serialization forwarding of direct page-scoped Inspector JSON-RPC
+//!   (`Runtime.*`, `DOM.*`, `Network.*`, `Page.*`, `Console.*`).
 //! - Outgoing WebKit Inspector event wrapping back to the pipe callback.
+
+pub mod playwright;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -183,7 +187,7 @@ pub enum RouterAction {
     SendPipe,
     /// Forwarded raw JSON-RPC directly to WebKit's Inspector channel.
     ForwardWebKit { tab_id: u32 },
-    /// Dispatched a shell command to Zig (and replied over the pipe).
+    /// Dispatched a shell command to Zig (and replied over the pipe when applicable).
     ShellCommand { action: String },
 }
 
@@ -195,6 +199,7 @@ pub struct InspectorRouter {
     next_context_id: u32,
     next_tab_id: u32,
     pub next_req_id: i64,
+    auto_attach: bool,
     decoder: FrameDecoder,
     callbacks: ZawraInspectorCallbacks,
 }
@@ -219,12 +224,37 @@ impl InspectorRouter {
             next_context_id: 1,
             next_tab_id: 1,
             next_req_id: 1,
+            auto_attach: false,
             decoder: FrameDecoder::new(),
             callbacks,
         }
     }
 
+    /// Returns whether `Target.setAutoAttach` is currently enabled.
+    #[must_use]
+    pub const fn auto_attach(&self) -> bool {
+        self.auto_attach
+    }
+
+    pub(crate) fn set_auto_attach(&mut self, enable: bool) {
+        self.auto_attach = enable;
+    }
+
+    pub(crate) fn alloc_context_id(&mut self) -> u32 {
+        let id = self.next_context_id;
+        self.next_context_id = self.next_context_id.saturating_add(1);
+        id
+    }
+
+    pub(crate) fn alloc_tab_id(&mut self) -> u32 {
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        id
+    }
+
     /// Registers (or updates) a page target mapping `tab_id` <-> `"page-<id>"`.
+    ///
+    /// When `Target.setAutoAttach` is enabled, emits `Target.targetCreated` over the pipe.
     pub fn register_target(
         &mut self,
         tab_id: u32,
@@ -254,14 +284,50 @@ impl InspectorRouter {
         }
         self.target_id_to_tab.insert(target_id, tab_id);
         self.targets.insert(tab_id, info.clone());
+        if self.auto_attach {
+            self.emit_target_created(&info);
+        }
         Ok(info)
     }
 
     /// Unregisters a page target by `tab_id`.
+    ///
+    /// When `Target.setAutoAttach` is enabled, emits `Target.targetDestroyed` over the pipe.
     pub fn unregister_target(&mut self, tab_id: u32) -> Option<TargetInfo> {
         let removed = self.targets.remove(&tab_id)?;
         self.target_id_to_tab.remove(&removed.target_id);
+        if self.auto_attach {
+            self.emit_target_destroyed(&removed.target_id);
+        }
         Some(removed)
+    }
+
+    /// Emits a `Target.targetCreated` event over the control pipe.
+    pub fn emit_target_created(&self, target: &TargetInfo) {
+        let event = playwright::build_target_created_event(target).to_string();
+        self.emit_pipe(event.as_bytes());
+    }
+
+    /// Emits a `Target.targetDestroyed` event over the control pipe.
+    pub fn emit_target_destroyed(&self, target_id: &str) {
+        let event = playwright::build_target_destroyed_event(target_id).to_string();
+        self.emit_pipe(event.as_bytes());
+    }
+
+    /// Emits `Target.targetCreated` for all currently registered non-closed targets.
+    pub(crate) fn emit_existing_targets_created(&self) {
+        let mut tab_ids: Vec<u32> = self
+            .targets
+            .values()
+            .filter(|t| !t.closed)
+            .map(|t| t.tab_id)
+            .collect();
+        tab_ids.sort_unstable();
+        for tab_id in tab_ids {
+            if let Some(target) = self.targets.get(&tab_id) {
+                self.emit_target_created(target);
+            }
+        }
     }
 
     /// Allocates a monotonically increasing internal request ID.
@@ -271,13 +337,17 @@ impl InspectorRouter {
         id
     }
 
-    fn emit_pipe(&self, json_bytes: &[u8]) {
+    pub(crate) fn emit_pipe(&self, json_bytes: &[u8]) {
         if let Some(cb) = self.callbacks.on_send_pipe {
             cb(json_bytes.as_ptr(), json_bytes.len(), self.callbacks.user_data);
         }
     }
 
-    fn emit_webkit(&self, tab_id: u32, json_bytes: &[u8]) -> Result<(), crate::ffi_error::FfiErrorTuple> {
+    fn emit_webkit(
+        &self,
+        tab_id: u32,
+        json_bytes: &[u8],
+    ) -> Result<(), crate::ffi_error::FfiErrorTuple> {
         let Some(cb) = self.callbacks.on_send_webkit_inspector else {
             return Err(ffi_err(
                 ZawraFfiStatus::NotReady,
@@ -291,14 +361,14 @@ impl InspectorRouter {
         Ok(())
     }
 
-    fn emit_shell(&self, cmd_json: &str) {
+    pub(crate) fn emit_shell(&self, cmd_json: &str) {
         if let Some(cb) = self.callbacks.on_shell_command {
             let bytes = cmd_json.as_bytes();
             cb(bytes.as_ptr(), bytes.len(), self.callbacks.user_data);
         }
     }
 
-    fn send_rpc_result(&self, id: Option<&Value>, result: Value) {
+    pub(crate) fn send_rpc_result(&self, id: Option<&Value>, result: Value) {
         let payload = if let Some(req_id) = id {
             json!({ "id": req_id, "result": result })
         } else {
@@ -359,6 +429,19 @@ impl InspectorRouter {
         })
     }
 
+    fn intercept_screenshot(
+        &self,
+        id: Option<&Value>,
+        tab_id: u32,
+        params: Option<&Value>,
+    ) -> RouterAction {
+        let cmd = playwright::build_screenshot_shell_cmd(id, tab_id, params).to_string();
+        self.emit_shell(&cmd);
+        RouterAction::ShellCommand {
+            action: "screenshot".to_owned(),
+        }
+    }
+
     /// Feeds raw `\0`-delimited bytes from the Zig control pipe into the router.
     pub fn feed_pipe_bytes(
         &mut self,
@@ -407,13 +490,18 @@ impl InspectorRouter {
 
     /// Parses and routes a single JSON-RPC message string.
     ///
-    /// Direct page-scoped Inspector methods (`Runtime.*`, `DOM.*`, `Network.*`,
-    /// `Page.*`, `Console.*`) are forwarded using the original `raw_json`
-    /// bytes without re-serialization.
+    /// * Playwright/Browser/Target dialect commands are handled by [`playwright`].
+    /// * `Page.captureScreenshot` (direct or wrapped inside `Target.sendMessageToTarget`)
+    ///   is intercepted and emitted to `on_shell_command` for pure-Vulkan `z-graphics` capture.
+    /// * Direct page-scoped Inspector methods (`Runtime.*`, `DOM.*`, `Network.*`,
+    ///   `Page.*`, `Console.*`) are forwarded using the original `raw_json`
+    ///   bytes without re-serialization.
     pub fn route_incoming_json(
         &mut self,
         raw_json: &str,
     ) -> Result<RouterAction, crate::ffi_error::FfiErrorTuple> {
+        playwright::check_json_bounds(raw_json)?;
+
         let msg: Value = serde_json::from_str(raw_json).map_err(|e| {
             ffi_err(
                 ZawraFfiStatus::InvalidJson,
@@ -449,161 +537,14 @@ impl InspectorRouter {
         let req_id = msg.get("id");
         let params = msg.get("params");
 
+        if let Some(action) = playwright::dispatch_dialect_method(self, method, req_id, params)? {
+            return Ok(action);
+        }
+
         match method {
-            "Playwright.enable" => {
-                let mut ids: Vec<u32> = self.contexts.keys().copied().collect();
-                ids.sort_unstable();
-                self.send_rpc_result(
-                    req_id,
-                    json!({
-                        "browserContextIds": ids.iter().map(u32::to_string).collect::<Vec<_>>(),
-                        "protocolVersion": ZAWRA_INSPECTOR_ABI_VERSION,
-                    }),
-                );
-                Ok(RouterAction::SendPipe)
-            }
-            "Playwright.createContext" => {
-                let id = self.next_context_id;
-                self.next_context_id = self.next_context_id.saturating_add(1);
-                let name = params
-                    .and_then(|p| p.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("private")
-                    .to_owned();
-                self.contexts.insert(
-                    id,
-                    ContextInfo {
-                        id,
-                        persistent: false,
-                        name,
-                    },
-                );
-                let cmd = json!({
-                    "action": "createContext",
-                    "browserContextId": id,
-                })
-                .to_string();
-                self.emit_shell(&cmd);
-                self.send_rpc_result(req_id, json!({ "browserContextId": id.to_string() }));
-                Ok(RouterAction::ShellCommand {
-                    action: "createContext".to_owned(),
-                })
-            }
-            "Playwright.deleteContext" => {
-                let raw_ctx = params
-                    .and_then(|p| p.get("browserContextId"))
-                    .ok_or_else(|| {
-                        ffi_err(
-                            ZawraFfiStatus::InvalidArg,
-                            "InspectorRouter::route_incoming_json",
-                            file!(),
-                            line!(),
-                            "Playwright.deleteContext missing browserContextId",
-                        )
-                    })?;
-                let ctx_id = parse_u32_field(raw_ctx).ok_or_else(|| {
-                    ffi_err(
-                        ZawraFfiStatus::InvalidArg,
-                        "InspectorRouter::route_incoming_json",
-                        file!(),
-                        line!(),
-                        format!("invalid browserContextId: {raw_ctx}"),
-                    )
-                })?;
-                if ctx_id == 0 {
-                    return Err(ffi_err(
-                        ZawraFfiStatus::InvalidArg,
-                        "InspectorRouter::route_incoming_json",
-                        file!(),
-                        line!(),
-                        "cannot delete default persistent context 0",
-                    ));
-                }
-                if self.contexts.remove(&ctx_id).is_none() {
-                    return Err(ffi_err(
-                        ZawraFfiStatus::UnknownTarget,
-                        "InspectorRouter::route_incoming_json",
-                        file!(),
-                        line!(),
-                        format!("unknown browserContextId: {ctx_id}"),
-                    ));
-                }
-                let doomed: Vec<u32> = self
-                    .targets
-                    .values()
-                    .filter(|t| t.context_id == ctx_id)
-                    .map(|t| t.tab_id)
-                    .collect();
-                for tab_id in doomed {
-                    self.unregister_target(tab_id);
-                }
-                let cmd = json!({
-                    "action": "deleteContext",
-                    "browserContextId": ctx_id,
-                })
-                .to_string();
-                self.emit_shell(&cmd);
-                self.send_rpc_result(req_id, json!({}));
-                Ok(RouterAction::ShellCommand {
-                    action: "deleteContext".to_owned(),
-                })
-            }
-            "Playwright.createPage" => {
-                let ctx_id = match params.and_then(|p| p.get("browserContextId")) {
-                    Some(v) => parse_u32_field(v).ok_or_else(|| {
-                        ffi_err(
-                            ZawraFfiStatus::InvalidArg,
-                            "InspectorRouter::route_incoming_json",
-                            file!(),
-                            line!(),
-                            format!("invalid browserContextId: {v}"),
-                        )
-                    })?,
-                    None => 0,
-                };
-                if !self.contexts.contains_key(&ctx_id) {
-                    return Err(ffi_err(
-                        ZawraFfiStatus::UnknownTarget,
-                        "InspectorRouter::route_incoming_json",
-                        file!(),
-                        line!(),
-                        format!("unknown browserContextId: {ctx_id}"),
-                    ));
-                }
-                let tab_id = self.next_tab_id;
-                self.next_tab_id = self.next_tab_id.saturating_add(1);
-                let url = params
-                    .and_then(|p| p.get("url"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("about:blank");
-                let target = self.register_target(tab_id, ctx_id, url)?;
-                let cmd = json!({
-                    "action": "createPage",
-                    "tabId": tab_id,
-                    "browserContextId": ctx_id,
-                    "targetId": target.target_id,
-                    "url": target.url,
-                })
-                .to_string();
-                self.emit_shell(&cmd);
-                self.send_rpc_result(
-                    req_id,
-                    json!({
-                        "pageProxyId": tab_id.to_string(),
-                        "targetId": target.target_id,
-                    }),
-                );
-                Ok(RouterAction::ShellCommand {
-                    action: "createPage".to_owned(),
-                })
-            }
-            "Playwright.close" => {
-                let cmd = json!({ "action": "close" }).to_string();
-                self.emit_shell(&cmd);
-                self.send_rpc_result(req_id, json!({}));
-                Ok(RouterAction::ShellCommand {
-                    action: "close".to_owned(),
-                })
+            "Page.captureScreenshot" => {
+                let tab_id = self.resolve_tab_id(&msg)?;
+                Ok(self.intercept_screenshot(req_id, tab_id, params))
             }
             "Target.sendMessageToTarget" => {
                 let tab_id = self.resolve_tab_id(&msg)?;
@@ -620,18 +561,48 @@ impl InspectorRouter {
                     })?;
 
                 if let Some(inner_str) = inner_msg.as_str() {
-                    // Validate inner JSON once, then forward original slice with zero re-serialization.
-                    let _: Value = serde_json::from_str(inner_str).map_err(|e| {
+                    playwright::check_json_bounds(inner_str)?;
+                    let inner_val: Value = serde_json::from_str(inner_str).map_err(|e| {
                         ffi_err(
                             ZawraFfiStatus::InvalidJson,
                             "InspectorRouter::route_incoming_json",
                             file!(),
                             line!(),
-                            format!("Target.sendMessageToTarget inner message is invalid JSON: {e}"),
+                            format!(
+                                "Target.sendMessageToTarget inner message is invalid JSON: {e}"
+                            ),
                         )
                     })?;
+                    if inner_val.get("method").and_then(Value::as_str)
+                        == Some("Page.captureScreenshot")
+                    {
+                        return Ok(self.intercept_screenshot(
+                            inner_val.get("id").or(req_id),
+                            tab_id,
+                            inner_val.get("params"),
+                        ));
+                    }
+                    // Forward original slice with zero re-serialization.
                     self.emit_webkit(tab_id, inner_str.as_bytes())?;
                 } else {
+                    if !inner_msg.is_object() {
+                        return Err(ffi_err(
+                            ZawraFfiStatus::InvalidJson,
+                            "InspectorRouter::route_incoming_json",
+                            file!(),
+                            line!(),
+                            "Target.sendMessageToTarget params.message must be a JSON string or object",
+                        ));
+                    }
+                    if inner_msg.get("method").and_then(Value::as_str)
+                        == Some("Page.captureScreenshot")
+                    {
+                        return Ok(self.intercept_screenshot(
+                            inner_msg.get("id").or(req_id),
+                            tab_id,
+                            inner_msg.get("params"),
+                        ));
+                    }
                     let serialized = inner_msg.to_string();
                     self.emit_webkit(tab_id, serialized.as_bytes())?;
                 }
@@ -659,6 +630,8 @@ impl InspectorRouter {
         tab_id: u32,
         raw_json: &str,
     ) -> Result<(), crate::ffi_error::FfiErrorTuple> {
+        playwright::check_json_bounds(raw_json)?;
+
         let target_id = self
             .targets
             .get(&tab_id)
@@ -702,16 +675,6 @@ fn is_page_scoped_method(method: &str) -> bool {
         || method.starts_with("Network.")
         || method.starts_with("Page.")
         || method.starts_with("Console.")
-}
-
-fn parse_u32_field(val: &Value) -> Option<u32> {
-    if let Some(n) = val.as_u64() {
-        u32::try_from(n).ok()
-    } else if let Some(s) = val.as_str() {
-        s.parse::<u32>().ok()
-    } else {
-        None
-    }
 }
 
 // ============================================================================
@@ -1012,6 +975,12 @@ mod tests {
         }
     }
 
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn callbacks_abi_v1_size_is_48() {
+        assert_eq!(std::mem::size_of::<ZawraInspectorCallbacks>(), 48);
+    }
+
     #[test]
     fn abi_verify_pass_and_mismatch() {
         let size = std::mem::size_of::<ZawraInspectorCallbacks>();
@@ -1036,9 +1005,12 @@ mod tests {
     #[test]
     fn panic_firewall_catches_panic_cleanly() {
         clear_last_error();
-        let rc = ffi_guard("test_panicking_fn", || -> Result<(), crate::ffi_error::FfiErrorTuple> {
-            panic!("boom inside ffi");
-        });
+        let rc = ffi_guard(
+            "test_panicking_fn",
+            || -> Result<(), crate::ffi_error::FfiErrorTuple> {
+                panic!("boom inside ffi");
+            },
+        );
         assert_eq!(rc, ZawraFfiStatus::InternalPanic.as_i32());
 
         let mut buf = vec![0u8; 256];
@@ -1046,7 +1018,10 @@ mod tests {
         let n = unsafe { zawra_ffi_last_error_copy(buf.as_mut_ptr(), buf.len()) };
         assert_eq!(buf[n], 0);
         let text = std::str::from_utf8(&buf[..n]).unwrap();
-        assert!(text.starts_with("[InternalPanic] rust::test_panicking_fn ("), "{text}");
+        assert!(
+            text.starts_with("[InternalPanic] rust::test_panicking_fn ("),
+            "{text}"
+        );
         assert!(text.contains("boom inside ffi"), "{text}");
     }
 
@@ -1060,7 +1035,8 @@ mod tests {
             42,
             "target page-99 missing",
         );
-        let expected = "[UnknownTarget] rust::route_msg (src/inspector/mod.rs:42): target page-99 missing";
+        let expected =
+            "[UnknownTarget] rust::route_msg (src/inspector/mod.rs:42): target page-99 missing";
         assert_eq!(last_error_formatted(), expected);
 
         let mut small = vec![0u8; 16];
@@ -1106,44 +1082,393 @@ mod tests {
     }
 
     #[test]
-    fn malformed_json_rejected_and_recorded() {
+    fn malformed_and_oversized_inputs_rejected() {
         let mut cap = Capture::default();
         let cb = make_callbacks(&mut cap);
         let mut router = InspectorRouter::new(cb);
+
+        // Malformed JSON via pipe.
         let err = router.feed_pipe_bytes(b"{not-json}\0").unwrap_err();
         assert_eq!(err.0, ZawraFfiStatus::InvalidJson);
+
+        // Non-object JSON.
+        let err = router.route_incoming_json("[1,2,3]").unwrap_err();
+        assert_eq!(err.0, ZawraFfiStatus::InvalidJson);
+
+        // Missing method.
+        let err = router.route_incoming_json(r#"{"id":1}"#).unwrap_err();
+        assert_eq!(err.0, ZawraFfiStatus::InvalidJson);
+
+        // Oversized direct JSON-RPC payload.
+        let oversized = "x".repeat(MAX_FRAME_BYTES + 1);
+        let err = router.route_incoming_json(&oversized).unwrap_err();
+        assert_eq!(err.0, ZawraFfiStatus::FrameTooLarge);
+
+        // Deeply nested JSON rejected before serde recursion.
+        let depth = playwright::MAX_JSON_DEPTH + 4;
+        let deep = format!("{}{}", "{".repeat(depth), "}".repeat(depth));
+        let err = router.route_incoming_json(&deep).unwrap_err();
+        assert_eq!(err.0, ZawraFfiStatus::InvalidJson);
+
+        // Overlong string parameter rejected.
+        let huge_proxy = "http://".to_owned() + &"a".repeat(playwright::MAX_STRING_FIELD_BYTES + 1);
+        let req = json!({
+            "id": 9,
+            "method": "Playwright.createContext",
+            "params": { "proxyServer": huge_proxy }
+        })
+        .to_string();
+        let err = router.route_incoming_json(&req).unwrap_err();
+        assert_eq!(err.0, ZawraFfiStatus::InvalidArg);
+
+        // Invalid boolean type in createContext.
+        let err = router
+            .route_incoming_json(
+                r#"{"id":10,"method":"Playwright.createContext","params":{"isIncognito":"yes"}}"#,
+            )
+            .unwrap_err();
+        assert_eq!(err.0, ZawraFfiStatus::InvalidArg);
+
+        // Invalid UTF-8 in pipe frame.
+        let err = router.feed_pipe_bytes(&[0xff, 0xfe, 0x00]).unwrap_err();
+        assert_eq!(err.0, ZawraFfiStatus::InvalidUtf8);
+
+        // Unsupported method.
+        let err = router
+            .route_incoming_json(r#"{"id":11,"method":"Unknown.doThing"}"#)
+            .unwrap_err();
+        assert_eq!(err.0, ZawraFfiStatus::InvalidArg);
     }
 
     #[test]
-    fn target_and_context_routing_and_zero_reserialization() {
+    fn playwright_enable_get_info_and_browser_aliases() {
         let mut cap = Capture::default();
         let cb = make_callbacks(&mut cap);
         let mut router = InspectorRouter::new(cb);
 
-        // Playwright.enable reports default persistent context 0.
+        // Playwright.enable returns {}.
         assert_eq!(
             router
                 .route_incoming_json(r#"{"id":1,"method":"Playwright.enable"}"#)
                 .unwrap(),
             RouterAction::SendPipe
         );
-        assert!(cap.pipe.last().unwrap().contains(r#""browserContextIds":["0"]"#));
+        let enable_resp: Value = serde_json::from_str(cap.pipe.last().unwrap()).unwrap();
+        assert_eq!(enable_resp, json!({ "id": 1, "result": {} }));
 
-        // Create private context 1 and page 1 in it.
-        router
-            .route_incoming_json(r#"{"id":2,"method":"Playwright.createContext"}"#)
-            .unwrap();
-        assert!(router.contexts.contains_key(&1));
+        // Playwright.getInfo returns engine/version metadata.
+        assert_eq!(
+            router
+                .route_incoming_json(r#"{"id":2,"method":"Playwright.getInfo"}"#)
+                .unwrap(),
+            RouterAction::SendPipe
+        );
+        let info_resp: Value = serde_json::from_str(cap.pipe.last().unwrap()).unwrap();
+        assert_eq!(info_resp["id"], 2);
+        assert_eq!(info_resp["result"]["engine"], "WebKit");
+        assert_eq!(info_resp["result"]["product"], playwright::ZAWRA_PRODUCT);
+        assert_eq!(
+            info_resp["result"]["protocolVersion"],
+            playwright::PLAYWRIGHT_PROTOCOL_VERSION
+        );
+        assert_eq!(info_resp["result"]["abiVersion"], ZAWRA_INSPECTOR_ABI_VERSION);
+
+        // Browser.getVersion alias.
+        assert_eq!(
+            router
+                .route_incoming_json(r#"{"id":3,"method":"Browser.getVersion"}"#)
+                .unwrap(),
+            RouterAction::SendPipe
+        );
+        let ver_resp: Value = serde_json::from_str(cap.pipe.last().unwrap()).unwrap();
+        assert_eq!(ver_resp["id"], 3);
+        assert_eq!(ver_resp["result"]["product"], playwright::ZAWRA_PRODUCT);
+        assert_eq!(ver_resp["result"]["jsVersion"], playwright::ZAWRA_JS_VERSION);
+
+        // Playwright.close emits {"cmd":"close_browser"}.
+        assert_eq!(
+            router
+                .route_incoming_json(r#"{"id":4,"method":"Playwright.close"}"#)
+                .unwrap(),
+            RouterAction::ShellCommand {
+                action: "close_browser".to_owned()
+            }
+        );
+        let close_cmd: Value = serde_json::from_str(cap.shell.last().unwrap()).unwrap();
+        assert_eq!(close_cmd, json!({ "cmd": "close_browser" }));
+        let close_resp: Value = serde_json::from_str(cap.pipe.last().unwrap()).unwrap();
+        assert_eq!(close_resp, json!({ "id": 4, "result": {} }));
+
+        // Browser.close alias emits {"cmd":"close_browser"}.
+        assert_eq!(
+            router
+                .route_incoming_json(r#"{"id":5,"method":"Browser.close"}"#)
+                .unwrap(),
+            RouterAction::ShellCommand {
+                action: "close_browser".to_owned()
+            }
+        );
+        let bclose_cmd: Value = serde_json::from_str(cap.shell.last().unwrap()).unwrap();
+        assert_eq!(bclose_cmd, json!({ "cmd": "close_browser" }));
+        let bclose_resp: Value = serde_json::from_str(cap.pipe.last().unwrap()).unwrap();
+        assert_eq!(bclose_resp, json!({ "id": 5, "result": {} }));
+    }
+
+    #[test]
+    fn context_lifecycle_options_and_teardown() {
+        let mut cap = Capture::default();
+        let cb = make_callbacks(&mut cap);
+        let mut router = InspectorRouter::new(cb);
+
+        // Enable auto-attach first so targetCreated/targetDestroyed fire automatically.
+        assert_eq!(
+            router
+                .route_incoming_json(
+                    r#"{"id":1,"method":"Target.setAutoAttach","params":{"autoAttach":true}}"#
+                )
+                .unwrap(),
+            RouterAction::SendPipe
+        );
+        assert!(router.auto_attach());
+
+        // Create context 1 with proxyServer, acceptDownloads, isIncognito.
+        assert_eq!(
+            router
+                .route_incoming_json(
+                    r#"{"id":2,"method":"Playwright.createContext","params":{"proxyServer":"http://127.0.0.1:8080","acceptDownloads":true,"isIncognito":true}}"#
+                )
+                .unwrap(),
+            RouterAction::ShellCommand {
+                action: "create_context".to_owned()
+            }
+        );
+        let ctx1_cmd: Value = serde_json::from_str(cap.shell.last().unwrap()).unwrap();
+        assert_eq!(ctx1_cmd["cmd"], "create_context");
+        assert_eq!(ctx1_cmd["context_id"], 1);
+        assert_eq!(ctx1_cmd["browserContextId"], "ctx-1");
+        assert_eq!(ctx1_cmd["proxyServer"], "http://127.0.0.1:8080");
+        assert_eq!(ctx1_cmd["acceptDownloads"], true);
+        assert_eq!(ctx1_cmd["isIncognito"], true);
+
+        let ctx1_resp: Value = serde_json::from_str(cap.pipe.last().unwrap()).unwrap();
+        assert_eq!(
+            ctx1_resp,
+            json!({ "id": 2, "result": { "browserContextId": "ctx-1" } })
+        );
         assert!(!router.contexts[&1].persistent);
 
+        // Create context 2 with defaults (isIncognito defaults to true, no proxyServer).
+        router
+            .route_incoming_json(r#"{"id":3,"method":"Playwright.createContext"}"#)
+            .unwrap();
+        let ctx2_resp: Value = serde_json::from_str(cap.pipe.last().unwrap()).unwrap();
+        assert_eq!(ctx2_resp["result"]["browserContextId"], "ctx-2");
+
+        // Create two pages inside ctx-1 and one inside ctx-2.
         router
             .route_incoming_json(
-                r#"{"id":3,"method":"Playwright.createPage","params":{"browserContextId":"1","url":"https://example.com"}}"#,
+                r#"{"id":4,"method":"Playwright.createPage","params":{"browserContextId":"ctx-1","url":"https://a.example"}}"#,
             )
             .unwrap();
-        assert_eq!(router.targets[&1].target_id, "page-1");
+        router
+            .route_incoming_json(
+                r#"{"id":5,"method":"Playwright.createPage","params":{"browserContextId":"ctx-1","url":"https://b.example"}}"#,
+            )
+            .unwrap();
+        router
+            .route_incoming_json(
+                r#"{"id":6,"method":"Playwright.createPage","params":{"browserContextId":"ctx-2","url":"https://c.example"}}"#,
+            )
+            .unwrap();
 
-        // Direct page-scoped JSON-RPC is forwarded verbatim (whitespace preserved => zero re-serialization).
+        let page1_cmd: Value = serde_json::from_str(&cap.shell[2]).unwrap();
+        assert_eq!(page1_cmd["cmd"], "create_page");
+        assert_eq!(page1_cmd["browserContextId"], "ctx-1");
+        assert_eq!(page1_cmd["targetId"], "page-1");
+
+        // Verify Target.targetCreated was emitted for page-1, page-2, page-3.
+        let created_ids: Vec<String> = cap
+            .pipe
+            .iter()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| v.get("method").and_then(Value::as_str) == Some("Target.targetCreated"))
+            .filter_map(|v| {
+                v["params"]["targetInfo"]["targetId"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(created_ids, vec!["page-1", "page-2", "page-3"]);
+
+        // Delete ctx-1: removes page-1 and page-2, keeps page-3, emits delete_context + targetDestroyed.
+        assert_eq!(
+            router
+                .route_incoming_json(
+                    r#"{"id":7,"method":"Playwright.deleteContext","params":{"browserContextId":"ctx-1"}}"#
+                )
+                .unwrap(),
+            RouterAction::ShellCommand {
+                action: "delete_context".to_owned()
+            }
+        );
+        assert!(!router.contexts.contains_key(&1));
+        assert!(!router.targets.contains_key(&1));
+        assert!(!router.targets.contains_key(&2));
+        assert!(router.targets.contains_key(&3));
+
+        let del_cmd: Value = serde_json::from_str(cap.shell.last().unwrap()).unwrap();
+        assert_eq!(del_cmd["cmd"], "delete_context");
+        assert_eq!(del_cmd["context_id"], 1);
+        assert_eq!(del_cmd["browserContextId"], "ctx-1");
+
+        let destroyed_ids: Vec<String> = cap
+            .pipe
+            .iter()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| v.get("method").and_then(Value::as_str) == Some("Target.targetDestroyed"))
+            .filter_map(|v| v["params"]["targetId"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(destroyed_ids, vec!["page-1", "page-2"]);
+
+        // Deleting default context 0 is rejected (both "ctx-0" and "0").
+        for bad in [r#""ctx-0""#, r#""0""#, "0"] {
+            let req = format!(
+                r#"{{"id":8,"method":"Playwright.deleteContext","params":{{"browserContextId":{bad}}}}}"#
+            );
+            assert_eq!(
+                router.route_incoming_json(&req).unwrap_err().0,
+                ZawraFfiStatus::InvalidArg
+            );
+        }
+
+        // Deleting unknown context returns UnknownTarget.
+        assert_eq!(
+            router
+                .route_incoming_json(
+                    r#"{"id":9,"method":"Playwright.deleteContext","params":{"browserContextId":"ctx-99"}}"#
+                )
+                .unwrap_err()
+                .0,
+            ZawraFfiStatus::UnknownTarget
+        );
+    }
+
+    #[test]
+    fn set_auto_attach_emits_existing_targets() {
+        let mut cap = Capture::default();
+        let cb = make_callbacks(&mut cap);
+        let mut router = InspectorRouter::new(cb);
+
+        // Register targets while auto_attach is false -> no events emitted.
+        router.register_target(10, 0, "https://ten.example").unwrap();
+        router.register_target(20, 0, "https://twenty.example").unwrap();
+        assert!(cap.pipe.is_empty());
+
+        // Enable auto_attach -> emits Target.targetCreated for both existing targets.
+        router
+            .route_incoming_json(
+                r#"{"id":1,"method":"Target.setAutoAttach","params":{"autoAttach":true}}"#,
+            )
+            .unwrap();
+
+        let created_ids: Vec<String> = cap
+            .pipe
+            .iter()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| v.get("method").and_then(Value::as_str) == Some("Target.targetCreated"))
+            .filter_map(|v| {
+                v["params"]["targetInfo"]["targetId"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(created_ids, vec!["page-10", "page-20"]);
+    }
+
+    #[test]
+    fn screenshot_interception_direct_and_via_send_message_to_target() {
+        let mut cap = Capture::default();
+        let cb = make_callbacks(&mut cap);
+        let mut router = InspectorRouter::new(cb);
+        router.register_target(7, 0, "https://shot.example").unwrap();
+
+        // 1. Direct Page.captureScreenshot.
+        let direct = r#"{"id":42,"method":"Page.captureScreenshot","targetId":"page-7","params":{"format":"png","fullPage":true}}"#;
+        assert_eq!(
+            router.route_incoming_json(direct).unwrap(),
+            RouterAction::ShellCommand {
+                action: "screenshot".to_owned()
+            }
+        );
+        assert!(cap.webkit.is_empty(), "screenshot must not go to WebKit");
+        let cmd1: Value = serde_json::from_str(cap.shell.last().unwrap()).unwrap();
+        assert_eq!(cmd1["cmd"], "screenshot");
+        assert_eq!(cmd1["id"], 42);
+        assert_eq!(cmd1["tab_id"], 7);
+        assert_eq!(cmd1["format"], "png");
+        assert_eq!(cmd1["fullPage"], true);
+
+        // 2. Wrapped inside Target.sendMessageToTarget (string inner payload).
+        let inner_str = r#"{"id":43,"method":"Page.captureScreenshot","params":{"format":"jpeg","quality":80}}"#;
+        let wrapped_str = json!({
+            "id": 99,
+            "method": "Target.sendMessageToTarget",
+            "params": {
+                "targetId": "page-7",
+                "message": inner_str,
+            }
+        })
+        .to_string();
+        assert_eq!(
+            router.route_incoming_json(&wrapped_str).unwrap(),
+            RouterAction::ShellCommand {
+                action: "screenshot".to_owned()
+            }
+        );
+        assert!(cap.webkit.is_empty(), "wrapped screenshot must not go to WebKit");
+        let cmd2: Value = serde_json::from_str(cap.shell.last().unwrap()).unwrap();
+        assert_eq!(cmd2["cmd"], "screenshot");
+        assert_eq!(cmd2["id"], 43);
+        assert_eq!(cmd2["tab_id"], 7);
+        assert_eq!(cmd2["format"], "jpeg");
+        assert_eq!(cmd2["quality"], 80);
+
+        // 3. Wrapped inside Target.sendMessageToTarget (object inner payload).
+        let wrapped_obj = json!({
+            "id": 100,
+            "method": "Target.sendMessageToTarget",
+            "params": {
+                "targetId": "page-7",
+                "message": {
+                    "id": 44,
+                    "method": "Page.captureScreenshot",
+                    "params": { "clip": { "x": 0, "y": 0, "width": 100, "height": 50 } }
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            router.route_incoming_json(&wrapped_obj).unwrap(),
+            RouterAction::ShellCommand {
+                action: "screenshot".to_owned()
+            }
+        );
+        assert!(cap.webkit.is_empty(), "object screenshot must not go to WebKit");
+        let cmd3: Value = serde_json::from_str(cap.shell.last().unwrap()).unwrap();
+        assert_eq!(cmd3["cmd"], "screenshot");
+        assert_eq!(cmd3["id"], 44);
+        assert_eq!(cmd3["tab_id"], 7);
+        assert_eq!(cmd3["clip"]["width"], 100);
+    }
+
+    #[test]
+    fn zero_reserialization_and_outgoing_webkit_event() {
+        let mut cap = Capture::default();
+        let cb = make_callbacks(&mut cap);
+        let mut router = InspectorRouter::new(cb);
+        router.register_target(1, 0, "https://example.com").unwrap();
+
+        // Direct page-scoped JSON-RPC is forwarded verbatim.
         let raw_dom = r#"{ "id" : 4 , "method" : "Runtime.evaluate" , "targetId" : "page-1" , "params" : { "expression" : "1+1" } }"#;
         assert_eq!(
             router.route_incoming_json(raw_dom).unwrap(),
@@ -1152,7 +1477,7 @@ mod tests {
         assert_eq!(cap.webkit.last().unwrap().0, 1);
         assert_eq!(cap.webkit.last().unwrap().1, raw_dom);
 
-        // Target.sendMessageToTarget unwraps inner string verbatim.
+        // Target.sendMessageToTarget unwraps non-screenshot inner string verbatim.
         let inner = r#"{ "id" : 5 , "method" : "DOM.getDocument" }"#;
         let wrap = json!({
             "id": 6,
@@ -1180,19 +1505,9 @@ mod tests {
                 .contains("Target.receivedMessageFromTarget")
         );
 
-        // Deleting default context 0 is rejected.
-        let err = router
-            .route_incoming_json(
-                r#"{"id":7,"method":"Playwright.deleteContext","params":{"browserContextId":"0"}}"#,
-            )
-            .unwrap_err();
-        assert_eq!(err.0, ZawraFfiStatus::InvalidArg);
-
         // Unknown target fails cleanly with UnknownTarget.
         let err = router
-            .route_incoming_json(
-                r#"{"id":8,"method":"Page.reload","targetId":"page-404"}"#,
-            )
+            .route_incoming_json(r#"{"id":8,"method":"Page.reload","targetId":"page-404"}"#)
             .unwrap_err();
         assert_eq!(err.0, ZawraFfiStatus::UnknownTarget);
     }

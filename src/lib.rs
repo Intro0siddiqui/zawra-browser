@@ -29,3 +29,9 @@ pub mod shield;
 
 /// Browser cookie importer (Brave / Firefox -> WebKit NetworkStorageSession)
 pub mod cookie_importer;
+
+/// Explicit C-ABI error boundary (thread-local where/why + panic firewall)
+pub mod ffi_error;
+
+/// Memory-safe WebKit Inspector & automation JSON-RPC router
+pub mod inspector;

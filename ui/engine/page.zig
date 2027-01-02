@@ -1068,6 +1068,24 @@ pub fn authCancel(request_handle: ?*anyopaque) PageError!void {
 // Tests (standalone — no libWPEWebKit linkage required)
 // ============================================================================
 
+// Compile-time ABI guard: fails `zig build` immediately on any layout drift vs ZawraPageAPI.h
+comptime {
+    if (@import("builtin").cpu.arch == .x86_64 and @import("builtin").os.tag == .linux) {
+        if (@sizeOf(PageCallbacks) != 184)
+            @compileError("PageCallbacks size mismatch with ZawraPageAPI.h (expected 184 bytes)");
+        if (@alignOf(PageCallbacks) != 8)
+            @compileError("PageCallbacks alignment mismatch with ZawraPageAPI.h (expected 8 bytes)");
+        if (@offsetOf(PageCallbacks, "on_console_message") != 168)
+            @compileError("PageCallbacks.on_console_message offset mismatch (expected 168)");
+        if (@offsetOf(PageCallbacks, "on_inspector_message") != 176)
+            @compileError("PageCallbacks.on_inspector_message offset mismatch (expected 176)");
+        if (@sizeOf(LoadEvent) != 4)
+            @compileError("LoadEvent enum size mismatch with ZawraPageAPI.h (expected 4 bytes)");
+    }
+    if (ZAWRA_PAGE_API_VERSION != 2)
+        @compileError("ZAWRA_PAGE_API_VERSION drifted from ZawraPageAPI.h v2");
+}
+
 test "C-ABI struct sizes, alignments, and offsets match ZawraPageAPI.h" {
     // ZawraEngineConfig: size=72 align=8
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(EngineConfig));

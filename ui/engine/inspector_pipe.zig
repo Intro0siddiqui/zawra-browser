@@ -573,6 +573,30 @@ pub const InspectorPipe = struct {
 // Unit Tests
 // ============================================================================
 
+// Compile-time ABI guard: fails `zig build` immediately on any layout drift vs include/zawra_inspector.h
+comptime {
+    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+        if (@sizeOf(InspectorCallbacks) != 48)
+            @compileError("InspectorCallbacks size mismatch with include/zawra_inspector.h (expected 48 bytes)");
+        if (@alignOf(InspectorCallbacks) != 8)
+            @compileError("InspectorCallbacks alignment mismatch with include/zawra_inspector.h (expected 8 bytes)");
+        if (@offsetOf(InspectorCallbacks, "abi_version") != 0)
+            @compileError("InspectorCallbacks.abi_version offset mismatch (expected 0)");
+        if (@offsetOf(InspectorCallbacks, "struct_size") != 8)
+            @compileError("InspectorCallbacks.struct_size offset mismatch (expected 8)");
+        if (@offsetOf(InspectorCallbacks, "user_data") != 16)
+            @compileError("InspectorCallbacks.user_data offset mismatch (expected 16)");
+        if (@offsetOf(InspectorCallbacks, "on_send_pipe") != 24)
+            @compileError("InspectorCallbacks.on_send_pipe offset mismatch (expected 24)");
+        if (@offsetOf(InspectorCallbacks, "on_send_webkit_inspector") != 32)
+            @compileError("InspectorCallbacks.on_send_webkit_inspector offset mismatch (expected 32)");
+        if (@offsetOf(InspectorCallbacks, "on_shell_command") != 40)
+            @compileError("InspectorCallbacks.on_shell_command offset mismatch (expected 40)");
+    }
+    if (ABI_VERSION != 1)
+        @compileError("ABI_VERSION drifted from include/zawra_inspector.h v1");
+}
+
 test "InspectorCallbacks C-ABI layout matches include/zawra_inspector.h on x86_64" {
     if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
         try std.testing.expectEqual(@as(usize, 48), @sizeOf(InspectorCallbacks));

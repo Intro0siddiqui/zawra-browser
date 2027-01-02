@@ -35,6 +35,29 @@ pub const ACTION_TAB_NETWORK: u32 = 108;
 pub const ACTION_CLEAR_NETWORK: u32 = 109;
 pub const ACTION_REPL_SUBMIT: u32 = 110;
 
+// Compile-time check: ensure no duplicate Dev Console ZUI action IDs
+comptime {
+    const ids = [_]u32{
+        ACTION_TOGGLE,
+        ACTION_CLOSE,
+        ACTION_CLEAR,
+        ACTION_FILTER_ALL,
+        ACTION_FILTER_ERR,
+        ACTION_FILTER_WARN,
+        ACTION_FILTER_LOG,
+        ACTION_TAB_CONSOLE,
+        ACTION_TAB_NETWORK,
+        ACTION_CLEAR_NETWORK,
+        ACTION_REPL_SUBMIT,
+    };
+    for (ids, 0..) |a, i| {
+        for (ids[i + 1 ..]) |b| {
+            if (a == b) @compileError("Duplicate Dev Console ACTION_* ID detected");
+        }
+    }
+}
+
+
 pub const Tab = enum(u8) {
     console = 0,
     network = 1,

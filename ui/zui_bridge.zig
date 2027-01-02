@@ -2,6 +2,16 @@
 
 const std = @import("std");
 const zui = @import("zui");
+
+// Compile-time slot guard: Dev Console uses text_inputs[3] (filter) and text_inputs[4] (REPL)
+comptime {
+    if (@hasField(zui.runtime.state.RuntimeState, "text_inputs")) {
+        const ti = @typeInfo(@FieldType(zui.runtime.state.RuntimeState, "text_inputs"));
+        if (ti == .array and ti.array.len < 5)
+            @compileError("ZUI RuntimeState.text_inputs must have at least 5 slots for Dev Console Stage 2");
+    }
+}
+
 const shell_view = @import("views/zawra_shell_gen.zig");
 const pages_view = @import("views/pages_gen.zig");
 const modals_view = @import("views/modals_gen.zig");
